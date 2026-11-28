@@ -21,5 +21,9 @@ fi
 case "$commit" in *[!0-9a-f]*) fail 'candidate SHA must be 40 lowercase hexadecimal characters';; esac
 [ "${#commit}" -eq 40 ] || fail 'candidate SHA must be 40 lowercase hexadecimal characters'
 
+SLIPWAY_PARAM_REPOSITORY=$repository
+SLIPWAY_PARAM_BRANCH=$branch
+SLIPWAY_PARAM_COMMIT=$commit
+export SLIPWAY_PARAM_REPOSITORY SLIPWAY_PARAM_BRANCH SLIPWAY_PARAM_COMMIT
 export SLIPWAY_PARAM_MODE=journeys SLIPWAY_PARAM_JOURNEYS=bog/0.4/O1/J1
 exec "$runner"

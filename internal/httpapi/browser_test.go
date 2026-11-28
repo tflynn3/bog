@@ -18,6 +18,7 @@ func TestBrowserRoutes(t *testing.T) {
 		{"GET", "/missing", 404, "", ""},
 		{"GET", "/ui/index.html", 404, "", ""},
 		{"POST", "/", 405, "", ""},
+		{"POST", "/missing", 404, "", ""},
 		{"HEAD", "/", 200, "text/html", ""},
 	}
 	for _, tc := range tests {

@@ -10,11 +10,6 @@ import (
 var browserAssets embed.FS
 
 func browser(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	name := ""
 	switch r.URL.Path {
 	case "/":
@@ -27,6 +22,11 @@ func browser(w http.ResponseWriter, r *http.Request) {
 		name = "live.js"
 	default:
 		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	data, err := browserAssets.ReadFile("browser/" + name)

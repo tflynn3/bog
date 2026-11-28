@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"embed"
+	"log"
 	"net/http"
 	"strings"
 )
@@ -16,6 +17,8 @@ func browser(w http.ResponseWriter, r *http.Request) {
 		name = "index.html"
 	case "/ui/search.js":
 		name = "search.js"
+	case "/ui/events.js":
+		name = "events.js"
 	case "/ui/style.css":
 		name = "style.css"
 	case "/ui/live.js":
@@ -49,5 +52,7 @@ func browser(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = w.Write(data)
+	if _, err := w.Write(data); err != nil {
+		log.Printf("serve browser asset %s: %v", name, err)
+	}
 }

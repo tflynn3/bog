@@ -23,6 +23,16 @@ import (
 	"bog/internal/store"
 )
 
+type segmentMeta = checkpoint.Segment
+
+const headerSize = 44
+
+var (
+	crcTable = crc32.MakeTable(crc32.Castagnoli)
+	minTime  = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
+	maxTime  = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
+)
+
 var epoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 var all = Query{Start: minTime, End: maxTime}
 

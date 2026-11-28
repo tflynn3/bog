@@ -11,10 +11,9 @@ A published `bog.checkpoint` is a JSON envelope containing a version 1 JSON
 payload and the SHA-256 of its exact payload bytes. It records the SHA-256 of the
 WAL bytes through the covered frame boundary, that boundary, the next append
 ordinal, and up to 1024 immutable segment names, sizes, and SHA-256 digests. The
-prefix digest binds this offline checkpoint to those bytes; it is not a unique
-WAL generation identifier. Each segment is one version 1 checksummed block as
-described in BLOCK_FORMAT.md. Its inclusive minimum and maximum timestamps are
-sparse time bounds. Rows within each block are sorted by timestamp then ordinal;
+prefix digest binds this offline checkpoint to those bytes. The legacy fixture
+publisher emits version 1 blocks with inclusive minimum and maximum timestamps
+for range pruning. Rows within each block are sorted by timestamp then ordinal;
 blocks may overlap. The reader merges them in that order.
 
 Each segment is staged under an exclusive temporary name, set to mode 0600,
@@ -43,7 +42,18 @@ recovery remain future work.
 A v2 generation uses the same envelope, immutable blocks, and
 `covered_offset`, `next_ordinal`, and `segments` fields as v1. The
 payload sets `version` to 2 and carries an `advance` object in place of
-`source_sha256`:
+`source_sha256`. Segment entries can reference both versions of the
+[block format](BLOCK_FORMAT.md). A dictionary segment adds `decoded_size`
+to its entry. This is the byte length of the equivalent v1 block including
+the header. Validation binds it to the dictionary block, and packing uses
+it to bound reconstructed rows. Staging uses bounded restart scratch to
+measure the encoded `size` and reserves that many bytes before allocating
+or writing the complete block. Startup can also write dictionary blocks
+to the v1 manifest while
+converting an ordinary WAL. The legacy fixture publisher continues to emit
+raw blocks.
+
+The `advance` object contains the following fields.
 
 | Field | Binding |
 | --- | --- |

@@ -95,6 +95,12 @@ jobs:
           path: candidate
           persist-credentials: false
 
+      - uses: actions/checkout@v4
+        with:
+          ref: 73ab42cd636a4b87e75656ca05776f20704dcaf0
+          path: dictionary-baseline
+          persist-credentials: false
+
       - name: Record fixture configuration
         run: |
           gate_head=$(git -C gate rev-parse HEAD)
@@ -158,6 +164,33 @@ jobs:
             done
             sha256sum "$BINARY" | tee "$EVIDENCE/binary.sha256"
           } 2>&1 | tee "$EVIDENCE/build.log"
+
+      - name: Qualify retained dictionary journeys on pinned binaries
+        if: steps.build.outcome == 'success'
+        working-directory: dictionary-baseline
+        timeout-minutes: 7
+        env:
+          BASELINE_REVISION: 73ab42cd636a4b87e75656ca05776f20704dcaf0
+        run: |
+          {
+            [[ "$(git rev-parse HEAD)" == "$BASELINE_REVISION" ]]
+            [[ -z "$(git status --porcelain)" ]]
+            baseline="${BINARY%/*}/bog-release-dictionary-baseline"
+            go build -trimpath -buildvcs=true -o "$baseline" ./cmd/bog
+            go version -m "$baseline" | tee "$EVIDENCE/dictionary-baseline-build-info.txt"
+            grep -Eq "^[[:space:]]+build[[:space:]]+vcs.revision=$BASELINE_REVISION$" "$EVIDENCE/dictionary-baseline-build-info.txt"
+            grep -Eq '^[[:space:]]+build[[:space:]]+vcs.modified=false$' "$EVIDENCE/dictionary-baseline-build-info.txt"
+            for setting in GOOS=linux "GOARCH=$EXPECTED_ARCH" "$TUNING_KEY=$EXPECTED_TUNING" CGO_ENABLED=0; do
+              grep -Fxq $'\tbuild\t'"$setting" "$EVIDENCE/dictionary-baseline-build-info.txt"
+            done
+            sha256sum "$baseline" | tee "$EVIDENCE/dictionary-baseline.sha256"
+            sha256sum --check "$EVIDENCE/binary.sha256"
+            read -r candidate_sum _ < "$EVIDENCE/binary.sha256"
+            read -r baseline_sum _ < "$EVIDENCE/dictionary-baseline.sha256"
+            TMPDIR="$RUNNER_TEMP" python3 -B ../gate/verify/release/dictionary_journeys.py \
+              --candidate "$BINARY" --candidate-sha256 "$candidate_sum" --candidate-revision "$REVISION" \
+              --baseline "$baseline" --baseline-sha256 "$baseline_sum" --evidence "$EVIDENCE"
+          } 2>&1 | tee "$EVIDENCE/dictionary-journeys.log"
 
       - name: Preflight release commands and strict validators
         id: preflight

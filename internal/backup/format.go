@@ -2,6 +2,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -117,9 +118,17 @@ func validSuffixBounds(p Point, committedOrdinal uint64) bool {
 }
 
 type segment struct {
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
+	Name        string `json:"name"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	DecodedSize int64  `json:"decoded_size,omitempty"`
+}
+
+func (s segment) rawSize() int64 {
+	if s.DecodedSize != 0 {
+		return s.DecodedSize
+	}
+	return s.Size
 }
 
 type manifest struct {
@@ -192,11 +201,12 @@ func readManifest(b []byte, p Point, allowV2 bool) (manifest, error) {
 	for _, s := range m.Segments {
 		suffix, ok := strings.CutPrefix(s.Name, segmentPrefix)
 		if !ok || !lowerHex(suffix, 32) || seen[s.Name] || !lowerHex(s.SHA256, 64) ||
-			s.Size < blockHeader+rowHeader || s.Size > blockLimit {
+			s.Size <= blockHeader || s.rawSize() < blockHeader+rowHeader || s.rawSize() > blockLimit ||
+			(s.DecodedSize != 0 && s.DecodedSize <= s.Size) {
 			return m, corrupt("invalid segment metadata for %q", s.Name)
 		}
 		seen[s.Name] = true
-		maxRows += uint64((s.Size - blockHeader) / rowHeader)
+		maxRows += uint64((s.rawSize() - blockHeader) / rowHeader)
 	}
 	if m.NextOrdinal < uint64(len(m.Segments)) || m.NextOrdinal > maxRows {
 		return m, corrupt("impossible checkpoint row count")
@@ -294,30 +304,92 @@ func rowKey(header []byte, remaining int64) (Position, int64, bool) {
 	return Position{ts, little.Uint64(header[12:20])}, n, ok && n <= remaining
 }
 
-type bounds struct{ min, max time.Time }
+type bounds struct {
+	min, max   time.Time
+	dictionary dictionaryBlock
+}
 
-func validateBlock(b []byte, s segment, ordinals []byte, next uint64) (bounds, uint64, error) {
+func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, next uint64, scratch *dictionaryScratch) (bounds, uint64, error) {
 	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != s.SHA256 {
 		return bounds{}, 0, corrupt("segment checksum for %s", s.Name)
 	}
 	count := uint64(little.Uint32(b[4:8]))
 	lo, loOK := blockTime(b[12:24])
 	hi, hiOK := blockTime(b[24:36])
-	if little.Uint32(b[:4]) != 1 || count == 0 || count > uint64((len(b)-blockHeader)/rowHeader) ||
+	version := little.Uint32(b[:4])
+	if count == 0 || count > uint64((s.rawSize()-blockHeader)/rowHeader) ||
 		int64(little.Uint32(b[8:12])) != int64(len(b)-blockHeader) ||
 		little.Uint32(b[36:40]) != crc32.Checksum(b[blockHeader:], crcTable) ||
 		little.Uint32(b[40:44]) != crc32.Checksum(b[:40], crcTable) || !loOK || !hiOK || hi.Before(lo) {
 		return bounds{}, 0, corrupt("invalid block header for %s", s.Name)
 	}
+
+	result := bounds{min: lo, max: hi}
+	var c dictionaryCursor
+	switch version {
+	case 1:
+		if s.DecodedSize != 0 {
+			return bounds{}, 0, corrupt("raw segment %s has a dictionary size", s.Name)
+		}
+	case dictionaryVersion:
+		if len(b) < dictionaryPrefix || s.DecodedSize != int64(little.Uint32(b[44:48])) || s.DecodedSize <= s.Size {
+			return bounds{}, 0, corrupt("invalid decoded size for %s", s.Name)
+		}
+		n := int(little.Uint16(b[48:50]))
+		if n == 0 || n > dictionaryLimit || n > len(b)-dictionaryPrefix {
+			return bounds{}, 0, corrupt("invalid dictionary size for %s", s.Name)
+		}
+		end := dictionaryPrefix + n
+		result.dictionary = dictionaryBlock{bytes.Clone(b[dictionaryPrefix:end]), int64(end)}
+		c = dictionaryCursor{dictionaryBlock: result.dictionary, offset: int64(end)}
+	default:
+		return bounds{}, 0, corrupt("unsupported block version %d in %s", version, s.Name)
+	}
+
 	payload := b[blockHeader:]
+	decoded := int64(blockHeader)
+	read := func(dst []byte, off int64) error {
+		if copy(dst, b[off:]) != len(dst) {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
 	var prev Position
 	for i := uint64(0); i < count; i++ {
-		if len(payload) < rowHeader {
-			return bounds{}, 0, corrupt("truncated row header in %s", s.Name)
+		if i%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return bounds{}, 0, err
+			}
 		}
-		key, n, ok := rowKey(payload[:rowHeader], int64(len(payload)-rowHeader))
-		payload = payload[rowHeader:]
-		if !ok || !utf8.Valid(payload[:n]) || key.Ordinal >= next || (i != 0 && !prev.less(key)) ||
+		var key Position
+		var line []byte
+		if version == dictionaryVersion {
+			if c.rows == 0 {
+				if err := c.load(int64(len(b)), read, scratch); err != nil {
+					return bounds{}, 0, corrupt("invalid restart in %s: %v", s.Name, err)
+				}
+			}
+			pos, encoded, err := c.record()
+			if err != nil {
+				return bounds{}, 0, err
+			}
+			if int64(encoded.size()) > s.rawSize()-decoded-rowHeader {
+				return bounds{}, 0, corrupt("decoded size exceeded for %s", s.Name)
+			}
+			scratch.line = encoded.appendTo(scratch.line[:0], pos.Time)
+			key, line = pos, scratch.line
+		} else {
+			if len(payload) < rowHeader {
+				return bounds{}, 0, corrupt("truncated row header in %s", s.Name)
+			}
+			pos, n, ok := rowKey(payload[:rowHeader], int64(len(payload)-rowHeader))
+			payload = payload[rowHeader:]
+			if !ok {
+				return bounds{}, 0, corrupt("invalid row in %s", s.Name)
+			}
+			key, line, payload = pos, payload[:n], payload[n:]
+		}
+		if !utf8.Valid(line) || key.Ordinal >= next || (i != 0 && !prev.less(key)) ||
 			(i == 0 && !key.Time.Equal(lo)) {
 			return bounds{}, 0, corrupt("invalid row or order in %s", s.Name)
 		}
@@ -326,10 +398,15 @@ func validateBlock(b []byte, s segment, ordinals []byte, next uint64) (bounds, u
 			return bounds{}, 0, corrupt("duplicate ordinal %d", key.Ordinal)
 		}
 		ordinals[key.Ordinal/8] |= mask
-		prev, payload = key, payload[n:]
+		prev = key
+		decoded += rowHeader + int64(len(line))
 	}
-	if len(payload) != 0 || !prev.Time.Equal(hi) {
+	exhausted := len(payload) == 0
+	if version == dictionaryVersion {
+		exhausted = c.rows == 0 && c.offset == int64(len(b))
+	}
+	if !exhausted || decoded != s.rawSize() || !prev.Time.Equal(hi) {
 		return bounds{}, 0, corrupt("invalid block bounds or length for %s", s.Name)
 	}
-	return bounds{lo, hi}, count, nil
+	return result, count, nil
 }

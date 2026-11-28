@@ -15,17 +15,18 @@ type stagedBlock struct {
 	ownedSegment
 	chargeIndex int // Index in the attempt's ledger, or -1 without a budget.
 	rewritten   bool
+	decodedSize int64
 }
 
 func (s stagedBlock) segment() Segment {
-	return Segment{Name: s.Name, Size: s.Size, SHA256: s.SHA256}
+	return Segment{Name: s.Name, Size: s.Size, SHA256: s.SHA256, DecodedSize: s.decodedSize}
 }
 
 func (s stagedBlock) reusableRoom() int {
 	if s.rewritten {
 		return 0
 	}
-	return MaxBlockSize - int(s.Size)
+	return MaxBlockSize - int(s.segment().rawSize())
 }
 
 func (a *publicationAttempt) ownedFiles() []ownedSegment {
@@ -98,32 +99,44 @@ func (a *publicationAttempt) replaceBlock(slot int, rows []BlockRow) error {
 }
 
 func (a *publicationAttempt) writeBlock(rows []BlockRow, replacing bool) (stagedBlock, error) {
-	if len(rows) == 0 || len(rows) > blockPayload/blockRowSize {
-		return stagedBlock{}, errBlock
+	size, lo, hi, err := blockBounds(rows)
+	if err != nil {
+		return stagedBlock{}, err
 	}
-	size := blockHeaderSize
-	for _, row := range rows {
-		if len(row.Row.Line) > MaxBlockSize-size-blockRowSize {
-			return stagedBlock{}, errBlock
+	var encoder dictionaryEncoder
+	var compressed int
+	if a.pub.dictionary {
+		compressed, err = encoder.measure(a.ctx, rows, size)
+		if err != nil {
+			return stagedBlock{}, err
 		}
-		size += blockRowSize + len(row.Row.Line)
 	}
-	charge, err := a.reserveBlock(size)
+	encodedSize := size
+	if compressed != 0 {
+		encodedSize = compressed
+	}
+	charge, err := a.reserveBlock(encodedSize)
 	if err != nil {
 		return stagedBlock{}, err
 	}
-	data, err := EncodeBlock(rows)
-	if err != nil {
-		return stagedBlock{}, err
-	}
-	if len(data) != size {
-		return stagedBlock{}, fmt.Errorf("%w: encoded block size differs from staging reservation", ErrIntegrity)
+	var data []byte
+	var decodedSize int64
+	if compressed != 0 {
+		data = make([]byte, encodedSize)
+		if err := encoder.write(a.ctx, rows, size, lo, hi, data); err != nil {
+			return stagedBlock{}, err
+		}
+		decodedSize = int64(size)
+	} else {
+		data = encodeRawBlock(rows, size, lo, hi)
 	}
 	name, err := randomName(segmentPrefix)
 	if err != nil {
 		return stagedBlock{}, err
 	}
-	return a.writeSegment(name, data, digest(data), charge, replacing)
+	file, err := a.writeSegment(name, data, digest(data), charge, replacing)
+	file.decodedSize = decodedSize
+	return file, err
 }
 
 func (a *publicationAttempt) reserveBlock(size int) (int, error) {
@@ -174,7 +187,7 @@ func (a *publicationAttempt) readBlock(dir *os.File, s Segment, inode, ordinalLi
 	if err := a.ctx.Err(); err != nil {
 		return nil, err
 	}
-	if s.Size < blockHeaderSize+blockRowSize || s.Size > MaxBlockSize {
+	if !s.validateSizes() {
 		return nil, fmt.Errorf("%w: invalid merge input size for %s", ErrIntegrity, s.Name)
 	}
 	size := int(s.Size)
@@ -207,7 +220,14 @@ func readMergeBlock(dir *os.File, s Segment, inode, ordinalLimit uint64, data []
 	if digest(data) != s.SHA256 {
 		return nil, errors.New("segment checksum changed")
 	}
-	rows, err = DecodeBlock(data)
+	block, err := OpenBlock(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.CheckBlock(block.Info); err != nil {
+		return nil, err
+	}
+	rows, err = block.decodeRows(data)
 	if err != nil {
 		return nil, err
 	}

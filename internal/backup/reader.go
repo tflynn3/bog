@@ -184,13 +184,17 @@ func (r *Reader) QueryPage(ctx context.Context, q Query, limit int) (rows []Row,
 
 func (r *Reader) segmentRuns(ctx context.Context, q Query) (segmentHeap, error) {
 	runs := make(segmentHeap, 0, len(r.image.Segments))
+	var scratch dictionaryScratch
 	for i, s := range r.image.Segments {
 		bounds := r.bounds[i]
 		if bounds.max.Before(q.Start) || !bounds.min.Before(q.End) ||
 			(q.After != nil && bounds.max.Before(q.After.Time)) {
 			continue
 		}
-		cursor := &segmentCursor{segment: s, next: blockHeader}
+		cursor := &segmentCursor{segment: s, next: blockHeader, scratch: &scratch}
+		if bounds.dictionary.dictionary != nil {
+			cursor.dictionary = dictionaryCursor{dictionaryBlock: bounds.dictionary, offset: bounds.dictionary.start}
+		}
 		if err := cursor.advance(ctx, r.root, q); err != nil {
 			return nil, err
 		}
@@ -257,10 +261,16 @@ type segmentCursor struct {
 	valid             bool
 	pageOffset        int64
 	page              []byte
+	dictionary        dictionaryCursor
+	encodedLine       dictionaryLine
+	scratch           *dictionaryScratch
 }
 
 func (c *segmentCursor) advance(ctx context.Context, root *os.Root, q Query) error {
 	c.valid = false
+	if c.dictionary.dictionary != nil {
+		return c.advanceDictionary(ctx, root, q)
+	}
 	for c.next < c.Size {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -289,7 +299,37 @@ func (c *segmentCursor) advance(ctx context.Context, root *os.Root, q Query) err
 	return nil
 }
 
+func (c *segmentCursor) advanceDictionary(ctx context.Context, root *os.Root, q Query) error {
+	d := &c.dictionary
+	for d.rows > 0 || d.offset < c.Size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.rows == 0 {
+			if err := d.load(c.Size, func(dst []byte, off int64) error { return c.readAt(root, dst, off) }, c.scratch); err != nil {
+				return err
+			}
+		}
+		key, line, err := d.record()
+		if err != nil {
+			return err
+		}
+		if !key.Time.Before(q.End) {
+			return nil
+		}
+		if q.includes(key) {
+			c.key, c.encodedLine, c.valid = key, line, true
+			return nil
+		}
+	}
+	return nil
+}
+
 func (c *segmentCursor) line(root *os.Root) (string, error) {
+	if c.dictionary.dictionary != nil {
+		c.scratch.line = c.encodedLine.appendTo(c.scratch.line[:0], c.key.Time)
+		return string(c.scratch.line), nil
+	}
 	p := make([]byte, c.size)
 	if err := c.readAt(root, p, c.start); err != nil {
 		return "", err

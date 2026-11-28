@@ -20,11 +20,11 @@ func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File,
 	handler := readiness.NewHandlerForDirectory(ctx, probe, s, func(appender readiness.Appender) http.Handler {
 		api = httpapi.NewWithPageSourceAndQueryResources(s, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
 			httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: 64})
-		if !capacity {
-			return api
-		}
 		mux := http.NewServeMux()
-		mux.HandleFunc("/_capacity/compaction", s.compactionHandler(api))
+		mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
+		if capacity {
+			mux.HandleFunc("/_capacity/compaction", s.compactionHandler(api))
+		}
 		mux.Handle("/", api)
 		return mux
 	})

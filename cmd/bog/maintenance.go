@@ -316,6 +316,9 @@ func (s *retained) reclaim(ctx context.Context) error {
 		retired = retired[1:]
 		s.mu.Lock()
 		s.retired = retired
+		if old.ordinary {
+			s.ordinaryWALRetired = true
+		}
 		s.mu.Unlock()
 	}
 	return nil

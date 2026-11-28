@@ -129,7 +129,7 @@ func (b *segmentBuilder) wholeInputsThatFit(window []int, room int) int {
 	return len(window)
 }
 
-func payloadSize(s Segment) int { return int(s.Size) - blockHeaderSize }
+func payloadSize(s Segment) int { return int(s.rawSize()) - blockHeaderSize }
 
 func (b *segmentBuilder) rankCandidates() {
 	b.replaced = make([]bool, len(b.old))
@@ -139,8 +139,8 @@ func (b *segmentBuilder) rankCandidates() {
 	}
 	sort.Slice(b.candidates, func(i, j int) bool {
 		a, c := b.candidates[i], b.candidates[j]
-		if b.old[a].Size != b.old[c].Size {
-			return b.old[a].Size < b.old[c].Size
+		if b.old[a].rawSize() != b.old[c].rawSize() {
+			return b.old[a].rawSize() < b.old[c].rawSize()
 		}
 		return cmp.Less(b.old[a].Name, b.old[c].Name)
 	})

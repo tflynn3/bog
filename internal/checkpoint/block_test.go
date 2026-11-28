@@ -223,6 +223,8 @@ func TestBlockRejectsMalformedWithValidChecksums(t *testing.T) {
 func FuzzDecodeBlock(f *testing.F) {
 	fixtures, blocks := blockSeeds(f)
 	malformed := malformedBlocks(blocks[1])
+	dictionary := dictionaryFixture(300)
+	f.Add(encodeDictionaryFixture(f, dictionary))
 	for _, b := range blocks {
 		f.Add(b)
 	}
@@ -265,7 +267,7 @@ func checkBlockDecode(t *testing.T, b []byte) ([]BlockRow, error) {
 	}
 	// Re-encoding recomputes the exact extrema and preserves row order.
 	encoded, encodeErr := EncodeBlock(rows)
-	if encodeErr != nil || !bytes.Equal(encoded, b) {
+	if encodeErr != nil || binary.LittleEndian.Uint32(b) == rawBlockVersion && !bytes.Equal(encoded, b) {
 		t.Fatalf("decoded block did not round trip: %v", encodeErr)
 	}
 	return rows, nil

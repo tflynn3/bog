@@ -1,0 +1,56 @@
+# O1 journey
+
+Run `run.sh` inside the pinned verifier image
+`docker.io/library/bog-verifier@sha256:53cefb8c056cdf1e17a074b8c5768485bbb5efe79c07f127e7bceda0d9bc1d00`.
+Supply either `SLIPWAY_REPOSITORY`, `SLIPWAY_CANDIDATE_BRANCH`, and
+`SLIPWAY_CANDIDATE_COMMIT`, or `SLIPWAY_PARAM_REPOSITORY`,
+`SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. The commit must be a
+full lowercase SHA-1. The managed verifier fetches and checks the candidate;
+the wrapper selects only `bog/0.4/O1/J1` and returns its status.
+
+## Main baseline
+
+On 2026-11-28, the pinned Slipway verifier ran `bog/0.4/O1/J1` against
+`main` at `f35ca36d6606a1ad25a152aa7296084bb51c85a9` from
+`https://github.com/tflynn3/bog.git`. It recorded **Rejected** at Chromium
+navigation to `GET /` with `net::ERR_ABORTED` and zero completed suites.
+
+The `kagent` WorkflowRun `bog-journeys-check-o1-f35ca36d-5977` records the
+candidate inputs, verdict, verifier image digest above, and job
+`workflow-a3f53c0e-7c27-42d0-a795-2d927d661f91-verify-0-1`
+(UID `ef7ebf31-8350-4f09-84ee-0812d5df162f`). Kubernetes events place the
+verifier pod on the Linux arm64 `slipway-e2e-control-plane` node and
+confirm the image digest. Slipway froze the verifier from source revision
+`b21bc3b389f2c4c84ee5fae0eb69dacec4e219cf` in WorkflowRun
+`bog-journeys-0-4-a1-4750`.
+
+Replaying the pinned verifier source's `verify.sh` through `run.sh` on
+`bog-linux-01` reproduced **Rejected** for `bog/0.4/O1/J1` with exit status 1
+on both the reported SHA and current `main` at
+`d3e536cb632d8ce81e6c87758dce9496422b36e5`. This replay used Linux x86_64,
+kernel 6.1.0-44-cloud-amd64, Go 1.27.4, and Debian Chromium 156.0.8078.108.
+The verifier's `BOG_RESULT` reports these candidate binary SHA-256 values.
+
+| Main revision | Managed replay binary SHA-256 |
+| --- | --- |
+| `f35ca36d6606a1ad25a152aa7296084bb51c85a9` | `05812472865f6783e4f8020c1aa8e1ea2b72640d8a6cd146b5e85f91c104c621` |
+| `d3e536cb632d8ce81e6c87758dce9496422b36e5` | `1adeb05050ebb78f28b6e141345f2ba440fde7685dc6c30016c779fe279441c2` |
+
+A socket and DevTools pipe trace on `d3e536c` showed the seed ingest returning
+204 and the restarted server returning 200 on `GET /healthz`. The verifier
+then created an `about:blank` target, attached to it, and sent `Page.navigate`
+with the correct loopback `http://127.0.0.1:<port>/` URL. Chromium replied
+with `net::ERR_ABORTED` and `isDownload: false` before making a TCP connection
+to Bog. The managed rejection occurs before Bog receives the navigation.
+
+A separate Chromium probe on the same runner used the exact verifier-built
+`d3e536c` binary, confirmed by the SHA-256 above and clean VCS build metadata.
+The probe attached to Chromium's existing page over a loopback DevTools
+WebSocket. After SIGTERM and restart on the same directory, `GET /` served
+`200 text/html` and Chromium opened the search form. With the 140-byte cap,
+the first page matched the inclusive UTC start, exclusive UTC end, and
+case-sensitive `ERR` filter, and rendered the complete raw line literally.
+After an acknowledged overlapping append, the outstanding cursor returned
+only `req=7` and ended. A fresh cursor returned `req=7` followed by `req=8`.
+The absent filter showed `No results` with zero rows. Both Bog processes
+exited zero and were reaped after SIGTERM.

@@ -16,6 +16,8 @@ func browser(w http.ResponseWriter, r *http.Request) {
 		name = "index.html"
 	case "/ui/search.js":
 		name = "search.js"
+	case "/ui/events.js":
+		name = "events.js"
 	case "/ui/style.css":
 		name = "style.css"
 	case "/ui/live.js":

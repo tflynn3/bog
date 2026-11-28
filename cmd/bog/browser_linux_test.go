@@ -43,6 +43,16 @@ func testBrowserHistorySearch(t *testing.T, binary, addr string) {
 		!bytes.Contains(html, []byte(`src="/ui/search.js"`)) {
 		t.Fatal("GET / did not serve the history search form and script")
 	}
+	for _, marker := range []string{`id="event-search-form"`, `src="/ui/events.js"`, `src="/ui/live.js"`} {
+		if !bytes.Contains(html, []byte(marker)) {
+			t.Errorf("GET / missing %s", marker)
+		}
+	}
+	headers, script := client.expectResponse(t, http.MethodGet, "/ui/events.js", "", http.StatusOK)
+	if !strings.HasPrefix(headers.Get("Content-Type"), "text/javascript") ||
+		headers.Get("X-Content-Type-Options") != "nosniff" || len(script) == 0 {
+		t.Fatal("GET /ui/events.js did not serve the embedded event search script")
+	}
 
 	type row struct {
 		TS   string `json:"ts"`

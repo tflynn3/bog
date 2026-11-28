@@ -1,5 +1,25 @@
 #!/bin/sh
-# Run the host-provided frozen journey gate against the current candidate.
+# Run inside the pinned bog-verifier image with an explicitly identified candidate.
 set -eu
-cd "$(dirname "$0")/../.."
-exec bog-linux verify
+
+fail() { printf 'O1 journey: %s\n' "$1" >&2; exit 2; }
+runner=${BOG_VERIFIER_ENTRYPOINT:-/verifier/verify.sh}
+[ -x "$runner" ] || fail "managed verifier entrypoint unavailable: $runner"
+
+# Accept either the managed lease inputs or the general verifier parameters,
+# but never let the verifier silently choose its default repository or branch.
+if [ -n "${SLIPWAY_REPOSITORY:-}${SLIPWAY_CANDIDATE_BRANCH:-}${SLIPWAY_CANDIDATE_COMMIT:-}" ]; then
+  repository=${SLIPWAY_REPOSITORY:-}
+  branch=${SLIPWAY_CANDIDATE_BRANCH:-}
+  commit=${SLIPWAY_CANDIDATE_COMMIT:-}
+else
+  repository=${SLIPWAY_PARAM_REPOSITORY:-}
+  branch=${SLIPWAY_PARAM_BRANCH:-}
+  commit=${SLIPWAY_PARAM_COMMIT:-}
+fi
+[ -n "$repository" ] && [ -n "$branch" ] && [ -n "$commit" ] || fail 'repository, branch, and full candidate SHA are required'
+case "$commit" in *[!0-9a-f]*) fail 'candidate SHA must be 40 lowercase hexadecimal characters';; esac
+[ "${#commit}" -eq 40 ] || fail 'candidate SHA must be 40 lowercase hexadecimal characters'
+
+export SLIPWAY_PARAM_MODE=journeys SLIPWAY_PARAM_JOURNEYS=bog/0.4/O1/J1
+exec "$runner"

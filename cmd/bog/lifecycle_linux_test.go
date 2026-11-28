@@ -27,9 +27,10 @@ type child struct {
 	reaped bool
 }
 
-func startChild(t *testing.T, binary, dir, addr, cwd string) *child {
+func startChild(t *testing.T, binary, dir, addr, cwd string, flags ...string) *child {
 	t.Helper()
-	p := &child{cmd: exec.Command(binary, "-data-dir", dir, "-addr", addr), done: make(chan error, 1)}
+	args := append([]string{"-data-dir", dir, "-addr", addr}, flags...)
+	p := &child{cmd: exec.Command(binary, args...), done: make(chan error, 1)}
 	p.cmd.Dir = cwd
 	p.cmd.Stdout = &p.logs
 	p.cmd.Stderr = &p.logs
@@ -185,6 +186,7 @@ func TestLifecycle(t *testing.T) {
 	t.Run("drain", func(t *testing.T) { testShutdownWithInFlightIngest(t, binary, true) })
 	t.Run("drain_deadline", func(t *testing.T) { testShutdownWithInFlightIngest(t, binary, false) })
 	t.Run("ready_enospc", func(t *testing.T) { testReadyWithKernelENOSPC(t, binary, addr) })
+	t.Run("browser_history_search", func(t *testing.T) { testBrowserHistorySearch(t, binary, addr) })
 }
 
 func testShutdownWithInFlightIngest(t *testing.T, binary string, finishRequest bool) {

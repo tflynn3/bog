@@ -1,14 +1,30 @@
 # O1 journey
 
 Run `run.sh` inside the pinned verifier image
-`docker.io/library/bog-verifier@sha256:53cefb8c056cdf1e17a074b8c5768485bbb5efe79c07f127e7bceda0d9bc1d00`.
+`docker.io/library/bog-verifier@sha256:332474a45c05dec20c6130052ab6f538c851e6e5fd56138fcaef48f765c27238`.
 Supply either `SLIPWAY_REPOSITORY`, `SLIPWAY_CANDIDATE_BRANCH`, and
 `SLIPWAY_CANDIDATE_COMMIT`, or `SLIPWAY_PARAM_REPOSITORY`,
 `SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. The commit must be a
 full lowercase SHA-1. The managed verifier fetches and checks the candidate;
 the wrapper selects only `bog/0.4/O1/J1` and returns its status.
 
-## Main baseline
+## Managed qualification
+
+WorkflowRun `kagent/bog-journeys-check-o1-5b1acede-repin`
+(`489ef9fd-9d23-44bd-ac8b-2b11bd5b44ec`) passed `bog/0.4/O1/J1` in
+1.5 seconds on Linux arm64 against `main@5b1acede16d72021da74f9d1542897fb1c4c1fa6`.
+The job was `workflow-489ef9fd-9d23-44bd-ac8b-2b11bd5b44ec-verify-0-1`.
+Its pod reported the image digest above, and its verifier report recorded
+Bog binary SHA-256 `b00a61cf7a35737b7dcf7f4ac868f29c3cc5e2eaf31d722cb801a7af2a3f61da`.
+
+Verifier revision `45f61a46c079a7368f61bf40610835dd25617590` removed
+`--disable-crashpad-for-testing` from the Chromium launch arguments. The
+managed journey exercised restart recovery, UTC bounds, case-sensitive literal
+filtering, literal rendering of timestamps and raw lines, stable pagination
+at 140 bytes across an acknowledged append, a fresh search that saw the new
+row, and an empty result. [Release evidence](https://github.com/tflynn3/bog/issues/150)
+
+## Frozen image rejection
 
 On 2026-11-28, the pinned Slipway verifier ran `bog/0.4/O1/J1` against
 `main` at `f35ca36d6606a1ad25a152aa7296084bb51c85a9` from
@@ -18,9 +34,10 @@ navigation to `GET /` with `net::ERR_ABORTED` and zero completed suites.
 The `kagent` WorkflowRun `bog-journeys-check-o1-f35ca36d-5977` records the
 candidate inputs, verdict, verifier image digest above, and job
 `workflow-a3f53c0e-7c27-42d0-a795-2d927d661f91-verify-0-1`
-(UID `ef7ebf31-8350-4f09-84ee-0812d5df162f`). Kubernetes events place the
-verifier pod on the Linux arm64 `slipway-e2e-control-plane` node and
-confirm the image digest. Slipway froze the verifier from source revision
+(UID `ef7ebf31-8350-4f09-84ee-0812d5df162f`). Kubernetes events identify
+the Linux arm64 `slipway-e2e-control-plane` node and the original pinned image
+`sha256:53cefb8c056cdf1e17a074b8c5768485bbb5efe79c07f127e7bceda0d9bc1d00`.
+Slipway froze the verifier from source revision
 `b21bc3b389f2c4c84ee5fae0eb69dacec4e219cf` in WorkflowRun
 `bog-journeys-0-4-a1-4750`.
 

@@ -1,8 +1,5 @@
 #!/bin/sh
-# Run inside the pinned bog-verifier image with an explicitly identified candidate.
-# Release blocker for O1 and O2: remove --disable-crashpad-for-testing from
-# Browser.__enter__ in the frozen verifier's journeys/0.4/support.py and repin
-# the image. On Chromium 156 the flag crashes the network service before GET /.
+# Run inside the pinned bog-verifier image documented in README.md.
 set -eu
 
 fail() { printf 'O1 journey: %s\n' "$1" >&2; exit 2; }

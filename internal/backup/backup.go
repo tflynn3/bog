@@ -267,6 +267,7 @@ func validateSegments(ctx context.Context, root *os.Root, m manifest) ([]bounds,
 	ordinals := make([]byte, (m.NextOrdinal+7)/8)
 	result := make([]bounds, 0, len(m.Segments))
 	var total uint64
+	var scratch dictionaryScratch
 	for _, s := range m.Segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -283,7 +284,7 @@ func validateSegments(ctx context.Context, root *os.Root, m manifest) ([]bounds,
 		if err := errors.Join(err, f.Close()); err != nil {
 			return nil, fmt.Errorf("read %s: %w", s.Name, err)
 		}
-		bounds, n, err := validateBlock(b, s, ordinals, m.NextOrdinal)
+		bounds, n, err := validateBlock(ctx, b, s, ordinals, m.NextOrdinal, &scratch)
 		if err != nil {
 			return nil, err
 		}

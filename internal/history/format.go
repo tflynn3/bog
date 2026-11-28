@@ -3,11 +3,9 @@ package history
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"os"
 	"strings"
@@ -21,27 +19,14 @@ const (
 	manifestName  = "bog.checkpoint"
 	manifestMax   = 256 << 10
 	segmentPrefix = "bog-segment-"
-	version       = 1
-
-	walMagicSize  = len("BOGWAL01")
-	minWALEnd     = walMagicSize + 16 + 1 // Frame header and nonempty payload.
-	headerSize    = 44
-	rowHeaderSize = 24
 	maxSeekPoints = 128
 )
 
-var (
-	crcTable = crc32.MakeTable(crc32.Castagnoli)
-	minTime  = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
-	maxTime  = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
-)
-
 type manifest = checkpoint.Manifest
-type segmentMeta = checkpoint.Segment
 
 type seekPoint struct {
-	key    Position
-	offset int64
+	key      Position
+	position checkpoint.BlockPosition
 }
 
 type segment struct {
@@ -50,6 +35,7 @@ type segment struct {
 	stat   os.FileInfo
 	lo, hi time.Time // Inclusive verified timestamp bounds.
 	points []seekPoint
+	block  checkpoint.BlockReader
 
 	// Used only while verifying that the manifest covers each ordinal once.
 	first, last  uint64 // Inclusive ordinal bounds.
@@ -188,31 +174,24 @@ func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation,
 		ID: id, Boundary: Boundary{SourceSHA256: source, CoveredOffset: m.CoveredOffset, NextOrdinal: m.NextOrdinal},
 		Drained: g.drained,
 	}
-	seen := make(map[string]bool, len(m.Segments))
-	var maxRows uint64
 	var maxSize int
 	for i, s := range m.Segments {
-		if !validSegmentName(s.Name) || seen[s.Name] ||
-			s.Size < headerSize+rowHeaderSize || s.Size > checkpoint.MaxBlockSize {
-			return nil, nil, fmt.Errorf("%w: invalid segment metadata for entry %d", ErrIntegrity, i)
-		}
 		sum, ok := parseDigest(s.SHA256)
 		if !ok {
 			return nil, nil, fmt.Errorf("%w: invalid segment checksum for entry %d", ErrIntegrity, i)
 		}
 		g.segments[i] = segment{name: s.Name, digest: sum}
-		seen[s.Name] = true
-		maxRows += uint64((s.Size - headerSize) / rowHeaderSize)
 		maxSize = max(maxSize, int(s.Size))
-	}
-	if m.NextOrdinal < uint64(len(m.Segments)) || m.NextOrdinal > maxRows {
-		return nil, nil, fmt.Errorf("%w: impossible checkpoint row count", ErrIntegrity)
 	}
 	if err := g.validate(ctx, m, make([]byte, maxSize)); err != nil {
 		return nil, nil, err
 	}
 	for _, segment := range g.segments {
 		g.info.MaxLineBytes = max(g.info.MaxLineBytes, segment.maxLineBytes)
+		g.info.DictionaryRows += uint64(segment.block.Info.DictionaryRows)
+		if segment.block.Info.DictionaryRows != 0 {
+			g.info.RestartBytes += checkpoint.RestartBufferBytes
+		}
 	}
 	return g, &m, nil
 }
@@ -222,30 +201,6 @@ const segmentNameSize = len(segmentPrefix) + 32
 func validSegmentName(name string) bool {
 	return len(name) == segmentNameSize && strings.HasPrefix(name, segmentPrefix) &&
 		strings.Trim(name[len(segmentPrefix):], "0123456789abcdef") == ""
-}
-
-func getTime(b []byte) (time.Time, bool) {
-	sec := int64(binary.LittleEndian.Uint64(b[:8]))
-	ns := binary.LittleEndian.Uint32(b[8:12])
-	if ns >= 1e9 || sec < minTime.Unix() || sec > maxTime.Unix() {
-		return time.Time{}, false
-	}
-	t := time.Unix(sec, int64(ns)).UTC()
-	return t, t.Before(maxTime)
-}
-
-// parseRow checks the fixed header and the declared line bounds before the
-// caller reads or allocates the line. offset points to the fixed row header.
-func parseRow(b []byte, offset, end int64) (Position, int64, bool) {
-	if len(b) < rowHeaderSize || offset < headerSize || end-offset < rowHeaderSize {
-		return Position{}, 0, false
-	}
-	t, ok := getTime(b[:12])
-	n := int64(binary.LittleEndian.Uint32(b[20:24]))
-	if !ok || n > end-offset-rowHeaderSize {
-		return Position{}, 0, false
-	}
-	return Position{Time: t, Ordinal: binary.LittleEndian.Uint64(b[12:20])}, n, true
 }
 
 func readExactAt(f *os.File, b []byte, off int64) error {

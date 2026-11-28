@@ -5,11 +5,11 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"io"
 	"math/bits"
 	"os"
 	"sort"
 	"time"
-	"unicode/utf8"
 
 	"bog/internal/checkpoint"
 	"bog/internal/store"
@@ -82,7 +82,7 @@ func (r *Reader) ScanWithWork(ctx context.Context, q Query, visit func(checkpoin
 	if err := work.Charge(); err != nil {
 		return err
 	}
-	if !q.Start.Before(q.End) || len(q.Contains) > checkpoint.MaxBlockSize-headerSize-rowHeaderSize {
+	if !q.Start.Before(q.End) || len(q.Contains) > checkpoint.MaxLineSize {
 		return nil
 	}
 	if visit == nil {
@@ -106,6 +106,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	}
 
 	var h scanHeap
+	scratch := checkpoint.BlockScratch{Work: work}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -123,8 +124,9 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		j := sort.Search(len(s.points), func(i int) bool {
 			return !s.points[i].key.less(lower)
 		})
-		c := &cursor{seg: s, offset: s.points[max(j-1, 0)].offset}
-		if err := c.seek(ctx, g.dir, lower, strict, end, work); err != nil {
+		c := &cursor{source: segmentSource{seg: s, dir: g.dir}}
+		c.decoder = s.block.Cursor(&c.source, s.points[max(j-1, 0)].position)
+		if err := c.seek(ctx, lower, strict, end, work, &scratch); err != nil {
 			return err
 		}
 		if c.ready {
@@ -142,9 +144,12 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		if err := work.Charge(uint64(c.lineLen)); err != nil {
 			return err
 		}
-		line, err := c.line(g.dir, &overflow)
-		if err != nil {
-			return err
+		if cap(overflow) < c.lineLen {
+			overflow = make([]byte, c.lineLen)
+		}
+		line := overflow[:c.lineLen]
+		if err := c.decoder.ReadLine(line); err != nil {
+			return segmentError(c.source.seg.name, err)
 		}
 		if bytes.Contains(line, needle) {
 			row := checkpoint.BlockRow{Row: store.Row{TS: c.key.Time, Line: string(line)}, Ordinal: c.key.Ordinal}
@@ -152,8 +157,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				return err
 			}
 		}
-		c.offset += rowHeaderSize + c.lineLen
-		if err := c.advance(ctx, g.dir, end, work); err != nil {
+		if err := c.advance(ctx, end, work, &scratch); err != nil {
 			return err
 		}
 		if c.ready {
@@ -169,91 +173,76 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 }
 
 type cursor struct {
-	seg     *segment
-	offset  int64
+	source  segmentSource
+	decoder checkpoint.BlockCursor
 	key     Position
-	lineLen int64
+	lineLen int
 	ready   bool
-
-	pageOffset int64
-	page       []byte
 }
 
-func (c *cursor) seek(ctx context.Context, dir *os.File, lower Position, strict bool, end time.Time, work *store.QueryWork) error {
+func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time.Time, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
 	for {
-		if err := c.advance(ctx, dir, end, work); err != nil {
+		if err := c.advance(ctx, end, work, scratch); err != nil {
 			return err
 		}
 		if !c.ready || lower.less(c.key) || (!strict && !c.key.less(lower)) {
 			return nil
 		}
-		c.offset += rowHeaderSize + c.lineLen
 	}
 }
 
-func (c *cursor) advance(ctx context.Context, dir *os.File, end time.Time, work *store.QueryWork) error {
+func (c *cursor) advance(ctx context.Context, end time.Time, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	c.ready = false
-	size := c.seg.stat.Size()
-	if c.offset == size {
+	if c.decoder.AtEnd() {
 		return nil
 	}
 	if err := work.Charge(1); err != nil {
 		return err
 	}
-	if c.offset < headerSize || size-c.offset < rowHeaderSize {
-		return corrupt(c.seg.name, "row header outside segment")
-	}
-	if !c.covers(c.offset, rowHeaderSize) {
-		if err := c.fill(dir, c.offset); err != nil {
+	row, err := c.decoder.Next(scratch)
+	if err != nil {
+		if errors.Is(err, store.ErrQueryWorkExhausted) {
 			return err
 		}
+		return segmentError(c.source.seg.name, err)
 	}
-	key, n, ok := parseRow(c.page[c.offset-c.pageOffset:], c.offset, size)
-	if !ok {
-		return corrupt(c.seg.name, "invalid row header")
-	}
-	c.key, c.lineLen, c.ready = key, n, key.Time.Before(end)
+	c.key, c.lineLen, c.ready = Position{row.Time, row.Ordinal}, row.LineBytes, row.Time.Before(end)
 	return nil
 }
 
-func (c *cursor) covers(offset, length int64) bool {
-	return offset >= c.pageOffset && offset-c.pageOffset+length <= int64(len(c.page))
+type segmentSource struct {
+	seg        *segment
+	dir        *os.File
+	pageOffset int64
+	page       []byte
 }
 
-func (c *cursor) fill(dir *os.File, offset int64) error {
-	n := int(min(readPageSize, c.seg.stat.Size()-offset))
-	if cap(c.page) < n {
-		c.page = make([]byte, n)
-	} else {
-		c.page = c.page[:n]
+func (c *segmentSource) ReadAt(b []byte, offset int64) (int, error) {
+	size := c.seg.stat.Size()
+	if offset < 0 || int64(len(b)) > size-offset {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if offset >= c.pageOffset && offset-c.pageOffset+int64(len(b)) <= int64(len(c.page)) {
+		return copy(b, c.page[offset-c.pageOffset:]), nil
+	}
+	if len(b) > readPageSize {
+		if err := c.seg.readAt(c.dir, b, offset); err != nil {
+			return 0, err
+		}
+		return len(b), nil
+	}
+	if c.page == nil {
+		c.page = make([]byte, readPageSize)
+	}
+	c.page = c.page[:min(readPageSize, size-offset)]
+	if err := c.seg.readAt(c.dir, c.page, offset); err != nil {
+		return 0, err
 	}
 	c.pageOffset = offset
-	return c.seg.readAt(dir, c.page, offset)
-}
-
-func (c *cursor) line(dir *os.File, overflow *[]byte) ([]byte, error) {
-	offset := c.offset + rowHeaderSize
-	var b []byte
-	if c.covers(offset, c.lineLen) {
-		p := offset - c.pageOffset
-		b = c.page[p : p+c.lineLen]
-	} else {
-		n := int(c.lineLen)
-		if cap(*overflow) < n {
-			*overflow = make([]byte, n)
-		}
-		b = (*overflow)[:n]
-		if err := c.seg.readAt(dir, b, offset); err != nil {
-			return nil, err
-		}
-	}
-	if !utf8.Valid(b) {
-		return nil, corrupt(c.seg.name, "invalid line encoding")
-	}
-	return b, nil
+	return copy(b, c.page), nil
 }
 
 func (s *segment) readAt(dir *os.File, b []byte, offset int64) (err error) {

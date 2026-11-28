@@ -429,6 +429,25 @@ revision. [ADR 0038 — Writable authority verification](../../docs/adr/0038-wri
 Historical validation without `-require-cutover` accepts an omitted parity
 report or a schema-v1 report with a passing `restored_parity` outcome.
 
+## Retained dictionary release journeys
+
+The native Linux workflow runs the frozen bog/0.3/O1 J1 and J2 fixtures
+with the pinned candidate and a separately built v0.2 baseline at
+`73ab42cd636a4b87e75656ca05776f20704dcaf0`. The runner verifies both binary
+checksums before and after use. It publishes `dictionary-journeys.json` and
+per-process logs with filesystem allocation units, phase timings, checkpoint
+status samples, pre-crash and post-restart directory allocations, exact
+ordered query counts, and each candidate process's VmHWM.
+
+J1 uses default automatic checkpointing across the three frozen corpora.
+It checks durable ordinary-WAL retirement, at least 90% dictionary rows
+within ten seconds, exact cursor walks after crash recovery, and both
+allocation measurements at or below one-fifth of ingest size for at least
+two corpora. J2 upgrades an existing raw checkpoint, checks the mixed
+generation status, and verifies both days and the 51,000 day-two `sshd`
+matches after a crash. Both journeys enforce the startup, shutdown, and
+total-time limits and a 262,144 KiB VmHWM ceiling per candidate PID.
+
 ## Architecture handoff for #61
 
 The Linux production graph gains the direct import

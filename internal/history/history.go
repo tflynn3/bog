@@ -44,10 +44,12 @@ type Boundary struct {
 // and release of every reader and active scan. A reclaimer must also check
 // the authoritative manifest and any other generations that share its files.
 type Generation struct {
-	ID           GenerationID
-	MaxLineBytes int
-	Boundary     Boundary
-	Drained      <-chan struct{}
+	ID             GenerationID
+	MaxLineBytes   int
+	DictionaryRows uint64
+	RestartBytes   uint64 // Per-scan decoded restart storage for this generation.
+	Boundary       Boundary
+	Drained        <-chan struct{}
 }
 
 // Catalog owns the current generation. Its zero value is ready for use. It

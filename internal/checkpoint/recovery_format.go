@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"bog/internal/store"
 )
 
 // RecoveryPoint fixes one generation and its committed WAL suffix. Offsets
@@ -105,11 +107,11 @@ func validateSegmentList(m Manifest) error {
 	var maxRows uint64
 	for _, s := range m.Segments {
 		if !validSegmentName(s.Name) || seen[s.Name] || !lowercaseDigest(s.SHA256) ||
-			s.Size < blockHeaderSize+blockRowSize || s.Size > MaxBlockSize {
+			!s.validateSizes() {
 			return fmt.Errorf("%w: invalid segment metadata for %q", ErrIntegrity, s.Name)
 		}
 		seen[s.Name] = true
-		maxRows += uint64((s.Size - blockHeaderSize) / blockRowSize)
+		maxRows += uint64((s.rawSize() - blockHeaderSize) / blockRowSize)
 	}
 	if m.NextOrdinal < uint64(len(m.Segments)) || m.NextOrdinal > maxRows {
 		return fmt.Errorf("%w: impossible checkpoint row count", ErrIntegrity)
@@ -122,6 +124,7 @@ func validateManifestBlocks(ctx context.Context, m Manifest, open func(string) (
 		return err
 	}
 	var buf []byte
+	var scratch BlockScratch
 	ordinals := make([]byte, (m.NextOrdinal+7)/8)
 	var count uint64
 	for _, s := range m.Segments {
@@ -147,12 +150,22 @@ func validateManifestBlocks(ctx context.Context, m Manifest, open func(string) (
 		if digest(b) != s.SHA256 {
 			return fmt.Errorf("%w: segment digest mismatch for %s", ErrIntegrity, s.Name)
 		}
-		rows, err := DecodeBlock(b)
+		block, err := OpenBlock(b)
+		if err == nil {
+			err = s.CheckBlock(block.Info)
+		}
 		if err != nil {
 			return fmt.Errorf("%w: decode segment %s: %w", ErrIntegrity, s.Name, err)
 		}
-		for i, row := range rows {
-			if row.Ordinal >= m.NextOrdinal || (i > 0 && lessRow(row, rows[i-1])) {
+		var rows []BlockRow
+		if keep != nil {
+			rows = make([]BlockRow, 0, block.Info.Rows)
+		}
+		var prev BlockRecord
+		first := true
+		err = block.Walk(ctx, b, &scratch, func(_ BlockPosition, row BlockRecord, line []byte) error {
+			if row.Ordinal >= m.NextOrdinal || (!first &&
+				(row.Time.Before(prev.Time) || row.Time.Equal(prev.Time) && row.Ordinal <= prev.Ordinal)) {
 				return fmt.Errorf("%w: invalid segment row order or ordinal in %s", ErrIntegrity, s.Name)
 			}
 			mask := byte(1 << (row.Ordinal % 8))
@@ -160,8 +173,16 @@ func validateManifestBlocks(ctx context.Context, m Manifest, open func(string) (
 				return fmt.Errorf("%w: duplicate segment ordinal %d", ErrIntegrity, row.Ordinal)
 			}
 			ordinals[row.Ordinal/8] |= mask
+			if keep != nil {
+				rows = append(rows, BlockRow{Row: store.Row{TS: row.Time, Line: string(line)}, Ordinal: row.Ordinal})
+			}
+			prev, first = row, false
+			count++
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("%w: verify segment %s: %w", ErrIntegrity, s.Name, err)
 		}
-		count += uint64(len(rows))
 		if keep != nil {
 			keep(rows)
 		}

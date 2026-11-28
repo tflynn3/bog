@@ -13,14 +13,22 @@ import (
 // one per directory, including during recovery. The WAL owner holds its
 // directory lock and keeps root and dir open through publication and recovery.
 type Publisher struct {
-	mu    sync.Mutex
-	root  *os.Root
-	dir   *os.File
-	stage stagingAccount
+	mu         sync.Mutex
+	root       *os.Root
+	dir        *os.File
+	stage      stagingAccount
+	dictionary bool
 }
 
 func NewPublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
 	return &Publisher{root: root, dir: dir, stage: stagingAccount{budget: budget}}
+}
+
+// NewDictionaryPublisher enables compressed blocks for newly published rows.
+func NewDictionaryPublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
+	p := NewPublisher(root, dir, budget)
+	p.dictionary = true
+	return p
 }
 
 // PublishCaptured publishes a committed prefix using this publisher's budget.
@@ -39,7 +47,7 @@ func (p *Publisher) PublishCaptured(ctx context.Context, input io.ReaderAt, end 
 	if p.stage.pending {
 		return nil, ErrPublicationUncertain
 	}
-	return publishCaptured(ctx, p.root, p.dir, input, end, previous, next, source, &p.stage)
+	return publishCaptured(ctx, p.root, p.dir, input, end, previous, next, source, &p.stage, p.dictionary)
 }
 
 // RecoverCaptured validates and syncs the authority, reclaims losing outputs,

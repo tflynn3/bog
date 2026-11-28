@@ -271,7 +271,7 @@ func readIntent(stage *os.File) (publicationIntent, error) {
 	seen := make(map[string]bool, len(intent.Segments))
 	for _, file := range intent.Segments {
 		if !validSegmentName(file.Name) || file.Inode == 0 || seen[file.Name] ||
-			file.Size < blockHeaderSize+blockRowSize || file.Size > MaxBlockSize || !validDigest(file.SHA256) {
+			file.Size < minEncodedBlockSize || file.Size > MaxBlockSize || !validDigest(file.SHA256) {
 			return publicationIntent{}, fmt.Errorf("%w: invalid publication intent entry", ErrIntegrity)
 		}
 		seen[file.Name] = true

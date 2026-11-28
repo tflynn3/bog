@@ -59,9 +59,10 @@ type publicationAttempt struct {
 }
 
 type publication struct {
-	root  *os.Root
-	dir   *os.File
-	stage *stagingAccount
+	root       *os.Root
+	dir        *os.File
+	stage      *stagingAccount
+	dictionary bool
 
 	segmentDirSync  func() error
 	manifestRename  func(string, string) error
@@ -75,10 +76,10 @@ type publication struct {
 // the exact v1 prefix through end. Previous is nil for a first publication.
 // Publication takes its own lock and requires recovery of any pending attempt.
 func PublishCaptured(ctx context.Context, root *os.Root, dir *os.File, input io.ReaderAt, end int64, previous *Manifest, next uint64, source string) (*Manifest, error) {
-	return publishCaptured(ctx, root, dir, input, end, previous, next, source, nil)
+	return publishCaptured(ctx, root, dir, input, end, previous, next, source, nil, false)
 }
 
-func publishCaptured(ctx context.Context, root *os.Root, dir *os.File, input io.ReaderAt, end int64, previous *Manifest, next uint64, source string, stage *stagingAccount) (published *Manifest, err error) {
+func publishCaptured(ctx context.Context, root *os.Root, dir *os.File, input io.ReaderAt, end int64, previous *Manifest, next uint64, source string, stage *stagingAccount, dictionary bool) (published *Manifest, err error) {
 	if input == nil || !validPublicationBoundary(end, next, source) {
 		return nil, fmt.Errorf("%w: invalid checkpoint prefix", ErrIntegrity)
 	}
@@ -108,6 +109,7 @@ func publishCaptured(ctx context.Context, root *os.Root, dir *os.File, input io.
 		m.Segments = previous.Segments
 	}
 	p.stage = stage
+	p.dictionary = dictionary
 	return p.publish(ctx, m, &next, func(visit func(uint64, []store.Row) error) error {
 		return scanCapturedFrames(ctx, input, start, end, m.NextOrdinal, func(_, _ int64, first uint64, rows []store.Row) error {
 			return visit(first, rows)
@@ -173,7 +175,7 @@ func (p *publication) checkPrevious(ctx context.Context, previous *Manifest) err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !validSegmentName(s.Name) || s.Size < blockHeaderSize+blockRowSize || s.Size > MaxBlockSize {
+		if !validSegmentName(s.Name) || !s.validateSizes() {
 			return fmt.Errorf("%w: invalid segment metadata", ErrIntegrity)
 		}
 		if _, duplicate := seen[s.Name]; duplicate {

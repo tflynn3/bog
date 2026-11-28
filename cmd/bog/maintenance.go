@@ -146,15 +146,25 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool) compactionJo
 	if err != nil {
 		return compactionJob{}
 	}
-	size, cutoff, frames := c.CommittedEnd()-s.current.Boundary.CoveredOffset, c.NextOrdinal(), c.FrameCount()
+	due, cutoff := checkpointDue(c, s.current.Boundary.CoveredOffset), c.NextOrdinal()
 	if err := c.Release(); err != nil {
 		log.Printf("release WAL maintenance observation: %v", err)
 	}
-	if size < checkpointBytes && frames < checkpointFrames {
+	if !due {
 		return compactionJob{}
 	}
 	s.running, s.requested = true, cutoff
 	return compactionJob{cutoff: cutoff}
+}
+
+// An unordered suffix can require a full re-scan for each certified page.
+// Move it into seekable history sooner to bound repeated WAL decoding.
+func checkpointDue(c *wal.Capture, covered int64) bool {
+	byteLimit := int64(checkpointBytes)
+	if !c.Ordered() {
+		byteLimit = unorderedCheckpointBytes
+	}
+	return c.CommittedEnd()-covered >= byteLimit || c.FrameCount() >= checkpointFrames
 }
 
 func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
@@ -316,6 +326,9 @@ func (s *retained) reclaim(ctx context.Context) error {
 		retired = retired[1:]
 		s.mu.Lock()
 		s.retired = retired
+		if old.ordinary {
+			s.ordinaryWALRetired = true
+		}
 		s.mu.Unlock()
 	}
 	return nil

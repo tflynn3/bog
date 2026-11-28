@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	ordinaryManifest = "bog.checkpoint"
-	manifestLimit    = 256 << 10
-	checkpointBytes  = 16 << 20
-	checkpointFrames = 4096
-	maxRetired       = 8
+	ordinaryManifest         = "bog.checkpoint"
+	manifestLimit            = 256 << 10
+	checkpointBytes          = 16 << 20
+	unorderedCheckpointBytes = 4 << 20
+	checkpointFrames         = 4096
+	maxRetired               = 8
 )
 
 type retained struct {
@@ -36,23 +37,24 @@ type retained struct {
 
 	// mu pairs the installed catalog generation with the WAL selector and
 	// protects view ownership and maintenance status.
-	mu        sync.Mutex
-	current   history.Generation
-	manifest  string
-	views     map[string]*retainedView
-	nextID    uint64
-	retired   []retiredGeneration
-	pending   compactionJob
-	requested uint64
-	running   bool
-	stopping  atomic.Bool
-	failed    error
-	ordinal   uint64 // Durable publication sequence.
-	wake      chan struct{}
-	done      chan struct{}
-	fatal     chan error
-	cancel    context.CancelFunc
-	auto      bool
+	mu                 sync.Mutex
+	current            history.Generation
+	ordinaryWALRetired bool
+	manifest           string
+	views              map[string]*retainedView
+	nextID             uint64
+	retired            []retiredGeneration
+	pending            compactionJob
+	requested          uint64
+	running            bool
+	stopping           atomic.Bool
+	failed             error
+	ordinal            uint64 // Durable publication sequence.
+	wake               chan struct{}
+	done               chan struct{}
+	fatal              chan error
+	cancel             context.CancelFunc
+	auto               bool
 
 	progressMu sync.Mutex
 	progress   chan struct{}
@@ -84,7 +86,7 @@ func openRetained(path string) (_ *retained, err error) {
 	_, err = wal.OpenRuntime(path, func(w *wal.Log) error {
 		s.wal = w
 		s.root, s.dir = w.Directory()
-		s.publisher = checkpoint.NewPublisher(s.root, s.dir, budget)
+		s.publisher = checkpoint.NewDictionaryPublisher(s.root, s.dir, budget)
 		if err := s.recover(context.Background()); err != nil {
 			return errors.Join(err, s.catalog.Close())
 		}
@@ -122,10 +124,8 @@ func (s *retained) recover(ctx context.Context) error {
 		if err := s.recoverRetiredGenerations(ctx); err != nil {
 			return err
 		}
-		if !restored {
-			if err := s.recoverOrdinaryRetirement(); err != nil {
-				return err
-			}
+		if err := s.recoverOrdinaryRetirement(restored); err != nil {
+			return err
 		}
 	case restored:
 		if err := s.restore(ctx); err != nil {
@@ -135,6 +135,9 @@ func (s *retained) recover(ctx context.Context) error {
 		if err := s.recoverOrdinary(ctx); err != nil {
 			return err
 		}
+		if err := s.reclaim(ctx); err != nil {
+			return err
+		}
 	}
 	return s.wal.RecoverTails()
 }
@@ -142,13 +145,21 @@ func (s *retained) recover(ctx context.Context) error {
 // A crash can leave the initial ordinary files behind after the selector
 // and its generation are durable. There are no live runtime pins at startup.
 // The canonical manifest of a restore belongs to the initial restore point.
-func (s *retained) recoverOrdinaryRetirement() error {
-	for _, name := range []string{"bog.wal", "bog.commit", ordinaryManifest} {
+func (s *retained) recoverOrdinaryRetirement(restored bool) error {
+	names := []string{"bog.wal", "bog.commit"}
+	if !restored {
+		names = append(names, ordinaryManifest)
+	}
+	for _, name := range names {
 		if err := s.removeRuntimeFile(name); err != nil {
 			return fmt.Errorf("retire ordinary artifact %q: %w", name, err)
 		}
 	}
-	return s.dir.Sync()
+	if err := s.dir.Sync(); err != nil {
+		return err
+	}
+	s.ordinaryWALRetired = true
+	return nil
 }
 
 func (s *retained) recoverRetiredGenerations(ctx context.Context) error {
@@ -263,7 +274,10 @@ func (s *retained) restore(ctx context.Context) (err error) {
 		NextOrdinal: point.NextOrdinal, CommittedEnd: point.CommittedEnd,
 		CommittedOrdinal: point.CommittedOrdinal, SuffixSHA256: hex.EncodeToString(point.SuffixSHA256[:]),
 	}
-	return s.activate(ctx, sel, point.Generation, input)
+	if err := s.activate(ctx, sel, point.Generation, input); err != nil {
+		return err
+	}
+	return s.recoverOrdinaryRetirement(true)
 }
 
 // Without a selector, a byte-identical generation copy is evidence of an
@@ -359,7 +373,7 @@ func (s *retained) recoverOrdinary(ctx context.Context) (err error) {
 	}
 	defer func() { err = errors.Join(err, c.Release()) }()
 	end, ordinal := c.CommittedEnd(), c.NextOrdinal()
-	migrate := end-8 >= checkpointBytes || c.FrameCount() >= checkpointFrames || previous != nil && previous.NextOrdinal != 0
+	migrate := checkpointDue(c, 8) || previous != nil && previous.NextOrdinal != 0
 	target, next := int64(8), uint64(0)
 	if migrate {
 		target, next = end, ordinal
@@ -421,7 +435,7 @@ func (s *retained) activate(ctx context.Context, a wal.Authority, id [32]byte, i
 	tail, err := s.wal.Activate(ctx, a, input)
 	s.ordinal = a.Sequence
 	if tail.Drained != nil {
-		s.retired = append(s.retired, retiredGeneration{tail: tail, ordinary: true})
+		s.retired = append(s.retired, retiredGeneration{manifest: ordinaryManifest, tail: tail, ordinary: true})
 	}
 	if err != nil {
 		return err

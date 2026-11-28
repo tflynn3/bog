@@ -214,6 +214,7 @@ func (p *Publisher) PublishRecoveryView(ctx context.Context, view RecoveryView, 
 	successor := RecoveryPoint{CoveredOffset: cutoff, NextOrdinal: ordinal, CommittedEnd: point.CommittedEnd,
 		CommittedOrdinal: point.CommittedOrdinal}
 	pub.stage = &p.stage
+	pub.dictionary = p.dictionary
 	return pub.publishGeneration(ctx, m, &ordinal, func(visit func(uint64, []store.Row) error) error {
 		consumed, remaining, err := scanView(ctx, view, point, cutoff, ordinal, visit)
 		m.Advance.ConsumedSHA256 = hex.EncodeToString(consumed[:])

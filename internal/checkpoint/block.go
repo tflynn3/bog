@@ -31,15 +31,23 @@ func validBlockTime(t time.Time) bool {
 
 // EncodeBlock encodes rows in their supplied order; it does not sort or deduplicate.
 func EncodeBlock(rows []BlockRow) ([]byte, error) {
+	size, lo, hi, err := blockBounds(rows)
+	if err != nil {
+		return nil, err
+	}
+	return encodeRawBlock(rows, size, lo, hi), nil
+}
+
+func blockBounds(rows []BlockRow) (int, time.Time, time.Time, error) {
 	if len(rows) == 0 || len(rows) > (MaxBlockSize-blockHeaderSize)/blockRowSize {
-		return nil, errBlock
+		return 0, time.Time{}, time.Time{}, errBlock
 	}
 	size := blockHeaderSize
 	lo, hi := rows[0].Row.TS.UTC(), rows[0].Row.TS.UTC()
 	for _, r := range rows {
 		t := r.Row.TS.UTC() // Compare the wall-clock instants actually written to disk.
 		if !validBlockTime(t) || !utf8.ValidString(r.Row.Line) || len(r.Row.Line) > MaxBlockSize-size-blockRowSize {
-			return nil, errBlock
+			return 0, time.Time{}, time.Time{}, errBlock
 		}
 		size += blockRowSize + len(r.Row.Line)
 		if t.Before(lo) {
@@ -49,12 +57,11 @@ func EncodeBlock(rows []BlockRow) ([]byte, error) {
 			hi = t
 		}
 	}
+	return size, lo, hi, nil
+}
+
+func encodeRawBlock(rows []BlockRow, size int, lo, hi time.Time) []byte {
 	b := make([]byte, size)
-	binary.LittleEndian.PutUint32(b[0:4], 1)
-	binary.LittleEndian.PutUint32(b[4:8], uint32(len(rows)))
-	binary.LittleEndian.PutUint32(b[8:12], uint32(size-blockHeaderSize))
-	putBlockTime(b[12:24], lo)
-	putBlockTime(b[24:36], hi)
 	p := blockHeaderSize
 	for _, r := range rows {
 		putBlockTime(b[p:p+12], r.Row.TS)
@@ -64,9 +71,18 @@ func EncodeBlock(rows []BlockRow) ([]byte, error) {
 		copy(b[p:], r.Row.Line)
 		p += len(r.Row.Line)
 	}
+	sealBlock(b, rawBlockVersion, len(rows), lo, hi)
+	return b
+}
+
+func sealBlock(b []byte, version uint32, count int, lo, hi time.Time) {
+	binary.LittleEndian.PutUint32(b[0:4], version)
+	binary.LittleEndian.PutUint32(b[4:8], uint32(count))
+	binary.LittleEndian.PutUint32(b[8:12], uint32(len(b)-blockHeaderSize))
+	putBlockTime(b[12:24], lo)
+	putBlockTime(b[24:36], hi)
 	binary.LittleEndian.PutUint32(b[36:40], crc32.Checksum(b[blockHeaderSize:], castagnoli))
 	binary.LittleEndian.PutUint32(b[40:44], crc32.Checksum(b[:40], castagnoli))
-	return b, nil
 }
 
 func putBlockTime(b []byte, t time.Time) {
@@ -85,62 +101,4 @@ func getBlockTime(b []byte) (time.Time, bool) {
 	}
 	t := time.Unix(sec, int64(ns)).UTC()
 	return t, validBlockTime(t)
-}
-
-// DecodeBlock verifies the complete block before returning any rows.
-func DecodeBlock(b []byte) ([]BlockRow, error) {
-	if len(b) < blockHeaderSize || len(b) > MaxBlockSize || binary.LittleEndian.Uint32(b[:4]) != 1 || crc32.Checksum(b[:40], castagnoli) != binary.LittleEndian.Uint32(b[40:44]) {
-		return nil, errBlock
-	}
-	count := binary.LittleEndian.Uint32(b[4:8])
-	payload := binary.LittleEndian.Uint32(b[8:12])
-	if count == 0 || uint64(payload) != uint64(len(b)-blockHeaderSize) || uint64(count)*blockRowSize > uint64(payload) || crc32.Checksum(b[blockHeaderSize:], castagnoli) != binary.LittleEndian.Uint32(b[36:40]) {
-		return nil, errBlock
-	}
-	lo, ok := getBlockTime(b[12:24])
-	if !ok {
-		return nil, errBlock
-	}
-	hi, ok := getBlockTime(b[24:36])
-	if !ok || hi.Before(lo) {
-		return nil, errBlock
-	}
-	// Validate every field before allocating the result or exposing any row.
-	p := blockHeaderSize
-	var actualLo, actualHi time.Time
-	for i := uint32(0); i < count; i++ {
-		if len(b)-p < blockRowSize {
-			return nil, errBlock
-		}
-		t, valid := getBlockTime(b[p : p+12])
-		if !valid {
-			return nil, errBlock
-		}
-		n := binary.LittleEndian.Uint32(b[p+20 : p+24])
-		p += blockRowSize
-		if uint64(n) > uint64(len(b)-p) || !utf8.Valid(b[p:p+int(n)]) {
-			return nil, errBlock
-		}
-		p += int(n)
-		if i == 0 || t.Before(actualLo) {
-			actualLo = t
-		}
-		if i == 0 || t.After(actualHi) {
-			actualHi = t
-		}
-	}
-	if p != len(b) || !lo.Equal(actualLo) || !hi.Equal(actualHi) {
-		return nil, errBlock
-	}
-	rows := make([]BlockRow, int(count))
-	p = blockHeaderSize
-	for i := range rows {
-		t, _ := getBlockTime(b[p : p+12])
-		ordinal := binary.LittleEndian.Uint64(b[p+12 : p+20])
-		n := int(binary.LittleEndian.Uint32(b[p+20 : p+24]))
-		p += blockRowSize
-		rows[i] = BlockRow{Row: store.Row{TS: t, Line: string(b[p : p+n])}, Ordinal: ordinal}
-		p += n
-	}
-	return rows, nil
 }

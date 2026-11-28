@@ -30,9 +30,33 @@ func validSegmentName(name string) bool {
 
 // Segment describes an immutable block referenced by a Manifest.
 type Segment struct {
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
+	Name        string `json:"name"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	DecodedSize int64  `json:"decoded_size,omitempty"`
+}
+
+// validateSizes checks disk and reconstructed sizes before either is used for
+// allocation or packing. A raw entry has the original three-field shape.
+func (s Segment) validateSizes() bool {
+	return s.Size >= minEncodedBlockSize && s.Size <= MaxBlockSize &&
+		s.rawSize() >= blockHeaderSize+blockRowSize && s.rawSize() <= MaxBlockSize &&
+		(s.DecodedSize == 0 || s.DecodedSize > s.Size)
+}
+
+func (s Segment) rawSize() int64 {
+	if s.DecodedSize != 0 {
+		return s.DecodedSize
+	}
+	return s.Size
+}
+
+// CheckBlock binds the manifest's packing bounds to the validated envelope.
+func (s Segment) CheckBlock(info BlockInfo) error {
+	if int64(info.DecodedSize) != s.rawSize() || (info.DictionaryRows > 0) != (s.DecodedSize != 0) {
+		return errBlock
+	}
+	return nil
 }
 
 // Manifest identifies immutable sorted blocks and their logical WAL boundary.

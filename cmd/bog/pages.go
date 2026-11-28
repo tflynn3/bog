@@ -83,12 +83,13 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 		return scanBound(req.Limit, 0, 0)
 	}
 	frame, line := s.wal.ScanBounds()
-	return scanBound(req.Limit, frame, max(line, s.current.MaxLineBytes))
+	return scanBound(req.Limit, frame, max(line, s.current.MaxLineBytes)) + s.current.RestartBytes
 }
 
 func (v *retainedView) scanBound(limit int) uint64 {
 	frame, line := v.tail.ScanBounds()
-	return scanBound(limit, frame, max(line, v.reader.Generation().MaxLineBytes))
+	g := v.reader.Generation()
+	return scanBound(limit, frame, max(line, g.MaxLineBytes)) + g.RestartBytes
 }
 
 func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (result httpapi.PageResult, err error) {

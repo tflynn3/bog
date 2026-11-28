@@ -1,4 +1,4 @@
-# Disk-backed v1 history
+# Disk-backed checkpoint history
 
 The live WAL and command integration uses the [reservation contract](LIMITS.md).
 
@@ -15,7 +15,7 @@ Keep the coordination file in place while the directory is in use. History uses 
 
 The reader verifies the exact manifest payload hash, every referenced file's
 size and SHA-256, the block version and both CRC32C checksums, row boundaries,
-UTF-8, exact inclusive time bounds, and strict order by UTC instant and append
+decoded sizes, UTF-8, exact inclusive time bounds, and strict order by UTC instant and append
 ordinal. Across the segment set it checks that every ordinal in
 `[0, NextOrdinal)` occurs once. Validation takes place before the catalog makes
 a generation available. Unreferenced files have no effect. After activation,
@@ -77,21 +77,25 @@ Let `S ≤ 1024` be the number of segments in a generation and
 `B ≤ checkpoint.MaxBlockSize` the largest segment's encoded size.
 
 - The manifest input is capped at 256 KiB. Each generation retains file
-  metadata and at most 128 sparse seek points per segment. It retains no
-  decoded row bodies. Each replacement validates one candidate at a time with
-  one encoded buffer of at most `B` bytes. The fast path uses a reusable
-  bitmap of roughly `B / (24 × 8)` bytes to prove dense ordinal ranges.
-- For valid v1 producers that shuffle ordinal membership across runs, exact
+  metadata, at most 128 sparse seek points per segment, and at most 1 KiB of
+  preset dictionary per dictionary segment. Each replacement validates one
+  candidate at a time with one encoded buffer of at most `B` bytes and one
+  bounded restart. The fast path uses a reusable bitmap sized by the largest
+  block's validated row count to prove dense ordinal ranges.
+- For blocks with shuffled ordinal membership across runs, exact
   coverage validation uses an additional bitmap of at most 2 MiB. It revisits
   sparse runs that intersect each ordinal window. Ordinary legacy conversion
   produces contiguous ordinal intervals, even with timestamp backfill, so it
   takes the fast path and reads each segment once.
 - Each scan holds a heap and cursor metadata of size `O(S)`, at most one 4 KiB
-  page per overlapping run, and one reusable overflow line buffer capped by
-  `B`. A matched line passed to the visitor is a separate copy of at most
-  `B` bytes. The search literal is bounded by the v1 maximum line length.
-  Page reads open one segment at a time relative to the pinned directory.
-  Simultaneous scans each have their own bounded working state.
+  page per overlapping run, and one reusable line buffer up to the maximum
+  decoded line length of 4 MiB. Each dictionary cursor holds at most one
+  8 KiB restart. Cursors in a scan share the inflater and encoded restart
+  scratch. Query admission includes each dictionary cursor's decoded
+  reservation, and the work meter charges both encoded and compact bytes
+  before inflating a restart. A matched line passed to the visitor is a
+  separate copy. Page reads open one segment at a time relative to the pinned
+  directory. Simultaneous scans each have their own bounded working state.
 - Total retained metadata includes each still-pinned generation. Legacy
   conversion and WAL-tail replay remain separate operations. Their existing
   frame scanner holds at most one `store.MaxBatch` payload and its decoded

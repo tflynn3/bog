@@ -150,7 +150,7 @@ func newFixture(t testing.TB) *fixture {
 		block := fixtureBlock(rows, ordinals...)
 		f.segments[name] = block
 		f.order = append(f.order, name)
-		m.Segments = append(m.Segments, segment{name, int64(len(block)), digest(block)})
+		m.Segments = append(m.Segments, segment{Name: name, Size: int64(len(block)), SHA256: digest(block)})
 	}
 	var id [32]byte
 	f.manifest, id = manifestEnvelope(t, m)

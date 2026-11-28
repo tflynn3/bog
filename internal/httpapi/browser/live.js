@@ -41,7 +41,7 @@
     const connection = new EventSource('/tail');
     source = connection;
     connection.addEventListener('ready', () => {
-      if (source === connection) status.textContent = 'Connected';
+      if (source === connection) status.textContent = 'Live';
     });
     connection.onmessage = event => {
       if (source !== connection) return;

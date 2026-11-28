@@ -1,0 +1,386 @@
+package history
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+
+	"bog/internal/checkpoint"
+	"bog/internal/ingest"
+	"bog/internal/store"
+)
+
+const (
+	eventIndexSuffix = ".events"
+	eventStageSuffix = ".events.tmp"
+	eventHeaderSize  = len(ingest.EventIndexVersion) + sha256.Size
+)
+
+// The version, segment digest, ordered fixed-width postings and final SHA-256
+// form a disposable sidecar. The original manifest and segments remain the
+// only retained authority and backup inputs.
+type segmentEvents struct {
+	stat  os.FileInfo
+	count int
+}
+
+func (s *segment) eventHeader() [eventHeaderSize]byte {
+	var b [eventHeaderSize]byte
+	copy(b[:], ingest.EventIndexVersion)
+	copy(b[len(ingest.EventIndexVersion):], s.digest[:])
+	return b
+}
+
+func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint64) (_ bool, err error) {
+	name := s.name + eventIndexSuffix
+	f, stat, err := openRegular(dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	payload := stat.Size() - int64(eventHeaderSize) - sha256.Size
+	if payload < 0 || payload%ingest.PostingSize != 0 || payload/ingest.PostingSize > 4*int64(s.block.Info.Rows) {
+		return false, nil
+	}
+	header := s.eventHeader()
+	var b [eventHeaderSize]byte
+	if _, err := io.ReadFull(f, b[:]); err != nil {
+		return false, err
+	}
+	if b != header {
+		return false, nil
+	}
+	h := sha256.New()
+	_, _ = h.Write(b[:]) // hash.Hash.Write never returns an error.
+	var chunk [ingest.PostingSize * 128]byte
+	var previous ingest.Posting
+	for at := int64(0); at < payload; {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		block := chunk[:min(int64(len(chunk)), payload-at)]
+		if _, err := io.ReadFull(f, block); err != nil {
+			return false, err
+		}
+		for i := 0; i < len(block); i += ingest.PostingSize {
+			p := ingest.DecodePosting(block[i:])
+			if (i != 0 || at != 0) && ingest.CompareIndex(previous, p) >= 0 ||
+				p.Nanos >= 1_000_000_000 || p.Time().Before(s.block.Info.MinTime) || p.Time().After(s.block.Info.MaxTime) ||
+				int64(p.Offset) >= s.stat.Size() || p.Ordinal >= nextOrdinal {
+				return false, nil
+			}
+			previous = p
+		}
+		_, _ = h.Write(block)
+		at += int64(len(block))
+	}
+	var sum [sha256.Size]byte
+	if _, err := io.ReadFull(f, sum[:]); err != nil {
+		return false, err
+	}
+	if !bytes.Equal(sum[:], h.Sum(nil)) {
+		return false, nil
+	}
+	s.events = segmentEvents{stat: stat, count: int(payload / ingest.PostingSize)}
+	return true, nil
+}
+
+func (s *segment) writeEvents(dir *os.File, rows []ingest.Posting) (err error) {
+	stage, final := s.name+eventStageSuffix, s.name+eventIndexSuffix
+	if len(rows) == 0 {
+		// Empty segments need no sidecar or filesystem data blocks.
+		removed, err := removeEventArtifact(dir, final)
+		if removed {
+			err = errors.Join(err, dir.Sync())
+		}
+		return err
+	}
+	if _, err := removeEventArtifact(dir, stage); err != nil {
+		return err
+	}
+	fd, err := openat(int(dir.Fd()), stage, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), stage)
+	defer func() {
+		if err != nil {
+			_, cleanupErr := removeEventArtifact(dir, stage)
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
+	err = func() (err error) {
+		defer func() { err = errors.Join(err, f.Close()) }()
+		if err := f.Chmod(0600); err != nil {
+			return err
+		}
+		h := sha256.New()
+		writer := io.MultiWriter(f, h)
+		header := s.eventHeader()
+		if _, err := writer.Write(header[:]); err != nil {
+			return err
+		}
+		ingest.SortPostings(rows)
+		if err := ingest.WritePostings(writer, rows); err != nil {
+			return err
+		}
+		sum := h.Sum(nil)
+		if n, err := f.Write(sum); err != nil {
+			return err
+		} else if n != len(sum) {
+			return io.ErrShortWrite
+		}
+		return f.Sync()
+	}()
+	if err != nil {
+		return err
+	}
+	if err := renameat(int(dir.Fd()), stage, final); err != nil {
+		return err
+	}
+	if err := dir.Sync(); err != nil {
+		return err
+	}
+	f, stat, err := openRegular(dir, final)
+	if err != nil {
+		return err
+	}
+	s.events = segmentEvents{stat: stat, count: len(rows)}
+	return f.Close()
+}
+
+func removeEventArtifact(dir *os.File, name string) (bool, error) {
+	f, _, err := openRegular(dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	err = unlinkat(int(dir.Fd()), name)
+	return err == nil, errors.Join(err, f.Close())
+}
+
+// PruneEventIndexes reclaims stage files and sidecars whose segments have
+// drained and been reclaimed. Call under the runtime directory owner's lock.
+func PruneEventIndexes(ctx context.Context, dir *os.File) (err error) {
+	scan, _, err := openPinnedDirectory(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, scan.Close()) }()
+	dirty := false
+	defer func() {
+		if dirty {
+			err = errors.Join(err, dir.Sync())
+		}
+	}()
+	for {
+		entries, readErr := scan.ReadDir(64)
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			name := entry.Name()
+			base, stage := strings.CutSuffix(name, eventStageSuffix)
+			if !stage {
+				var indexed bool
+				base, indexed = strings.CutSuffix(name, eventIndexSuffix)
+				if !indexed {
+					continue
+				}
+			}
+			if !validSegmentName(base) {
+				continue
+			}
+			if !stage {
+				f, _, err := openRegular(dir, base)
+				if err == nil {
+					if err := f.Close(); err != nil {
+						return err
+					}
+					continue
+				}
+				if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+			removed, err := removeEventArtifact(dir, name)
+			dirty = dirty || removed
+			if err != nil {
+				return err
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+}
+
+type eventSegmentSource struct {
+	seg *segment
+	dir *os.File
+}
+
+func (s eventSegmentSource) ReadAt(b []byte, off int64) (n int, err error) {
+	f, stat, err := openRegular(s.dir, s.seg.name+eventIndexSuffix)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if !sameSegment(s.seg.events.stat, stat) {
+		return 0, corrupt(s.seg.name, "event index changed after acquisition")
+	}
+	return f.ReadAt(b, off)
+}
+
+func (s eventSegmentSource) load(p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
+	if err := work.Charge(1); err != nil {
+		return store.Row{}, err
+	}
+	source := segmentSource{seg: s.seg, dir: s.dir}
+	cur := s.seg.block.Cursor(&source, s.seg.block.PositionAt(p.Offset, p.Aux))
+	row, err := cur.Next(scratch)
+	if err != nil {
+		return store.Row{}, err
+	}
+	if row.Ordinal != p.Ordinal || !row.Time.Equal(p.Time()) {
+		return store.Row{}, corrupt(s.seg.name, "event locator row changed")
+	}
+	if err := work.Charge(uint64(row.LineBytes)); err != nil {
+		return store.Row{}, err
+	}
+	data := make([]byte, row.LineBytes)
+	if err := cur.ReadLine(data); err != nil {
+		return store.Row{}, err
+	}
+	return store.Row{TS: row.Time, Line: string(data)}, nil
+}
+
+// EventRuns visits the indexed segments overlapping the request. The caller
+// keeps the Reader open while consuming the returned runs.
+func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *store.QueryWork, visit func(ingest.EventRun) error) (err error) {
+	r.mu.Lock()
+	g := r.gen
+	if g == nil {
+		r.mu.Unlock()
+		return os.ErrClosed
+	}
+	if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
+		r.mu.Unlock()
+		return &ExpiredError{ID: r.info.ID}
+	}
+	g.refs.Add(1)
+	r.mu.Unlock()
+	defer func() { err = errors.Join(err, g.release()) }()
+	scratch := checkpoint.NewIndexedBlockScratch(work)
+	for i := range g.segments {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := work.Charge(1); err != nil {
+			return err
+		}
+		s := &g.segments[i]
+		if s.events.count == 0 || s.hi.Before(start) || !s.lo.Before(end) {
+			continue
+		}
+		source := eventSegmentSource{seg: s, dir: g.dir}
+		run := ingest.EventRun{Reader: source, Base: int64(eventHeaderSize), Count: s.events.count,
+			Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+				return source.load(p, work, &scratch)
+			},
+		}
+		if err := visit(run); err != nil {
+			return fmt.Errorf("search segment %s: %w", s.name, err)
+		}
+	}
+	return nil
+}
+
+// PrepareEventSuccessor builds indexes for newly published segments before the
+// owner switches authority. The caller holds the checkpoint publication lock
+// and keeps the predecessor reader pinned through this call.
+func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (err error) {
+	r.mu.Lock()
+	g := r.gen
+	if g == nil {
+		r.mu.Unlock()
+		return os.ErrClosed
+	}
+	g.refs.Add(1)
+	r.mu.Unlock()
+	defer func() { err = errors.Join(err, g.release()) }()
+	m, _, err := readManifest(g.dir, checkpoint.GenerationManifestName(id))
+	if err != nil {
+		return err
+	}
+	previous := make(map[string]*segment, len(g.segments))
+	for i := range g.segments {
+		s := &g.segments[i]
+		previous[s.name] = s
+	}
+	var buf []byte
+	var scratch checkpoint.BlockScratch
+	var postings []ingest.Posting
+	for _, meta := range m.Segments {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sum, ok := parseDigest(meta.SHA256)
+		if !ok {
+			return corrupt(meta.Name, "invalid index source digest")
+		}
+		if old := previous[meta.Name]; old != nil && old.digest == sum {
+			if old.events.count == 0 {
+				continue
+			}
+			f, info, err := openRegular(g.dir, meta.Name+eventIndexSuffix)
+			if err == nil {
+				if err := f.Close(); err != nil {
+					return err
+				}
+				if sameSegment(old.events.stat, info) {
+					continue
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		s := segment{name: meta.Name, digest: sum}
+		if cap(buf) < int(meta.Size) {
+			buf = make([]byte, meta.Size)
+		}
+		b := buf[:meta.Size]
+		if err := s.openVerifiedBlock(g.dir, meta, b); err != nil {
+			return err
+		}
+		valid, err := s.loadEvents(ctx, g.dir, m.NextOrdinal)
+		if err != nil {
+			return segmentError(s.name, err)
+		}
+		if !valid {
+			postings = postings[:0]
+			if err := s.index(ctx, b, &scratch, m.NextOrdinal, &postings); err != nil {
+				return err
+			}
+			if err := s.writeEvents(g.dir, postings); err != nil {
+				return segmentError(s.name, err)
+			}
+		}
+	}
+	return nil
+}

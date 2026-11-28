@@ -316,6 +316,7 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		return RetiredTail{}, err
 	}
 	var reader *captureFile
+	var events *eventTailWriter
 	var guard string
 	installed := false
 	defer func() {
@@ -325,6 +326,8 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		err = errors.Join(err, f.Close())
 		if reader != nil {
 			err = errors.Join(err, reader.release())
+		} else if events != nil {
+			err = errors.Join(err, events.tail.close())
 		}
 		if !errors.Is(err, ErrUncertain) {
 			if guard != "" {
@@ -369,6 +372,13 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		return RetiredTail{}, err
 	}
 	a.SuffixSHA256 = hex.EncodeToString(sum.Sum(nil))
+	if l.captures != nil && l.captures.events != nil {
+		tail, err := l.openEventTail()
+		if err != nil {
+			return RetiredTail{}, err
+		}
+		events = &eventTailWriter{tail: tail}
+	}
 	var frames []Frame
 	var bounds frameBounds
 	next := a.NextOrdinal
@@ -385,7 +395,7 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		frames = append(frames, frame)
 		next = frame.NextOrdinal
 		return nil
-	})
+	}, events)
 	if err != nil {
 		return RetiredTail{}, fmt.Errorf("validate copied WAL suffix: %w", err)
 	}
@@ -400,6 +410,10 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		return RetiredTail{}, err
 	}
 	reader.base = a.TailBase
+	if events != nil {
+		events.tail.end = events.next
+		reader.events = events.tail
+	}
 	a.TailDevice, a.TailInode = reader.identity.device, reader.identity.inode
 	if l.authority.Version == 0 {
 		// Allocate the first selection's guard before switching authority.

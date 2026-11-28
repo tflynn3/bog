@@ -29,3 +29,14 @@ func queryAdmission(limit int, next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+func queryGET(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

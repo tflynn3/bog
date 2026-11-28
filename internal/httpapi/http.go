@@ -108,15 +108,16 @@ func (a *API) handler(concurrency int) http.Handler {
 	mux.HandleFunc("/", browser)
 	mux.HandleFunc("/healthz", a.health)
 	mux.HandleFunc("/ingest", a.ingest)
-	query := queryAdmission(concurrency, http.HandlerFunc(a.query))
-	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		query.ServeHTTP(w, r)
-	})
+	queryRoutes := http.NewServeMux()
+	queryRoutes.HandleFunc("/query", a.query)
+	query := queryAdmission(concurrency, queryRoutes)
+	mux.Handle("/query", queryGET(query))
+	if source, ok := a.captures.source.(EventSource); ok {
+		queryRoutes.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+			a.events(w, r, source)
+		})
+		mux.Handle("/events", queryGET(query))
+	}
 	return mux
 }
 func (a *API) health(w http.ResponseWriter, r *http.Request) {

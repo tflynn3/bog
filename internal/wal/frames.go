@@ -25,6 +25,9 @@ type Frame struct {
 	MaxLineBytes              int
 	Ordered                   bool
 	last                      time.Time
+	eventBase                 int64
+	eventCount                int
+	eventRowBytes             int
 }
 
 func (f *Frame) add(row store.Row) error {
@@ -76,7 +79,7 @@ func readFrame(input io.Reader, pos, end int64, header *[frameHeader]byte, paylo
 }
 
 func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordinal uint64,
-	visit func([]byte) error, index func(Frame) error,
+	visit func([]byte) error, index func(Frame) error, events *eventTailWriter,
 ) error {
 	r := bufio.NewReaderSize(io.NewSectionReader(input, start, end-start), 64<<10)
 	var payload []byte
@@ -94,6 +97,11 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 		}
 		if visit != nil {
 			if err := visit(payload); err != nil {
+				return err
+			}
+		}
+		if events != nil {
+			if err := events.index(&frame, payload, nil); err != nil {
 				return err
 			}
 		}
@@ -115,7 +123,7 @@ func ValidatePrefix(input io.ReaderAt, end int64, ordinal uint64) error {
 	err := scanFrames(context.Background(), input, int64(len(magic)), end, 0, nil, func(f Frame) error {
 		next = f.NextOrdinal
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}
@@ -135,9 +143,15 @@ func (c *Capture) ScanBounds() (frameBytes, lineBytes int) {
 type frameBounds struct {
 	frameBytes, lineBytes int
 	unordered             bool
+	eventFrames           int
+	eventRowBytes         int
 }
 
 func (b *frameBounds) add(frame Frame, previous *Frame) {
+	if frame.eventCount != 0 {
+		b.eventFrames++
+		b.eventRowBytes = max(b.eventRowBytes, frame.eventRowBytes)
+	}
 	b.frameBytes = max(b.frameBytes, int(frame.End-frame.Start)-frameHeader)
 	b.lineBytes = max(b.lineBytes, frame.MaxLineBytes)
 	b.unordered = b.unordered || !frame.Ordered || previous != nil && frame.MinTime.Before(previous.MaxTime)

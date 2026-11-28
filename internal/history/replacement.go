@@ -84,7 +84,7 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	if err != nil {
 		return Generation{}, err
 	}
-	lock, err := checkpoint.LockPublication(dir, false)
+	lock, err := checkpoint.LockPublication(dir, c.events)
 	if err != nil {
 		return Generation{}, errors.Join(err, dir.Close())
 	}
@@ -92,7 +92,7 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	if err := checkpoint.CheckPublication(dir); err != nil {
 		return Generation{}, errors.Join(err, dir.Close())
 	}
-	next, _, err := loadAuthority(ctx, dir, name)
+	next, _, err := loadAuthorityWithEvents(ctx, dir, name, c.events)
 	if err != nil {
 		return Generation{}, errors.Join(err, dir.Close())
 	}

@@ -15,10 +15,10 @@ sync, and powersafe overwrite. The ingest and query listener has no built-in
 authentication. Deploy it on a trusted network or behind an authenticated
 access layer. [Single-writer decision](../adr/0001-single-writer-retained-history.md)
 
-The Linux amd64 and arm64 production inventories for the retained composition
-introduced in `8bbe8f0ada3d4d7341d82e0b22dd2f216b0e40f6` agree on 21
-root-module production packages and 30 direct imports. The server reaches checkpoint,
-history, backup, HTTP, readiness, store, and WAL. It validates and selects
+The Linux amd64 and arm64 production inventories agree on 22 root-module
+production packages and 35 direct imports with indexed event search enabled.
+The server reaches checkpoint, history, backup, HTTP, ingest, readiness, store,
+and WAL. It validates and selects
 writable authority before listening, reads checkpoint rows and the committed
 suffix from disk, and advances checkpoints during normal ingest.
 [Retained-history runtime cutover](../adr/0015-retained-history-runtime-cutover.md),
@@ -49,10 +49,16 @@ flowchart TD
         HTTP["internal/httpapi"]
         Ready["internal/readiness"]
         WAL["internal/wal"]
+        Ingest["internal/ingest"]
         Store["internal/store"]
         Checkpoint["internal/checkpoint"]
         History["internal/history"]
         Backup["internal/backup"]
+        Cmd --> Ingest
+        HTTP --> Ingest
+        WAL --> Ingest
+        History --> Ingest
+        Ingest --> Store
         Cmd --> Checkpoint
         Cmd --> History
         Cmd --> Backup
@@ -114,6 +120,17 @@ flowchart TD
   synchronization. HTTP uses `NewWithPageSourceAndQueryResources` and holds
   the capture through the final response write. The adapter can replay the
   same page after backfill or replacement.
+- **Event search.** HTTP uses a typed event source and scan bound and shares
+  admission with raw queries. The command searches the pinned generation and
+  committed suffix, merging postings by timestamp and global append ordinal.
+  The WAL publishes private, disk-backed frame postings with its commit
+  boundary. Bog prepares versioned sidecars for new segments before selecting
+  the successor. Startup validates sidecars against their segment and rebuilds
+  missing or stale indexes one verified segment at a time. Both index types
+  locate the exact raw row inside the same capture. Work charges cover posting
+  probes, merge operations, candidate reads and mapping, and response
+  preparation and delivery. Dictionary lookups also charge skipped records
+  and one unit per 16 compressed and decoded bytes needed for a restart.
 - **Recovery.** The owner streams ordinary WAL validation and builds a checkpoint
   before serving a large legacy WAL. Restored v1 and v2 images use the backup
   verifier. The v2 `bog.authority` record selects an immutable generation and an
@@ -182,7 +199,7 @@ production files. [Command root boundaries](../adr/0012-command-root-boundaries.
 | `cmd/bog-verify` | Operator command | Read-only image verification and complete HTTP query parity |
 | `cmd/bog-export` | Operator command | Stream ordered NDJSON from the server's HTTP query API |
 | `internal/client` | Standalone | Production HTTP client for `cmd/bog-verify`, `cmd/bog-export`, and `verify/release`, including complete-page framing, opaque cursors, and ingest outcomes |
-| `internal/ingest` | Test-only | Reference decoder and fuzz tests |
+| `internal/ingest` | Wired | OCSF field mapping and event posting format |
 | `internal/archtest` | Test-only | Linux dependency fitness suite |
 | `verify/fuzz` | Test-only | Bounded backup and history corruption harness |
 | `verify/release` | Verifier command | Admission, fixed-budget paging, and report validation. Its test entry point produces restored-parity evidence. |

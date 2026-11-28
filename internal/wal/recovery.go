@@ -271,7 +271,7 @@ func (l *Log) scanRecovery(f io.ReaderAt, start, end int64, ordinal uint64, buil
 			l.addFrame(frame)
 		}
 		return nil
-	})
+	}, nil)
 	return next, err
 }
 

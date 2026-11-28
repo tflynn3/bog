@@ -79,7 +79,7 @@ func openRetained(path string) (_ *retained, err error) {
 		checkpoint.LiveCaptures:      72, // 64 HTTP cursors plus transient reads and publication.
 	})
 	s := &retained{
-		catalog: history.NewCatalog(budget), budget: budget, views: make(map[string]*retainedView),
+		catalog: history.NewEventCatalog(budget), budget: budget, views: make(map[string]*retainedView),
 		wake: make(chan struct{}, 1), done: make(chan struct{}), fatal: make(chan error, 1),
 		progress: make(chan struct{}),
 	}
@@ -87,7 +87,14 @@ func openRetained(path string) (_ *retained, err error) {
 		s.wal = w
 		s.root, s.dir = w.Directory()
 		s.publisher = checkpoint.NewDictionaryPublisher(s.root, s.dir, budget)
-		if err := s.recover(context.Background()); err != nil {
+		ctx := context.Background()
+		if err := s.recover(ctx); err != nil {
+			return errors.Join(err, s.catalog.Close())
+		}
+		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
+			return errors.Join(err, s.catalog.Close())
+		}
+		if err := w.EnableEventSearch(ctx); err != nil {
 			return errors.Join(err, s.catalog.Close())
 		}
 		return nil

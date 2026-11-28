@@ -5,38 +5,51 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 
 	"bog/internal/checkpoint"
+	"bog/internal/ingest"
 )
 
-func (g *generation) validate(ctx context.Context, m manifest, buf []byte) error {
+func (g *generation) validate(ctx context.Context, m manifest, buf []byte, events bool) error {
 	var localBits []byte
 	var scratch checkpoint.BlockScratch
 	var source bytes.Reader
 	var total uint64
+	var postings []ingest.Posting
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		s, meta := &g.segments[i], m.Segments[i]
 		b := buf[:int(meta.Size)]
-		if err := s.readVerified(g.dir, b); err != nil {
+		if err := s.openVerifiedBlock(g.dir, meta, b); err != nil {
 			return err
 		}
-		block, err := checkpoint.OpenBlock(b)
-		if err != nil {
-			return segmentError(s.name, err)
-		}
-		if err := meta.CheckBlock(block.Info); err != nil {
-			return segmentError(s.name, err)
-		}
-		s.block = block
 		source.Reset(b)
-		if err := s.index(ctx, b, &scratch, m.NextOrdinal); err != nil {
+		build := false
+		if events {
+			valid, err := s.loadEvents(ctx, g.dir, m.NextOrdinal)
+			if err != nil {
+				return segmentError(s.name, err)
+			}
+			build = !valid
+		}
+		var index *[]ingest.Posting
+		if build {
+			postings = postings[:0]
+			index = &postings
+		}
+		if err := s.index(ctx, b, &scratch, m.NextOrdinal, index); err != nil {
 			return err
 		}
-		count := block.Info.Rows
+		if build {
+			if err := s.writeEvents(g.dir, postings); err != nil {
+				return segmentError(s.name, err)
+			}
+		}
+		count := s.block.Info.Rows
 		total += uint64(count)
 		if s.last-s.first+1 == uint64(count) {
 			size := (count + 7) / 8
@@ -57,7 +70,22 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte) error
 	return g.validateOrdinals(ctx, buf, total, &scratch)
 }
 
-func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.BlockScratch, nextOrdinal uint64) error {
+func (s *segment) openVerifiedBlock(dir *os.File, meta checkpoint.Segment, b []byte) error {
+	if err := s.readVerified(dir, b); err != nil {
+		return err
+	}
+	block, err := checkpoint.OpenBlock(b)
+	if err != nil {
+		return segmentError(s.name, err)
+	}
+	if err := meta.CheckBlock(block.Info); err != nil {
+		return segmentError(s.name, err)
+	}
+	s.block = block
+	return nil
+}
+
+func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.BlockScratch, nextOrdinal uint64, postings *[]ingest.Posting) error {
 	block := &s.block
 	count := block.Info.Rows
 	step := (count + maxSeekPoints - 1) / maxSeekPoints
@@ -65,7 +93,7 @@ func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.Block
 	s.first = nextOrdinal
 	var prev Position
 	i := 0
-	err := block.Walk(ctx, b, scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, _ []byte) error {
+	err := block.Walk(ctx, b, scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
 		key := Position{row.Time, row.Ordinal}
 		if key.Ordinal >= nextOrdinal || (i != 0 && !prev.less(key)) {
 			return corrupt(s.name, "invalid row order or ordinal")
@@ -73,6 +101,12 @@ func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.Block
 		s.maxLineBytes = max(s.maxLineBytes, row.LineBytes)
 		if i%step == 0 {
 			s.points = append(s.points, seekPoint{key: key, position: pos})
+		}
+		if postings != nil {
+			if event, ok := ingest.MapEvent(string(line)); ok {
+				offset, skip := pos.Coordinates()
+				*postings = ingest.AppendPostings(*postings, event, row.Time, row.Ordinal, offset, skip, 0)
+			}
 		}
 		s.first = min(s.first, key.Ordinal)
 		s.last = max(s.last, key.Ordinal)

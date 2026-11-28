@@ -60,6 +60,39 @@ curl -i 'localhost:8080/query?start=2025-01-01T00:00:00Z&end=2025-01-02T00:00:00
 
 The cursor captures published rows at the first request; later appends do not appear in that walk. Rows with identical timestamps retain append order, including duplicates. Bounds may use equivalent time zones, `contains` must be identical (omission means empty), and `limit` may change between requests. The final page has no cursor header. Cursors are authenticated, expire when the process restarts, and invalid or mismatched cursors return 400. `page` accepts only `1`, and cannot be combined with `cursor`; an empty cursor is invalid. First-page requests must leave room within the 1 MiB request header limit for a continuation cursor and ordinary headers; oversized queries return 400. The encoded NDJSON body is limited to 32 MiB by default. Set `-query-max-response-bytes` to lower the per-response cap. Queries share an aggregate 32 MiB encoded-response budget. The limit includes JSON escaping and each record’s newline. An ordinary query may return a short 200 response without a cursor when the byte limit is reached. If the first matching record cannot fit, the server returns 422; increase the limit to retrieve it. Use `page=1` and follow `Bog-Next-Cursor` as shown above to retrieve the full snapshot. See [query response limits](docs/query-response-limits.md).
 
+## Search indexed OCSF events
+
+Use `GET /events` with `start` and `end` (RFC3339, inclusive start and exclusive
+end), `class_uid`, and an optional decimal `limit` (default 500, range 1–1000).
+Filters are case-sensitive exact matches, and filters in the same request
+must all match.
+
+| `class_uid` | Mapped input | Optional filters |
+| --- | --- | --- |
+| `3002` (Authentication) | IPv4 OpenSSH password sign-ins in syslog | `user.name`, `status_id` (`1` accepted, `2` failed) |
+| `4002` (HTTP Activity) | IPv4 web requests in Common Log Format | `http_request.url.path`, `http_response.code` (100–599) |
+
+URL-encode filter values as query parameters. HTTP paths use the path in the
+request target, with percent escapes preserved and the query string omitted.
+
+```sh
+curl 'localhost:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z&class_uid=3002&user.name=ana&status_id=2&limit=10'
+```
+
+Every NDJSON record has `ts` in UTC, the original `line`, and an `event`
+object. Both classes include `class_uid` and `src_endpoint.ip`. Authentication
+includes `user.name` and `status_id`. HTTP Activity includes
+`http_request.http_method`, `http_request.url.path`, and `http_response.code`.
+Results sort by timestamp and append order and preserve duplicates. An empty
+result has an empty body. All ingested lines remain searchable through
+`/query`.
+
+An event search returns a single response with no cursor. It shares query
+admission, the encoded response limit and `-query-work-budget` with
+`/query`. The response may end at the byte limit. If the first record cannot fit,
+Bog returns 422. An exhausted work budget returns a plain-text 503 with
+`query work budget exhausted` and no event rows.
+
 ## Retained-history cutover
 
 The default Linux server supports the [retained-history operating contract](docs/adr/0035-tail-only-retained-recovery-contract.md).

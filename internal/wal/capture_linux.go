@@ -34,6 +34,7 @@ type captureFile struct {
 	f        *os.File
 	identity FileIdentity
 	base     int64
+	events   *eventTail
 	drained  chan struct{}
 	mu       sync.Mutex
 	refs     int
@@ -74,7 +75,7 @@ func (f *captureFile) releaseLocked() error {
 	last := f.refs == 0
 	f.mu.Unlock()
 	if last {
-		err := f.f.Close()
+		err := errors.Join(f.events.close(), f.f.Close())
 		close(f.drained)
 		return err
 	}
@@ -89,6 +90,7 @@ type captureLease struct {
 	file     *captureFile
 	boundary captureBoundary
 	frames   []Frame
+	events   *eventTail
 	bounds   frameBounds
 	released bool // protected by file.mu
 }
@@ -140,7 +142,7 @@ func (l *Log) captureLocked() *Capture {
 	f.mu.Lock()
 	f.refs++
 	f.mu.Unlock()
-	return &Capture{lease: &captureLease{file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds}}
+	return &Capture{lease: &captureLease{file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds, events: f.events}}
 }
 
 // Cutoff locates an exact whole-frame boundary in the captured tail.
@@ -154,13 +156,24 @@ func (c *Capture) Cutoff(ordinal uint64) (int64, bool) {
 	return c.lease.frames[i].End, true
 }
 
-// Scan visits the captured frames selected by allow, in append order.
-func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), visit func(uint64, store.Row) error) error {
+func (c *Capture) framesInRange(start, end time.Time, work *store.QueryWork) ([]Frame, error) {
 	frames := c.lease.frames
 	if !c.lease.bounds.unordered {
+		if err := work.Charge(c.SeekWork()); err != nil {
+			return nil, err
+		}
 		lo := sort.Search(len(frames), func(i int) bool { return !frames[i].MaxTime.Before(start) })
 		hi := lo + sort.Search(len(frames)-lo, func(i int) bool { return !frames[lo+i].MinTime.Before(end) })
 		frames = frames[lo:hi]
+	}
+	return frames, nil
+}
+
+// Scan visits the captured frames selected by allow, in append order.
+func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), visit func(uint64, store.Row) error) error {
+	frames, err := c.framesInRange(start, end, nil)
+	if err != nil {
+		return err
 	}
 	var header [frameHeader]byte
 	var payload []byte

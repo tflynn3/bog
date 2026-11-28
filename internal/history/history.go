@@ -47,6 +47,7 @@ type Generation struct {
 	ID             GenerationID
 	MaxLineBytes   int
 	DictionaryRows uint64
+	EventSegments  int
 	RestartBytes   uint64 // Per-scan decoded restart storage for this generation.
 	Boundary       Boundary
 	Drained        <-chan struct{}
@@ -61,6 +62,7 @@ type Catalog struct {
 	closed  bool
 	retired []retiredDirectory
 	budget  *checkpoint.Budget
+	events  bool
 }
 
 type generation struct {
@@ -90,6 +92,11 @@ func (g *generation) release() error {
 // zero-value Catalog retains its original unbudgeted behavior.
 func NewCatalog(budget *checkpoint.Budget) *Catalog {
 	return &Catalog{budget: budget}
+}
+
+// NewEventCatalog also maintains derived indexes for the selected segments.
+func NewEventCatalog(budget *checkpoint.Budget) *Catalog {
+	return &Catalog{budget: budget, events: true}
 }
 
 // Replace validates and installs the manifest in path for new captures.

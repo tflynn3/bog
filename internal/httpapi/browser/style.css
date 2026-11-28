@@ -1,11 +1,29 @@
 :root { font-family: system-ui, sans-serif; color: #1d2933; background: #f5f7f8; }
 main { max-width: 72rem; margin: 2rem auto; padding: 0 1rem; }
 section { background: white; padding: 1.5rem; border: 1px solid #d6dee3; border-radius: .5rem; }
+section + section { margin-top: 1rem; }
 #live-tail:empty { display: none; }
 form { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
-input, button { font: inherit; padding: .4rem; }
+input, select, button { font: inherit; padding: .4rem; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
 table { width: 100%; border-collapse: collapse; margin: 1rem 0; text-align: left; }
 th, td { padding: .5rem; border-bottom: 1px solid #d6dee3; vertical-align: top; }
 td { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+#event-search-form { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 1rem; }
+.event-filters { display: flex; flex-wrap: wrap; gap: .6rem 1rem; }
+.event-filters label { display: grid; align-content: start; gap: .3rem; min-width: 0; }
+.event-filters input, .event-filters select { box-sizing: border-box; min-width: 0; max-width: 100%; }
+#event-search-form fieldset { border: 1px solid #d6dee3; min-width: 0; margin: 0; }
+#event-status:empty { margin: 0; }
+.event-detail:not([hidden]) { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.event-detail > div { min-width: 0; padding: 1rem; background: #f5f7f8; }
+.event-detail h3 { margin-top: 0; }
+.event-detail dt { font-weight: 600; overflow-wrap: anywhere; }
+.event-detail dd { margin: 0 0 .5rem; }
+.event-detail dd, .event-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 40rem) {
+  .event-detail:not([hidden]) { grid-template-columns: 1fr; }
+}

@@ -207,7 +207,7 @@ func (l *Log) run() {
 	}
 }
 
-func (l *Log) appendGroup(group []*appendRequest) (string, error) {
+func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	l.mu.Lock()
 	poisoned := l.poisoned
 	l.mu.Unlock()
@@ -235,6 +235,22 @@ func (l *Log) appendGroup(group []*appendRequest) (string, error) {
 	if l.s == nil && (next-max(int64(len(magic)), a.CoveredOffset) > MaxTailBytes ||
 		len(l.frames)+len(group) > MaxLiveFrames) {
 		return "admission", ErrCapacity
+	}
+	var events *eventTailWriter
+	if tail := l.captures; tail != nil && tail.events != nil {
+		events = &eventTailWriter{tail: tail.events, next: tail.events.end}
+		defer func() {
+			if err != nil && events.dirty {
+				if cleanupErr := tail.events.file.Truncate(tail.events.end); cleanupErr != nil {
+					err = errors.Join(err, fmt.Errorf("discard uncommitted event postings: %w", cleanupErr))
+				}
+			}
+		}()
+		for i, req := range group {
+			if err := events.index(&prepared[i], req.payload, req.rows); err != nil {
+				return "event_index", err
+			}
+		}
 	}
 	var digest hash.Cloner
 	if l.suffix != nil {
@@ -295,6 +311,9 @@ func (l *Log) appendGroup(group []*appendRequest) (string, error) {
 		for _, frame := range prepared[:len(group)] {
 			l.addFrame(frame)
 		}
+	}
+	if events != nil {
+		events.tail.end = events.next
 	}
 	l.publishLive(group)
 	l.mu.Unlock()

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"time"
 
 	"bog/internal/store"
 )
@@ -26,45 +27,12 @@ func parseQuery(r *http.Request, tokenSize int) (queryParams, error) {
 	if err != nil {
 		return params, errors.New("invalid query")
 	}
-	known := 0
-	for _, field := range [...]string{"start", "end", "contains", "limit", "page", "cursor"} {
-		if values, present := q[field]; present {
-			known++
-			if len(values) != 1 {
-				return params, fmt.Errorf("invalid %s: must appear only once", field)
-			}
-		}
+	if err := checkQueryFields(q, "start", "end", "contains", "limit", "page", "cursor"); err != nil {
+		return params, err
 	}
-	if known != len(q) {
-		return params, errors.New("invalid parameter")
-	}
-	if !q.Has("start") {
-		return params, errors.New("missing start")
-	}
-	start, err := store.ParseTime(q.Get("start"))
+	start, end, limit, err := parseQueryBounds(q)
 	if err != nil {
-		return params, errors.New("invalid start: expected an RFC3339 timestamp")
-	}
-	if !q.Has("end") {
-		return params, errors.New("missing end")
-	}
-	end, err := store.ParseTime(q.Get("end"))
-	if err != nil {
-		return params, errors.New("invalid end: expected an RFC3339 timestamp")
-	}
-	if end.Before(start) {
-		return params, errors.New("invalid range: end precedes start")
-	}
-	limit := 500
-	if q.Has("limit") {
-		value := q.Get("limit")
-		if !decimal.MatchString(value) {
-			return params, errors.New("invalid limit: expected decimal digits")
-		}
-		limit, err = strconv.Atoi(value)
-		if err != nil || limit < 1 || limit > maxQueryLimit {
-			return params, fmt.Errorf("invalid limit: must be between 1 and %d", maxQueryLimit)
-		}
+		return params, err
 	}
 	page, continuation := q.Has("page"), q.Has("cursor")
 	cursor := q.Get("cursor")
@@ -77,4 +45,52 @@ func parseQuery(r *http.Request, tokenSize int) (queryParams, error) {
 		return params, errors.New("query too large for continuation")
 	}
 	return queryParams{PageFilter{start, end, q.Get("contains")}, limit, page, cursor}, nil
+}
+
+func checkQueryFields(q url.Values, fields ...string) error {
+	known := 0
+	for _, field := range fields {
+		if values, present := q[field]; present {
+			known++
+			if len(values) != 1 {
+				return fmt.Errorf("invalid %s: must appear only once", field)
+			}
+		}
+	}
+	if known != len(q) {
+		return errors.New("invalid parameter")
+	}
+	return nil
+}
+
+func parseQueryBounds(q url.Values) (start, end time.Time, limit int, err error) {
+	if !q.Has("start") {
+		return start, end, 0, errors.New("missing start")
+	}
+	start, err = store.ParseTime(q.Get("start"))
+	if err != nil {
+		return start, end, 0, errors.New("invalid start: expected an RFC3339 timestamp")
+	}
+	if !q.Has("end") {
+		return start, end, 0, errors.New("missing end")
+	}
+	end, err = store.ParseTime(q.Get("end"))
+	if err != nil {
+		return start, end, 0, errors.New("invalid end: expected an RFC3339 timestamp")
+	}
+	if end.Before(start) {
+		return start, end, 0, errors.New("invalid range: end precedes start")
+	}
+	limit = 500
+	if q.Has("limit") {
+		value := q.Get("limit")
+		if !decimal.MatchString(value) {
+			return start, end, 0, errors.New("invalid limit: expected decimal digits")
+		}
+		limit, err = strconv.Atoi(value)
+		if err != nil || limit < 1 || limit > maxQueryLimit {
+			return start, end, 0, fmt.Errorf("invalid limit: must be between 1 and %d", maxQueryLimit)
+		}
+	}
+	return start, end, limit, nil
 }

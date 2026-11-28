@@ -164,6 +164,14 @@ type BlockScratch struct {
 	inflater io.ReadCloser
 	input    bytes.Reader
 	encoded  []byte
+	indexed  bool
+}
+
+// NewIndexedBlockScratch meters a random-access restart in groups of 16
+// compressed and decoded bytes. The locator path also charges skipped
+// records and the exact bytes of the selected raw line.
+func NewIndexedBlockScratch(work *store.QueryWork) BlockScratch {
+	return BlockScratch{Work: work, indexed: true}
 }
 
 type decodedRestart struct {
@@ -197,6 +205,11 @@ func (c *BlockCursor) nextDictionary(s *BlockScratch) (BlockRecord, error) {
 	if r.rows == 0 {
 		if err := c.loadRestart(s); err != nil {
 			return BlockRecord{}, err
+		}
+		if s.indexed {
+			if err := s.Work.Charge(uint64(c.next.skip)); err != nil {
+				return BlockRecord{}, err
+			}
 		}
 		for i := 0; i < c.next.skip; i++ {
 			if _, _, err := r.row(); err != nil {
@@ -233,7 +246,11 @@ func (c *BlockCursor) loadRestart(s *BlockScratch) (err error) {
 		c.next.skip < 0 || c.next.skip >= rows {
 		return errBlock
 	}
-	if err := s.Work.Charge(uint64(n + plain)); err != nil {
+	units := n + plain
+	if s.indexed {
+		units = (units + 15) / 16
+	}
+	if err := s.Work.Charge(uint64(units)); err != nil {
 		return err
 	}
 	if s.encoded == nil {

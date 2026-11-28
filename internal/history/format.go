@@ -36,6 +36,7 @@ type segment struct {
 	lo, hi time.Time // Inclusive verified timestamp bounds.
 	points []seekPoint
 	block  checkpoint.BlockReader
+	events segmentEvents
 
 	// Used only while verifying that the manifest covers each ordinal once.
 	first, last  uint64 // Inclusive ordinal bounds.
@@ -158,6 +159,10 @@ func ValidatePinnedAuthority(ctx context.Context, dir *os.File) (*checkpoint.Man
 }
 
 func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation, *checkpoint.Manifest, error) {
+	return loadAuthorityWithEvents(ctx, dir, name, false)
+}
+
+func loadAuthorityWithEvents(ctx context.Context, dir *os.File, name string, events bool) (*generation, *checkpoint.Manifest, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -183,10 +188,13 @@ func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation,
 		g.segments[i] = segment{name: s.Name, digest: sum}
 		maxSize = max(maxSize, int(s.Size))
 	}
-	if err := g.validate(ctx, m, make([]byte, maxSize)); err != nil {
+	if err := g.validate(ctx, m, make([]byte, maxSize), events); err != nil {
 		return nil, nil, err
 	}
 	for _, segment := range g.segments {
+		if segment.events.count != 0 {
+			g.info.EventSegments++
+		}
 		g.info.MaxLineBytes = max(g.info.MaxLineBytes, segment.maxLineBytes)
 		g.info.DictionaryRows += uint64(segment.block.Info.DictionaryRows)
 		if segment.block.Info.DictionaryRows != 0 {

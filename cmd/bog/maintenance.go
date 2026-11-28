@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"bog/internal/checkpoint"
+	"bog/internal/history"
 	"bog/internal/store"
 	"bog/internal/wal"
 )
@@ -194,6 +195,12 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 			return err
 		}
 	}
+	var pruneUnselectedIndexes bool
+	defer func() {
+		if pruneUnselectedIndexes {
+			err = errors.Join(err, history.PruneEventIndexes(context.WithoutCancel(ctx), s.dir))
+		}
+	}()
 	// Explicit observation schedules small replacements in a bounded window
 	// so a status poll and overlapping ingest can observe admitted work.
 	selectAt := time.Now().Add(job.delay)
@@ -212,6 +219,10 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	}()
 	published, err := s.publisher.PublishRecoveryView(ctx, &view.recoveryView, cutoff, job.cutoff,
 		func(ctx context.Context, point checkpoint.RecoveryPoint) error {
+			pruneUnselectedIndexes = true
+			if err := view.reader.PrepareEventSuccessor(ctx, point.Generation); err != nil {
+				return errors.Join(checkpoint.ErrSelectionUnchanged, err)
+			}
 			if remaining := time.Until(selectAt); remaining > 0 {
 				timer := time.NewTimer(remaining)
 				defer timer.Stop()
@@ -254,10 +265,12 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	}
 	if published == nil {
 		if uncertain {
+			pruneUnselectedIndexes = false
 			s.wal.Fence(err)
 		}
 		return err
 	}
+	pruneUnselectedIndexes = false
 	old := retiredGeneration{s.current, s.manifest, tail, s.manifest == ordinaryManifest}
 	// A durable selector must finish activation even on shutdown.
 	activateErr := s.install(context.WithoutCancel(ctx), ticket, selected.Generation, false)
@@ -286,6 +299,9 @@ func drained(ch <-chan struct{}) bool {
 func (s *retained) reclaim(ctx context.Context) error {
 	if s.cleanupPending {
 		if err := s.finishPublicationCleanup(ctx); err != nil {
+			return err
+		}
+		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
 			return err
 		}
 		s.cleanupPending = false
@@ -319,6 +335,9 @@ func (s *retained) reclaim(ctx context.Context) error {
 			if err := s.removeRuntimeFile(old.manifest); err != nil {
 				return err
 			}
+		}
+		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
+			return err
 		}
 		if err := s.dir.Sync(); err != nil {
 			return err

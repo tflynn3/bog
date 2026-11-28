@@ -3,6 +3,7 @@ package readiness
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"os"
 	"sync"
@@ -33,11 +34,57 @@ func NewHandler(ctx context.Context, dir string, log Appender, newAPI func(Appen
 // Cancel ctx before closing dir. Cancellation stops subsequent samples and
 // discards an in-flight result without waiting for the syscall. The probe
 // holds a reference to dir's descriptor until the syscall returns.
-func NewHandlerForDirectory(ctx context.Context, dir *os.File, log Appender, newAPI func(Appender) http.Handler) http.Handler {
-	return newHandler(ctx, func(fs *syscall.Statfs_t) error { return statOpenDirectory(dir, fs) }, log, newAPI)
+func NewHandlerForDirectory(ctx context.Context, dir *os.File, log Appender, newAPI func(Appender) http.Handler) *DirectoryHandler {
+	statfs := func(fs *syscall.Statfs_t) error { return statOpenDirectory(dir, fs) }
+	return &DirectoryHandler{readyHandler: newHandler(ctx, statfs, log, newAPI), statfs: statfs}
 }
 
-func newHandler(ctx context.Context, statfs func(*syscall.Statfs_t) error, log Appender, newAPI func(Appender) http.Handler) http.Handler {
+// DirectoryHandler serves the API and exposes live write-readiness evidence
+// for the pinned filesystem.
+type DirectoryHandler struct {
+	*readyHandler
+	statfs func(*syscall.Statfs_t) error
+}
+
+// Snapshot describes write readiness and the current available filesystem
+// bytes. A nil AvailableBytes indicates a measurement failure.
+type Snapshot struct {
+	Ready          bool
+	DiskFull       bool
+	AvailableBytes *uint64
+}
+
+// Snapshot combines the shared WAL outcome with a fresh filesystem probe.
+// A durable commit cannot override this probe's headroom, and this probe does
+// not replace the periodic evidence used by /ready.
+func (h *DirectoryHandler) Snapshot() (Snapshot, error) {
+	at := time.Now()
+	var fs syscall.Statfs_t
+	err := h.statfs(&fs)
+	var available *uint64
+	if err == nil {
+		var bytes uint64
+		bytes, err = availableBytes(fs)
+		if err == nil {
+			available = new(bytes)
+		}
+	}
+	current := h.snapshot(&sample{at: at, headroom: hasHeadroom(fs), failed: err != nil})
+	return Snapshot{
+		Ready:          current.Ready,
+		DiskFull:       available != nil && *available == 0 || current.Reason == "wal_rollback" && current.Category == "enospc",
+		AvailableBytes: available,
+	}, err
+}
+
+func availableBytes(fs syscall.Statfs_t) (uint64, error) {
+	if fs.Frsize <= 0 || fs.Bavail > math.MaxUint64/uint64(fs.Frsize) {
+		return 0, errors.New("invalid filesystem available bytes")
+	}
+	return fs.Bavail * uint64(fs.Frsize), nil
+}
+
+func newHandler(ctx context.Context, statfs func(*syscall.Statfs_t) error, log Appender, newAPI func(Appender) http.Handler) *readyHandler {
 	m := start(ctx, sampleInterval, func() (bool, error) {
 		var fs syscall.Statfs_t
 		if err := statfs(&fs); err != nil {
@@ -48,13 +95,13 @@ func newHandler(ctx context.Context, statfs func(*syscall.Statfs_t) error, log A
 	return handlerForMonitor(m, log, newAPI)
 }
 
-func handlerForMonitor(m *monitor, log Appender, newAPI func(Appender) http.Handler) http.Handler {
+func handlerForMonitor(m *monitor, log Appender, newAPI func(Appender) http.Handler) *readyHandler {
 	if logWithOutcome, ok := log.(interface{ LastCommitOutcome() wal.CommitOutcome }); ok {
-		return withReady(newAPI(log), m, func() outcome {
+		return &readyHandler{api: newAPI(log), monitor: m, latest: func() outcome {
 			return readinessOutcome(logWithOutcome.LastCommitOutcome())
-		})
+		}}
 	}
-	return withReady(newAPI(&observedAppender{wal: log, monitor: m}), m, nil)
+	return &readyHandler{api: newAPI(&observedAppender{wal: log, monitor: m}), monitor: m}
 }
 
 func statOpenDirectory(dir *os.File, fs *syscall.Statfs_t) error {

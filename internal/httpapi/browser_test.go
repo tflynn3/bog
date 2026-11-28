@@ -25,14 +25,17 @@ func TestBrowserRoutes(t *testing.T) {
 		{"GET", "/", 200, "text/html", `<script defer src="/ui/events.js"></script>`},
 		{"GET", "/ui/search.js", 200, "text/javascript", "Bog-Next-Cursor"},
 		{"GET", "/ui/events.js", 200, "text/javascript", "fetch('/events?"},
+		{"GET", "/ui/status.js", 200, "text/javascript", "load('/statusz')"},
 		{"GET", "/ui/style.css", 200, "text/css", "white-space"},
 		{"GET", "/missing", 404, "", ""},
 		{"GET", "/ui/index.html", 404, "", ""},
 		{"POST", "/", 405, "", ""},
 		{"POST", "/ui/events.js", 405, "", ""},
+		{"POST", "/ui/status.js", 405, "", ""},
 		{"POST", "/missing", 404, "", ""},
 		{"HEAD", "/", 200, "text/html", ""},
 		{"HEAD", "/ui/events.js", 200, "text/javascript", ""},
+		{"HEAD", "/ui/status.js", 200, "text/javascript", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.method+tc.path, func(t *testing.T) {
@@ -67,15 +70,7 @@ const browserLiteralLine = " \t<img src=x> café & \"raw\"\nsecond line\r\n "
 // The fixture supplies only the /events wire contract. The page and all UI
 // assets are served by the production browser handler.
 func TestBrowserEventSearch(t *testing.T) {
-	chromium := os.Getenv("BOG_TEST_CHROMIUM")
-	if chromium == "" {
-		var err error
-		chromium, err = exec.LookPath("chromium")
-		if err != nil {
-			t.Skip("Chromium unavailable. Set BOG_TEST_CHROMIUM to its executable path.")
-		}
-	}
-	profile := t.TempDir()
+	chromium := browserChromium(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	page := httptest.NewRecorder()
@@ -194,9 +189,26 @@ func TestBrowserEventSearch(t *testing.T) {
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
+	runBrowserScenario(t, ctx, chromium, server.URL)
+}
+
+func browserChromium(t *testing.T) string {
+	t.Helper()
+	if chromium := os.Getenv("BOG_TEST_CHROMIUM"); chromium != "" {
+		return chromium
+	}
+	chromium, err := exec.LookPath("chromium")
+	if err != nil {
+		t.Skip("Chromium unavailable. Set BOG_TEST_CHROMIUM to its executable path.")
+	}
+	return chromium
+}
+
+func runBrowserScenario(t *testing.T, ctx context.Context, chromium, page string) {
+	t.Helper()
 	cmd := exec.CommandContext(ctx, chromium,
 		"--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
-		"--no-first-run", "--no-proxy-server", "--window-size=1024,768", "--user-data-dir="+profile, "--dump-dom", server.URL)
+		"--no-first-run", "--no-proxy-server", "--window-size=1024,768", "--user-data-dir="+t.TempDir(), "--dump-dom", page)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = 2 * time.Second
@@ -338,3 +350,143 @@ func TestBrowserOptionalLiveAsset(t *testing.T) {
 		t.Fatalf("live script present = %v, asset error = %v", got, err)
 	}
 }
+
+func TestBrowserDatabaseStatus(t *testing.T) {
+	chromium := browserChromium(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	var finish sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", browser)
+	mux.HandleFunc("GET /test", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		page := `<!doctype html><title>Database status test</title><iframe hidden src="/test/wait"></iframe><script>` +
+			browserDatabaseStatusDriver + `</script>`
+		if _, err := io.WriteString(w, page); err != nil {
+			t.Errorf("serve status driver: %v", err)
+		}
+	})
+	mux.HandleFunc("GET /test/wait", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-done:
+			w.WriteHeader(http.StatusNoContent)
+		case <-ctx.Done():
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("POST /test/done", func(w http.ResponseWriter, _ *http.Request) {
+		finish.Do(func() { close(done) })
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /statusz", func(w http.ResponseWriter, r *http.Request) {
+		referer, err := url.Parse(r.Referer())
+		if err != nil {
+			t.Errorf("status referer: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		const prefix = `{"health":"online","resident_memory_bytes":15728640,"resident_memory_budget_bytes":268435456,` +
+			`"data_directory_allocated_bytes":16384,`
+		var body string
+		switch referer.Query().Get("case") {
+		case "empty", "compressed", "legacy":
+			body = prefix + `"write_status":"ready","filesystem_available_bytes":1048576}`
+		case "full":
+			body = prefix + `"write_status":"ready","filesystem_available_bytes":0}`
+		case "rollback":
+			body = prefix + `"write_status":"disk_full","filesystem_available_bytes":1048576}`
+		case "unavailable":
+			body = `{"health":"online","write_status":"not_ready","filesystem_available_bytes":null,"resident_memory_bytes":"123"}`
+		case "offline":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		default:
+			t.Errorf("unexpected status request: %s", r.Referer())
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("serve status fixture: %v", err)
+		}
+	})
+	mux.HandleFunc("GET /checkpointz", func(w http.ResponseWriter, r *http.Request) {
+		referer, err := url.Parse(r.Referer())
+		if err != nil {
+			t.Errorf("checkpoint referer: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var body string
+		switch referer.Query().Get("case") {
+		case "compressed", "offline":
+			body = `{"rows":123,"uncompressed_bytes":176,"stored_bytes":100}`
+		case "legacy":
+			body = `{"rows":0,"dictionary_rows":0,"ordinary_wal_retired":false}`
+		case "unavailable":
+			body = `{"uncompressed_bytes":123,"stored_bytes":0}`
+		default:
+			body = `{"rows":0,"uncompressed_bytes":0,"stored_bytes":0}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("serve checkpoint fixture: %v", err)
+		}
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	runBrowserScenario(t, ctx, chromium, server.URL+"/test")
+}
+
+const browserDatabaseStatusDriver = `
+async function run() {
+  const labels = [
+    'Database health', 'Write status', 'Checkpoint compression ratio',
+    'Resident memory (bytes)', 'Resident memory budget (bytes)',
+    'Data directory allocated (bytes)', 'Filesystem available (bytes)',
+  ];
+  const full = 'Disk full. Free space to resume writes.';
+  const na = 'Unavailable';
+  const cases = [
+    ['empty', ['Online', 'Ready', 'No checkpoint yet', '15728640', '268435456', '16384', '1048576']],
+    ['compressed', ['Online', 'Ready', '1.76', '15728640', '268435456', '16384', '1048576']],
+    ['legacy', ['Online', 'Ready', na, '15728640', '268435456', '16384', '1048576']],
+    ['full', ['Online', full, 'No checkpoint yet', '15728640', '268435456', '16384', '0']],
+    ['rollback', ['Online', full, 'No checkpoint yet', '15728640', '268435456', '16384', '1048576']],
+    ['unavailable', ['Online', 'Not ready', na, na, na, na, na]],
+    ['offline', [na, na, '1.76', na, na, na, na]],
+  ];
+  for (const [name, expected] of cases) {
+    const frame = document.createElement('iframe');
+    frame.src = '/?case=' + name;
+    document.body.append(frame);
+    const deadline = performance.now() + 4000;
+    while (true) {
+      const section = frame.contentDocument?.getElementById('database-status');
+      const values = Array.from(section?.querySelectorAll('dd') ?? [], cell => cell.textContent);
+      if (values.length === labels.length && !values.includes('Loading…')) {
+        const heading = section.querySelector('h2');
+        const terms = Array.from(section.querySelectorAll('dt'), term => term.textContent);
+        if (heading.textContent !== 'Database status' || heading.getClientRects().length === 0 ||
+            JSON.stringify(terms) !== JSON.stringify(labels)) {
+          throw new Error('missing visible Database status heading or labels');
+        }
+        if (JSON.stringify(values) !== JSON.stringify(expected)) {
+          throw new Error(name + ': ' + values.join(' | '));
+        }
+        break;
+      }
+      if (performance.now() > deadline) throw new Error(name + ': status did not load');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    frame.remove();
+  }
+}
+run().then(() => {
+  document.documentElement.dataset.browserTest = 'passed';
+}, error => {
+  document.documentElement.dataset.browserTest = error.message;
+}).finally(() => fetch('/test/done', { method: 'POST' }));
+`

@@ -91,7 +91,7 @@ func (m *monitor) observe(result outcome) {
 	m.outcome = result
 }
 
-func (m *monitor) snapshot(now time.Time) status {
+func (m *monitor) snapshot(now time.Time, fresh *sample) status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch m.outcome.state {
@@ -100,50 +100,64 @@ func (m *monitor) snapshot(now time.Time) status {
 	case rolledBack:
 		return status{Reason: "wal_rollback", Category: m.outcome.cause}
 	case durable:
-		if m.outcome.at.After(m.sample.at) && now.Sub(m.outcome.at) < maxEvidenceAge {
+		if fresh == nil && m.outcome.at.After(m.sample.at) && now.Sub(m.outcome.at) < maxEvidenceAge {
 			return status{Ready: true, Reason: "ready"}
 		}
 	}
+	if fresh != nil {
+		return fresh.status(now)
+	}
+	return m.sample.status(now)
+}
+
+func (s sample) status(now time.Time) status {
 	switch {
-	case m.sample.at.IsZero():
+	case s.at.IsZero():
 		return status{Reason: "sampling_pending"}
-	case now.Sub(m.sample.at) >= maxEvidenceAge:
+	case now.Sub(s.at) >= maxEvidenceAge:
 		return status{Reason: "sample_stale"}
-	case m.sample.failed:
+	case s.failed:
 		return status{Reason: "sample_unavailable"}
-	case !m.sample.headroom:
+	case !s.headroom:
 		return status{Reason: "low_disk_headroom"}
 	default:
 		return status{Ready: true, Reason: "ready"}
 	}
 }
 
-// withReady adds an exact, uncached GET /ready route to an existing API.
-// Probes run in the sampler and never on the HTTP request path.
-func withReady(api http.Handler, m *monitor, latest func() outcome) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ready" {
-			api.ServeHTTP(w, r)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		if latest != nil {
-			m.observe(latest())
-		}
-		current := m.snapshot(time.Now())
-		w.Header().Set("Content-Type", "application/json")
-		if !current.Ready {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
-		if err := json.NewEncoder(w).Encode(current); err != nil {
-			// The response has started. Abort the stream as net/http expects
-			// when a handler can no longer send a complete response.
-			panic(http.ErrAbortHandler)
-		}
-	})
+type readyHandler struct {
+	api     http.Handler
+	monitor *monitor
+	latest  func() outcome
+}
+
+func (h *readyHandler) snapshot(fresh *sample) status {
+	if h.latest != nil {
+		h.monitor.observe(h.latest())
+	}
+	return h.monitor.snapshot(time.Now(), fresh)
+}
+
+// ServeHTTP adds an exact, uncached GET /ready route to the API. Its probes
+// run in the sampler and never on the request path.
+func (h *readyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/ready" {
+		h.api.ServeHTTP(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	current := h.snapshot(nil)
+	w.Header().Set("Content-Type", "application/json")
+	if !current.Ready {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	if err := json.NewEncoder(w).Encode(current); err != nil {
+		// Abort the stream if the response can no longer be completed.
+		panic(http.ErrAbortHandler)
+	}
 }

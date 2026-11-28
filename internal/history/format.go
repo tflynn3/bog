@@ -197,6 +197,8 @@ func loadAuthorityWithEvents(ctx context.Context, dir *os.File, name string, eve
 		}
 		g.info.MaxLineBytes = max(g.info.MaxLineBytes, segment.maxLineBytes)
 		g.info.DictionaryRows += uint64(segment.block.Info.DictionaryRows)
+		g.info.DecodedBytes += uint64(segment.block.Info.DecodedSize)
+		g.info.StoredBytes += uint64(segment.stat.Size())
 		if segment.block.Info.DictionaryRows != 0 {
 			g.info.RestartBytes += checkpoint.RestartBufferBytes
 		}

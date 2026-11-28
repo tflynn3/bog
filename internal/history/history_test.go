@@ -431,6 +431,9 @@ func TestEmptyCheckpointAndOrphanFiles(t *testing.T) {
 	if a.Boundary.CoveredOffset != committed || committed != 8 || a.Boundary.NextOrdinal != 0 {
 		t.Fatalf("unexpected empty boundary: %+v", a.Boundary)
 	}
+	if a.DecodedBytes != 0 || a.StoredBytes != 0 {
+		t.Fatalf("empty checkpoint includes orphan bytes: decoded=%d stored=%d", a.DecodedBytes, a.StoredBytes)
+	}
 	b, err := c.Replace(ctx, dir)
 	requireOK(t, err)
 	if a.ID != b.ID {
@@ -457,8 +460,12 @@ func TestScanSkipsDisjointSegmentsAndFailsOnChangedInput(t *testing.T) {
 	})
 	var c Catalog
 	cleanup(t, c.Close)
-	_, err := c.Replace(ctx, dir)
+	g, err := c.Replace(ctx, dir)
 	requireOK(t, err)
+	rawBytes := uint64(m.Segments[0].Size + m.Segments[1].Size)
+	if g.DecodedBytes != rawBytes || g.StoredBytes != rawBytes {
+		t.Fatalf("raw checkpoint bytes: decoded=%d stored=%d, want %d each", g.DecodedBytes, g.StoredBytes, rawBytes)
+	}
 	r, err := c.AcquireCurrent()
 	requireOK(t, err)
 	cleanup(t, r.Close)

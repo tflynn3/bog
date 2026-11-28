@@ -105,6 +105,7 @@ func newAPIForSource(source PageSource, w appender, maxBytes int, workBudget uin
 
 func (a *API) handler(concurrency int) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/", browser)
 	mux.HandleFunc("/healthz", a.health)
 	mux.HandleFunc("/ingest", a.ingest)
 	query := queryAdmission(concurrency, http.HandlerFunc(a.query))

@@ -41,7 +41,7 @@ func TestSnapshot(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m := &monitor{sample: tt.sample, outcome: tt.commit}
-			if got := m.snapshot(now); got != tt.want {
+			if got := m.snapshot(now, nil); got != tt.want {
 				t.Fatalf("snapshot = %+v, want %+v", got, tt.want)
 			}
 		})
@@ -57,24 +57,24 @@ func TestMonitorConcurrentObservations(t *testing.T) {
 		wg.Go(func() {
 			at := now.Add(time.Duration(i) * time.Millisecond)
 			m.observe(outcome{state: durable, at: at})
-			m.snapshot(now)
+			m.snapshot(now, nil)
 		})
 	}
 	wg.Go(func() {
 		m.observe(outcome{state: rolledBack, at: now.Add(time.Second), cause: "enospc"})
 	})
 	wg.Wait()
-	if got := m.snapshot(now.Add(time.Second)); got.Ready || got.Category != "enospc" {
+	if got := m.snapshot(now.Add(time.Second), nil); got.Ready || got.Category != "enospc" {
 		t.Fatalf("older durable observations masked rollback: %+v", got)
 	}
 
 	m.observe(outcome{state: durable, at: now.Add(3 * time.Second)})
-	if got := m.snapshot(now.Add(3 * time.Second)); !got.Ready {
+	if got := m.snapshot(now.Add(3*time.Second), nil); !got.Ready {
 		t.Fatalf("post-failure append did not clear rollback: %+v", got)
 	}
 	m.observe(outcome{state: uncertain, at: now.Add(4 * time.Second)})
 	m.observe(outcome{state: durable, at: now.Add(5 * time.Second)})
-	if got := m.snapshot(now.Add(5 * time.Second)); got.Reason != "recovery_required" || got.Ready {
+	if got := m.snapshot(now.Add(5*time.Second), nil); got.Reason != "recovery_required" || got.Ready {
 		t.Fatalf("uncertainty was cleared: %+v", got)
 	}
 }
@@ -103,7 +103,7 @@ func TestSamplerLateResultAndBoundedCancellation(t *testing.T) {
 		}
 		<-started
 		time.Sleep(maxEvidenceAge + time.Second)
-		if got := m.snapshot(time.Now()); got.Ready || got.Reason != "sampling_pending" {
+		if got := m.snapshot(time.Now(), nil); got.Ready || got.Reason != "sampling_pending" {
 			t.Fatalf("readiness during blocked startup probe = %+v", got)
 		}
 		if n := calls.Load(); n != 1 {
@@ -112,7 +112,7 @@ func TestSamplerLateResultAndBoundedCancellation(t *testing.T) {
 
 		release <- struct{}{}
 		synctest.Wait()
-		if got := m.snapshot(time.Now()); got.Ready || got.Reason != "sample_stale" {
+		if got := m.snapshot(time.Now(), nil); got.Ready || got.Reason != "sample_stale" {
 			t.Fatalf("delayed result presented as fresh: %+v", got)
 		}
 
@@ -128,7 +128,7 @@ func TestSamplerLateResultAndBoundedCancellation(t *testing.T) {
 		}
 		release <- struct{}{}
 		synctest.Wait()
-		if got := m.snapshot(time.Now()); got.Ready || got.Reason != "sample_stale" {
+		if got := m.snapshot(time.Now(), nil); got.Ready || got.Reason != "sample_stale" {
 			t.Fatalf("blocked probe published after cancellation: %+v", got)
 		}
 	})
@@ -155,7 +155,7 @@ func TestSamplerFailureAndRefresh(t *testing.T) {
 				time.Sleep(sampleInterval)
 			}
 			synctest.Wait()
-			if got := m.snapshot(time.Now()); got.Reason != want {
+			if got := m.snapshot(time.Now(), nil); got.Reason != want {
 				t.Fatalf("sample %d = %+v, want %s", i, got, want)
 			}
 		}

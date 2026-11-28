@@ -23,6 +23,8 @@ func browser(w http.ResponseWriter, r *http.Request) {
 		name = "style.css"
 	case "/ui/live.js":
 		name = "live.js"
+	case "/ui/status.js":
+		name = "status.js"
 	default:
 		http.NotFound(w, r)
 		return

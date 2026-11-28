@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -227,6 +228,84 @@ func TestHeadroom(t *testing.T) {
 				t.Errorf("hasHeadroom(%+v) = %t, want %t", tt.fs, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAvailableBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fs      syscall.Statfs_t
+		want    uint64
+		wantErr bool
+	}{
+		{"fundamental block size and unprivileged blocks", syscall.Statfs_t{Bavail: 3, Bfree: 99, Bsize: 8192, Frsize: 1024}, 3072, false},
+		{"full", syscall.Statfs_t{Frsize: 4096}, 0, false},
+		{"missing block size", syscall.Statfs_t{Bavail: 1, Bsize: 4096}, 0, true},
+		{"negative block size", syscall.Statfs_t{Bavail: 1, Frsize: -1}, 0, true},
+		{"overflow", syscall.Statfs_t{Bavail: math.MaxUint64, Frsize: 2}, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := availableBytes(tc.fs); got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("available bytes = %d, %v, want %d, error=%t", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDirectorySnapshotCombinesLiveHeadroomAndWALOutcome(t *testing.T) {
+	var commit wal.CommitOutcome
+	m := &monitor{sample: sample{at: time.Now(), headroom: true}}
+	appender := &outcomeAppender{latest: func() wal.CommitOutcome { return commit }}
+	var fs syscall.Statfs_t
+	var probeErr error
+	h := &DirectoryHandler{
+		readyHandler: handlerForMonitor(m, appender, func(Appender) http.Handler { return http.NotFoundHandler() }),
+		statfs: func(dst *syscall.Statfs_t) error {
+			*dst = fs
+			return probeErr
+		},
+	}
+	for _, tc := range []struct {
+		name     string
+		blocks   uint64
+		state    wal.CommitState
+		category string
+		probeErr error
+		ready    bool
+		diskFull bool
+	}{
+		{name: "full before an append", diskFull: true},
+		{name: "durable evidence cannot hide a full filesystem", state: wal.CommitDurable, diskFull: true},
+		{name: "rollback on full filesystem", state: wal.CommitRolledBack, category: "enospc", diskFull: true},
+		{name: "freeing space leaves rollback visible", blocks: 3, diskFull: true},
+		{name: "durable retry resumes writes", blocks: 3, state: wal.CommitDurable, ready: true},
+		{name: "low headroom", blocks: 1},
+		{name: "unavailable measurement", probeErr: syscall.EIO},
+		{name: "non-space rollback", blocks: 3, state: wal.CommitRolledBack, category: "eio"},
+		{name: "uncertain outcome", blocks: 3, state: wal.CommitUncertain, category: "eio"},
+		{name: "uncertainty survives later durable evidence", blocks: 3, state: wal.CommitDurable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs = syscall.Statfs_t{Bavail: tc.blocks, Frsize: 4096}
+			probeErr = tc.probeErr
+			if tc.state != "" {
+				commit = wal.CommitOutcome{State: tc.state, At: time.Now(), Category: tc.category}
+			}
+			got, err := h.Snapshot()
+			if !errors.Is(err, tc.probeErr) || got.Ready != tc.ready || got.DiskFull != tc.diskFull {
+				t.Fatalf("snapshot = %+v, %v, want ready=%t disk_full=%t error=%v", got, err, tc.ready, tc.diskFull, tc.probeErr)
+			}
+			if tc.probeErr != nil {
+				if got.AvailableBytes != nil {
+					t.Errorf("failed probe returned %d available bytes", *got.AvailableBytes)
+				}
+			} else if got.AvailableBytes == nil || *got.AvailableBytes != tc.blocks*4096 {
+				t.Errorf("available bytes = %v, want %d", got.AvailableBytes, tc.blocks*4096)
+			}
+		})
+	}
+	if m.sample.failed || !m.sample.headroom {
+		t.Fatal("live probes modified the periodic /ready evidence")
 	}
 }
 

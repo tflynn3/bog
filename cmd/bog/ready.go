@@ -22,12 +22,14 @@ func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File,
 			httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: 64})
 		mux := http.NewServeMux()
 		mux.Handle("/tail", liveHandler(ctx, s.wal))
-		mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
+		mux.HandleFunc("GET /checkpointz", s.checkpointStatusWithCompression)
 		if capacity {
 			mux.HandleFunc("/_capacity/compaction", s.compactionHandler(api))
 		}
 		mux.Handle("/", api)
 		return mux
 	})
-	return handler, api
+	return withDatabaseStatus(ctx, handler, handler.Snapshot, func(ctx context.Context) (uint64, error) {
+		return dataDirectoryAllocation(ctx, probe)
+	}, processRSS), api
 }

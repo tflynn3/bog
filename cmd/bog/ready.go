@@ -21,6 +21,7 @@ func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File,
 		api = httpapi.NewWithPageSourceAndQueryResources(s, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
 			httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: 64})
 		mux := http.NewServeMux()
+		mux.Handle("/tail", liveHandler(ctx, s.wal))
 		mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
 		if capacity {
 			mux.HandleFunc("/_capacity/compaction", s.compactionHandler(api))

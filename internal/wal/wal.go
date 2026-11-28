@@ -47,6 +47,7 @@ type Log struct {
 	offset    int64
 	committed captureBoundary // protected by mu after recovery
 	captures  *captureFile
+	live      map[*LiveSubscription]struct{}
 	poisoned  error
 	closed    bool
 	closeDone bool
@@ -188,6 +189,7 @@ func (l *Log) run() {
 		}
 		if outcome.State == CommitUncertain {
 			l.poisoned = err
+			l.closeLive(err)
 			for _, req := range l.queue {
 				req.done <- err
 			}
@@ -294,6 +296,7 @@ func (l *Log) appendGroup(group []*appendRequest) (string, error) {
 			l.addFrame(frame)
 		}
 	}
+	l.publishLive(group)
 	l.mu.Unlock()
 	return "commit", nil
 }
@@ -323,6 +326,7 @@ func (l *Log) Close() error {
 		return err
 	}
 	l.closed = true
+	l.closeLive(io.EOF)
 	l.cond.Broadcast()
 	for l.running {
 		l.cond.Wait()

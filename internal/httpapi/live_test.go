@@ -1,0 +1,208 @@
+package httpapi
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"bog/internal/store"
+)
+
+type testLiveSource struct {
+	rows   chan store.Row
+	closed chan struct{}
+}
+
+func (s *testLiveSource) Next(ctx context.Context) (store.Row, error) {
+	select {
+	case row := <-s.rows:
+		return row, nil
+	case <-ctx.Done():
+		return store.Row{}, ctx.Err()
+	}
+}
+
+func (s *testLiveSource) Close() { close(s.closed) }
+
+func TestLiveHandlerStream(t *testing.T) {
+	lifetime, stop := context.WithCancel(t.Context())
+	source := &testLiveSource{make(chan store.Row, 3), make(chan struct{})}
+	server := httptest.NewUnstartedServer(NewLiveHandler(lifetime, func() (LiveSubscription, error) { return source, nil }))
+	server.Config.WriteTimeout = 25 * time.Millisecond
+	server.Start()
+	defer server.Close()
+	defer stop()
+	client := server.Client()
+	client.Timeout = 5 * time.Second
+	resp, err := client.Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("stream status=%d headers=%v", resp.StatusCode, resp.Header)
+	}
+	reader := bufio.NewReader(resp.Body)
+	read := func() string {
+		t.Helper()
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		return line
+	}
+	if a, b, c := read(), read(), read(); a != "event: ready\n" || b != "data: {}\n" || c != "\n" {
+		t.Fatalf("ready framing: %q %q %q", a, b, c)
+	}
+	// The server's normal write deadline would expire during this idle period.
+	time.Sleep(3 * server.Config.WriteTimeout)
+	a := store.Row{TS: time.Date(2026, 1, 1, 0, 0, 0, 987654321, time.UTC), Line: "  <tag>&雪\r\n\t\u2028  "}
+	b := store.Row{TS: a.TS.Add(-time.Hour), Line: "event: ready\n\ndata: injected"}
+	for _, row := range []store.Row{a, a, b} {
+		source.rows <- row
+	}
+	for _, want := range []store.Row{a, a, b} {
+		line := read()
+		data, valid := strings.CutPrefix(line, "data: ")
+		var got store.Row
+		if err := json.Unmarshal([]byte(data), &got); err != nil || !valid || got != want || read() != "\n" {
+			t.Fatalf("row framing %q: %+v, %v", line, got, err)
+		}
+	}
+	stop()
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("shutdown stream: %v", err)
+	}
+	waitForAdmission(t, source.closed, "shutdown to close live subscription")
+}
+
+func TestLiveHandlerAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		method    string
+		stopped   bool
+		attempted bool
+		status    int
+	}{
+		{http.MethodHead, false, false, http.StatusMethodNotAllowed},
+		{http.MethodPost, false, false, http.StatusMethodNotAllowed},
+		{http.MethodGet, true, false, http.StatusServiceUnavailable},
+		{http.MethodGet, false, true, http.StatusServiceUnavailable},
+	} {
+		lifetime, stop := context.WithCancel(t.Context())
+		if tc.stopped {
+			stop()
+		}
+		attempt := make(chan struct{}, 1)
+		server := httptest.NewServer(NewLiveHandler(lifetime, func() (LiveSubscription, error) {
+			attempt <- struct{}{}
+			return nil, errors.New("subscription refused")
+		}))
+		client := server.Client()
+		client.Timeout = 5 * time.Second
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, server.URL, nil)
+		if err != nil {
+			stop()
+			server.Close()
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		stop()
+		if err != nil {
+			server.Close()
+			t.Fatal(err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		closeErr := resp.Body.Close()
+		server.Close()
+		if err := errors.Join(readErr, closeErr); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != tc.status || resp.Header.Get("Content-Type") == "text/event-stream" || strings.Contains(string(body), "event: ready") || (len(attempt) != 0) != tc.attempted {
+			t.Errorf("%s (stopped=%t): status=%d headers=%v body=%q subscriptions=%d", tc.method, tc.stopped, resp.StatusCode, resp.Header, body, len(attempt))
+		}
+	}
+}
+
+func TestLiveHandlerClientDisconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	source := &testLiveSource{nil, make(chan struct{})}
+	server := httptest.NewServer(NewLiveHandler(ctx, func() (LiveSubscription, error) { return source, nil }))
+	defer server.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForAdmission(t, source.closed, "client disconnect to close live subscription")
+}
+
+func TestLiveHandlerStalledWrite(t *testing.T) {
+	lifetime, stop := context.WithCancel(t.Context())
+	source := &testLiveSource{make(chan store.Row), make(chan struct{})}
+	server := httptest.NewServer(NewLiveHandler(lifetime, func() (LiveSubscription, error) { return source, nil }))
+	defer server.Close()
+	defer stop()
+
+	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "GET /tail HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(resp.Body)
+	if line, err := reader.ReadString('\n'); err != nil || line != "event: ready\n" {
+		t.Fatalf("ready: %q, %v", line, err)
+	}
+	select {
+	case source.rows <- store.Row{TS: time.Now().UTC(), Line: strings.Repeat("x", 4<<20)}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not receive row")
+	}
+	select {
+	case <-source.closed:
+		t.Fatal("stream closed before shutdown")
+	case <-time.After(25 * time.Millisecond):
+	}
+	stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+	defer cancel()
+	if err := server.Config.Shutdown(ctx); err != nil {
+		t.Fatalf("drain stalled stream: %v", err)
+	}
+	waitForAdmission(t, source.closed, "stalled write to close live subscription")
+}

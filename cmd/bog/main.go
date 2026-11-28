@@ -97,9 +97,9 @@ func run(c config) error {
 		return closeStartup(errors.Join(fmt.Errorf("listen on %q: %w", addr, err), probe.Close()))
 	}
 	capacity := capacityEnabled(listener)
-	probeCtx, stopProbes := context.WithCancel(context.Background())
-	defer stopProbes()
-	handler, api := newReadyHandler(probeCtx, c, storage, probe, capacity)
+	background, stopBackground := context.WithCancel(context.Background())
+	defer stopBackground()
+	handler, api := newReadyHandler(background, c, storage, probe, capacity)
 	storage.startMaintenance(capacity)
 	server := &http.Server{
 		Handler:           handler,
@@ -120,7 +120,8 @@ func run(c config) error {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	storage.stopMaintenance()
-	stopProbes()
+	// Stop long-lived tails and readiness probes before draining HTTP.
+	stopBackground()
 	drain := func() error {
 		if err := server.Shutdown(ctx); err != nil {
 			return errors.Join(storageErr, fmt.Errorf("shutdown HTTP server (WAL remains open until exit): %w", err), probe.Close())

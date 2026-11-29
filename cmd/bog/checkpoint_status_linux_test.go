@@ -130,6 +130,10 @@ func TestMixedCheckpointStartupAndBackup(t *testing.T) {
 		if status != expected {
 			t.Fatalf("mixed checkpoint status = %+v, want %+v", status, expected)
 		}
+		ratio := browserStatusField(t, request("/").Body.Bytes(), "checkpoint-compression-ratio")
+		if want := fmt.Sprintf("%.2f", float64(expected.DecodedBytes)/float64(expected.StoredBytes)); ratio != want {
+			t.Fatalf("mixed checkpoint page ratio = %q, want %q", ratio, want)
+		}
 
 		const start, end = "2025-01-01T00:00:00Z", "2025-01-02T00:00:00Z"
 		params := "/query?start=" + start + "&end=" + end + "&contains=sshd&limit=23"
@@ -185,13 +189,18 @@ func decodeCheckpointStatus(t *testing.T, header http.Header, body []byte) check
 	// Check that zero totals are present as numeric fields at bootstrap.
 	var fields map[string]json.RawMessage
 	requireCheckpointOK(t, json.Unmarshal(body, &fields))
-	for _, name := range []string{"rows", "dictionary_rows", "ordinary_wal_retired", "decoded_bytes", "stored_bytes"} {
+	for _, name := range []string{"rows", "dictionary_rows", "ordinary_wal_retired", "decoded_bytes", "stored_bytes", "uncompressed_bytes"} {
 		if v := fields[name]; len(v) == 0 || bytes.Equal(v, []byte("null")) {
 			t.Fatalf("/checkpointz lacks %s: %s", name, body)
 		}
 	}
 	var got checkpointStatus
 	requireCheckpointOK(t, json.Unmarshal(body, &got))
+	var alias uint64
+	requireCheckpointOK(t, json.Unmarshal(fields["uncompressed_bytes"], &alias))
+	if alias != got.DecodedBytes {
+		t.Fatalf("uncompressed_bytes = %d, decoded_bytes = %d", alias, got.DecodedBytes)
+	}
 	return got
 }
 

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"bog/internal/httpapi"
 	"bog/internal/readiness"
 )
 
@@ -143,20 +144,21 @@ func duAllocatedBytes(t *testing.T, path string) uint64 {
 }
 
 func TestDatabaseStatusMeasurementErrors(t *testing.T) {
-	h := withDatabaseStatus(t.Context(), http.NotFoundHandler(), func() (readiness.Snapshot, error) {
+	provider := newBrowserStatusProvider(t.Context(), func() (readiness.Snapshot, error) {
 		return readiness.Snapshot{}, syscall.EIO
 	}, func(context.Context) (uint64, error) {
 		return 0, syscall.EIO
 	}, func() (uint64, error) {
 		return 0, syscall.EIO
-	})
+	}, func() checkpointStatus { return checkpointStatus{} })
+	h := httpapi.NewBrowserHandler(provider)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/statusz", nil))
-	var got databaseStatus
+	var got httpapi.DatabaseStatus
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	want := databaseStatus{Health: "online", WriteStatus: "not_ready", ResidentMemoryBudgetBytes: 268435456}
+	want := httpapi.DatabaseStatus{Health: "online", WriteStatus: httpapi.WriteNotReady, ResidentMemoryBudgetBytes: 268435456}
 	if got != want || w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("GET /statusz = %d %s %v", w.Code, w.Body, w.Header())
 	}
@@ -172,7 +174,7 @@ func TestDatabaseStatusBoundsAndCancelsScans(t *testing.T) {
 				defer stopRequest()
 
 				var scans atomic.Int32
-				h := withDatabaseStatus(serverCtx, http.NotFoundHandler(), func() (readiness.Snapshot, error) {
+				provider := newBrowserStatusProvider(serverCtx, func() (readiness.Snapshot, error) {
 					return readiness.Snapshot{Ready: true, AvailableBytes: new(uint64(8192))}, nil
 				}, func(ctx context.Context) (uint64, error) {
 					if scans.Add(1) == 1 {
@@ -180,26 +182,27 @@ func TestDatabaseStatusBoundsAndCancelsScans(t *testing.T) {
 						return 0, ctx.Err()
 					}
 					return 512, nil
-				}, func() (uint64, error) { return 1024, nil })
+				}, func() (uint64, error) { return 1024, nil }, func() checkpointStatus { return checkpointStatus{} })
+				h := httpapi.NewBrowserHandler(provider)
 				first := httptest.NewRecorder()
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					h.ServeHTTP(first, httptest.NewRequestWithContext(requestCtx, http.MethodGet, "/statusz", nil))
+					h.ServeHTTP(first, httptest.NewRequestWithContext(requestCtx, http.MethodGet, "/", nil))
 				}()
 				synctest.Wait()
 
-				competing := func() databaseStatus {
+				competing := func() httpapi.DatabaseStatus {
 					t.Helper()
 					w := httptest.NewRecorder()
 					h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/statusz", nil))
-					var got databaseStatus
+					var got httpapi.DatabaseStatus
 					if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 {
 						t.Fatalf("competing GET /statusz = %d %s (%v)", w.Code, w.Body, err)
 					}
 					return got
 				}
-				if got := competing(); scans.Load() != 1 || got.DataDirectoryAllocatedBytes != nil || got.WriteStatus != "ready" {
+				if got := competing(); scans.Load() != 1 || got.DataDirectoryAllocatedBytes != nil || got.WriteStatus != httpapi.WriteReady {
 					t.Fatalf("overlapping status = %+v, scans = %d", got, scans.Load())
 				}
 				if stopWith == "client" {
@@ -226,58 +229,50 @@ func TestDatabaseStatusBoundsAndCancelsScans(t *testing.T) {
 	}
 }
 
-func TestCheckpointCompressionStatusAfterRestart(t *testing.T) {
-	dir := t.TempDir()
-	read := func(s *retained) checkpointCompressionStatus {
-		t.Helper()
-		c, err := parseFlags(nil, io.Discard)
-		requireCheckpointOK(t, err)
-		probe, err := s.root.Open(".")
-		requireCheckpointOK(t, err)
-		ctx, cancel := context.WithCancel(t.Context())
-		h, api := newReadyHandler(ctx, c, s, probe, false)
-		defer func() {
-			cancel()
-			requireCheckpointOK(t, errors.Join(api.Close(t.Context()), probe.Close()))
-		}()
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/checkpointz", nil))
-		var status checkpointCompressionStatus
-		if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil || w.Code != 200 {
-			t.Fatalf("checkpoint status = %d %s (%v)", w.Code, w.Body, err)
-		}
-		if status.UncompressedBytes == nil || status.StoredBytes == nil {
-			t.Fatalf("checkpoint totals missing: %s", w.Body)
-		}
-		return status
-	}
-	populate := func() checkpointCompressionStatus {
-		t.Helper()
-		s, err := openRetained(dir)
-		requireCheckpointOK(t, err)
-		defer func() { requireCheckpointOK(t, s.close(t.Context())) }()
-		if got := read(s); *got.StoredBytes != 0 || *got.UncompressedBytes != 0 {
-			t.Fatalf("empty database has nonzero checkpoint totals: %+v", got)
-		}
-		rows := checkpointTestRows(400)
-		requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
-		requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(rows))}))
-		requireCheckpointOK(t, s.reclaim(t.Context()))
-		got := read(s)
-		if got.Rows != uint64(len(rows)) || got.DictionaryRows != got.Rows || !got.OrdinaryWALRetired ||
-			*got.StoredBytes == 0 || *got.UncompressedBytes <= *got.StoredBytes {
-			t.Fatalf("checkpoint status = %+v, totals = %d / %d", got, *got.UncompressedBytes, *got.StoredBytes)
-		}
-		return got
-	}
-	want := populate()
-	s, err := openRetained(dir)
-	requireCheckpointOK(t, err)
-	defer func() { requireCheckpointOK(t, s.close(t.Context())) }()
-	got := read(s)
-	if got.checkpointStatus != want.checkpointStatus ||
-		*got.UncompressedBytes != *want.UncompressedBytes || *got.StoredBytes != *want.StoredBytes {
-		t.Errorf("checkpoint totals changed after reopening: %d / %d, want %d / %d",
-			*got.UncompressedBytes, *got.StoredBytes, *want.UncompressedBytes, *want.StoredBytes)
+func TestDirectoryAllocationRetry(t *testing.T) {
+	missing := fmt.Errorf("entry disappeared: %w", syscall.ENOENT)
+	for _, tc := range []struct {
+		name     string
+		first    error
+		second   error
+		cancel   bool
+		attempts int
+		wantErr  error
+	}{
+		{"success", nil, nil, false, 1, nil},
+		{"vanished entry", errors.Join(missing), nil, false, 2, nil},
+		{"persistent disappearance", missing, missing, false, 2, syscall.ENOENT},
+		{"other failure", syscall.EIO, nil, false, 1, syscall.EIO},
+		{"cleanup failure", fmt.Errorf("scan: %w", errors.Join(missing, syscall.EIO)), nil, false, 1, syscall.EIO},
+		{"retry fails", missing, syscall.EACCES, false, 2, syscall.EACCES},
+		{"canceled between attempts", missing, nil, true, 1, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			attempts := 0
+			n, err := retryDirectoryAllocation(ctx, func(context.Context) (uint64, error) {
+				attempts++
+				if attempts == 1 {
+					if tc.cancel {
+						cancel()
+					}
+					if tc.first != nil {
+						return 0, tc.first
+					}
+					return 4096, nil
+				}
+				if tc.second != nil {
+					return 0, tc.second
+				}
+				return 8192, nil
+			})
+			if !errors.Is(err, tc.wantErr) || attempts != tc.attempts {
+				t.Fatalf("allocation = %d, %v after %d attempts, want error %v after %d attempts", n, err, attempts, tc.wantErr, tc.attempts)
+			}
+			if err == nil && n != uint64(tc.attempts)*4096 {
+				t.Fatalf("allocation = %d, want only the last attempt's bytes", n)
+			}
+		})
 	}
 }

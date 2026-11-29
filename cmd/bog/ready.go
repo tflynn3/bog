@@ -17,19 +17,23 @@ func capacityEnabled(listener net.Listener) bool {
 
 func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File, capacity bool) (http.Handler, *httpapi.API) {
 	var api *httpapi.API
+	mux := http.NewServeMux()
 	handler := readiness.NewHandlerForDirectory(ctx, probe, s, func(appender readiness.Appender) http.Handler {
 		api = httpapi.NewWithPageSourceAndQueryResources(s, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
 			httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: 64})
-		mux := http.NewServeMux()
-		mux.Handle("/tail", liveHandler(ctx, s.wal))
-		mux.HandleFunc("GET /checkpointz", s.checkpointStatusWithCompression)
-		if capacity {
-			mux.HandleFunc("/_capacity/compaction", s.compactionHandler(api))
-		}
-		mux.Handle("/", api)
 		return mux
 	})
-	return withDatabaseStatus(ctx, handler, handler.Snapshot, func(ctx context.Context) (uint64, error) {
+	status := newBrowserStatusProvider(ctx, handler.Snapshot, func(ctx context.Context) (uint64, error) {
 		return dataDirectoryAllocation(ctx, probe)
-	}, processRSS), api
+	}, processRSS, s.checkpointStatus)
+	browser := httpapi.NewBrowserHandler(status)
+	mux.Handle("/{$}", browser)
+	mux.Handle("/statusz", browser)
+	mux.Handle("/tail", liveHandler(ctx, s.wal))
+	mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
+	if capacity {
+		mux.HandleFunc("/_capacity/compaction", s.compactionHandler(api))
+	}
+	mux.Handle("/", api)
+	return handler, api
 }

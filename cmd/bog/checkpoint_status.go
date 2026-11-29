@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"log"
 	"net/http"
 )
 
@@ -29,7 +28,12 @@ func (s *retained) checkpointStatus() checkpointStatus {
 func (s *retained) checkpointStatusHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := json.NewEncoder(w).Encode(s.checkpointStatus()); err != nil {
-		log.Printf("write checkpoint status: %v", err)
+	status := s.checkpointStatus()
+	response := struct {
+		checkpointStatus
+		UncompressedBytes uint64 `json:"uncompressed_bytes"`
+	}{status, status.DecodedBytes}
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		panic(http.ErrAbortHandler)
 	}
 }

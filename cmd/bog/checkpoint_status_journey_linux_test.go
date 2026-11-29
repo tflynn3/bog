@@ -93,20 +93,27 @@ func TestCheckpointCompressionJourney(t *testing.T) {
 		defer tick.Stop()
 		var got checkpointStatus
 		var allocated int64
+		var pageRatio, pageAllocated string
 		for ctx.Err() == nil {
 			got = status(ctx)
-			allocated = checkAllocation(ctx)
 			if got.Rows == totalRows && got.OrdinaryWALRetired && got.StoredBytes > 0 &&
-				float64(got.DecodedBytes)/float64(got.StoredBytes) >= 1.50 && allocated <= maxAlloc {
-				t.Logf("checkpoint decoded=%d stored=%d, directory allocated=%d", got.DecodedBytes, got.StoredBytes, allocated)
-				return got
+				float64(got.DecodedBytes)/float64(got.StoredBytes) >= 1.50 {
+				_, page := request(ctx, http.MethodGet, "/", "", http.StatusOK)
+				pageRatio = browserStatusField(t, page, "checkpoint-compression-ratio")
+				pageAllocated = browserStatusField(t, page, "data-directory-allocated-bytes")
+				allocated = checkAllocation(ctx)
+				if pageRatio == fmt.Sprintf("%.2f", float64(got.DecodedBytes)/float64(got.StoredBytes)) &&
+					pageAllocated == strconv.FormatInt(allocated, 10) && allocated <= maxAlloc {
+					t.Logf("checkpoint decoded=%d stored=%d, directory allocated=%d", got.DecodedBytes, got.StoredBytes, allocated)
+					return got
+				}
 			}
 			select {
 			case <-tick.C:
 			case <-ctx.Done():
 			}
 		}
-		t.Fatalf("compression or reclamation timed out: status=%+v allocated=%d", got, allocated)
+		t.Fatalf("compression or reclamation timed out: status=%+v du=%d page ratio=%q page allocated=%q", got, allocated, pageRatio, pageAllocated)
 		return checkpointStatus{}
 	}
 

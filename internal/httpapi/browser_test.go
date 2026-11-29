@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,22 +26,20 @@ func TestBrowserRoutes(t *testing.T) {
 		{"GET", "/", 200, "text/html", `<script defer src="/ui/events.js"></script>`},
 		{"GET", "/ui/search.js", 200, "text/javascript", "Bog-Next-Cursor"},
 		{"GET", "/ui/events.js", 200, "text/javascript", "fetch('/events?"},
-		{"GET", "/ui/status.js", 200, "text/javascript", "load('/statusz')"},
+		{"GET", "/ui/status.js", 404, "", ""},
 		{"GET", "/ui/style.css", 200, "text/css", "white-space"},
 		{"GET", "/missing", 404, "", ""},
 		{"GET", "/ui/index.html", 404, "", ""},
 		{"POST", "/", 405, "", ""},
 		{"POST", "/ui/events.js", 405, "", ""},
-		{"POST", "/ui/status.js", 405, "", ""},
 		{"POST", "/missing", 404, "", ""},
 		{"HEAD", "/", 200, "text/html", ""},
 		{"HEAD", "/ui/events.js", 200, "text/javascript", ""},
-		{"HEAD", "/ui/status.js", 200, "text/javascript", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.method+tc.path, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			browser(w, httptest.NewRequest(tc.method, tc.path, nil))
+			NewBrowserHandler(nil).ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
 			if w.Code != tc.status {
 				t.Fatalf("status = %d, want %d", w.Code, tc.status)
 			}
@@ -74,7 +73,7 @@ func TestBrowserEventSearch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	page := httptest.NewRecorder()
-	browser(page, httptest.NewRequest(http.MethodGet, "/", nil))
+	NewBrowserHandler(nil).ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
 	if page.Code != http.StatusOK {
 		t.Fatalf("browser page: HTTP %d", page.Code)
 	}
@@ -104,7 +103,7 @@ func TestBrowserEventSearch(t *testing.T) {
 		"/unavailable": {filters: url.Values{"http_request.url.path": {"/unavailable"}, "http_response.code": {"200"}}, status: http.StatusServiceUnavailable},
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", browser)
+	mux.Handle("/", NewBrowserHandler(nil))
 	mux.HandleFunc("/{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		doc := strings.Replace(page.Body.String(), "</head>", `<script defer src="/test/drive.js"></script></head>`, 1)
@@ -344,7 +343,7 @@ run().then(() => {
 
 func TestBrowserOptionalLiveAsset(t *testing.T) {
 	w := httptest.NewRecorder()
-	browser(w, httptest.NewRequest("GET", "/", nil))
+	NewBrowserHandler(nil).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 	_, err := browserAssets.ReadFile("browser/live.js")
 	if got := strings.Contains(w.Body.String(), `<script defer src="/ui/live.js"></script>`); got != (err == nil) {
 		t.Fatalf("live script present = %v, asset error = %v", got, err)
@@ -352,141 +351,115 @@ func TestBrowserOptionalLiveAsset(t *testing.T) {
 }
 
 func TestBrowserDatabaseStatus(t *testing.T) {
-	chromium := browserChromium(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	var finish sync.Once
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", browser)
-	mux.HandleFunc("GET /test", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		page := `<!doctype html><title>Database status test</title><iframe hidden src="/test/wait"></iframe><script>` +
-			browserDatabaseStatusDriver + `</script>`
-		if _, err := io.WriteString(w, page); err != nil {
-			t.Errorf("serve status driver: %v", err)
-		}
-	})
-	mux.HandleFunc("GET /test/wait", func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-done:
-			w.WriteHeader(http.StatusNoContent)
-		case <-ctx.Done():
-		case <-r.Context().Done():
-		}
-	})
-	mux.HandleFunc("POST /test/done", func(w http.ResponseWriter, _ *http.Request) {
-		finish.Do(func() { close(done) })
-		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("GET /statusz", func(w http.ResponseWriter, r *http.Request) {
-		referer, err := url.Parse(r.Referer())
-		if err != nil {
-			t.Errorf("status referer: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		const prefix = `{"health":"online","resident_memory_bytes":15728640,"resident_memory_budget_bytes":268435456,` +
-			`"data_directory_allocated_bytes":16384,`
-		var body string
-		switch referer.Query().Get("case") {
-		case "empty", "compressed", "legacy":
-			body = prefix + `"write_status":"ready","filesystem_available_bytes":1048576}`
-		case "full":
-			body = prefix + `"write_status":"ready","filesystem_available_bytes":0}`
-		case "rollback":
-			body = prefix + `"write_status":"disk_full","filesystem_available_bytes":1048576}`
-		case "unavailable":
-			body = `{"health":"online","write_status":"not_ready","filesystem_available_bytes":null,"resident_memory_bytes":"123"}`
-		case "offline":
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		default:
-			t.Errorf("unexpected status request: %s", r.Referer())
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if _, err := io.WriteString(w, body); err != nil {
-			t.Errorf("serve status fixture: %v", err)
-		}
-	})
-	mux.HandleFunc("GET /checkpointz", func(w http.ResponseWriter, r *http.Request) {
-		referer, err := url.Parse(r.Referer())
-		if err != nil {
-			t.Errorf("checkpoint referer: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		var body string
-		switch referer.Query().Get("case") {
-		case "compressed", "offline":
-			body = `{"rows":123,"uncompressed_bytes":176,"stored_bytes":100}`
-		case "legacy":
-			body = `{"rows":0,"dictionary_rows":0,"ordinary_wal_retired":false}`
-		case "unavailable":
-			body = `{"uncompressed_bytes":123,"stored_bytes":0}`
-		default:
-			body = `{"rows":0,"uncompressed_bytes":0,"stored_bytes":0}`
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if _, err := io.WriteString(w, body); err != nil {
-			t.Errorf("serve checkpoint fixture: %v", err)
-		}
-	})
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	runBrowserScenario(t, ctx, chromium, server.URL+"/test")
+	const full = "Disk full. Free space to resume writes."
+	const na = "Unavailable"
+	db := DatabaseStatus{
+		Health: "online", WriteStatus: WriteReady, ResidentMemoryBudgetBytes: 268435456,
+		ResidentMemoryBytes: new(uint64(15728640)), DataDirectoryAllocatedBytes: new(uint64(16384)),
+		FilesystemAvailableBytes: new(uint64(1048576)),
+	}
+	diskFull := db
+	diskFull.WriteStatus = WriteDiskFull
+	diskFull.FilesystemAvailableBytes = new(uint64)
+	rollback := db
+	rollback.WriteStatus = WriteDiskFull
+	failed := DatabaseStatus{Health: "online", WriteStatus: WriteNotReady, ResidentMemoryBudgetBytes: 268435456}
+	for _, tc := range []struct {
+		name   string
+		status *BrowserStatus
+		values []string
+		warn   bool
+	}{
+		{"empty", &BrowserStatus{Database: db}, []string{"Online", "Ready", "No checkpoint yet", "15728640", "268435456", "16384", "1048576"}, false},
+		{"compressed", &BrowserStatus{db, 176, 100}, []string{"Online", "Ready", "1.76", "15728640", "268435456", "16384", "1048576"}, false},
+		{"disk full", &BrowserStatus{Database: diskFull}, []string{"Online", full, "No checkpoint yet", "15728640", "268435456", "16384", "0"}, true},
+		{"last write rolled back", &BrowserStatus{Database: rollback}, []string{"Online", full, "No checkpoint yet", "15728640", "268435456", "16384", "1048576"}, true},
+		{"unavailable measurements", &BrowserStatus{failed, 123, 0}, []string{"Online", "Not ready", na, na, "268435456", na, na}, false},
+		{"no provider", nil, []string{na, na, na, na, na, na, na}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var provider BrowserStatusProvider
+			calls := 0
+			if tc.status != nil {
+				provider = func(context.Context) (BrowserStatus, error) {
+					calls++
+					return *tc.status, nil
+				}
+			}
+			h := NewBrowserHandler(provider)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+			page := w.Body.String()
+			if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" ||
+				!strings.Contains(page, `<h2 id="database-status-heading">Database status</h2>`) ||
+				strings.Contains(page, "Loading…") || strings.Contains(page, "/ui/status.js") {
+				t.Fatalf("GET / = %d %v: %s", w.Code, w.Header(), page)
+			}
+			fields := []struct{ label, id string }{
+				{"Database health", "database-health"},
+				{"Write status", "write-status"},
+				{"Checkpoint compression ratio", "checkpoint-compression-ratio"},
+				{"Resident memory (bytes)", "resident-memory-bytes"},
+				{"Resident memory budget (bytes)", "resident-memory-budget-bytes"},
+				{"Data directory allocated (bytes)", "data-directory-allocated-bytes"},
+				{"Filesystem available (bytes)", "filesystem-available-bytes"},
+			}
+			for i, field := range fields {
+				attrs := `id="` + field.id + `"`
+				if field.id == "write-status" && tc.warn {
+					attrs += ` data-warning=""`
+				}
+				want := "<dt>" + field.label + "</dt><dd " + attrs + ">" + tc.values[i] + "</dd>"
+				if !strings.Contains(page, want) {
+					t.Errorf("initial page missing %s", want)
+				}
+			}
+			if tc.status == nil {
+				return
+			}
+			if calls != 1 {
+				t.Fatalf("GET / made %d status observations", calls)
+			}
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/statusz", nil))
+			var got DatabaseStatus
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" ||
+				w.Header().Get("Content-Type") != "application/json" ||
+				!reflect.DeepEqual(got, tc.status.Database) || calls != 2 {
+				t.Fatalf("GET /statusz = %d %v: %s, calls=%d", w.Code, w.Header(), w.Body, calls)
+			}
+		})
+	}
 }
 
-const browserDatabaseStatusDriver = `
-async function run() {
-  const labels = [
-    'Database health', 'Write status', 'Checkpoint compression ratio',
-    'Resident memory (bytes)', 'Resident memory budget (bytes)',
-    'Data directory allocated (bytes)', 'Filesystem available (bytes)',
-  ];
-  const full = 'Disk full. Free space to resume writes.';
-  const na = 'Unavailable';
-  const cases = [
-    ['empty', ['Online', 'Ready', 'No checkpoint yet', '15728640', '268435456', '16384', '1048576']],
-    ['compressed', ['Online', 'Ready', '1.76', '15728640', '268435456', '16384', '1048576']],
-    ['legacy', ['Online', 'Ready', na, '15728640', '268435456', '16384', '1048576']],
-    ['full', ['Online', full, 'No checkpoint yet', '15728640', '268435456', '16384', '0']],
-    ['rollback', ['Online', full, 'No checkpoint yet', '15728640', '268435456', '16384', '1048576']],
-    ['unavailable', ['Online', 'Not ready', na, na, na, na, na]],
-    ['offline', [na, na, '1.76', na, na, na, na]],
-  ];
-  for (const [name, expected] of cases) {
-    const frame = document.createElement('iframe');
-    frame.src = '/?case=' + name;
-    document.body.append(frame);
-    const deadline = performance.now() + 4000;
-    while (true) {
-      const section = frame.contentDocument?.getElementById('database-status');
-      const values = Array.from(section?.querySelectorAll('dd') ?? [], cell => cell.textContent);
-      if (values.length === labels.length && !values.includes('Loading…')) {
-        const heading = section.querySelector('h2');
-        const terms = Array.from(section.querySelectorAll('dt'), term => term.textContent);
-        if (heading.textContent !== 'Database status' || heading.getClientRects().length === 0 ||
-            JSON.stringify(terms) !== JSON.stringify(labels)) {
-          throw new Error('missing visible Database status heading or labels');
-        }
-        if (JSON.stringify(values) !== JSON.stringify(expected)) {
-          throw new Error(name + ': ' + values.join(' | '));
-        }
-        break;
-      }
-      if (performance.now() > deadline) throw new Error(name + ': status did not load');
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    frame.remove();
-  }
+func TestBrowserStatusRunsOnlyForSupportedGETs(t *testing.T) {
+	for _, tc := range []struct {
+		method, path string
+		code, calls  int
+	}{
+		{http.MethodGet, "/", http.StatusServiceUnavailable, 1},
+		{http.MethodGet, "/statusz", http.StatusServiceUnavailable, 1},
+		{http.MethodHead, "/", http.StatusOK, 0},
+		{http.MethodHead, "/statusz", http.StatusMethodNotAllowed, 0},
+		{http.MethodPost, "/", http.StatusMethodNotAllowed, 0},
+		{http.MethodPost, "/statusz", http.StatusMethodNotAllowed, 0},
+		{http.MethodGet, "/ui/style.css", http.StatusOK, 0},
+		{http.MethodGet, "/statusz/extra", http.StatusNotFound, 0},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			calls := 0
+			h := NewBrowserHandler(func(context.Context) (BrowserStatus, error) {
+				calls++
+				return BrowserStatus{}, errors.New("status canceled")
+			})
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+			if w.Code != tc.code || calls != tc.calls {
+				t.Fatalf("HTTP %d with %d status calls, want %d with %d calls", w.Code, calls, tc.code, tc.calls)
+			}
+		})
+	}
 }
-run().then(() => {
-  document.documentElement.dataset.browserTest = 'passed';
-}, error => {
-  document.documentElement.dataset.browserTest = error.message;
-}).finally(() => fetch('/test/done', { method: 'POST' }));
-`

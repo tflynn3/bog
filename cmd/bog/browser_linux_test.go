@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"bog/internal/httpapi"
 )
 
 // Exercise the browser's HTTP contract against the shipped command. The
@@ -38,6 +40,18 @@ func testBrowserHistorySearch(t *testing.T, binary, addr string) {
 		return p
 	}
 	p := start()
+	headers, empty := client.expectResponse(t, http.MethodGet, "/", "", http.StatusOK)
+	if headers.Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET / cache headers = %v", headers)
+	}
+	for id, want := range map[string]string{
+		"database-health": "Online", "write-status": "Ready", "checkpoint-compression-ratio": "No checkpoint yet",
+		"resident-memory-budget-bytes": "268435456", "data-directory-allocated-bytes": strconv.FormatUint(duAllocatedBytes(t, dir), 10),
+	} {
+		if got := browserStatusField(t, empty, id); got != want {
+			t.Errorf("empty page %s = %q, want %q", id, got, want)
+		}
+	}
 	client.expect(t, http.MethodPost, "/ingest", seed, http.StatusNoContent)
 	p.stop(t)
 	p = start()
@@ -52,7 +66,7 @@ func testBrowserHistorySearch(t *testing.T, binary, addr string) {
 	for _, marker := range []string{
 		`id="event-search-form"`, `name="class_uid"`, `name="user.name"`, `name="status_id"`,
 		`name="http_request.url.path"`, `name="http_response.code"`, `src="/ui/events.js"`, `src="/ui/live.js"`,
-		`id="database-status"`, `src="/ui/status.js"`, `Database status`, `Checkpoint compression ratio`,
+		`id="database-status"`, `Database status`, `Checkpoint compression ratio`,
 	} {
 		if !bytes.Contains(html, []byte(marker)) {
 			t.Errorf("GET / missing %s", marker)
@@ -64,10 +78,12 @@ func testBrowserHistorySearch(t *testing.T, binary, addr string) {
 		t.Fatal("GET /ui/events.js did not serve the embedded event search script")
 	}
 	status := readDatabaseStatus(t, client)
-	if status.WriteStatus != "ready" || status.FilesystemAvailableBytes == nil || *status.FilesystemAvailableBytes == 0 {
+	if status.WriteStatus != httpapi.WriteReady || status.FilesystemAvailableBytes == nil || *status.FilesystemAvailableBytes == 0 ||
+		browserStatusField(t, html, "write-status") != "Ready" {
 		t.Fatalf("status after restart = %+v", status)
 	}
-	if status.DataDirectoryAllocatedBytes == nil || *status.DataDirectoryAllocatedBytes != duAllocatedBytes(t, dir) {
+	if status.DataDirectoryAllocatedBytes == nil || *status.DataDirectoryAllocatedBytes != duAllocatedBytes(t, dir) ||
+		browserStatusField(t, html, "data-directory-allocated-bytes") != strconv.FormatUint(*status.DataDirectoryAllocatedBytes, 10) {
 		t.Fatalf("allocated bytes do not match du: %+v", status)
 	}
 	proc, err := os.Open(filepath.Join("/proc", strconv.Itoa(p.cmd.Process.Pid), "status"))
@@ -79,9 +95,10 @@ func testBrowserHistorySearch(t *testing.T, binary, addr string) {
 		t.Fatal(err)
 	}
 	const tolerance = 8 << 20
+	pageRSS := browserStatusBytes(t, html, "resident-memory-bytes")
 	if status.ResidentMemoryBytes == nil || *status.ResidentMemoryBytes == 0 || *status.ResidentMemoryBytes > status.ResidentMemoryBudgetBytes ||
-		*status.ResidentMemoryBytes+tolerance < rss || rss+tolerance < *status.ResidentMemoryBytes {
-		t.Fatalf("status RSS = %v, process VmRSS = %d", status.ResidentMemoryBytes, rss)
+		pageRSS == 0 || pageRSS > status.ResidentMemoryBudgetBytes || pageRSS+tolerance < rss || rss+tolerance < pageRSS {
+		t.Fatalf("page RSS = %d, JSON RSS = %v, process VmRSS = %d", pageRSS, status.ResidentMemoryBytes, rss)
 	}
 	for _, method := range []string{http.MethodPost, http.MethodHead} {
 		headers, _ := client.expectResponse(t, method, "/statusz", "", http.StatusMethodNotAllowed)
@@ -144,10 +161,37 @@ func testBrowserHistorySearch(t *testing.T, binary, addr string) {
 	page("absent", "", false)
 }
 
-func readDatabaseStatus(t *testing.T, client serviceClient) databaseStatus {
+func browserStatusField(t *testing.T, page []byte, id string) string {
+	t.Helper()
+	_, opening, ok := bytes.Cut(page, []byte(`<dd id="`+id+`"`))
+	if !ok {
+		t.Fatalf("page is missing status field %s", id)
+	}
+	_, contents, ok := bytes.Cut(opening, []byte(">"))
+	if !ok {
+		t.Fatalf("page has incomplete opening tag for %s", id)
+	}
+	value, _, ok := bytes.Cut(contents, []byte("</dd>"))
+	if !ok {
+		t.Fatalf("page has no closing tag for %s", id)
+	}
+	return string(value)
+}
+
+func browserStatusBytes(t *testing.T, page []byte, id string) uint64 {
+	t.Helper()
+	value := browserStatusField(t, page, id)
+	n, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		t.Fatalf("page %s = %q, want a byte count: %v", id, value, err)
+	}
+	return n
+}
+
+func readDatabaseStatus(t *testing.T, client serviceClient) httpapi.DatabaseStatus {
 	t.Helper()
 	headers, body := client.expectResponse(t, http.MethodGet, "/statusz", "", http.StatusOK)
-	var status databaseStatus
+	var status httpapi.DatabaseStatus
 	if err := json.Unmarshal(body, &status); err != nil {
 		t.Fatalf("decode /statusz: %v: %s", err, body)
 	}
@@ -193,15 +237,22 @@ func testDatabaseStatusWithKernelENOSPC(t *testing.T, binary, addr string) {
 		resumed = `{"ts":"2026-01-02T00:00:03Z","line":"resumed"}` + "\n"
 		query   = "/query?start=2026-01-02T00:00:00Z&end=2026-01-02T00:00:04Z"
 	)
-	check := func(want string, positive bool) {
+	check := func(want httpapi.WriteStatus, label string, positive bool) {
 		t.Helper()
+		_, page := client.expectResponse(t, http.MethodGet, "/", "", http.StatusOK)
+		if got := browserStatusField(t, page, "write-status"); got != label ||
+			browserStatusField(t, page, "database-health") != "Online" ||
+			(browserStatusBytes(t, page, "filesystem-available-bytes") > 0) != positive {
+			t.Fatalf("page write status = %q, want %q, Online health, and positive availability = %t", got, label, positive)
+		}
 		got := readDatabaseStatus(t, client)
 		if got.WriteStatus != want || got.FilesystemAvailableBytes == nil || (*got.FilesystemAvailableBytes > 0) != positive {
 			t.Fatalf("status = %+v, want %s and positive availability = %t", got, want, positive)
 		}
 	}
+	const warning = "Disk full. Free space to resume writes."
 	client.expect(t, http.MethodPost, "/ingest", seed, http.StatusNoContent)
-	check("ready", true)
+	check(httpapi.WriteReady, "Ready", true)
 	if err := syscall.Statfs(dir, &fs); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +264,7 @@ func testDatabaseStatusWithKernelENOSPC(t *testing.T, binary, addr string) {
 	if err := errors.Join(syscall.Fallocate(int(f.Fd()), 0, 0, int64(fs.Bavail)*int64(fs.Frsize)), f.Close()); err != nil {
 		t.Fatalf("fill tmpfs: %v", err)
 	}
-	check("disk_full", false)
+	check(httpapi.WriteDiskFull, warning, false)
 	if body := client.expect(t, http.MethodPost, "/ingest", refused, http.StatusServiceUnavailable); string(body) != "disk full\n" {
 		t.Fatalf("ENOSPC response = %q", body)
 	}
@@ -224,9 +275,9 @@ func testDatabaseStatusWithKernelENOSPC(t *testing.T, binary, addr string) {
 	if err := os.Remove(filler); err != nil {
 		t.Fatal(err)
 	}
-	check("disk_full", true)
+	check(httpapi.WriteDiskFull, warning, true)
 	client.expect(t, http.MethodPost, "/ingest", resumed, http.StatusNoContent)
-	check("ready", true)
+	check(httpapi.WriteReady, "Ready", true)
 	if body := client.expect(t, http.MethodGet, query, "", http.StatusOK); string(body) != seed+resumed {
 		t.Fatalf("query after recovery = %s", body)
 	}

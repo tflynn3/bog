@@ -5,24 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Bog</title>
   <link rel="stylesheet" href="/ui/style.css">
-  <script defer src="/ui/status.js"></script>
   <script defer src="/ui/events.js"></script>
   <script defer src="/ui/search.js"></script>
-  <!-- optional live module -->
+  {{if .Live}}<script defer src="/ui/live.js"></script>{{end}}
 </head>
 <body>
   <main>
     <h1>Bog</h1>
     <section id="database-status" aria-labelledby="database-status-heading">
       <h2 id="database-status-heading">Database status</h2>
-      <dl class="database-status" aria-live="polite">
-        <dt>Database health</dt><dd id="database-health">Loading…</dd>
-        <dt>Write status</dt><dd id="write-status">Loading…</dd>
-        <dt>Checkpoint compression ratio</dt><dd id="checkpoint-compression-ratio">Loading…</dd>
-        <dt>Resident memory (bytes)</dt><dd id="resident-memory-bytes">Loading…</dd>
-        <dt>Resident memory budget (bytes)</dt><dd id="resident-memory-budget-bytes">Loading…</dd>
-        <dt>Data directory allocated (bytes)</dt><dd id="data-directory-allocated-bytes">Loading…</dd>
-        <dt>Filesystem available (bytes)</dt><dd id="filesystem-available-bytes">Loading…</dd>
+      <dl class="database-status">
+        <dt>Database health</dt><dd id="database-health">{{.Status.Health}}</dd>
+        <dt>Write status</dt><dd id="write-status"{{if .Status.DiskFull}} data-warning=""{{end}}>{{.Status.Write}}</dd>
+        <dt>Checkpoint compression ratio</dt><dd id="checkpoint-compression-ratio">{{.Status.Compression}}</dd>
+        <dt>Resident memory (bytes)</dt><dd id="resident-memory-bytes">{{.Status.RSS}}</dd>
+        <dt>Resident memory budget (bytes)</dt><dd id="resident-memory-budget-bytes">{{.Status.Budget}}</dd>
+        <dt>Data directory allocated (bytes)</dt><dd id="data-directory-allocated-bytes">{{.Status.Allocated}}</dd>
+        <dt>Filesystem available (bytes)</dt><dd id="filesystem-available-bytes">{{.Status.Available}}</dd>
       </dl>
     </section>
     <section aria-labelledby="event-search-heading">

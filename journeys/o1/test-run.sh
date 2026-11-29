@@ -5,7 +5,7 @@ tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 cat > "$tmp/verifier" <<'RUNNER'
 #!/bin/sh
-[ "$SLIPWAY_PARAM_MODE" = journeys ] && [ "$SLIPWAY_PARAM_JOURNEYS" = bog/1.9/O1/J1,bog/1.9/O1/J2 ] || exit 99
+[ "$SLIPWAY_PARAM_MODE" = journeys ] && [ "$SLIPWAY_PARAM_JOURNEYS" = bog/1.10/O1/J1,bog/1.10/O1/J2 ] || exit 99
 [ "$SLIPWAY_PARAM_REPOSITORY" = repo ] && [ "$SLIPWAY_PARAM_BRANCH" = main ] &&
   [ "$SLIPWAY_PARAM_COMMIT" = 0123456789012345678901234567890123456789 ] || exit 98
 exit 37

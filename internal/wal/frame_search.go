@@ -11,8 +11,11 @@ import (
 // recovery, replacement staging, the active tail, and retired pinned tails.
 // Each bitmap also has one small bookkeeping node. A full budget merely
 // leaves subsequent frames on the exact scan path.
-const frameSearchByteLimit int64 = 8 << 20
-const frameSearchBitmapBytes = int64(store.ByteGramFilterBytes)
+const (
+	frameSearchByteLimit  int64 = 8 << 20
+	frameSearchShortBytes       = int64(store.ByteGramFilterBytes)
+	frameSearchFullBytes        = frameSearchShortBytes + store.SevenByteGramFilterBytes
+)
 
 var frameSearchBytes atomic.Int64
 
@@ -26,7 +29,7 @@ type frameSearch struct {
 type frameSearchSummary struct {
 	tail   *frameSearch
 	next   *frameSearchSummary
-	filter *store.ByteGramFilter
+	filter store.RetainedByteGramFilter
 }
 
 func (s *frameSearch) prepare() *frameSearchSummary {
@@ -35,15 +38,21 @@ func (s *frameSearch) prepare() *frameSearchSummary {
 	}
 	for {
 		used := frameSearchBytes.Load()
-		if used > frameSearchByteLimit-frameSearchBitmapBytes {
+		if used > frameSearchByteLimit-frameSearchShortBytes {
 			return nil
 		}
-		if frameSearchBytes.CompareAndSwap(used, used+frameSearchBitmapBytes) {
-			break
+		// Leave at least half the total capacity available to short-only
+		// summaries when multiple tails or many small frames are live.
+		withSeven := used <= frameSearchByteLimit/2-frameSearchFullBytes
+		size := frameSearchShortBytes
+		if withSeven {
+			size = frameSearchFullBytes
+		}
+		if frameSearchBytes.CompareAndSwap(used, used+size) {
+			s.head = &frameSearchSummary{tail: s, next: s.head, filter: store.NewRetainedByteGramFilter(withSeven)}
+			return s.head
 		}
 	}
-	s.head = &frameSearchSummary{tail: s, next: s.head, filter: new(store.ByteGramFilter)}
-	return s.head
 }
 
 // addLine runs only during preparation, before anyone can probe the summary.
@@ -62,8 +71,8 @@ func (s *frameSearch) discardUntil(keep *frameSearchSummary) {
 	for s.head != keep {
 		summary := s.head
 		s.head = summary.next
-		summary.next, summary.filter = nil, nil
-		released += frameSearchBitmapBytes
+		released += int64(summary.filter.BitmapBytes())
+		summary.next, summary.filter = nil, store.RetainedByteGramFilter{}
 	}
 	s.mu.Unlock()
 	if released != 0 {
@@ -71,10 +80,10 @@ func (s *frameSearch) discardUntil(keep *frameSearchSummary) {
 	}
 }
 
-// MayContain tests positions prepared by store.AppendRetainedByteGramProbes. False
+// MayContain tests positions prepared by store.PrepareRetainedByteGramProbes. False
 // rules out a match. A positive or unavailable summary requires exact search.
-func (f Frame) MayContain(probes []uint64) bool {
-	if f.search == nil || len(probes) == 0 {
+func (f Frame) MayContain(probes store.RetainedByteGramProbes) bool {
+	if f.search == nil || probes.Count() == 0 {
 		return true
 	}
 	s := f.search

@@ -32,7 +32,7 @@ func appendSearchLine(t *testing.T, l *Log, line string) {
 }
 
 func scanSearchTest(c *Capture, literal string) ([]store.Row, error) {
-	probes := store.AppendRetainedByteGramProbes(nil, literal)
+	probes := store.PrepareRetainedByteGramProbes(nil, literal)
 	var rows []store.Row
 	err := c.Scan(time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), func(f Frame) (bool, error) {
 		return f.MayContain(probes), nil
@@ -68,7 +68,7 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 			t.Fatalf("capture has %d frames, want 2", got)
 		}
 		for _, literal := range []string{"?", "Z9", "E502B"} {
-			absent := store.AppendRetainedByteGramProbes(nil, literal)
+			absent := store.PrepareRetainedByteGramProbes(nil, literal)
 			for i, frame := range c.lease.frames {
 				if frame.MayContain(absent) {
 					t.Fatalf("frame %d did not prune %q", i, literal)
@@ -77,14 +77,14 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 			t.Logf("%q selects 0/2 frames", literal)
 		}
 		for _, fragment := range []string{"E502", "502A", "502B"} {
-			probes := store.AppendRetainedByteGramProbes(nil, fragment)
+			probes := store.PrepareRetainedByteGramProbes(nil, fragment)
 			for i, frame := range c.lease.frames {
 				if !frame.MayContain(probes) {
 					t.Fatalf("frame %d lacks four-byte baseline fragment %q", i, fragment)
 				}
 			}
 		}
-		if c.lease.frames[1].MayContain(store.AppendRetainedByteGramProbes(nil, "E502A")) {
+		if c.lease.frames[1].MayContain(store.PrepareRetainedByteGramProbes(nil, "E502A")) {
 			t.Fatal("five-byte hit admitted the near-miss frame")
 		}
 		t.Log("E502A selects 1/2 frames, each four-byte fragment selects 2/2")
@@ -111,7 +111,7 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 			{"E502B", false, false},
 		} {
 			frame := c.lease.frames[0]
-			if got := frame.MayContain(store.AppendRetainedByteGramProbes(nil, tc.literal)); got != tc.possible {
+			if got := frame.MayContain(store.PrepareRetainedByteGramProbes(nil, tc.literal)); got != tc.possible {
 				t.Errorf("MayContain(%q) = %t, want %t", tc.literal, got, tc.possible)
 			}
 			got, err := scanSearchTest(c, tc.literal)
@@ -124,11 +124,11 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 			}
 		}
 		for _, literal := range []string{"E7", "OOM"} {
-			if !c.lease.frames[1].MayContain(store.AppendRetainedByteGramProbes(nil, literal)) {
+			if !c.lease.frames[1].MayContain(store.PrepareRetainedByteGramProbes(nil, literal)) {
 				t.Fatalf("second frame must be a false-positive candidate for %q", literal)
 			}
 		}
-		if c.lease.frames[0].MayContain(store.AppendRetainedByteGramProbes(nil, "z")) {
+		if c.lease.frames[0].MayContain(store.PrepareRetainedByteGramProbes(nil, "z")) {
 			t.Fatal("uppercase-only frame admitted the lowercase probe")
 		}
 		for _, literal := range []string{"z", "e7", "oom"} {
@@ -171,9 +171,9 @@ func TestFrameSearchPrunesBeforeReadAndChecksCandidates(t *testing.T) {
 
 func TestFrameSearchRequiresExactLongLiteral(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
-	// Each six-byte window is present in the frame, across two rows.
-	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"needle\"}\n" +
-		"{\"ts\":\"2025-01-01T00:00:01Z\",\"line\":\"eedle7\"}\n")
+	// Each seven-byte window is present in the frame, across two rows.
+	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"needle7\"}\n" +
+		"{\"ts\":\"2025-01-01T00:00:01Z\",\"line\":\"eedle7!\"}\n")
 	rows, err := store.Decode(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -182,9 +182,9 @@ func TestFrameSearchRequiresExactLongLiteral(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := mustCapture(t, l)
-	const literal = "needle7"
-	if !c.lease.frames[0].MayContain(store.AppendRetainedByteGramProbes(nil, literal)) {
-		t.Fatal("six-byte windows in separate rows must allow exact scanning")
+	const literal = "needle7!"
+	if !c.lease.frames[0].MayContain(store.PrepareRetainedByteGramProbes(nil, literal)) {
+		t.Fatal("seven-byte windows in separate rows must allow exact scanning")
 	}
 	if got, err := scanSearchTest(c, literal); err != nil || len(got) != 0 {
 		t.Fatalf("scan %q = %v, %v, want exact miss", literal, got, err)
@@ -195,8 +195,8 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 	baseline := frameSearchBytes.Load()
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
-	const decoys = "codes=E502A-cancel,F502AX-retry,E502B-cancel,F502BX-retry"
-	const hit = "E502AX-retry"
+	const decoys = "codes=E7142A-cancel,F7142AX-retry,E7142B-cancel,F7142BX-retry"
+	const hit = "E7142AX-retry"
 	const surviving = decoys + " incident=" + hit
 	appendSearchLine(t, l, decoys)
 	appendSearchLine(t, l, surviving)
@@ -212,21 +212,21 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 	if _, err := l.Activate(t.Context(), wrong, old); err == nil || !strings.Contains(err.Error(), "ordinal mismatch") {
 		t.Fatalf("invalid replacement: %v", err)
 	}
-	if got := frameSearchBytes.Load() - baseline; got != 2*frameSearchBitmapBytes {
+	if got := frameSearchBytes.Load() - baseline; got != 2*frameSearchFullBytes {
 		t.Fatalf("failed staging left %d charged bytes", got)
 	}
 	retired, err := l.Activate(t.Context(), a, old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	absent := store.AppendRetainedByteGramProbes(nil, "E502BX-retry")
-	present := store.AppendRetainedByteGramProbes(nil, hit)
+	absent := store.PrepareRetainedByteGramProbes(nil, "E7142BX-retry")
+	present := store.PrepareRetainedByteGramProbes(nil, hit)
 	fresh := mustCapture(t, l)
 	if fresh.FrameCount() != 1 || fresh.lease.frames[0].MayContain(absent) || old.FrameCount() != 2 ||
 		old.lease.frames[1].MayContain(absent) || !fresh.lease.frames[0].MayContain(present) {
 		t.Fatal("retarget changed held membership or lost pruning")
 	}
-	if got := frameSearchBytes.Load() - baseline; got != 3*frameSearchBitmapBytes {
+	if got := frameSearchBytes.Load() - baseline; got != 3*frameSearchFullBytes {
 		t.Fatalf("pinned predecessor and selected successor charge = %d bytes", got)
 	}
 	// Keep the old summary live through an admitted scan even when its
@@ -260,7 +260,7 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitCaptureTest(t, retired.Drained)
-	if got := frameSearchBytes.Load() - baseline; got != frameSearchBitmapBytes || !old.lease.frames[1].MayContain(absent) {
+	if got := frameSearchBytes.Load() - baseline; got != frameSearchFullBytes || !old.lease.frames[1].MayContain(absent) {
 		t.Fatalf("drained tail left summary backing, charge = %d bytes", got)
 	}
 	if err := fresh.Release(); err != nil {
@@ -301,25 +301,34 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 
 func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	before := frameSearchBytes.Load()
+	file := &failingFile{File: l.f.(*os.File)}
+	l.f = file
+	failedPayload, failedRows := testBatch(t, "unfinished E7142AX-retry")
+	rollback := func(wantBytes int64) {
+		t.Helper()
+		file.syncFail = true
+		if err := l.Append(failedPayload, failedRows); err == nil || !strings.Contains(err.Error(), "sync failure") || errors.Is(err, ErrUncertain) {
+			t.Fatalf("failed append = %v, want clean sync rollback", err)
+		}
+		if got := frameSearchBytes.Load(); got != wantBytes {
+			t.Fatalf("failed append left %d summary bytes charged, want %d", got, wantBytes)
+		}
+	}
+	rollback(before)
 	var pressure frameSearch
 	defer pressure.discardUntil(nil)
-	for frameSearchBytes.Load() < frameSearchByteLimit-frameSearchBitmapBytes {
+	for frameSearchBytes.Load() < frameSearchByteLimit-frameSearchShortBytes {
 		if pressure.prepare() == nil {
 			t.Fatal("summary capacity exhausted early")
 		}
 	}
-	payload, rows := testBatch(t, "needle")
-	l.f = &failingFile{File: l.f.(*os.File), syncFail: true}
-	if err := l.Append(payload, rows); err == nil || !strings.Contains(err.Error(), "sync failure") || errors.Is(err, ErrUncertain) {
-		t.Fatalf("failed append = %v, want clean sync rollback", err)
-	}
-	if got := frameSearchBytes.Load(); got != frameSearchByteLimit-frameSearchBitmapBytes {
-		t.Fatalf("failed append left summary reservation: %d bytes", got)
-	}
-	appendSearchLine(t, l, "noise")
+	rollback(frameSearchByteLimit - frameSearchShortBytes)
+	_, rows := testBatch(t, "needle")
+	appendSearchLine(t, l, "E7142B-cancel F7142BX-retry noise")
 	appendSearchLine(t, l, "needle")
 	c := mustCapture(t, l)
-	probes := store.AppendRetainedByteGramProbes(nil, "needle")
+	probes := store.PrepareRetainedByteGramProbes(nil, "needle")
 	if c.FrameCount() != 2 || c.lease.frames[0].MayContain(probes) || !c.lease.frames[1].MayContain(probes) ||
 		c.lease.frames[1].search != nil || frameSearchBytes.Load() != frameSearchByteLimit {
 		t.Fatal("full budget did not retain summary coverage and use conservative fallback")
@@ -327,12 +336,19 @@ func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
 	if got, err := scanSearchTest(c, "needle"); err != nil || !slices.Equal(got, rows) {
 		t.Fatalf("exact fallback = %v, %v, want %v", got, err, rows)
 	}
-	oneByte := store.AppendRetainedByteGramProbes(nil, "d")
+	oneByte := store.PrepareRetainedByteGramProbes(nil, "d")
 	if c.lease.frames[0].MayContain(oneByte) || !c.lease.frames[1].MayContain(oneByte) {
 		t.Fatal("single-byte probe did not prune the summarized frame and allow fallback")
 	}
 	if got, err := scanSearchTest(c, "d"); err != nil || !slices.Equal(got, rows) {
 		t.Fatalf("single-byte fallback = %v, %v, want %v", got, err, rows)
+	}
+	long := store.PrepareRetainedByteGramProbes(nil, "E7142BX")
+	if c.lease.frames[0].search.filter.BitmapBytes() != int(frameSearchShortBytes) || !c.lease.frames[0].MayContain(long) {
+		t.Fatal("six-byte fragments must admit exact verification when seven-byte backing is unavailable")
+	}
+	if got, err := scanSearchTest(c, "E7142BX"); err != nil || len(got) != 0 {
+		t.Fatalf("seven-byte fallback = %v, %v, want exact miss", got, err)
 	}
 	a := Authority{Generation: strings.Repeat("a", 64), CoveredOffset: int64(len(magic)),
 		CommittedEnd: c.CommittedEnd(), CommittedOrdinal: c.NextOrdinal()}

@@ -106,12 +106,6 @@ func ByteGramProbeCount(literal string) int {
 	return byteGramProbeCount(len(literal), fiveGramSize)
 }
 
-// RetainedByteGramProbeCount returns the number of positions needed by
-// AppendRetainedByteGramProbes.
-func RetainedByteGramProbeCount(literal string) int {
-	return byteGramProbeCount(len(literal), sixGramSize)
-}
-
 func byteGramProbeCount(length, maxSize int) int {
 	if length <= ByteGramSize {
 		return length
@@ -127,14 +121,6 @@ func AppendByteGramProbes(dst []uint64, literal string) []uint64 {
 	return appendByteGramProbes(dst, literal, fiveGramSize)
 }
 
-// AppendRetainedByteGramProbes appends positions for the retained search.
-// It tests one complete window for literals through six bytes and up to
-// 32 evenly spaced six-byte windows (including both ends) for longer literals.
-// A single byte uses its exact position. An empty literal adds no probes.
-func AppendRetainedByteGramProbes(dst []uint64, literal string) []uint64 {
-	return appendByteGramProbes(dst, literal, sixGramSize)
-}
-
 func appendByteGramProbes(dst []uint64, literal string, maxSize int) []uint64 {
 	switch len(literal) {
 	case 0:
@@ -146,7 +132,7 @@ func appendByteGramProbes(dst []uint64, literal string, maxSize int) []uint64 {
 	grams := len(literal) - size + 1
 	probes := min(grams, sampledGrams)
 	for i := 0; i < probes; i++ {
-		pos := int(uint64(i) * uint64(grams-1) / uint64(max(1, probes-1)))
+		pos := sampledGramStart(i, grams, probes)
 		var gram, offset, width uint64
 		switch size {
 		case pairGramSize:
@@ -166,6 +152,10 @@ func appendByteGramProbes(dst []uint64, literal string, maxSize int) []uint64 {
 		}
 	}
 	return dst
+}
+
+func sampledGramStart(i, windows, samples int) int {
+	return int(uint64(i) * uint64(windows-1) / uint64(max(1, samples-1)))
 }
 
 // MayContain reports whether all probed bits are present. Only false is

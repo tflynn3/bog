@@ -644,7 +644,7 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 	}
 }
 
-func TestCommittedWALCommonFiveByteWork(t *testing.T) {
+func TestCommittedWALCommonSixByteWork(t *testing.T) {
 	s, err := openRetained(privateDataDir(t))
 	requireCheckpointOK(t, err)
 	t.Cleanup(func() {
@@ -681,16 +681,23 @@ func TestCommittedWALCommonFiveByteWork(t *testing.T) {
 		want          []store.Row
 		maxCandidates int
 	}{
-		{"E502AX-retry", hits, 4},
-		{"E502BX-retry", nil, 5},
+		{"E7142AX", hits, 6},
+		{"E7142BX", nil, 6},
+		{"E7142AX-retry", hits, 6},
+		{"E7142BX-retry", nil, 6},
 	} {
 		req.Filter.Contains = tc.literal
-		probes := store.AppendRetainedByteGramProbes(nil, tc.literal)
-		fiveByteProbes := store.AppendByteGramProbes(nil, tc.literal)
+		probes := store.PrepareRetainedByteGramProbes(nil, tc.literal)
+		var sixByteProbes []store.RetainedByteGramProbes
+		for i := 0; i+6 <= len(tc.literal); i++ {
+			sixByteProbes = append(sixByteProbes, store.PrepareRetainedByteGramProbes(nil, tc.literal[i:i+6]))
+		}
 		candidates := 0
 		requireCheckpointOK(t, view.tail.Scan(req.Filter.Start, req.Filter.End, func(f wal.Frame) (bool, error) {
-			if !f.MayContain(fiveByteProbes) {
-				t.Fatalf("WAL frame %d lacks common five-byte fragments of %q", f.FirstOrdinal, tc.literal)
+			for _, fragment := range sixByteProbes {
+				if !f.MayContain(fragment) {
+					t.Fatalf("WAL frame %d lacks common six-byte fragments of %q", f.FirstOrdinal, tc.literal)
+				}
 			}
 			if f.MayContain(probes) {
 				candidates++
@@ -720,6 +727,6 @@ func TestCommittedWALCommonFiveByteWork(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		t.Logf("%q selects %d/%d WAL frames and uses %d units", tc.literal, candidates, view.tail.FrameCount(), used)
+		t.Logf("%q selects %d/%d WAL frames and uses %d units; all frames contain its six-byte fragments", tc.literal, candidates, view.tail.FrameCount(), used)
 	}
 }

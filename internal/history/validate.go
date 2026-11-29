@@ -10,7 +10,6 @@ import (
 
 	"bog/internal/checkpoint"
 	"bog/internal/ingest"
-	"bog/internal/store"
 )
 
 func (g *generation) validate(ctx context.Context, m manifest, buf []byte, options validationOptions) error {
@@ -21,9 +20,9 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	var postings []ingest.Posting
 	// Each admitted generation keeps at most 4 MiB of filter bits. Divide
 	// the allowance among its segments, keeping retired generations independent.
-	var rangeLimit int
+	var searchBudget int
 	if options.search && len(g.segments) != 0 {
-		rangeLimit = generationSearchBitmapLimit / store.ByteGramFilterBytes / len(g.segments)
+		searchBudget = generationSearchBitmapLimit / len(g.segments)
 	}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
@@ -48,7 +47,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 			postings = postings[:0]
 			index = &postings
 		}
-		if err := s.index(ctx, b, &scratch, m.NextOrdinal, index, rangeLimit); err != nil {
+		if err := s.index(ctx, b, &scratch, m.NextOrdinal, index, searchBudget); err != nil {
 			return err
 		}
 		if build {
@@ -92,13 +91,13 @@ func (s *segment) openVerifiedBlock(dir *os.File, meta checkpoint.Segment, b []b
 	return nil
 }
 
-func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.BlockScratch, nextOrdinal uint64, postings *[]ingest.Posting, rangeLimit int) error {
+func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.BlockScratch, nextOrdinal uint64, postings *[]ingest.Posting, searchBudget int) error {
 	block := &s.block
 	count := block.Info.Rows
 	step := (count + maxSeekPoints - 1) / maxSeekPoints
 	s.points = make([]seekPoint, 0, (count+step-1)/step)
 	s.first = nextOrdinal
-	search := newSearchRangeBuilder(block.Info, rangeLimit)
+	search := newSearchRangeBuilder(block.Info, searchBudget)
 	var prev Position
 	i := 0
 	err := block.Walk(ctx, b, scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {

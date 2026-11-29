@@ -264,10 +264,13 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 	var tail tailPrefix
 	// Charge for the byte-gram probes before building or testing
 	// them. A frame without a summary still needs the exact scan below.
-	var probeBuffer [store.MaxByteGramProbes]uint64
-	var probes []uint64
+	var probeBuffer [store.MaxRetainedByteGramProbes]uint64
+	var probes store.RetainedByteGramProbes
 	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
 	err := v.tail.Scan(lower, q.End, func(frame wal.Frame) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		if err := work.Charge(1); err != nil {
 			return false, err
 		}
@@ -278,27 +281,29 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 		}
 		if probeCount != 0 {
 			probeWork := probeCount
-			if probes == nil {
+			if probes.Count() == 0 {
 				probeWork += probeCount // Prepare the shared probes once.
 			}
 			if err := work.Charge(probeWork); err != nil {
 				return false, err
 			}
-			if probes == nil {
-				probes = store.AppendRetainedByteGramProbes(probeBuffer[:0], q.Contains)
+			if probes.Count() == 0 {
+				probes = store.PrepareRetainedByteGramProbes(probeBuffer[:], q.Contains)
 			}
 			if !frame.MayContain(probes) {
 				return false, nil
 			}
 		}
-		return true, work.Charge(uint64(frame.End-frame.Start) / 4096)
+		// Reserve the frame read and per-row decode/positioning work
+		// before opening the payload. Matching bytes are charged below.
+		return true, work.Charge(uint64(frame.End-frame.Start+4095)/4096, frame.NextOrdinal-frame.FirstOrdinal)
 	}, func(ordinal uint64, row store.Row) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if row.TS.Before(q.Start) || !row.TS.Before(q.End) ||
 			after != nil && (row.TS.Before(after.Time) || row.TS.Equal(after.Time) && ordinal <= after.Ordinal) {
 			return nil
-		}
-		if err := work.Charge(1); err != nil {
-			return err
 		}
 		if q.Contains != "" {
 			if err := work.Charge(uint64(len(row.Line))); err != nil {

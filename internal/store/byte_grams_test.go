@@ -214,7 +214,7 @@ func TestByteGramProbesSampleLongLiterals(t *testing.T) {
 
 func TestRetainedByteGramCompleteSixByteWindow(t *testing.T) {
 	const hit, miss = "E502AX-retry", "E502BX-retry"
-	var filter ByteGramFilter
+	filter := NewRetainedByteGramFilter(false)
 	decoys := []string{"E502A-cancel", "F502AX-retry", "E502B-cancel", "F502BX-retry"}
 	for _, line := range decoys {
 		filter.AddLine([]byte(line))
@@ -225,26 +225,29 @@ func TestRetainedByteGramCompleteSixByteWindow(t *testing.T) {
 	}{
 		{"E502AX", 3},
 		{"E502BX", 3},
-		{hit, 21},
-		{miss, 21},
+		{hit, 39},
+		{miss, 39},
 	} {
 		t.Run(tc.literal, func(t *testing.T) {
 			for i := 0; i+5 <= len(tc.literal); i++ {
 				fragment := tc.literal[i : i+5]
 				if !slices.ContainsFunc(decoys, func(line string) bool { return strings.Contains(line, fragment) }) ||
-					!filter.MayContain(AppendRetainedByteGramProbes(nil, fragment)) {
+					!filter.MayContain(PrepareRetainedByteGramProbes(nil, fragment)) {
 					t.Fatalf("decoys lack five-byte fragment %q", fragment)
 				}
 			}
-			var buf [MaxByteGramProbes]uint64
-			probes := AppendRetainedByteGramProbes(buf[:0], tc.literal)
-			if count := RetainedByteGramProbeCount(tc.literal); len(probes) != tc.probes || count != tc.probes {
-				t.Fatalf("prepared %d probes, counted %d, want %d", len(probes), count, tc.probes)
+			var buf [MaxRetainedByteGramProbes]uint64
+			probes := PrepareRetainedByteGramProbes(buf[:], tc.literal)
+			if count := RetainedByteGramProbeCount(tc.literal); int(probes.Count()) != tc.probes || count != tc.probes {
+				t.Fatalf("prepared %d probes, counted %d, want %d", probes.Count(), count, tc.probes)
 			}
 			if filter.MayContain(probes) {
 				t.Fatal("five-byte fragments alone admitted a six-byte candidate")
 			}
-			withMatch := filter
+			withMatch := NewRetainedByteGramFilter(false)
+			for _, line := range decoys {
+				withMatch.AddLine([]byte(line))
+			}
 			withMatch.AddLine([]byte("incident=" + tc.literal))
 			if !withMatch.MayContain(probes) {
 				t.Fatal("filter rejected the complete match")
@@ -255,7 +258,7 @@ func TestRetainedByteGramCompleteSixByteWindow(t *testing.T) {
 
 func TestRetainedByteGramByteSemantics(t *testing.T) {
 	lines := []string{"abcde", "f \x00 café \xff", "XYZ\x00"}
-	var filter ByteGramFilter
+	filter := NewRetainedByteGramFilter(true)
 	for _, line := range lines {
 		filter.AddLine([]byte(line))
 	}
@@ -263,43 +266,90 @@ func TestRetainedByteGramByteSemantics(t *testing.T) {
 		for i := range len(line) {
 			for j := i; j <= len(line); j++ {
 				literal := line[i:j]
-				probes := AppendRetainedByteGramProbes(nil, literal)
-				if len(probes) != RetainedByteGramProbeCount(literal) || !filter.MayContain(probes) {
+				probes := PrepareRetainedByteGramProbes(nil, literal)
+				if int(probes.Count()) != RetainedByteGramProbeCount(literal) || !filter.MayContain(probes) {
 					t.Fatalf("filter rejected byte substring %q", literal)
 				}
-				if len(literal) <= 5 && !slices.Equal(probes, AppendByteGramProbes(nil, literal)) {
+				if len(literal) <= 5 && !slices.Equal(probes.short, AppendByteGramProbes(nil, literal)) {
 					t.Fatalf("retained and in-memory probes differ for %q", literal)
 				}
 			}
 		}
 	}
 	for _, literal := range []string{"abcdef", " CAFÉ", "café \xfe", "xyz\x00"} {
-		if filter.MayContain(AppendRetainedByteGramProbes(nil, literal)) {
+		if filter.MayContain(PrepareRetainedByteGramProbes(nil, literal)) {
 			t.Fatalf("filter admitted %q", literal)
 		}
 	}
 }
 
 func TestRetainedByteGramLongLiteralSampling(t *testing.T) {
-	literal := "ABCDEF" + strings.Repeat("1234", 144) + "UVWXYZ"
-	var buffer = [MaxByteGramProbes + 1]uint64{12345}
-	got := AppendRetainedByteGramProbes(buffer[:1], literal)
-	if len(got) != len(buffer) || RetainedByteGramProbeCount(literal) != MaxByteGramProbes ||
-		&got[0] != &buffer[0] || got[0] != 12345 {
-		t.Fatal("long literal exceeded the bounded scratch or changed the prefix")
+	literal := "ABCDEFG" + strings.Repeat("1234", 144) + "TUVWXYZ"
+	var buffer [MaxRetainedByteGramProbes]uint64
+	got := PrepareRetainedByteGramProbes(buffer[:], literal)
+	if got.Count() != MaxRetainedByteGramProbes || RetainedByteGramProbeCount(literal) != MaxRetainedByteGramProbes ||
+		&got.short[0] != &buffer[0] || &got.seven[0] != &buffer[MaxByteGramProbes] {
+		t.Fatal("long literal exceeded the bounded scratch")
 	}
-	// Check evenly spaced six-byte windows, including the first and last.
-	probes := got[1:]
 	for i := range sampledGrams {
-		start := i * (len(literal) - sixGramSize) / (sampledGrams - 1)
-		end := start + sixGramSize
-		if want := AppendRetainedByteGramProbes(nil, literal[start:end]); !slices.Equal(probes[i*gramHashes:(i+1)*gramHashes], want) {
-			t.Fatalf("sample %d does not cover bytes [%d,%d)", i, start, end)
+		for _, size := range []int{sixGramSize, sevenGramSize} {
+			start := i * (len(literal) - size) / (sampledGrams - 1)
+			end := start + size
+			want := PrepareRetainedByteGramProbes(nil, literal[start:end])
+			probes, wantBits := got.short, want.short
+			if size == sevenGramSize {
+				probes, wantBits = got.seven, want.seven
+			}
+			if !slices.Equal(probes[i*gramHashes:(i+1)*gramHashes], wantBits) {
+				t.Fatalf("sample %d does not cover bytes [%d,%d)", i, start, end)
+			}
 		}
 	}
-	var filter ByteGramFilter
+	filter := NewRetainedByteGramFilter(true)
 	filter.AddLine([]byte(literal))
-	if !filter.MayContain(probes) {
+	if !filter.MayContain(got) {
 		t.Fatal("filter rejected a long literal")
+	}
+}
+
+func TestRetainedSevenByteGramFilter(t *testing.T) {
+	full := NewRetainedByteGramFilter(true)
+	short := NewRetainedByteGramFilter(false)
+	var unavailable RetainedByteGramFilter
+	decoys := []string{"E7142A-cancel", "F7142AX-retry", "E7142B-cancel", "F7142BX-retry"}
+	for _, line := range decoys {
+		full.AddLine([]byte(line))
+		short.AddLine([]byte(line))
+	}
+	for _, literal := range []string{"E7142AX", "E7142BX", "E7142AX-retry", "E7142BX-retry"} {
+		t.Run(literal, func(t *testing.T) {
+			for i := 0; i+sixGramSize <= len(literal); i++ {
+				fragment := literal[i : i+sixGramSize]
+				if !slices.ContainsFunc(decoys, func(line string) bool { return strings.Contains(line, fragment) }) ||
+					!full.MayContain(PrepareRetainedByteGramProbes(nil, fragment)) {
+					t.Fatalf("decoys lack six-byte fragment %q", fragment)
+				}
+			}
+			probes := PrepareRetainedByteGramProbes(nil, literal)
+			if full.MayContain(probes) || !short.MayContain(probes) || !unavailable.MayContain(probes) {
+				t.Fatal("seven-byte pruning or exact fallback failed")
+			}
+			match := NewRetainedByteGramFilter(true)
+			match.AddLine([]byte("incident=" + literal))
+			if !match.MayContain(probes) {
+				t.Fatal("filter rejected the exact match")
+			}
+		})
+	}
+	if full.BitmapBytes() != ByteGramFilterBytes+SevenByteGramFilterBytes ||
+		short.BitmapBytes() != ByteGramFilterBytes || unavailable.BitmapBytes() != 0 {
+		t.Fatal("bitmap backing was miscounted")
+	}
+	// Two complete seven-byte windows in separate lines admit an exact
+	// scan, even though their eight-byte concatenation never occurs.
+	full.AddLine([]byte("needle7"))
+	full.AddLine([]byte("eedle7!"))
+	if !full.MayContain(PrepareRetainedByteGramProbes(nil, "needle7!")) {
+		t.Fatal("separate matching windows must allow exact verification")
 	}
 }

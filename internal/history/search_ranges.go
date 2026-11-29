@@ -17,24 +17,34 @@ const (
 // (or the end of the segment). Positions come from the verified block walk.
 type searchRange struct {
 	seekPoint
-	filter store.ByteGramFilter
+	filter store.RetainedByteGramFilter
 }
 
 type searchRangeBuilder struct {
-	ranges []searchRange
-	target int
-	bytes  int
+	ranges    []searchRange
+	target    int
+	bytes     int
+	withSeven bool
 }
 
-func newSearchRangeBuilder(info checkpoint.BlockInfo, limit int) searchRangeBuilder {
+func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBuilder {
+	limit := budget / store.ByteGramFilterBytes
 	if limit == 0 || info.DecodedSize <= searchRangeBytes {
 		return searchRangeBuilder{}
+	}
+	// Keep the shorter-window coverage when adding a seven-byte bitmap
+	// would more than double the target range size.
+	sevenLimit := budget / (store.ByteGramFilterBytes + store.SevenByteGramFilterBytes)
+	withSeven := info.DecodedSize <= 2*searchRangeBytes*sevenLimit
+	if withSeven {
+		limit = sevenLimit
 	}
 	limit = min(limit, info.Rows)
 	target := max(searchRangeBytes, (info.DecodedSize+limit-1)/limit)
 	return searchRangeBuilder{
-		ranges: make([]searchRange, 0, (info.DecodedSize+target-1)/target),
-		target: target,
+		ranges:    make([]searchRange, 0, (info.DecodedSize+target-1)/target),
+		target:    target,
+		withSeven: withSeven,
 	}
 }
 
@@ -47,7 +57,10 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 	_, skip := pos.Coordinates()
 	if len(b.ranges) == 0 || (skip == 0 && b.bytes >= b.target && len(b.ranges) < cap(b.ranges)) {
 		b.ranges = b.ranges[:len(b.ranges)+1]
-		b.ranges[len(b.ranges)-1].seekPoint = seekPoint{key: key, position: pos}
+		b.ranges[len(b.ranges)-1] = searchRange{
+			seekPoint: seekPoint{key: key, position: pos},
+			filter:    store.NewRetainedByteGramFilter(b.withSeven),
+		}
 		b.bytes = 0
 	}
 	b.ranges[len(b.ranges)-1].filter.AddLine(line)
@@ -56,7 +69,7 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 
 // selectRange tests ranges before the decoder reads a header or a dictionary
 // restart. When the initial seek is inside a possible range it keeps that seek.
-func (c *cursor) selectRange(ctx context.Context, end time.Time, probes []uint64, work *store.QueryWork) (bool, error) {
+func (c *cursor) selectRange(ctx context.Context, end time.Time, probes store.RetainedByteGramProbes, work *store.QueryWork) (bool, error) {
 	ranges := c.source.seg.search
 	i := c.nextRange
 	var candidate *searchRange
@@ -70,6 +83,9 @@ func (c *cursor) selectRange(ctx context.Context, end time.Time, probes []uint64
 		r := &ranges[i]
 		if !r.key.Time.Before(end) {
 			break
+		}
+		if err := work.Charge(probes.Count()); err != nil {
+			return false, err
 		}
 		if r.filter.MayContain(probes) {
 			candidate = r

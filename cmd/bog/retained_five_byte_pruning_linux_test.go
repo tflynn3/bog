@@ -31,12 +31,12 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 		end            int
 		checkpointRows uint64
 		rare           []int
-		commonFive     bool
+		commonSix      bool
 	}{
 		{"checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}, false},
 		{"committed WAL", 12288, 64, 12288, 0, []int{1024, 12287, 12288}, false},
-		{"common five-byte fragments in checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}, true},
-		{"common five-byte fragments in committed WAL", 12288, 64, 12288, 0, []int{1024, 12287}, true},
+		{"common six-byte fragments in checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}, true},
+		{"common six-byte fragments in committed WAL", 12288, 64, 12288, 0, []int{1024, 12287}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := time.Now()
@@ -70,9 +70,11 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 			}
 			stop := func(p *child) {
 				t.Helper()
+				started := time.Now()
 				if err := p.signalAndWait(t, syscall.SIGTERM, min(4*time.Second, time.Until(deadline))); err != nil {
 					t.Fatalf("shutdown: %v\n%s", err, p.logs.String())
 				}
+				t.Logf("SIGTERM exit 0 and reaped in %s", time.Since(started))
 			}
 			fixture := func(i int) store.Row {
 				ms := i
@@ -80,10 +82,10 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 					ms--
 				}
 				// The additional history match sits exactly at the exclusive end.
-				rare := slices.Contains(tc.rare, i) || tc.commonFive && tc.checkpointRows != 0 && i == tc.end
+				rare := slices.Contains(tc.rare, i) || tc.commonSix && tc.checkpointRows != 0 && i == tc.end
 				return store.Row{
 					TS:   fiveByteTimestamp(ms),
-					Line: incidentCodeFixtureLine(i, rare, tc.commonFive),
+					Line: incidentCodeFixtureLine(i, rare, tc.commonSix),
 				}
 			}
 			ingest := func(p *child, first, end int) {
@@ -131,7 +133,7 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 			}
 			checkCheckpoint := func() {
 				t.Helper()
-				statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				statusCtx, cancel := context.WithTimeout(ctx, time.Second)
 				defer cancel()
 				rows := checkpoint(statusCtx)
 				if rows < tc.checkpointRows || tc.checkpointRows == 0 && rows != 0 {
@@ -178,8 +180,8 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 				return h.Get("Bog-Next-Cursor"), body
 			}
 			hit, miss := "E502A", "E502B"
-			if tc.commonFive {
-				hit, miss = "E502AX-retry", "E502BX-retry"
+			if tc.commonSix {
+				hit, miss = "E7142AX-retry", "E7142BX-retry"
 			}
 			checkQueries := func(phase string) {
 				t.Helper()
@@ -187,7 +189,7 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 					checkSelective := func(literal string, ids ...int) {
 						t.Run(literal, func(t *testing.T) {
 							params := queryParams(literal, "10")
-							if !tc.commonFive {
+							if !tc.commonSix {
 								measureRawPruningLatency(t, literal, func() { query(t, params, false, ids...) })
 								return
 							}
@@ -198,9 +200,9 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 					}
 					checkSelective(hit, tc.rare...)
 					checkSelective(miss)
-					if tc.commonFive {
-						checkSelective("E502AX", tc.rare...)
-						checkSelective("E502BX")
+					if tc.commonSix {
+						checkSelective("E7142AX", tc.rare...)
+						checkSelective("E7142BX")
 						params := queryParams(hit, "1")
 						params.Set("page", "1")
 						cursor, _ := query(t, params, true, tc.rare[0])
@@ -211,7 +213,11 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 							t.Fatal("terminal cursor replay changed response bytes")
 						}
 					}
-					params := queryParams("E502", "1")
+					broad := "E502"
+					if tc.commonSix {
+						broad = "E7142A"
+					}
+					params := queryParams(broad, "1")
 					params.Set("page", "1")
 					expectRawPruningWorkExhaustion(t, client, ctx, params)
 				}) {
@@ -222,11 +228,16 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 			p := start()
 			ingest(p, 0, tc.total)
 			if tc.checkpointRows != 0 {
+				publishStarted := time.Now()
 				publishCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				defer cancel()
 				tick := time.NewTicker(20 * time.Millisecond)
 				defer tick.Stop()
-				for checkpoint(publishCtx) < tc.checkpointRows {
+				for rows := checkpoint(publishCtx); ; rows = checkpoint(publishCtx) {
+					if rows >= tc.checkpointRows {
+						t.Logf("checkpoint published %d rows within %s of final acknowledgment", rows, time.Since(publishStarted))
+						break
+					}
 					select {
 					case <-tick.C:
 					case <-publishCtx.Done():
@@ -234,7 +245,7 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 					}
 				}
 				cancel()
-			} else if !tc.commonFive {
+			} else if !tc.commonSix {
 				checkCheckpoint()
 				params := queryParams(hit, "1")
 				params.Set("page", "1")
@@ -251,11 +262,13 @@ func TestRetainedIncidentCodePruning(t *testing.T) {
 			checkQueries("before restart")
 			checkCheckpointProcessMemory(t, p)
 			if tc.checkpointRows == 0 {
+				started := time.Now()
 				err := p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
 				var exit *exec.ExitError
 				if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 					t.Fatalf("expected SIGKILL exit, got %v\n%s", err, p.logs.String())
 				}
+				t.Logf("SIGKILL exit and reaped in %s", time.Since(started))
 			} else {
 				stop(p)
 			}
@@ -273,28 +286,24 @@ func fiveByteTimestamp(ms int) time.Time {
 	return time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(ms) * time.Millisecond)
 }
 
-func incidentCodeFixtureLine(i int, rare, commonFive bool) string {
+func incidentCodeFixtureLine(i int, rare, commonSix bool) string {
 	line := make([]byte, 0, 1024)
 	switch i % 3 {
 	case 0:
-		if commonFive {
-			line = fmt.Appendf(line, "app WARN req=%d ms=%d", i, i%503)
-		} else {
-			line = fmt.Appendf(line, "app WARN req=%d elapsed_ms=%d", i, i%503)
-		}
+		line = fmt.Appendf(line, "app WARN req=%d elapsed_ms=%d", i, i%503)
 	case 1:
 		line = fmt.Appendf(line, "access 192.0.2.%d GET /orders/%d 502", 1+i%254, i)
 	case 2:
-		if commonFive {
+		if commonSix {
 			line = fmt.Appendf(line, "kernel WARN dev=vd%d sector=%d", i%8, i)
 		} else {
 			line = fmt.Appendf(line, "kernel WARN dev=vd%d block=%d", i%8, i)
 		}
 	}
-	if commonFive {
-		line = append(line, " codes=E502A-cancel,F502AX-retry,E502B-cancel,F502BX-retry"...)
+	if commonSix {
+		line = append(line, " E7142A-cancel F7142AX-retry E7142B-cancel F7142BX-retry"...)
 		if rare {
-			line = append(line, " incident=E502AX-retry"...)
+			line = append(line, " E7142AX-retry"...)
 		}
 	} else {
 		code := [...]string{"E502C", "F502A", "F502B"}[i%3]

@@ -98,13 +98,15 @@ func TestCheckStorageCleansUpAfterRenameFailure(t *testing.T) {
 		failAt     int
 		cause      error
 		wantDetail string
+		wantReason string
 	}{
-		{"missing syscall", 1, syscall.ENOSYS, "unsupported filesystem operation"},
-		{"unsupported flags", 1, syscall.EINVAL, "unsupported filesystem operation"},
-		{"unsupported filesystem", 2, syscall.EOPNOTSUPP, "unsupported filesystem operation"},
-		{"I/O failure", 2, syscall.EIO, "input/output error"},
-		{"ignored no-replace flag", 1, nil, "occupied scratch target was accepted"},
-		{"no-op rename", 2, nil, "no such file or directory"},
+		{"missing syscall", 1, syscall.ENOSYS, "unsupported filesystem operation", "unsupported_filesystem_operation"},
+		{"unsupported flags", 1, syscall.EINVAL, "unsupported filesystem operation", "unsupported_filesystem_operation"},
+		{"unsupported filesystem", 2, syscall.EOPNOTSUPP, "unsupported filesystem operation", "unsupported_filesystem_operation"},
+		{"I/O failure", 2, syscall.EIO, "input/output error", "storage_check_failed"},
+		{"no space during rename", 2, syscall.ENOSPC, "no space left on device", "insufficient_space"},
+		{"ignored no-replace flag", 1, nil, "occupied scratch target was accepted", "unsupported_filesystem_operation"},
+		{"no-op rename", 2, nil, "no such file or directory", "storage_check_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -120,9 +122,9 @@ func TestCheckStorageCleansUpAfterRenameFailure(t *testing.T) {
 				}
 				return tc.cause
 			})
-			target := "occupied target"
+			target, operation := "occupied target", "rename_no_replace_occupied"
 			if tc.failAt == 2 {
-				target = "absent target"
+				target, operation = "absent target", "rename_no_replace_absent"
 			}
 			for _, want := range []string{dir, "renameat2(RENAME_NOREPLACE) to " + target, tc.wantDetail} {
 				if err == nil || !strings.Contains(err.Error(), want) {
@@ -132,9 +134,14 @@ func TestCheckStorageCleansUpAfterRenameFailure(t *testing.T) {
 			if tc.cause != nil && !errors.Is(err, tc.cause) {
 				t.Errorf("error = %v, want wrapped %v", err, tc.cause)
 			}
-			if strings.Contains(tc.wantDetail, "unsupported") && !strings.Contains(err.Error(), "use compatible local storage") {
-				t.Errorf("error lacks local storage guidance: %v", err)
+			step := "Check the data filesystem and retry."
+			switch tc.wantReason {
+			case "unsupported_filesystem_operation":
+				step = "Use compatible local storage."
+			case "insufficient_space":
+				step = "Free space on the data filesystem and retry."
 			}
+			requireStorageCheckFailure(t, err, tc.wantReason, operation, step)
 			requireStorageCheckEntries(t, dir)
 			if err := CheckStorage(dir); err != nil {
 				t.Fatalf("retry after cleanup: %v", err)
@@ -162,6 +169,7 @@ func TestCheckStorageReportsCleanupFailure(t *testing.T) {
 	if !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), "clean up scratch file "+foreignName) {
 		t.Fatalf("error = %v, want probe failure and cleanup failure", err)
 	}
+	requireStorageCheckFailure(t, err, "storage_check_failed", "rename_no_replace_occupied", "Check the data filesystem and retry.")
 	requireStorageCheckEntries(t, dir, foreignName)
 	if target, err := os.Readlink(filepath.Join(dir, foreignName)); err != nil || target != "foreign" {
 		t.Fatalf("foreign entry = %q, %v", target, err)
@@ -170,6 +178,75 @@ func TestCheckStorageReportsCleanupFailure(t *testing.T) {
 		t.Fatalf("retry after cleanup failure: %v", err)
 	}
 	requireStorageCheckEntries(t, dir, foreignName)
+}
+
+func TestCheckStorageReportsCleanupOnlyFailure(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	var occupied string
+	err := checkStorage(dir, func(d *os.File, old, new string) error {
+		err := renameNoReplace(d, old, new)
+		if errors.Is(err, os.ErrExist) {
+			occupied = new
+		}
+		if err != nil {
+			return err
+		}
+		// After the second probe, only cleanup revisits the occupied name.
+		path := filepath.Join(dir, occupied)
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		return os.Symlink("foreign", path)
+	})
+	requireStorageCheckFailure(t, err, "storage_check_failed", "remove_scratch_file", "Check the data filesystem and retry.")
+	requireStorageCheckEntries(t, dir, occupied)
+	if target, err := os.Readlink(filepath.Join(dir, occupied)); err != nil || target != "foreign" {
+		t.Fatalf("foreign entry = %q, %v", target, err)
+	}
+	if err := CheckStorage(dir); err != nil {
+		t.Fatalf("retry after cleanup-only failure: %v", err)
+	}
+}
+
+func TestCheckStorageKeepsPrimaryFailureOverCleanupSync(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	err := checkStorage(dir, func(d *os.File, old, new string) error {
+		// Closing the locked descriptor injects a failure in the deferred sync.
+		if err := d.Close(); err != nil {
+			t.Fatalf("inject closed directory descriptor: %v", err)
+		}
+		return syscall.ENOSPC
+	})
+	if !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "sync scratch cleanup") {
+		t.Fatalf("error = %v, want ENOSPC and cleanup sync failure", err)
+	}
+	requireStorageCheckFailure(t, err, "insufficient_space", "rename_no_replace_occupied", "Free space on the data filesystem and retry.")
+	requireStorageCheckEntries(t, dir)
+}
+
+func TestCheckStorageWrapsOpenFailure(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "absent")
+	err := CheckStorage(path)
+	requireStorageCheckFailure(t, err, "data_directory_not_found", "open_data_directory", "Create the service-owned data directory or correct -data-dir.")
+	var pathErr *os.PathError
+	if !errors.Is(err, os.ErrNotExist) || !errors.As(err, &pathErr) || pathErr.Path != path {
+		t.Fatalf("error = %v, want wrapped missing path %q", err, path)
+	}
+}
+
+func requireStorageCheckFailure(t *testing.T, err error, reason, operation, nextStep string) {
+	t.Helper()
+	var failure *StorageCheckError
+	if !errors.As(err, &failure) {
+		t.Fatalf("error = %v, want StorageCheckError", err)
+	}
+	if failure.Reason != reason || failure.Operation != operation || failure.NextStep != nextStep {
+		t.Fatalf("failure metadata = %q / %q / %q, want %q / %q / %q",
+			failure.Reason, failure.Operation, failure.NextStep, reason, operation, nextStep)
+	}
 }
 
 func requireStorageCheckEntries(t *testing.T, dir string, want ...string) {

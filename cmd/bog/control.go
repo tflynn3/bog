@@ -10,7 +10,6 @@ import (
 
 	"bog/internal/checkpoint"
 	"bog/internal/httpapi"
-	"bog/internal/store"
 )
 
 // Keep explicitly requested maintenance observable even when staging
@@ -47,15 +46,7 @@ func (s *retained) compactionHandler(api *httpapi.API) http.HandlerFunc {
 			return
 		}
 		if action == "retire" {
-			if err := api.RetireQueryCapture(r.URL.Query().Get("cursor")); err != nil {
-				code := http.StatusInternalServerError
-				if errors.Is(err, store.ErrInvalidQueryCursor) {
-					code = http.StatusBadRequest
-				}
-				http.Error(w, err.Error(), code)
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
+			api.ServeQueryRetirement(w, r)
 			return
 		}
 		cutoff, err := strconv.ParseUint(r.URL.Query().Get("cutoff"), 10, 64)

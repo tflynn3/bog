@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"bog/internal/store"
@@ -35,6 +36,25 @@ func writeQueryError(w http.ResponseWriter, err error) {
 		}
 		http.Error(w, "query failed", http.StatusInternalServerError)
 	}
+}
+
+func (a *API) serveQueryRetirement(w http.ResponseWriter, r *http.Request) {
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	tokens := params["cursor"]
+	if err != nil || len(tokens) != 1 || tokens[0] == "" {
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+		return
+	}
+	id, err := a.queryCaptureID(tokens[0])
+	if err != nil {
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+		return
+	}
+	if err := a.captures.retireByID(id); err != nil {
+		http.Error(w, "query failed", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *API) query(w http.ResponseWriter, r *http.Request) {

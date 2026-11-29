@@ -107,7 +107,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	}
 
 	var h scanHeap
-	// All cursors share the same bounded six-, seven-, and eight-byte
+	// All cursors share the same bounded six- through nine-byte
 	// probes. Their scratch fits in the fixed scan reservation.
 	var probeBuffer [store.MaxRetainedByteGramProbes]uint64
 	var probes store.RetainedByteGramProbes

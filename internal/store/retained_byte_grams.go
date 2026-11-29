@@ -3,11 +3,12 @@ package store
 const (
 	sevenGramSize           = 7
 	eightGramSize           = 8
+	nineGramSize            = 9
 	retainedGramBitmapBytes = 4 << 10
 	retainedGramBits        = retainedGramBitmapBytes * 8
 	// MaxRetainedByteGramProbes bounds the scratch and per-summary testing
-	// for the six-, seven-, and eight-byte samples.
-	MaxRetainedByteGramProbes = 3 * MaxByteGramProbes
+	// for the six- through nine-byte samples.
+	MaxRetainedByteGramProbes = 4 * MaxByteGramProbes
 )
 
 // RetainedByteGramTier selects how many byte-window sizes a summary covers.
@@ -18,6 +19,7 @@ const (
 	RetainedByteGramsThroughSix
 	RetainedByteGramsThroughSeven
 	RetainedByteGramsThroughEight
+	RetainedByteGramsThroughNine
 )
 
 // BitmapBytes reports the backing needed to construct a summary at this tier.
@@ -29,6 +31,8 @@ func (tier RetainedByteGramTier) BitmapBytes() int {
 		return ByteGramFilterBytes + retainedGramBitmapBytes
 	case RetainedByteGramsThroughEight:
 		return ByteGramFilterBytes + 2*retainedGramBitmapBytes
+	case RetainedByteGramsThroughNine:
+		return ByteGramFilterBytes + 3*retainedGramBitmapBytes
 	default:
 		return 0
 	}
@@ -38,8 +42,8 @@ func (tier RetainedByteGramTier) BitmapBytes() int {
 // committed WAL frame. Its zero value allows exact scans. Populate a filter
 // privately and publish it read-only.
 type RetainedByteGramFilter struct {
-	short        *ByteGramFilter
-	seven, eight *retainedGramBitmap
+	short              *ByteGramFilter
+	seven, eight, nine *retainedGramBitmap
 }
 
 type retainedGramBitmap [retainedGramBitmapBytes / 8]uint64
@@ -58,12 +62,17 @@ func NewRetainedByteGramFilter(tier RetainedByteGramTier) RetainedByteGramFilter
 	if tier >= RetainedByteGramsThroughEight {
 		f.eight = new(retainedGramBitmap)
 	}
+	if tier >= RetainedByteGramsThroughNine {
+		f.nine = new(retainedGramBitmap)
+	}
 	return f
 }
 
 // BitmapBytes reports the backing held by this summary.
 func (f RetainedByteGramFilter) BitmapBytes() int {
 	switch {
+	case f.nine != nil:
+		return RetainedByteGramsThroughNine.BitmapBytes()
 	case f.eight != nil:
 		return RetainedByteGramsThroughEight.BitmapBytes()
 	case f.seven != nil:
@@ -82,6 +91,31 @@ func (f RetainedByteGramFilter) AddLine(line []byte) {
 	}
 	f.seven.addLine(line, sevenGramSize)
 	f.eight.addLine(line, eightGramSize)
+	f.nine.addNineByteWindows(line)
+}
+
+func sevenByteGram[T string | []byte](s T) uint64 {
+	return sixByteGram(s) | uint64(s[6])<<48
+}
+
+func eightByteGram[T string | []byte](s T) uint64 {
+	return sevenByteGram(s) | uint64(s[7])<<56
+}
+
+func nineByteGramHash(firstEight uint64, ninth byte) uint64 {
+	// Mix the ninth byte into the full eight-byte word before hashing.
+	return gramHash(firstEight ^ (uint64(ninth) * 0x9e3779b97f4a7c15))
+}
+
+func (b *retainedGramBitmap) addNineByteWindows(line []byte) {
+	if b == nil || len(line) < nineGramSize {
+		return
+	}
+	gram := eightByteGram(line)
+	for _, c := range line[eightGramSize:] {
+		b.addHash(nineByteGramHash(gram, c))
+		gram = gram>>8 | uint64(c)<<56
+	}
 }
 
 func (b *retainedGramBitmap) addLine(line []byte, width int) {
@@ -90,35 +124,36 @@ func (b *retainedGramBitmap) addLine(line []byte, width int) {
 	}
 	gram := sixByteGram(line)
 	if width == eightGramSize {
-		gram |= uint64(line[sixGramSize]) << 48
+		gram = sevenByteGram(line)
 	}
 	shift := 8 * (width - 1)
 	for _, c := range line[width-1:] {
 		gram |= uint64(c) << shift
-		hash := gramHash(gram)
-		for j := range uint64(gramHashes) {
-			bit := gramBit(hash, j, 0, retainedGramBits)
-			b[bit/64] |= uint64(1) << (bit % 64)
-		}
+		b.addHash(gramHash(gram))
 		gram >>= 8
+	}
+}
+
+func (b *retainedGramBitmap) addHash(hash uint64) {
+	for j := range uint64(gramHashes) {
+		bit := gramBit(hash, j, 0, retainedGramBits)
+		b[bit/64] |= uint64(1) << (bit % 64)
 	}
 }
 
 // RetainedByteGramProbes holds positions for all bitmap regions. Its zero
 // value represents an empty literal.
 type RetainedByteGramProbes struct {
-	short, seven, eight []uint64
+	short, seven, eight, nine []uint64
 }
 
 // RetainedByteGramProbeCount returns the number of positions prepared by
 // PrepareRetainedByteGramProbes and an upper bound on bit tests per summary.
 func RetainedByteGramProbeCount(literal string) int {
-	count := byteGramProbeCount(len(literal), sixGramSize)
-	if len(literal) >= sevenGramSize {
-		count += byteGramProbeCount(len(literal), sevenGramSize)
-	}
-	if len(literal) >= eightGramSize {
-		count += byteGramProbeCount(len(literal), eightGramSize)
+	length := len(literal)
+	count := byteGramProbeCount(length, sixGramSize)
+	for width := sevenGramSize; width <= min(length, nineGramSize); width++ {
+		count += byteGramProbeCount(length, width)
 	}
 	return count
 }
@@ -126,15 +161,17 @@ func RetainedByteGramProbeCount(literal string) int {
 // PrepareRetainedByteGramProbes uses the supplied scratch from its start.
 // It probes literals through six bytes as a single window (an individual
 // byte is exact). For longer literals it samples up to 32 windows of each
-// applicable width (six, seven, and eight), evenly spaced with both endpoints.
+// applicable width (six through nine), evenly spaced with both endpoints.
 func PrepareRetainedByteGramProbes(scratch []uint64, literal string) RetainedByteGramProbes {
 	short := appendByteGramProbes(scratch[:0], literal, sixGramSize)
 	seven := appendRetainedGramProbes(short, literal, sevenGramSize)
 	eight := appendRetainedGramProbes(seven, literal, eightGramSize)
+	nine := appendRetainedGramProbes(eight, literal, nineGramSize)
 	return RetainedByteGramProbes{
-		short: eight[:len(short)],
-		seven: eight[len(short):len(seven)],
-		eight: eight[len(seven):],
+		short: nine[:len(short)],
+		seven: nine[len(short):len(seven)],
+		eight: nine[len(seven):len(eight)],
+		nine:  nine[len(eight):],
 	}
 }
 
@@ -143,11 +180,16 @@ func appendRetainedGramProbes(dst []uint64, literal string, width int) []uint64 
 	samples := min(windows, sampledGrams)
 	for i := 0; i < samples; i++ {
 		pos := sampledGramStart(i, windows, samples)
-		gram := sixByteGram(literal[pos:]) | uint64(literal[pos+sixGramSize])<<48
-		if width == eightGramSize {
-			gram |= uint64(literal[pos+sevenGramSize]) << 56
+		window := literal[pos:]
+		var hash uint64
+		switch width {
+		case sevenGramSize:
+			hash = gramHash(sevenByteGram(window))
+		case eightGramSize:
+			hash = gramHash(eightByteGram(window))
+		case nineGramSize:
+			hash = nineByteGramHash(eightByteGram(window), window[eightGramSize])
 		}
-		hash := gramHash(gram)
 		for j := range uint64(gramHashes) {
 			dst = append(dst, gramBit(hash, j, 0, retainedGramBits))
 		}
@@ -157,13 +199,13 @@ func appendRetainedGramProbes(dst []uint64, literal string, width int) []uint64 
 
 // Count returns the number of prepared bit positions.
 func (p RetainedByteGramProbes) Count() uint64 {
-	return uint64(len(p.short) + len(p.seven) + len(p.eight))
+	return uint64(len(p.short) + len(p.seven) + len(p.eight) + len(p.nine))
 }
 
 // MayContain rules out a match only when an available bitmap lacks a probe.
 // A positive or unavailable summary requires exact verification.
 func (f RetainedByteGramFilter) MayContain(p RetainedByteGramProbes) bool {
-	return f.eight.mayContain(p.eight) && f.seven.mayContain(p.seven) && f.short.MayContain(p.short)
+	return f.nine.mayContain(p.nine) && f.eight.mayContain(p.eight) && f.seven.mayContain(p.seven) && f.short.MayContain(p.short)
 }
 
 func (b *retainedGramBitmap) mayContain(probes []uint64) bool {

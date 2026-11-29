@@ -25,13 +25,14 @@ const aggregateScanBytes = 72 << 20
 
 // A frame reservation includes the encoded payload, JSON decoder scratch,
 // and temporary line copies. The remaining charge covers history seek pages,
-// both merge prefixes (including a row considered for lookahead), positions,
-// and the bounded byte-gram scratch used by the WAL and history scans.
+// both merge prefixes (including a row considered for lookahead), and positions.
 func scanBound(limit, frame, line int) uint64 {
+	// Reserve both arrays of uint64 probe positions for the WAL and history.
+	const probeBytes = 2 * 8 * store.MaxRetainedByteGramProbes
 	frame = 1 << bits.Len(uint(max(64<<10, frame)-1))
 	line = 1 << bits.Len(uint(max(256, line)-1))
 	lines := min(uint64(pageLineBytes), uint64(limit)*uint64(line))
-	return (5 << 20) + uint64(frame)*8 + lines*4 + uint64(line)*3 + uint64(limit)*256
+	return (5 << 20) + probeBytes + uint64(frame)*8 + lines*4 + uint64(line)*3 + uint64(limit)*256
 }
 
 type retainedView struct {

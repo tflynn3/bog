@@ -35,7 +35,7 @@ func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBui
 	}
 	// Prefer longer windows when their backing allows ranges within twice
 	// the target size. Otherwise keep the finer shorter-window coverage.
-	for candidate := store.RetainedByteGramsThroughEight; candidate > tier; candidate-- {
+	for candidate := store.RetainedByteGramsThroughNine; candidate > tier; candidate-- {
 		fit := budget / candidate.BitmapBytes()
 		if info.DecodedSize <= 2*searchRangeBytes*fit {
 			tier, limit = candidate, fit

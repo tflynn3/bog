@@ -23,6 +23,178 @@ import (
 
 const rawPruningWorkBudget = 4_194_304
 const absentByteLiteral = "?"
+const nineBytePruningHit = "E7142AX9Q-retry"
+const nineBytePruningMiss = "E7142BX9Q-retry"
+
+func TestRetainedNineBytePruning(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "bog")
+	buildCtx, cancelBuild := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancelBuild()
+	if out, err := exec.CommandContext(buildCtx, "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build bog: %v\n%s", err, out)
+	}
+	for _, tc := range []struct {
+		name              string
+		total, batch, end int
+		minCheckpoint     uint64
+		matches           []int
+	}{
+		{"checkpoint", 20480, 512, 16384, 16384, []int{0, 12000, 12001, 16384}},
+		{"wal", 12288, 96, 12288, 0, []int{1024, 12286, 12287}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 110*time.Second)
+			defer cancel()
+			addr, client := startupTestAddress(t)
+			t.Cleanup(client.http.CloseIdleConnections)
+			dir := privateDataDir(t)
+			start := func() *child {
+				t.Helper()
+				p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "",
+					"-query-work-budget="+strconv.Itoa(rawPruningWorkBudget))
+				healthCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				defer cancel()
+				waitForCrashTestHealth(t, healthCtx, client, p, addr.Port)
+				return p
+			}
+			checkpointRows := func(ctx context.Context) uint64 {
+				t.Helper()
+				h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+				return decodeCheckpointStatus(t, h, body).Rows
+			}
+			p := start()
+			var want []store.Row
+			ingestCtx, cancelIngest := context.WithTimeout(ctx, 30*time.Second)
+			defer cancelIngest()
+			for first := 0; first < tc.total; first += tc.batch {
+				payload := make([]byte, 0, tc.batch*1024)
+				for i := first; i < first+tc.batch; i++ {
+					hit := slices.Contains(tc.matches, i)
+					row := nineBytePruningRow(i, hit, tc.minCheckpoint == 0)
+					if hit && i < tc.end {
+						want = append(want, row)
+					}
+					payload = fmt.Appendf(payload, "{\"ts\":%q,\"line\":%q}\n", row.TS.Format(checkpointJourneyMillis), row.Line)
+				}
+				if len(payload) != tc.batch*1024 {
+					t.Fatalf("batch at %d has %d bytes, want %d", first, len(payload), tc.batch*1024)
+				}
+				client.expectResponseContext(t, ingestCtx, http.MethodPost, "/ingest", string(payload), http.StatusNoContent)
+			}
+			cancelIngest()
+			if tc.minCheckpoint != 0 {
+				publishCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+				defer cancel()
+				tick := time.NewTicker(20 * time.Millisecond)
+				defer tick.Stop()
+				for checkpointRows(publishCtx) < tc.minCheckpoint {
+					select {
+					case <-tick.C:
+					case <-publishCtx.Done():
+						t.Fatalf("waiting for checkpoint: %v", publishCtx.Err())
+					}
+				}
+			}
+
+			wantBody := encodeCheckpointBatch(t, want)
+			params := url.Values{
+				"start": {nineBytePruningTimestamp(0).Format(checkpointJourneyMillis)},
+				"end":   {nineBytePruningTimestamp(tc.end).Format(checkpointJourneyMillis)},
+				"limit": {"10"},
+			}
+			checkQuery := func(phase, literal string, want []byte) {
+				t.Helper()
+				queryCtx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				params.Set("contains", literal)
+				started := time.Now()
+				h, body := client.expectResponseContext(t, queryCtx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+				t.Logf("%s %q full-response latency: %s", phase, literal, time.Since(started))
+				if h.Get("Content-Type") != "application/x-ndjson" || len(h.Values("Bog-Next-Cursor")) != 0 {
+					t.Fatalf("%s %q returned unexpected headers %v", phase, literal, h)
+				}
+				if !bytes.Equal(body, want) {
+					t.Fatalf("%s %q changed exact NDJSON or order (got %d bytes, want %d)", phase, literal, len(body), len(want))
+				}
+			}
+			check := func(phase string) {
+				t.Helper()
+				rows := checkpointRows(ctx)
+				if rows < tc.minCheckpoint || tc.minCheckpoint == 0 && rows != 0 {
+					t.Fatalf("%s: checkpoint rows = %d, minimum = %d, WAL-only = %t", phase, rows, tc.minCheckpoint, tc.minCheckpoint == 0)
+				}
+				for _, query := range []struct {
+					literal string
+					body    []byte
+				}{
+					{nineBytePruningHit, wantBody}, {nineBytePruningHit[:9], wantBody},
+					{nineBytePruningMiss, nil}, {nineBytePruningMiss[:9], nil},
+				} {
+					checkQuery(phase, query.literal, query.body)
+				}
+				if tc.minCheckpoint != 0 {
+					broad := url.Values{
+						"start": params["start"], "end": params["end"],
+						"contains": {nineBytePruningHit[:8]}, "page": {"1"}, "limit": {"1"},
+					}
+					controlCtx, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					expectRawPruningWorkExhaustion(t, client, controlCtx, broad)
+				}
+				checkCheckpointProcessMemory(t, p)
+			}
+			check("before restart")
+			client.http.CloseIdleConnections()
+			if tc.minCheckpoint != 0 {
+				requireCheckpointOK(t, p.signalAndWait(t, syscall.SIGTERM, 4*time.Second))
+			} else {
+				var exit *exec.ExitError
+				if err := p.signalAndWait(t, syscall.SIGKILL, 2*time.Second); !errors.As(err, &exit) ||
+					exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+					t.Fatalf("expected SIGKILL exit, got %v\n%s", err, p.logs.String())
+				}
+			}
+			p = start()
+			check("after restart")
+			client.http.CloseIdleConnections()
+			requireCheckpointOK(t, p.signalAndWait(t, syscall.SIGTERM, 4*time.Second))
+		})
+	}
+}
+
+func nineBytePruningTimestamp(ms int) time.Time {
+	return time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC).Add(time.Duration(ms) * time.Millisecond)
+}
+
+func nineBytePruningRow(i int, hit, walOnly bool) store.Row {
+	line := make([]byte, 0, 980)
+	switch i % 3 {
+	case 0:
+		line = fmt.Appendf(line, "app WARN req=%d ms=%d", i, i%503)
+	case 1:
+		line = fmt.Appendf(line, "access 192.0.2.%d GET /orders/%d 502", 1+i%254, i)
+	case 2:
+		line = fmt.Appendf(line, "kernel WARN dev=vd%d sector=%d", i%8, i)
+	}
+	for _, literal := range []string{nineBytePruningHit, nineBytePruningMiss} {
+		for j := 0; j+8 <= len(literal); j++ {
+			line = append(line, ' ')
+			line = append(line, literal[j:j+8]...)
+		}
+	}
+	if hit {
+		line = append(line, ' ')
+		line = append(line, nineBytePruningHit...)
+	}
+	for j := 0; len(line) < 980; j++ {
+		line = fmt.Appendf(line, " hop=%d peer=10.0.0.%d route=/svc/%d", j, 1+(i+j)%61, (i+j)%31)
+	}
+	ms := i
+	if walOnly && i == 12287 || !walOnly && i == 12001 {
+		ms--
+	}
+	return store.Row{TS: nineBytePruningTimestamp(ms), Line: string(line[:980])}
+}
 
 func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	const (
@@ -616,7 +788,7 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 	req := httpapi.PageRequest{Limit: 1, Filter: httpapi.PageFilter{
 		Start: start, End: start.Add(time.Minute),
 	}}
-	for _, literal := range []string{absentByteLiteral, "Z9", "EIO", "missing marker"} {
+	for _, literal := range []string{absentByteLiteral, "Z9", "EIO", nineBytePruningMiss[:9], nineBytePruningMiss} {
 		t.Run(literal, func(t *testing.T) {
 			req.Filter.Contains = literal
 			probes := uint64(store.RetainedByteGramProbeCount(literal))
@@ -645,20 +817,25 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 }
 
 func TestCommittedWALCommonSixByteWork(t *testing.T) {
-	testCommittedWALCodeWork(t, 6, "E7142AX-retry", "E7142BX-retry", []int{1024, 12287}, 512<<10,
+	testCommittedWALCodeWork(t, 64, 6, "E7142AX-retry", "E7142BX-retry", []int{1024, 12287}, 512<<10,
 		func(i int, hit bool) store.Row {
 			return store.Row{TS: fiveByteTimestamp(i), Line: incidentCodeFixtureLine(i, hit, true)}
 		})
 }
 
 func TestCommittedWALCommonSevenByteWork(t *testing.T) {
-	testCommittedWALCodeWork(t, 7, eightBytePruningHit, eightBytePruningMiss, []int{1024, 12286, 12287}, rawPruningWorkBudget,
+	testCommittedWALCodeWork(t, 64, 7, eightBytePruningHit, eightBytePruningMiss, []int{1024, 12286, 12287}, rawPruningWorkBudget,
 		func(i int, hit bool) store.Row {
 			return store.Row{TS: eightBytePruningTimestamp(i, true), Line: eightBytePruningLine(i, hit)}
 		})
 }
 
-func testCommittedWALCodeWork(t *testing.T, commonWidth int, hit, miss string, matches []int, budget uint64, fixture func(int, bool) store.Row) {
+func TestCommittedWALCommonEightByteWork(t *testing.T) {
+	testCommittedWALCodeWork(t, 96, 8, nineBytePruningHit, nineBytePruningMiss, []int{1024, 12286, 12287}, rawPruningWorkBudget,
+		func(i int, hit bool) store.Row { return nineBytePruningRow(i, hit, true) })
+}
+
+func testCommittedWALCodeWork(t *testing.T, batch, commonWidth int, hit, miss string, matches []int, budget uint64, fixture func(int, bool) store.Row) {
 	t.Helper()
 	s, err := openRetained(privateDataDir(t))
 	requireCheckpointOK(t, err)
@@ -667,7 +844,7 @@ func testCommittedWALCodeWork(t *testing.T, commonWidth int, hit, miss string, m
 		defer cancel()
 		requireCheckpointOK(t, s.close(ctx))
 	})
-	const total, batch = 12288, 64
+	const total = 12288
 	var hits []store.Row
 	started := time.Now()
 	for first := 0; first < total; first += batch {
@@ -688,18 +865,22 @@ func testCommittedWALCodeWork(t *testing.T, commonWidth int, hit, miss string, m
 	s.mu.Unlock()
 	requireCheckpointOK(t, err)
 	t.Cleanup(func() { requireCheckpointOK(t, view.close()) })
+	if frames := view.tail.FrameCount(); frames != total/batch {
+		t.Fatalf("captured %d WAL frames, want %d", frames, total/batch)
+	}
 	req := httpapi.PageRequest{Limit: 10, Filter: httpapi.PageFilter{
-		Start: fiveByteTimestamp(0), End: fiveByteTimestamp(total),
+		Start: fixture(0, false).TS, End: fixture(total, false).TS,
 	}}
 	for _, tc := range []struct {
 		literal       string
 		want          []store.Row
 		maxCandidates int
+		maxWork       uint64
 	}{
-		{hit[:commonWidth+1], hits, 6},
-		{miss[:commonWidth+1], nil, 6},
-		{hit, hits, 6},
-		{miss, nil, 6},
+		{hit[:commonWidth+1], hits, 4, 256 << 10},
+		{miss[:commonWidth+1], nil, 0, 32 << 10},
+		{hit, hits, 4, 256 << 10},
+		{miss, nil, 0, 32 << 10},
 	} {
 		req.Filter.Contains = tc.literal
 		probes := store.PrepareRetainedByteGramProbes(nil, tc.literal)
@@ -740,6 +921,9 @@ func testCommittedWALCodeWork(t *testing.T, commonWidth int, hit, miss string, m
 			} else if !errors.Is(err, store.ErrQueryWorkExhausted) {
 				t.Fatal(err)
 			}
+		}
+		if used > tc.maxWork {
+			t.Fatalf("query %q charged %d units, want at most %d", tc.literal, used, tc.maxWork)
 		}
 		t.Logf("%q selects %d/%d WAL frames and uses %d units; all frames contain its %d-byte fragments",
 			tc.literal, candidates, view.tail.FrameCount(), used, commonWidth)

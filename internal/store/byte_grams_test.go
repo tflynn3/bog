@@ -225,8 +225,8 @@ func TestRetainedByteGramCompleteSixByteWindow(t *testing.T) {
 	}{
 		{"E502AX", 3},
 		{"E502BX", 3},
-		{hit, 54},
-		{miss, 54},
+		{hit, 66},
+		{miss, 66},
 	} {
 		t.Run(tc.literal, func(t *testing.T) {
 			for i := 0; i+5 <= len(tc.literal); i++ {
@@ -258,7 +258,7 @@ func TestRetainedByteGramCompleteSixByteWindow(t *testing.T) {
 
 func TestRetainedByteGramByteSemantics(t *testing.T) {
 	lines := []string{"abcde", "f \x00 café \xff", "XYZ\x00"}
-	filter := NewRetainedByteGramFilter(RetainedByteGramsThroughEight)
+	filter := NewRetainedByteGramFilter(RetainedByteGramsThroughNine)
 	for _, line := range lines {
 		filter.AddLine([]byte(line))
 	}
@@ -289,7 +289,7 @@ func TestRetainedByteGramLongLiteralSampling(t *testing.T) {
 	got := PrepareRetainedByteGramProbes(buffer[:], literal)
 	if got.Count() != MaxRetainedByteGramProbes || RetainedByteGramProbeCount(literal) != MaxRetainedByteGramProbes ||
 		&got.short[0] != &buffer[0] || &got.seven[0] != &buffer[MaxByteGramProbes] ||
-		&got.eight[0] != &buffer[2*MaxByteGramProbes] {
+		&got.eight[0] != &buffer[2*MaxByteGramProbes] || &got.nine[0] != &buffer[3*MaxByteGramProbes] {
 		t.Fatal("long literal exceeded the bounded scratch")
 	}
 	for _, tc := range []struct {
@@ -299,6 +299,7 @@ func TestRetainedByteGramLongLiteralSampling(t *testing.T) {
 		{sixGramSize, func(p RetainedByteGramProbes) []uint64 { return p.short }},
 		{sevenGramSize, func(p RetainedByteGramProbes) []uint64 { return p.seven }},
 		{eightGramSize, func(p RetainedByteGramProbes) []uint64 { return p.eight }},
+		{nineGramSize, func(p RetainedByteGramProbes) []uint64 { return p.nine }},
 	} {
 		probes := tc.region(got)
 		for i := range sampledGrams {
@@ -310,7 +311,7 @@ func TestRetainedByteGramLongLiteralSampling(t *testing.T) {
 			}
 		}
 	}
-	filter := NewRetainedByteGramFilter(RetainedByteGramsThroughEight)
+	filter := NewRetainedByteGramFilter(RetainedByteGramsThroughNine)
 	filter.AddLine([]byte(literal))
 	if !filter.MayContain(got) {
 		t.Fatal("filter rejected a long literal")
@@ -366,8 +367,8 @@ func TestRetainedEightByteGramFilter(t *testing.T) {
 	}{
 		{"E7142AX9", 18},
 		{"E7142BX9", 18},
-		{"E7142AX9-retry", 72},
-		{"E7142BX9-retry", 72},
+		{"E7142AX9-retry", 90},
+		{"E7142BX9-retry", 90},
 		{"\x00\xff\x80\xfe\x01\x02\x03\xff", 18},
 	} {
 		t.Run(tc.literal, func(t *testing.T) {
@@ -383,6 +384,7 @@ func TestRetainedEightByteGramFilter(t *testing.T) {
 				{RetainedByteGramsThroughSix, 4 << 10},
 				{RetainedByteGramsThroughSeven, 8 << 10},
 				{RetainedByteGramsThroughEight, 12 << 10},
+				{RetainedByteGramsThroughNine, 16 << 10},
 			} {
 				filter := NewRetainedByteGramFilter(tier.value)
 				if size := filter.BitmapBytes(); size != tier.bytes || tier.value.BitmapBytes() != tier.bytes {
@@ -402,6 +404,52 @@ func TestRetainedEightByteGramFilter(t *testing.T) {
 				if !filter.MayContain(probes) {
 					t.Fatalf("tier %d rejected the full literal %q", tier.value, tc.literal)
 				}
+			}
+		})
+	}
+}
+
+func TestRetainedNineByteGramFilter(t *testing.T) {
+	for _, tc := range []struct {
+		literal string
+		count   int
+	}{
+		{"E7142AX9Q", 30},
+		{"E7142BX9Q-retry", 102},
+		{"\x00\xff\x80\xfe\x01\x02\x03\xff\x00", 30},
+	} {
+		t.Run(tc.literal, func(t *testing.T) {
+			var buffer [MaxRetainedByteGramProbes]uint64
+			probes := PrepareRetainedByteGramProbes(buffer[:], tc.literal)
+			if count := RetainedByteGramProbeCount(tc.literal); count != tc.count || probes.Count() != uint64(tc.count) {
+				t.Fatalf("counted %d and prepared %d probes, want %d", count, probes.Count(), tc.count)
+			}
+			eight := NewRetainedByteGramFilter(RetainedByteGramsThroughEight)
+			nine := NewRetainedByteGramFilter(RetainedByteGramsThroughNine)
+			for i := 0; i+eightGramSize <= len(tc.literal); i++ {
+				fragment := tc.literal[i : i+eightGramSize]
+				eight.AddLine([]byte(fragment))
+				nine.AddLine([]byte(fragment))
+				if !nine.MayContain(PrepareRetainedByteGramProbes(nil, fragment)) {
+					t.Fatalf("rejected complete eight-byte fragment %q", fragment)
+				}
+			}
+			if !eight.MayContain(probes) || nine.MayContain(probes) {
+				t.Fatal("eight-byte fragments in separate lines failed to distinguish the tiers")
+			}
+			// Change each byte in turn so a hash that drops any one of the
+			// nine bytes fails this check. Test the ninth byte even when zero.
+			window := tc.literal[:nineGramSize]
+			for i := range len(window) {
+				variant := []byte(window)
+				variant[i] ^= 0x40
+				if slices.Equal(PrepareRetainedByteGramProbes(nil, window).nine, PrepareRetainedByteGramProbes(nil, string(variant)).nine) {
+					t.Fatalf("changing byte %d did not change the nine-byte probe", i)
+				}
+			}
+			nine.AddLine([]byte("preamble " + tc.literal + " end"))
+			if !nine.MayContain(probes) {
+				t.Fatal("rejected an exact match")
 			}
 		})
 	}

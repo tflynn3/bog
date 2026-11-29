@@ -12,8 +12,9 @@ import (
 // Each bitmap also has one small bookkeeping node. A full budget merely
 // leaves subsequent frames on the exact scan path.
 const (
-	frameSearchEightByteLimit int64 = 3 << 20
-	frameSearchSevenByteLimit int64 = 5 << 20
+	frameSearchNineByteLimit  int64 = 3 << 20
+	frameSearchEightByteLimit int64 = 4 << 20
+	frameSearchSevenByteLimit int64 = 6 << 20
 	frameSearchByteLimit      int64 = 8 << 20
 )
 
@@ -50,8 +51,11 @@ func (s *frameSearch) prepare() *frameSearchSummary {
 }
 
 func frameSearchTier(used int64) store.RetainedByteGramTier {
-	// An empty pool can cover 256 frames through eight while preserving the
-	// previous 512-frame through-seven coverage. Reserve space for lower tiers.
+	// An empty pool covers 192 frames through nine bytes, including the
+	// 128-frame release workload. Reserve space for lower tiers as it fills.
+	if used+int64(store.RetainedByteGramsThroughNine.BitmapBytes()) <= frameSearchNineByteLimit {
+		return store.RetainedByteGramsThroughNine
+	}
 	if used+int64(store.RetainedByteGramsThroughEight.BitmapBytes()) <= frameSearchEightByteLimit {
 		return store.RetainedByteGramsThroughEight
 	}

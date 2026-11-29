@@ -171,9 +171,9 @@ func TestFrameSearchPrunesBeforeReadAndChecksCandidates(t *testing.T) {
 
 func TestFrameSearchRequiresExactLongLiteral(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
-	// Each eight-byte window is present in the frame, across two rows.
-	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"needle78\"}\n" +
-		"{\"ts\":\"2025-01-01T00:00:01Z\",\"line\":\"eedle78!\"}\n")
+	// Each nine-byte window is present in the frame, across two rows.
+	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"needle78!\"}\n" +
+		"{\"ts\":\"2025-01-01T00:00:01Z\",\"line\":\"eedle78!?\"}\n")
 	rows, err := store.Decode(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -182,9 +182,9 @@ func TestFrameSearchRequiresExactLongLiteral(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := mustCapture(t, l)
-	const literal = "needle78!"
+	const literal = "needle78!?"
 	if !c.lease.frames[0].MayContain(store.PrepareRetainedByteGramProbes(nil, literal)) {
-		t.Fatal("eight-byte windows in separate rows must allow exact scanning")
+		t.Fatal("nine-byte windows in separate rows must allow exact scanning")
 	}
 	if got, err := scanSearchTest(c, literal); err != nil || len(got) != 0 {
 		t.Fatalf("scan %q = %v, %v, want exact miss", literal, got, err)
@@ -195,15 +195,15 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 	baseline := frameSearchBytes.Load()
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
-	const hit, miss = "E7142AX9-retry", "E7142BX9-retry"
+	const hit, miss = "E7142AX9Q-retry", "E7142BX9Q-retry"
 	var windows []string
 	for _, literal := range []string{hit, miss} {
-		for i := 0; i+7 <= len(literal); i++ {
-			windows = append(windows, literal[i:i+7])
+		for i := 0; i+8 <= len(literal); i++ {
+			windows = append(windows, literal[i:i+8])
 		}
 	}
 	decoys := strings.Join(windows, " ")
-	fullBytes := int64(store.RetainedByteGramsThroughEight.BitmapBytes())
+	fullBytes := int64(store.RetainedByteGramsThroughNine.BitmapBytes())
 	surviving := decoys + " incident=" + hit
 	appendSearchLine(t, l, decoys)
 	appendSearchLine(t, l, surviving)
@@ -326,26 +326,31 @@ func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
 	rollback(before)
 	var pressure frameSearch
 	defer pressure.discardUntil(nil)
-	const releaseFrames = 192 // 12,288 rows in batches of 64.
-	fullBytes := store.RetainedByteGramsThroughEight.BitmapBytes()
+	const releaseFrames = 128 // 12,288 rows in batches of 96.
+	fullBytes := store.RetainedByteGramsThroughNine.BitmapBytes()
 	for i := range releaseFrames {
 		summary := pressure.prepare()
 		if summary == nil || summary.filter.BitmapBytes() != fullBytes {
-			t.Fatalf("frame %d lost through-eight coverage", i)
+			t.Fatalf("frame %d lost through-nine coverage", i)
 		}
 	}
 	if got, want := frameSearchBytes.Load()-before, int64(releaseFrames*fullBytes); got != want {
 		t.Fatalf("release workload holds %d bitmap bytes, want %d", got, want)
 	}
-	t.Logf("%d through-eight WAL summaries hold %d bitmap bytes", releaseFrames, frameSearchBytes.Load()-before)
-	sevenBytes := store.RetainedByteGramsThroughSeven.BitmapBytes()
-	for frameSearchBytes.Load() < frameSearchSevenByteLimit {
-		summary := pressure.prepare()
-		if summary == nil {
-			t.Fatal("summary capacity exhausted early")
-		}
-		if size := summary.filter.BitmapBytes(); size != fullBytes && size != sevenBytes {
-			t.Fatalf("bitmap backing fell to %d bytes before the through-seven cap", size)
+	t.Logf("%d through-nine WAL summaries hold %d bitmap bytes", releaseFrames, frameSearchBytes.Load()-before)
+	for _, step := range []struct {
+		tier  store.RetainedByteGramTier
+		limit int64
+	}{
+		{store.RetainedByteGramsThroughNine, frameSearchNineByteLimit},
+		{store.RetainedByteGramsThroughEight, frameSearchEightByteLimit},
+		{store.RetainedByteGramsThroughSeven, frameSearchSevenByteLimit},
+	} {
+		size := step.tier.BitmapBytes()
+		for frameSearchBytes.Load()+int64(size) <= step.limit {
+			if summary := pressure.prepare(); summary == nil || summary.filter.BitmapBytes() != size {
+				t.Fatalf("tier %d lost coverage before %d-byte limit", step.tier, step.limit)
+			}
 		}
 	}
 	for frameSearchBytes.Load() < frameSearchByteLimit-shortBytes {

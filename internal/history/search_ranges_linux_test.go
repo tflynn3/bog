@@ -128,7 +128,7 @@ func TestRetainedSearchRanges(t *testing.T) {
 			}
 
 			absent := all
-			absent.Contains = "???????"
+			absent.Contains = "?????????"
 			probeCount := uint64(store.RetainedByteGramProbeCount(absent.Contains))
 			probeBudget := 1 + uint64(bits.Len(uint(len(seg.points)))) + probeCount
 			rangeSeekBudget := uint64(bits.Len(uint(len(seg.search))))
@@ -304,10 +304,10 @@ func TestRetainedCommonSixByteRangeWork(t *testing.T) {
 			line.WriteString(" incident=" + hit)
 		}
 		if i == 16 {
-			line.WriteString(" needle78")
+			line.WriteString(" needle78!")
 		}
 		if i == 17 {
-			line.WriteString(" eedle78!")
+			line.WriteString(" eedle78!?")
 		}
 		for j := 0; line.Len() < 980; j++ {
 			fmt.Fprintf(&line, " hop=%d peer=10.0.0.%d route=/svc/%d", j, 1+(i+j)%61, (i+j)%31)
@@ -362,9 +362,9 @@ func TestRetainedCommonSixByteRangeWork(t *testing.T) {
 		t.Logf("%q scan work: %d units", q.Contains, retainedSearchWorkUsed(t, work, budget))
 	}
 	q := all
-	q.Contains = "needle78!"
+	q.Contains = "needle78!?"
 	if !seg.search[0].filter.MayContain(store.PrepareRetainedByteGramProbes(nil, q.Contains)) {
-		t.Fatal("separate eight-byte windows must admit an exact scan")
+		t.Fatal("separate nine-byte windows must admit an exact scan")
 	}
 	visit := func(checkpoint.BlockRow) error { return errors.New("unexpected match") }
 	if err := reader.ScanWithWork(t.Context(), q, visit, store.NewQueryWork(t.Context(), 512)); !errors.Is(err, store.ErrQueryWorkExhausted) {
@@ -377,6 +377,7 @@ func TestRetainedRangeBitmapBudget(t *testing.T) {
 	short := store.RetainedByteGramsThroughSix.BitmapBytes()
 	seven := store.RetainedByteGramsThroughSeven.BitmapBytes()
 	eight := store.RetainedByteGramsThroughEight.BitmapBytes()
+	nine := store.RetainedByteGramsThroughNine.BitmapBytes()
 	line := make([]byte, searchRangeBytes)
 	for _, tc := range []struct {
 		name              string
@@ -387,6 +388,7 @@ func TestRetainedRangeBitmapBudget(t *testing.T) {
 		{"short only", seven - 1, (seven - 1) / short, short},
 		{"seven-byte", 2 * seven, 2, seven},
 		{"eight-byte", 2 * eight, 2, eight},
+		{"nine-byte", 2 * nine, 2, nine},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newSearchRangeBuilder(checkpoint.BlockInfo{DecodedSize: 4 * len(line), Rows: 4}, tc.budget)
@@ -412,13 +414,21 @@ func TestRetainedRangeBitmapBudget(t *testing.T) {
 }
 
 func TestRetainedCommonSevenByteRangeWork(t *testing.T) {
+	testRetainedCommonFragmentRangeWork(t, 7, "E7142AX9-retry", "E7142BX9-retry")
+}
+
+func TestRetainedCommonEightByteRangeWork(t *testing.T) {
+	testRetainedCommonFragmentRangeWork(t, 8, "E7142AX9Q-retry", "E7142BX9Q-retry")
+}
+
+func testRetainedCommonFragmentRangeWork(t *testing.T, width int, hit, miss string) {
+	t.Helper()
 	const total = 16384
-	const hit, miss = "E7142AX9-retry", "E7142BX9-retry"
 	const budget = 4_194_304
 	var windows []string
 	for _, literal := range []string{hit, miss} {
-		for i := 0; i+7 <= len(literal); i++ {
-			windows = append(windows, literal[i:i+7])
+		for i := 0; i+width <= len(literal); i++ {
+			windows = append(windows, literal[i:i+width])
 		}
 	}
 	decoys := strings.Join(windows, " ")
@@ -435,13 +445,17 @@ func TestRetainedCommonSevenByteRangeWork(t *testing.T) {
 		}
 		line = append(line, ' ')
 		line = append(line, decoys...)
-		if i == 0 || i == 12000 {
+		if i == 0 || i == 12000 || i == 12001 {
 			line = append(line, (" " + hit)...)
 		}
 		for j := 0; len(line) < 980; j++ {
 			line = fmt.Appendf(line, " hop=%d peer=10.0.0.%d route=/svc/%d", j, 1+(i+j)%61, (i+j)%31)
 		}
-		rows[i] = row(epoch.Add(time.Duration(i)*time.Millisecond), uint64(i), string(line[:980]))
+		ms := i
+		if i == 12001 {
+			ms = 12000
+		}
+		rows[i] = row(epoch.Add(time.Duration(ms)*time.Millisecond), uint64(i), string(line[:980]))
 	}
 	dir, _ := dictionarySearchFixture(t, rows)
 	ctx := t.Context()
@@ -470,23 +484,26 @@ func TestRetainedCommonSevenByteRangeWork(t *testing.T) {
 			backing += r.filter.BitmapBytes()
 		}
 	}
-	if ranges == 0 || backing != ranges*store.RetainedByteGramsThroughEight.BitmapBytes() || backing > generationSearchBitmapLimit {
+	if ranges == 0 || backing != ranges*store.RetainedByteGramsThroughNine.BitmapBytes() || backing > generationSearchBitmapLimit {
 		t.Fatalf("generation has %d ranges with %d bytes of bitmap backing", ranges, backing)
 	}
 	t.Logf("%d ranges use %d bitmap bytes", ranges, backing)
 
-	want := []checkpoint.BlockRow{rows[0], rows[12000]}
+	want := []checkpoint.BlockRow{rows[0], rows[12000], rows[12001]}
 	for _, tc := range []struct {
-		literal string
-		rows    []checkpoint.BlockRow
+		literal       string
+		rows          []checkpoint.BlockRow
+		maxCandidates int
+		maxWork       uint64
 	}{
-		{hit, want}, {miss, nil}, {hit[:8], want}, {miss[:8], nil},
+		{hit, want, 4, 1 << 20}, {miss, nil, 0, 32 << 10},
+		{hit[:width+1], want, 4, 1 << 20}, {miss[:width+1], nil, 0, 32 << 10},
 	} {
 		t.Run(tc.literal, func(t *testing.T) {
 			probes := store.PrepareRetainedByteGramProbes(nil, tc.literal)
-			var sevenByteProbes []store.RetainedByteGramProbes
-			for i := 0; i+7 <= len(tc.literal); i++ {
-				sevenByteProbes = append(sevenByteProbes, store.PrepareRetainedByteGramProbes(nil, tc.literal[i:i+7]))
+			var fragmentProbes []store.RetainedByteGramProbes
+			for i := 0; i+width <= len(tc.literal); i++ {
+				fragmentProbes = append(fragmentProbes, store.PrepareRetainedByteGramProbes(nil, tc.literal[i:i+width]))
 			}
 			var candidates int
 			for _, seg := range g.segments {
@@ -494,9 +511,9 @@ func TestRetainedCommonSevenByteRangeWork(t *testing.T) {
 					t.Fatal("fixture contains an unindexed segment")
 				}
 				for _, r := range seg.search {
-					for _, fragment := range sevenByteProbes {
+					for _, fragment := range fragmentProbes {
 						if !r.filter.MayContain(fragment) {
-							t.Fatal("range rejected a common seven-byte fragment")
+							t.Fatalf("range rejected a common %d-byte fragment", width)
 						}
 					}
 					if r.filter.MayContain(probes) {
@@ -504,8 +521,8 @@ func TestRetainedCommonSevenByteRangeWork(t *testing.T) {
 					}
 				}
 			}
-			if candidates > len(tc.rows)+2 {
-				t.Fatalf("selected %d of %d ranges for %d matches", candidates, ranges, len(tc.rows))
+			if candidates > tc.maxCandidates {
+				t.Fatalf("selected %d of %d ranges, want at most %d", candidates, ranges, tc.maxCandidates)
 			}
 
 			q := Query{Start: epoch, End: epoch.Add(total * time.Millisecond), Contains: tc.literal}
@@ -521,7 +538,12 @@ func TestRetainedCommonSevenByteRangeWork(t *testing.T) {
 			if !slices.Equal(got, tc.rows) {
 				t.Fatalf("returned %d rows, want %d exact rows", len(got), len(tc.rows))
 			}
-			t.Logf("selected %d/%d ranges and charged %d work units", candidates, ranges, retainedSearchWorkUsed(t, work, budget))
+			used := retainedSearchWorkUsed(t, work, budget)
+			if used > tc.maxWork {
+				t.Fatalf("charged %d units, want at most %d", used, tc.maxWork)
+			}
+			t.Logf("selected %d/%d ranges and charged %d units; each %d-byte fragment selects all ranges",
+				candidates, ranges, used, width)
 		})
 	}
 }

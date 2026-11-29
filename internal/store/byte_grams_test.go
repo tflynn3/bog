@@ -14,15 +14,27 @@ func TestByteGramFilter(t *testing.T) {
 	filter.AddLine([]byte("OOM"))
 	filter.AddLine([]byte("abcd"))
 	filter.AddLine([]byte("wxyz"))
+	filter.AddLine([]byte("E7"))
+	filter.AddLine([]byte{0, 0xff, 0})
+	filter.AddLine(nil)
+	filter.AddLine([]byte("x"))
 	for _, tc := range []struct {
 		literal string
 		probes  int
 		want    bool
 	}{
 		{"", 0, true},
-		{"é", 0, true},
+		{"Z", 0, true},
+		{"é", 3, true},
+		{"É", 3, false},
 		{"é/", 3, true},
 		{"€", 3, true},
+		{"E7", 3, true},
+		{"e7", 3, false},
+		{"Z9", 3, false},
+		{"dw", 3, false}, // This pair would cross a row boundary.
+		{"\x00\xff", 3, true},
+		{"\xff\x00", 3, true},
 		{"OOM", 3, true},
 		{"oom", 3, false},
 		{"EIO", 3, false},
@@ -47,6 +59,19 @@ func TestByteGramFilter(t *testing.T) {
 				t.Fatal("unavailable filter rejected exact scanning")
 			}
 		})
+	}
+}
+
+func TestByteGramPairFalsePositive(t *testing.T) {
+	var empty, filter ByteGramFilter
+	probes := AppendByteGramProbes(nil, "E7")
+	if empty.MayContain(probes) {
+		t.Fatal("empty summary admitted a two-byte candidate")
+	}
+	// These pairs collectively set the three probe bits for E7.
+	filter.AddLine([]byte("6K h0 d+"))
+	if !filter.MayContain(probes) {
+		t.Fatal("pair collision fixture must require exact verification")
 	}
 }
 

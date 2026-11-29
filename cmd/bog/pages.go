@@ -262,7 +262,7 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 		lower = after.Time
 	}
 	var tail tailPrefix
-	// Charge for the three- or four-byte probes before building or testing
+	// Charge for the byte-gram probes before building or testing
 	// them. A frame without a summary still needs the exact scan below.
 	var probeBuffer [store.MaxByteGramProbes]uint64
 	var probes []uint64

@@ -21,7 +21,7 @@ import (
 )
 
 const rawPruningWorkBudget = 4_194_304
-const unindexedAbsentLiteral = "ZZ"
+const unindexedAbsentLiteral = "?"
 
 func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	const (
@@ -65,9 +65,9 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 
 	p := start()
 	epoch := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
-	stamp := func(i int) time.Time { return epoch.Add(time.Duration(i) * 200 * time.Millisecond) }
-	var rareRows, oomRows, lowercaseRows []store.Row
-	ingestCtx, cancelIngest := context.WithTimeout(t.Context(), 25*time.Second)
+	stamp := func(i int) time.Time { return epoch.Add(time.Duration(i) * time.Millisecond) }
+	var rareRows, markedRows, lowercaseRows []store.Row
+	ingestCtx, cancelIngest := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancelIngest()
 	ingestStarted := time.Now()
 	for first := 0; first < totalRows; first += batchRows {
@@ -81,7 +81,7 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 			row := store.Row{TS: ts, Line: line}
 			switch i {
 			case 1024, 12000:
-				oomRows = append(oomRows, row)
+				markedRows = append(markedRows, row)
 			case 1025, 11999:
 				lowercaseRows = append(lowercaseRows, row)
 			case 15000, 16000:
@@ -96,6 +96,7 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	}
 	cancelIngest()
 	ingestDone := time.Now()
+	t.Logf("ingested %d rows in %s", totalRows, ingestDone.Sub(ingestStarted))
 
 	publishCtx, cancelPublish := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancelPublish()
@@ -143,15 +144,15 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 		}
 		return header.Get("Bog-Next-Cursor")
 	}
-	walk := func(ctx context.Context) {
+	walk := func(ctx context.Context, literal string) {
 		t.Helper()
 		params.Set("page", "1")
 		params.Set("limit", "1")
 		// Opening must pay for lookahead and certification within the same budget.
-		cursor := query(ctx, "OOM", true, oomRows[:1])
+		cursor := query(ctx, literal, true, markedRows[:1])
 		params.Del("page")
 		params.Set("cursor", cursor)
-		query(ctx, "OOM", false, oomRows[1:])
+		query(ctx, literal, false, markedRows[1:])
 		params.Del("cursor")
 		params.Set("limit", "10")
 	}
@@ -159,16 +160,16 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 		literal string
 		rows    []store.Row
 	}{
-		{rare, rareRows}, {absent, nil}, {"OOM", oomRows}, {"EIO", nil},
+		{"E7", markedRows}, {"=E7", markedRows}, {"e=E7", markedRows}, {"e7", lowercaseRows}, {"Z9", nil},
+		{rare, rareRows}, {absent, nil}, {"OOM", markedRows}, {"EIO", nil}, {"oom", lowercaseRows}, {"€", markedRows},
 	}
 	queryCtx, cancelQuery := context.WithTimeout(t.Context(), 50*time.Second)
 	defer cancelQuery()
 	for _, search := range searches {
 		measureRawPruningLatency(t, search.literal, func() { query(queryCtx, search.literal, false, search.rows) })
 	}
-	query(queryCtx, "oom", false, lowercaseRows)
-	query(queryCtx, "€", false, oomRows)
-	walk(queryCtx)
+	walk(queryCtx, "E7")
+	walk(queryCtx, "OOM")
 	params.Set("contains", unindexedAbsentLiteral)
 	expectRawPruningWorkExhaustion(t, client, queryCtx, params)
 
@@ -192,9 +193,8 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	for _, search := range searches {
 		query(t.Context(), search.literal, false, search.rows)
 	}
-	query(t.Context(), "oom", false, lowercaseRows)
-	query(t.Context(), "€", false, oomRows)
-	walk(t.Context())
+	walk(t.Context(), "E7")
+	walk(t.Context(), "OOM")
 	checkCheckpointProcessMemory(t, p)
 	stop(p)
 }
@@ -227,26 +227,26 @@ func retainedPruningFixtureLine(i int, rare string) string {
 	line := make([]byte, 0, 1024)
 	switch i % 3 {
 	case 0:
-		line = fmt.Appendf(line, "app WARN checkout req=%d elapsed_ms=%d", i, i%503)
+		line = fmt.Appendf(line, "app WARN checkout req=%d ms=%d", i, i%503)
 	case 1:
 		line = fmt.Appendf(line, "access 192.0.2.%d GET /orders/%d 502", 1+i%254, i%997)
 	case 2:
-		line = fmt.Appendf(line, "kernel INFO dev=vd%d block=%d io_retry", i%8, i)
+		line = fmt.Appendf(line, "kernel WARN dev=vd%d block=%d retry", i%8, i)
 	}
 	switch i {
 	case 12:
-		line = append(line, " a2h c6t gyn"...)
+		line = append(line, " ai5 alF ai>"...)
 	case 1024, 12000:
-		line = append(line, " code=OOM cost=€"...)
+		line = append(line, " code=E7 error=OOM cost=€"...)
 	case 1025, 11999:
-		line = append(line, " code=oom"...)
+		line = append(line, " code=e7 error=oom"...)
 	case 15000, 16000:
 		line = append(line, ' ')
 		line = append(line, rare...)
 	}
 	for j := 0; len(line) < 980; j++ {
-		line = fmt.Appendf(line, " hop=%d peer=10.0.%d.%d route=/svc/%d retries=%d",
-			j, (i+j)%31, 1+(i+7*j)%254, (i+j)%83, (i+j)%3)
+		line = fmt.Appendf(line, " hop=%d peer=10.0.%d.%d route=/svc/%d",
+			j, (i+j)%31, 1+(i+7*j)%254, (i+j)%83)
 	}
 	return string(line[:980])
 }
@@ -280,11 +280,13 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 			dir := privateDataDir(t)
 			start := func() *child {
 				t.Helper()
+				started := time.Now()
 				p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "",
 					"-query-work-budget="+strconv.Itoa(rawPruningWorkBudget))
 				healthCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 				defer cancel()
 				waitForCrashTestHealth(t, healthCtx, client, p, addr.Port)
+				t.Logf("time to healthy listener: %s", time.Since(started))
 				return p
 			}
 			fixture := func(i int) store.Row {
@@ -294,6 +296,9 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 					if i == 19456 {
 						ms = 100
 					}
+				}
+				if !tc.mixed && i == 12288 {
+					ms = 12287
 				}
 				return store.Row{TS: stamp(ms), Line: committedWALFixtureLine(i, tc.mixed, slices.Contains(tc.matches, i))}
 			}
@@ -368,7 +373,9 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 				return h.Get("Bog-Next-Cursor"), body
 			}
 			p := start()
+			ingestStarted := time.Now()
 			ingest(ctx, 0, end, 30*time.Second)
+			t.Logf("ingested %d rows in %s", end, time.Since(ingestStarted))
 			if tc.mixed {
 				publishCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				defer cancel()
@@ -390,7 +397,7 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 				walks := []struct {
 					literal string
 					cursor  string
-				}{{literal: rare}, {literal: "OOM"}}
+				}{{literal: rare}, {literal: "OOM"}, {literal: "E7"}}
 				for i := range walks {
 					params.Set("contains", walks[i].literal)
 					walks[i].cursor, _ = query(walkCtx, true, 1535)
@@ -422,7 +429,8 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 					literal string
 					ids     []int
 				}{
-					{rare, tc.matches}, {absent, nil}, {"OOM", []int{1024, 12000}}, {"EIO", nil},
+					{"Z9", nil}, {"µ", []int{1024, 12287}}, {rare, tc.matches}, {absent, nil},
+					{"OOM", []int{1024, 12000}}, {"EIO", nil},
 				} {
 					params.Set("contains", search.literal)
 					measureRawPruningLatency(t, search.literal, func() { query(queryCtx, false, search.ids...) })
@@ -461,6 +469,21 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 				expectRawPruningWorkExhaustion(t, client, queryCtx, params)
 				params.Del("page")
 				params.Set("limit", "10")
+
+				// Append a matching row at the timestamp of the last captured
+				// match. Only a fresh query can see the newly acknowledged row.
+				params.Set("contains", "µ")
+				params.Set("page", "1")
+				params.Set("limit", "1")
+				cursor, _ := query(queryCtx, true, 1024)
+				ingest(queryCtx, 12288, 12289, 2*time.Second)
+				params.Del("page")
+				params.Set("cursor", cursor)
+				query(queryCtx, false, 12287)
+				params.Del("cursor")
+				params.Set("limit", "10")
+				query(queryCtx, false, 1024, 12287, 12288)
+				assertCheckpoint(queryCtx, 0)
 				cancel()
 				checkCheckpointProcessMemory(t, p)
 				client.http.CloseIdleConnections()
@@ -475,6 +498,10 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 				query(ctx, false, tc.matches...)
 				params.Set("contains", absent)
 				query(ctx, false)
+				params.Set("contains", "Z9")
+				query(ctx, false)
+				params.Set("contains", "µ")
+				query(ctx, false, 1024, 12287, 12288)
 				checkThreeByteQueries(ctx)
 				checkCheckpointProcessMemory(t, p)
 			}
@@ -500,27 +527,31 @@ func committedWALFixtureLine(i int, mixed, rare bool) string {
 	} else {
 		switch i % 3 {
 		case 0:
-			line = fmt.Appendf(line, "app WARN checkout req=%d", i)
+			line = fmt.Appendf(line, "app WARN job=%d ms=%d", i, i%503)
 		case 1:
-			line = fmt.Appendf(line, "access 192.0.2.%d GET /orders/%d 502", 1+i%254, i)
+			line = fmt.Appendf(line, "access 198.51.100.%d GET /jobs/%d 503", 1+i%254, i%997)
 		case 2:
-			line = fmt.Appendf(line, "kernel INFO dev=vd%d block=%d io_retry", i%8, i)
+			line = fmt.Appendf(line, "kernel WARN dev=vd%d block=%d retry", i%8, i)
 		}
 	}
 	if rare {
 		line = append(line, " fault=RESET/svc"...)
 		if mixed {
-			line = append(line, " code=OOM"...)
+			line = append(line, " code=OOM marker=E7"...)
 		}
 	}
 	if !mixed {
 		switch i {
 		case 12:
-			line = append(line, " a2h c6t gyn"...)
+			line = append(line, " ai5 alF ai>"...)
 		case 1024, 12000:
 			line = append(line, " code=OOM cost=€"...)
 		case 1025, 11999:
 			line = append(line, " code=oom"...)
+		}
+		switch i {
+		case 1024, 12287, 12288:
+			line = append(line, " unit=µ"...)
 		}
 	}
 	for j := 0; len(line) < 980; j++ {
@@ -555,7 +586,7 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 	req := httpapi.PageRequest{Limit: 1, Filter: httpapi.PageFilter{
 		Start: start, End: start.Add(time.Minute),
 	}}
-	for _, literal := range []string{"EIO", "missing marker"} {
+	for _, literal := range []string{"Z9", "EIO", "missing marker"} {
 		t.Run(literal, func(t *testing.T) {
 			req.Filter.Contains = literal
 			probes := uint64(store.ByteGramProbeCount(literal))

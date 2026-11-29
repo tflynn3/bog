@@ -1,16 +1,29 @@
-# Bog 1.9 O1 journeys
+# Bog 1.10 O1 journeys
 
-Run `run.sh` inside the Bog 1.9 acceptance image
-`docker.io/library/bog-verifier@sha256:ad471fa4bdb5b543d7b2c50a1ca297228ca04c8b701c7155bf6dba6b3f4423e4`.
+Run `run.sh` with the conductor-supplied frozen Bog 1.10 acceptance image
+`docker.io/library/bog-verifier@sha256:666590be879a4de3c6e365cd1f627fe9034be6176607fc5199d2550471241091`.
+The launcher defaults to `/verifier/verify.sh`. Set `BOG_VERIFIER_ENTRYPOINT`
+when the supplied verifier entrypoint is at another path. The configured
+entrypoint must support both `bog/1.10/O1/J1` and `bog/1.10/O1/J2`.
 Supply either `SLIPWAY_REPOSITORY`, `SLIPWAY_CANDIDATE_BRANCH`, and
 `SLIPWAY_CANDIDATE_COMMIT`, or `SLIPWAY_PARAM_REPOSITORY`,
-`SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. The commit must be a
+`SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. If any managed lease
+input is set, supply all three managed lease inputs. The commit must be a
 full lowercase SHA-1. The managed verifier fetches and checks the candidate.
-The wrapper selects `bog/1.9/O1/J1` and `bog/1.9/O1/J2` and returns the
-verifier's status. J1 checks startup diagnostics for an existing WAL
-without owner write access after a clean shutdown. J2 checks diagnostics
-for an existing commit marker without owner read access after a crash.
-Both verify exact query results after the operator restores access.
+The wrapper selects `bog/1.10/O1/J1` and `bog/1.10/O1/J2` and returns the
+verifier's status. The 1.10 journeys use the default Linux listener
+with `BOG_CAPACITY_CONTROL` unset. J1 checks
+retirement, isolation between walks, and exact query results after restart.
+J2 fills all 64 capture slots and checks that one retirement admits one
+replacement walk and a repeated request leaves all slots occupied. Both
+require clean SIGTERM shutdown.
+
+The prior Bog 1.9 verifier image was
+`docker.io/library/bog-verifier@sha256:ad471fa4bdb5b543d7b2c50a1ca297228ca04c8b701c7155bf6dba6b3f4423e4`.
+Its J1 checked startup diagnostics for an existing WAL without owner write
+access after a clean shutdown. Its J2 checked diagnostics for an existing
+commit marker without owner read access after a crash. Both verified exact
+query results after the operator restored access.
 
 The prior Bog 1.8 verifier image was
 `docker.io/library/bog-verifier@sha256:0152933f52ffdecf05eae950b4e7b1b30e4945d3121ce36b2f416f137a365057`.

@@ -146,13 +146,20 @@ func (s *queryCaptures) retire(c *queryCapture) {
 	s.retireByID(c.id)
 }
 
+// Keep source failures distinct from cursor authentication failures.
+type queryCaptureReleaseError struct{ error }
+
+func (e queryCaptureReleaseError) Unwrap() error { return e.error }
+
 func (s *queryCaptures) retireByID(id uint64) error {
 	s.mu.Lock()
 	c := s.live[id]
 	release := c != nil && s.retireLocked(c)
 	s.mu.Unlock()
 	if release {
-		return s.release(c)
+		if err := s.release(c); err != nil {
+			return queryCaptureReleaseError{err}
+		}
 	}
 	return nil
 }

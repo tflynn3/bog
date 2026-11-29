@@ -107,8 +107,8 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	}
 
 	var h scanHeap
-	// One bounded probe array is shared by all cursors. It fits in the
-	// existing fixed scan allowance alongside their seek pages.
+	// All cursors share the same bounded six-, seven-, and eight-byte
+	// probes. Their scratch fits in the fixed scan reservation.
 	var probeBuffer [store.MaxRetainedByteGramProbes]uint64
 	var probes store.RetainedByteGramProbes
 	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))

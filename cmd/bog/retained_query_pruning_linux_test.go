@@ -645,6 +645,21 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 }
 
 func TestCommittedWALCommonSixByteWork(t *testing.T) {
+	testCommittedWALCodeWork(t, 6, "E7142AX-retry", "E7142BX-retry", []int{1024, 12287}, 512<<10,
+		func(i int, hit bool) store.Row {
+			return store.Row{TS: fiveByteTimestamp(i), Line: incidentCodeFixtureLine(i, hit, true)}
+		})
+}
+
+func TestCommittedWALCommonSevenByteWork(t *testing.T) {
+	testCommittedWALCodeWork(t, 7, eightBytePruningHit, eightBytePruningMiss, []int{1024, 12286, 12287}, rawPruningWorkBudget,
+		func(i int, hit bool) store.Row {
+			return store.Row{TS: eightBytePruningTimestamp(i, true), Line: eightBytePruningLine(i, hit)}
+		})
+}
+
+func testCommittedWALCodeWork(t *testing.T, commonWidth int, hit, miss string, matches []int, budget uint64, fixture func(int, bool) store.Row) {
+	t.Helper()
 	s, err := openRetained(privateDataDir(t))
 	requireCheckpointOK(t, err)
 	t.Cleanup(func() {
@@ -658,8 +673,8 @@ func TestCommittedWALCommonSixByteWork(t *testing.T) {
 	for first := 0; first < total; first += batch {
 		rows := make([]store.Row, 0, batch)
 		for i := first; i < first+batch; i++ {
-			rare := i == 1024 || i == 12287
-			row := store.Row{TS: fiveByteTimestamp(i), Line: incidentCodeFixtureLine(i, rare, true)}
+			rare := slices.Contains(matches, i)
+			row := fixture(i, rare)
 			rows = append(rows, row)
 			if rare {
 				hits = append(hits, row)
@@ -681,22 +696,22 @@ func TestCommittedWALCommonSixByteWork(t *testing.T) {
 		want          []store.Row
 		maxCandidates int
 	}{
-		{"E7142AX", hits, 6},
-		{"E7142BX", nil, 6},
-		{"E7142AX-retry", hits, 6},
-		{"E7142BX-retry", nil, 6},
+		{hit[:commonWidth+1], hits, 6},
+		{miss[:commonWidth+1], nil, 6},
+		{hit, hits, 6},
+		{miss, nil, 6},
 	} {
 		req.Filter.Contains = tc.literal
 		probes := store.PrepareRetainedByteGramProbes(nil, tc.literal)
-		var sixByteProbes []store.RetainedByteGramProbes
-		for i := 0; i+6 <= len(tc.literal); i++ {
-			sixByteProbes = append(sixByteProbes, store.PrepareRetainedByteGramProbes(nil, tc.literal[i:i+6]))
+		var fragmentProbes []store.RetainedByteGramProbes
+		for i := 0; i+commonWidth <= len(tc.literal); i++ {
+			fragmentProbes = append(fragmentProbes, store.PrepareRetainedByteGramProbes(nil, tc.literal[i:i+commonWidth]))
 		}
 		candidates := 0
 		requireCheckpointOK(t, view.tail.Scan(req.Filter.Start, req.Filter.End, func(f wal.Frame) (bool, error) {
-			for _, fragment := range sixByteProbes {
+			for _, fragment := range fragmentProbes {
 				if !f.MayContain(fragment) {
-					t.Fatalf("WAL frame %d lacks common six-byte fragments of %q", f.FirstOrdinal, tc.literal)
+					t.Fatalf("WAL frame %d lacks common %d-byte fragments of %q", f.FirstOrdinal, commonWidth, tc.literal)
 				}
 			}
 			if f.MayContain(probes) {
@@ -707,7 +722,6 @@ func TestCommittedWALCommonSixByteWork(t *testing.T) {
 		if candidates > tc.maxCandidates {
 			t.Fatalf("%q selects %d/%d WAL frames, want at most %d", tc.literal, candidates, view.tail.FrameCount(), tc.maxCandidates)
 		}
-		const budget = 512 << 10
 		work := store.NewQueryWork(t.Context(), budget)
 		page, err := view.page(t.Context(), req, nil, work)
 		requireCheckpointOK(t, err)
@@ -727,6 +741,7 @@ func TestCommittedWALCommonSixByteWork(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		t.Logf("%q selects %d/%d WAL frames and uses %d units; all frames contain its six-byte fragments", tc.literal, candidates, view.tail.FrameCount(), used)
+		t.Logf("%q selects %d/%d WAL frames and uses %d units; all frames contain its %d-byte fragments",
+			tc.literal, candidates, view.tail.FrameCount(), used, commonWidth)
 	}
 }

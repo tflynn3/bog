@@ -12,9 +12,9 @@ import (
 // Each bitmap also has one small bookkeeping node. A full budget merely
 // leaves subsequent frames on the exact scan path.
 const (
-	frameSearchByteLimit  int64 = 8 << 20
-	frameSearchShortBytes       = int64(store.ByteGramFilterBytes)
-	frameSearchFullBytes        = frameSearchShortBytes + store.SevenByteGramFilterBytes
+	frameSearchEightByteLimit int64 = 3 << 20
+	frameSearchSevenByteLimit int64 = 5 << 20
+	frameSearchByteLimit      int64 = 8 << 20
 )
 
 var frameSearchBytes atomic.Int64
@@ -38,21 +38,30 @@ func (s *frameSearch) prepare() *frameSearchSummary {
 	}
 	for {
 		used := frameSearchBytes.Load()
-		if used > frameSearchByteLimit-frameSearchShortBytes {
+		tier := frameSearchTier(used)
+		if tier == store.RetainedByteGramsNone {
 			return nil
 		}
-		// Leave at least half the total capacity available to short-only
-		// summaries when multiple tails or many small frames are live.
-		withSeven := used <= frameSearchByteLimit/2-frameSearchFullBytes
-		size := frameSearchShortBytes
-		if withSeven {
-			size = frameSearchFullBytes
-		}
-		if frameSearchBytes.CompareAndSwap(used, used+size) {
-			s.head = &frameSearchSummary{tail: s, next: s.head, filter: store.NewRetainedByteGramFilter(withSeven)}
+		if frameSearchBytes.CompareAndSwap(used, used+int64(tier.BitmapBytes())) {
+			s.head = &frameSearchSummary{tail: s, next: s.head, filter: store.NewRetainedByteGramFilter(tier)}
 			return s.head
 		}
 	}
+}
+
+func frameSearchTier(used int64) store.RetainedByteGramTier {
+	// An empty pool can cover 256 frames through eight while preserving the
+	// previous 512-frame through-seven coverage. Reserve space for lower tiers.
+	if used+int64(store.RetainedByteGramsThroughEight.BitmapBytes()) <= frameSearchEightByteLimit {
+		return store.RetainedByteGramsThroughEight
+	}
+	if used+int64(store.RetainedByteGramsThroughSeven.BitmapBytes()) <= frameSearchSevenByteLimit {
+		return store.RetainedByteGramsThroughSeven
+	}
+	if used+int64(store.RetainedByteGramsThroughSix.BitmapBytes()) <= frameSearchByteLimit {
+		return store.RetainedByteGramsThroughSix
+	}
+	return store.RetainedByteGramsNone
 }
 
 // addLine runs only during preparation, before anyone can probe the summary.

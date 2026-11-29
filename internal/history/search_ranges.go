@@ -21,30 +21,33 @@ type searchRange struct {
 }
 
 type searchRangeBuilder struct {
-	ranges    []searchRange
-	target    int
-	bytes     int
-	withSeven bool
+	ranges []searchRange
+	target int
+	bytes  int
+	tier   store.RetainedByteGramTier
 }
 
 func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBuilder {
-	limit := budget / store.ByteGramFilterBytes
+	tier := store.RetainedByteGramsThroughSix
+	limit := budget / tier.BitmapBytes()
 	if limit == 0 || info.DecodedSize <= searchRangeBytes {
 		return searchRangeBuilder{}
 	}
-	// Keep the shorter-window coverage when adding a seven-byte bitmap
-	// would more than double the target range size.
-	sevenLimit := budget / (store.ByteGramFilterBytes + store.SevenByteGramFilterBytes)
-	withSeven := info.DecodedSize <= 2*searchRangeBytes*sevenLimit
-	if withSeven {
-		limit = sevenLimit
+	// Prefer longer windows when their backing allows ranges within twice
+	// the target size. Otherwise keep the finer shorter-window coverage.
+	for candidate := store.RetainedByteGramsThroughEight; candidate > tier; candidate-- {
+		fit := budget / candidate.BitmapBytes()
+		if info.DecodedSize <= 2*searchRangeBytes*fit {
+			tier, limit = candidate, fit
+			break
+		}
 	}
 	limit = min(limit, info.Rows)
 	target := max(searchRangeBytes, (info.DecodedSize+limit-1)/limit)
 	return searchRangeBuilder{
-		ranges:    make([]searchRange, 0, (info.DecodedSize+target-1)/target),
-		target:    target,
-		withSeven: withSeven,
+		ranges: make([]searchRange, 0, (info.DecodedSize+target-1)/target),
+		target: target,
+		tier:   tier,
 	}
 }
 
@@ -59,7 +62,7 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 		b.ranges = b.ranges[:len(b.ranges)+1]
 		b.ranges[len(b.ranges)-1] = searchRange{
 			seekPoint: seekPoint{key: key, position: pos},
-			filter:    store.NewRetainedByteGramFilter(b.withSeven),
+			filter:    store.NewRetainedByteGramFilter(b.tier),
 		}
 		b.bytes = 0
 	}

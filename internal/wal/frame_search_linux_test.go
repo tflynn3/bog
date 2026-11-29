@@ -171,9 +171,9 @@ func TestFrameSearchPrunesBeforeReadAndChecksCandidates(t *testing.T) {
 
 func TestFrameSearchRequiresExactLongLiteral(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
-	// Each seven-byte window is present in the frame, across two rows.
-	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"needle7\"}\n" +
-		"{\"ts\":\"2025-01-01T00:00:01Z\",\"line\":\"eedle7!\"}\n")
+	// Each eight-byte window is present in the frame, across two rows.
+	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"needle78\"}\n" +
+		"{\"ts\":\"2025-01-01T00:00:01Z\",\"line\":\"eedle78!\"}\n")
 	rows, err := store.Decode(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -182,9 +182,9 @@ func TestFrameSearchRequiresExactLongLiteral(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := mustCapture(t, l)
-	const literal = "needle7!"
+	const literal = "needle78!"
 	if !c.lease.frames[0].MayContain(store.PrepareRetainedByteGramProbes(nil, literal)) {
-		t.Fatal("seven-byte windows in separate rows must allow exact scanning")
+		t.Fatal("eight-byte windows in separate rows must allow exact scanning")
 	}
 	if got, err := scanSearchTest(c, literal); err != nil || len(got) != 0 {
 		t.Fatalf("scan %q = %v, %v, want exact miss", literal, got, err)
@@ -195,9 +195,16 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 	baseline := frameSearchBytes.Load()
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
-	const decoys = "codes=E7142A-cancel,F7142AX-retry,E7142B-cancel,F7142BX-retry"
-	const hit = "E7142AX-retry"
-	const surviving = decoys + " incident=" + hit
+	const hit, miss = "E7142AX9-retry", "E7142BX9-retry"
+	var windows []string
+	for _, literal := range []string{hit, miss} {
+		for i := 0; i+7 <= len(literal); i++ {
+			windows = append(windows, literal[i:i+7])
+		}
+	}
+	decoys := strings.Join(windows, " ")
+	fullBytes := int64(store.RetainedByteGramsThroughEight.BitmapBytes())
+	surviving := decoys + " incident=" + hit
 	appendSearchLine(t, l, decoys)
 	appendSearchLine(t, l, surviving)
 	old := mustCapture(t, l)
@@ -212,21 +219,21 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 	if _, err := l.Activate(t.Context(), wrong, old); err == nil || !strings.Contains(err.Error(), "ordinal mismatch") {
 		t.Fatalf("invalid replacement: %v", err)
 	}
-	if got := frameSearchBytes.Load() - baseline; got != 2*frameSearchFullBytes {
+	if got := frameSearchBytes.Load() - baseline; got != 2*fullBytes {
 		t.Fatalf("failed staging left %d charged bytes", got)
 	}
 	retired, err := l.Activate(t.Context(), a, old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	absent := store.PrepareRetainedByteGramProbes(nil, "E7142BX-retry")
+	absent := store.PrepareRetainedByteGramProbes(nil, miss)
 	present := store.PrepareRetainedByteGramProbes(nil, hit)
 	fresh := mustCapture(t, l)
 	if fresh.FrameCount() != 1 || fresh.lease.frames[0].MayContain(absent) || old.FrameCount() != 2 ||
 		old.lease.frames[1].MayContain(absent) || !fresh.lease.frames[0].MayContain(present) {
 		t.Fatal("retarget changed held membership or lost pruning")
 	}
-	if got := frameSearchBytes.Load() - baseline; got != 3*frameSearchFullBytes {
+	if got := frameSearchBytes.Load() - baseline; got != 3*fullBytes {
 		t.Fatalf("pinned predecessor and selected successor charge = %d bytes", got)
 	}
 	// Keep the old summary live through an admitted scan even when its
@@ -260,7 +267,7 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitCaptureTest(t, retired.Drained)
-	if got := frameSearchBytes.Load() - baseline; got != frameSearchFullBytes || !old.lease.frames[1].MayContain(absent) {
+	if got := frameSearchBytes.Load() - baseline; got != fullBytes || !old.lease.frames[1].MayContain(absent) {
 		t.Fatalf("drained tail left summary backing, charge = %d bytes", got)
 	}
 	if err := fresh.Release(); err != nil {
@@ -300,6 +307,7 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 }
 
 func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
+	shortBytes := int64(store.RetainedByteGramsThroughSix.BitmapBytes())
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	before := frameSearchBytes.Load()
 	file := &failingFile{File: l.f.(*os.File)}
@@ -318,12 +326,34 @@ func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
 	rollback(before)
 	var pressure frameSearch
 	defer pressure.discardUntil(nil)
-	for frameSearchBytes.Load() < frameSearchByteLimit-frameSearchShortBytes {
+	const releaseFrames = 192 // 12,288 rows in batches of 64.
+	fullBytes := store.RetainedByteGramsThroughEight.BitmapBytes()
+	for i := range releaseFrames {
+		summary := pressure.prepare()
+		if summary == nil || summary.filter.BitmapBytes() != fullBytes {
+			t.Fatalf("frame %d lost through-eight coverage", i)
+		}
+	}
+	if got, want := frameSearchBytes.Load()-before, int64(releaseFrames*fullBytes); got != want {
+		t.Fatalf("release workload holds %d bitmap bytes, want %d", got, want)
+	}
+	t.Logf("%d through-eight WAL summaries hold %d bitmap bytes", releaseFrames, frameSearchBytes.Load()-before)
+	sevenBytes := store.RetainedByteGramsThroughSeven.BitmapBytes()
+	for frameSearchBytes.Load() < frameSearchSevenByteLimit {
+		summary := pressure.prepare()
+		if summary == nil {
+			t.Fatal("summary capacity exhausted early")
+		}
+		if size := summary.filter.BitmapBytes(); size != fullBytes && size != sevenBytes {
+			t.Fatalf("bitmap backing fell to %d bytes before the through-seven cap", size)
+		}
+	}
+	for frameSearchBytes.Load() < frameSearchByteLimit-shortBytes {
 		if pressure.prepare() == nil {
 			t.Fatal("summary capacity exhausted early")
 		}
 	}
-	rollback(frameSearchByteLimit - frameSearchShortBytes)
+	rollback(frameSearchByteLimit - shortBytes)
 	_, rows := testBatch(t, "needle")
 	appendSearchLine(t, l, "E7142B-cancel F7142BX-retry noise")
 	appendSearchLine(t, l, "needle")
@@ -344,7 +374,7 @@ func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
 		t.Fatalf("single-byte fallback = %v, %v, want %v", got, err, rows)
 	}
 	long := store.PrepareRetainedByteGramProbes(nil, "E7142BX")
-	if c.lease.frames[0].search.filter.BitmapBytes() != int(frameSearchShortBytes) || !c.lease.frames[0].MayContain(long) {
+	if c.lease.frames[0].search.filter.BitmapBytes() != int(shortBytes) || !c.lease.frames[0].MayContain(long) {
 		t.Fatal("six-byte fragments must admit exact verification when seven-byte backing is unavailable")
 	}
 	if got, err := scanSearchTest(c, "E7142BX"); err != nil || len(got) != 0 {

@@ -304,10 +304,10 @@ func TestRetainedCommonSixByteRangeWork(t *testing.T) {
 			line.WriteString(" incident=" + hit)
 		}
 		if i == 16 {
-			line.WriteString(" needle7")
+			line.WriteString(" needle78")
 		}
 		if i == 17 {
-			line.WriteString(" eedle7!")
+			line.WriteString(" eedle78!")
 		}
 		for j := 0; line.Len() < 980; j++ {
 			fmt.Fprintf(&line, " hop=%d peer=10.0.0.%d route=/svc/%d", j, 1+(i+j)%61, (i+j)%31)
@@ -359,20 +359,12 @@ func TestRetainedCommonSixByteRangeWork(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Fatalf("scan %q returned %d rows, want %d exact rows", q.Contains, len(got), len(tc.want))
 		}
-		used := uint64(budget)
-		for n := uint64(budget); n > 0; n >>= 1 {
-			if err := work.Charge(n); err == nil {
-				used -= n
-			} else if !errors.Is(err, store.ErrQueryWorkExhausted) {
-				t.Fatal(err)
-			}
-		}
-		t.Logf("%q scan work: %d units", q.Contains, used)
+		t.Logf("%q scan work: %d units", q.Contains, retainedSearchWorkUsed(t, work, budget))
 	}
 	q := all
-	q.Contains = "needle7!"
+	q.Contains = "needle78!"
 	if !seg.search[0].filter.MayContain(store.PrepareRetainedByteGramProbes(nil, q.Contains)) {
-		t.Fatal("separate seven-byte windows must admit an exact scan")
+		t.Fatal("separate eight-byte windows must admit an exact scan")
 	}
 	visit := func(checkpoint.BlockRow) error { return errors.New("unexpected match") }
 	if err := reader.ScanWithWork(t.Context(), q, visit, store.NewQueryWork(t.Context(), 512)); !errors.Is(err, store.ErrQueryWorkExhausted) {
@@ -382,8 +374,9 @@ func TestRetainedCommonSixByteRangeWork(t *testing.T) {
 }
 
 func TestRetainedRangeBitmapBudget(t *testing.T) {
-	const short = store.ByteGramFilterBytes
-	const full = short + store.SevenByteGramFilterBytes
+	short := store.RetainedByteGramsThroughSix.BitmapBytes()
+	seven := store.RetainedByteGramsThroughSeven.BitmapBytes()
+	eight := store.RetainedByteGramsThroughEight.BitmapBytes()
 	line := make([]byte, searchRangeBytes)
 	for _, tc := range []struct {
 		name              string
@@ -391,8 +384,9 @@ func TestRetainedRangeBitmapBudget(t *testing.T) {
 		backing           int
 	}{
 		{"unavailable", short - 1, 0, 0},
-		{"short only", full - 1, (full - 1) / short, short},
-		{"seven-byte", 2 * full, 2, full},
+		{"short only", seven - 1, (seven - 1) / short, short},
+		{"seven-byte", 2 * seven, 2, seven},
+		{"eight-byte", 2 * eight, 2, eight},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newSearchRangeBuilder(checkpoint.BlockInfo{DecodedSize: 4 * len(line), Rows: 4}, tc.budget)
@@ -415,6 +409,134 @@ func TestRetainedRangeBitmapBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRetainedCommonSevenByteRangeWork(t *testing.T) {
+	const total = 16384
+	const hit, miss = "E7142AX9-retry", "E7142BX9-retry"
+	const budget = 4_194_304
+	var windows []string
+	for _, literal := range []string{hit, miss} {
+		for i := 0; i+7 <= len(literal); i++ {
+			windows = append(windows, literal[i:i+7])
+		}
+	}
+	decoys := strings.Join(windows, " ")
+	rows := make([]checkpoint.BlockRow, total)
+	for i := range rows {
+		line := make([]byte, 0, 1024)
+		switch i % 3 {
+		case 0:
+			line = fmt.Appendf(line, "app WARN req=%d ms=%d", i, i%503)
+		case 1:
+			line = fmt.Appendf(line, "access 192.0.2.%d GET /orders/%d 502", 1+i%254, i)
+		case 2:
+			line = fmt.Appendf(line, "kernel WARN dev=vd%d sector=%d", i%8, i)
+		}
+		line = append(line, ' ')
+		line = append(line, decoys...)
+		if i == 0 || i == 12000 {
+			line = append(line, (" " + hit)...)
+		}
+		for j := 0; len(line) < 980; j++ {
+			line = fmt.Appendf(line, " hop=%d peer=10.0.0.%d route=/svc/%d", j, 1+(i+j)%61, (i+j)%31)
+		}
+		rows[i] = row(epoch.Add(time.Duration(i)*time.Millisecond), uint64(i), string(line[:980]))
+	}
+	dir, _ := dictionarySearchFixture(t, rows)
+	ctx := t.Context()
+	var catalog Catalog
+	cleanup(t, catalog.Close)
+	info, err := catalog.Replace(ctx, dir)
+	requireOK(t, err)
+	if info.DictionaryRows != total {
+		t.Fatalf("checkpoint has %d dictionary rows, want %d", info.DictionaryRows, total)
+	}
+	reader, err := catalog.AcquireCurrent()
+	requireOK(t, err)
+	cleanup(t, reader.Close)
+	g := catalog.current
+	baseline, _, err := loadAuthority(ctx, g.dir, manifestName)
+	requireOK(t, err)
+
+	var ranges, backing int
+	for _, seg := range g.segments {
+		for _, r := range seg.search {
+			_, skip := r.position.Coordinates()
+			if skip != 0 {
+				t.Fatalf("range starts %d rows into a dictionary restart", skip)
+			}
+			ranges++
+			backing += r.filter.BitmapBytes()
+		}
+	}
+	if ranges == 0 || backing != ranges*store.RetainedByteGramsThroughEight.BitmapBytes() || backing > generationSearchBitmapLimit {
+		t.Fatalf("generation has %d ranges with %d bytes of bitmap backing", ranges, backing)
+	}
+	t.Logf("%d ranges use %d bitmap bytes", ranges, backing)
+
+	want := []checkpoint.BlockRow{rows[0], rows[12000]}
+	for _, tc := range []struct {
+		literal string
+		rows    []checkpoint.BlockRow
+	}{
+		{hit, want}, {miss, nil}, {hit[:8], want}, {miss[:8], nil},
+	} {
+		t.Run(tc.literal, func(t *testing.T) {
+			probes := store.PrepareRetainedByteGramProbes(nil, tc.literal)
+			var sevenByteProbes []store.RetainedByteGramProbes
+			for i := 0; i+7 <= len(tc.literal); i++ {
+				sevenByteProbes = append(sevenByteProbes, store.PrepareRetainedByteGramProbes(nil, tc.literal[i:i+7]))
+			}
+			var candidates int
+			for _, seg := range g.segments {
+				if len(seg.search) == 0 {
+					t.Fatal("fixture contains an unindexed segment")
+				}
+				for _, r := range seg.search {
+					for _, fragment := range sevenByteProbes {
+						if !r.filter.MayContain(fragment) {
+							t.Fatal("range rejected a common seven-byte fragment")
+						}
+					}
+					if r.filter.MayContain(probes) {
+						candidates++
+					}
+				}
+			}
+			if candidates > len(tc.rows)+2 {
+				t.Fatalf("selected %d of %d ranges for %d matches", candidates, ranges, len(tc.rows))
+			}
+
+			q := Query{Start: epoch, End: epoch.Add(total * time.Millisecond), Contains: tc.literal}
+			if err := baseline.scan(ctx, q, func(checkpoint.BlockRow) error { return nil }, store.NewQueryWork(ctx, budget)); !errors.Is(err, store.ErrQueryWorkExhausted) {
+				t.Fatalf("scan without summaries = %v, want work exhaustion", err)
+			}
+			work := store.NewQueryWork(ctx, budget)
+			var got []checkpoint.BlockRow
+			requireOK(t, reader.ScanWithWork(ctx, q, func(r checkpoint.BlockRow) error {
+				got = append(got, r)
+				return nil
+			}, work))
+			if !slices.Equal(got, tc.rows) {
+				t.Fatalf("returned %d rows, want %d exact rows", len(got), len(tc.rows))
+			}
+			t.Logf("selected %d/%d ranges and charged %d work units", candidates, ranges, retainedSearchWorkUsed(t, work, budget))
+		})
+	}
+}
+
+func retainedSearchWorkUsed(t *testing.T, work *store.QueryWork, budget uint64) uint64 {
+	t.Helper()
+	used := budget
+	for n := budget; n > 0; n >>= 1 {
+		if err := work.Charge(n); err == nil {
+			used -= n
+		} else if !errors.Is(err, store.ErrQueryWorkExhausted) {
+			t.Fatal(err)
+		}
+	}
+	return used
 }
 
 func checkRangeSelectivity(t *testing.T, s *segment, literal string, maxPossible int) {

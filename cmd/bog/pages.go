@@ -25,7 +25,8 @@ const aggregateScanBytes = 72 << 20
 
 // A frame reservation includes the encoded payload, JSON decoder scratch,
 // and temporary line copies. The remaining charge covers history seek pages,
-// both merge prefixes (including a row considered for lookahead), and positions.
+// both merge prefixes (including a row considered for lookahead), positions,
+// and the bounded byte-gram scratch used by the WAL and history scans.
 func scanBound(limit, frame, line int) uint64 {
 	frame = 1 << bits.Len(uint(max(64<<10, frame)-1))
 	line = 1 << bits.Len(uint(max(256, line)-1))

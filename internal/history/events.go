@@ -374,7 +374,7 @@ func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (er
 		}
 		if !valid {
 			postings = postings[:0]
-			if err := s.index(ctx, b, &scratch, m.NextOrdinal, &postings); err != nil {
+			if err := s.index(ctx, b, &scratch, m.NextOrdinal, &postings, 0); err != nil {
 				return err
 			}
 			if err := s.writeEvents(g.dir, postings); err != nil {

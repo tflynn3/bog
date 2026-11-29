@@ -134,7 +134,7 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	if err := checkpoint.CheckPublication(dir); err != nil {
 		return Generation{}, false, err
 	}
-	next, _, err := loadAuthorityWithEvents(ctx, dir, name, c.events)
+	next, _, err := loadGeneration(ctx, dir, name, validationOptions{search: true, events: c.events})
 	if err != nil {
 		return Generation{}, false, err
 	}

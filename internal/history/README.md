@@ -75,7 +75,13 @@ The merge uses at most one cursor per overlapping segment. Its heap key is
 A query skips disjoint segment time bounds and binary-searches the sparse
 points in each candidate. The interval is half-open, the optional continuation
 position is exclusive, and matching uses the exact case-sensitive substring.
-The caller owns cursor authentication and the lifetime of output it retains.
+Serving validation builds in-memory four-byte gram filters from verified
+decoded lines in larger segments. A search with at least four literal bytes
+can jump over a range with missing grams using its verified block position.
+Dictionary ranges begin at restart boundaries. Possible matches and shorter
+literals use exact matching. Probe preparation, range seeks, decisions, and
+jumps all consume query work. The caller owns cursor authentication and the
+lifetime of output it retains.
 
 ## Memory bounds
 
@@ -84,8 +90,9 @@ Let `S ≤ 1024` be the number of segments in a generation and
 
 - The manifest input is capped at 256 KiB. Each generation retains file
   metadata, at most 128 sparse seek points per segment, and at most 1 KiB of
-  preset dictionary per dictionary segment. Each replacement validates one
-  candidate at a time with one encoded buffer of at most `B` bytes and one
+  preset dictionary per dictionary segment. The serving generation also
+  retains at most 1,024 search ranges, each with a 4 KiB filter and start
+  position. Each replacement validates one candidate at a time with one encoded buffer of at most `B` bytes and one
   bounded restart. The fast path uses a reusable bitmap sized by the largest
   block's validated row count to prove dense ordinal ranges.
 - For blocks with shuffled ordinal membership across runs, exact
@@ -95,7 +102,9 @@ Let `S ≤ 1024` be the number of segments in a generation and
   takes the fast path and reads each segment once.
 - Each scan holds a heap and cursor metadata of size `O(S)`, at most one 4 KiB
   page per overlapping run, and one reusable line buffer up to the maximum
-  decoded line length of 4 MiB. Each dictionary cursor holds at most one
+  decoded line length of 4 MiB. A scan shares up to 768 bytes of literal
+  probes across all cursors within the fixed scan reservation. Each dictionary
+  cursor holds at most one
   8 KiB restart. Cursors in a scan share the inflater and encoded restart
   scratch. Query admission includes each dictionary cursor's decoded
   reservation, and the work meter charges both encoded and compact bytes

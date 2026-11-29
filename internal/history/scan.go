@@ -47,10 +47,11 @@ func (r *Reader) Scan(ctx context.Context, q Query, visit func(checkpoint.BlockR
 
 // ScanWithWork has the same ordered visitor contract as Scan. It charges one
 // unit per segment considered, a worst-case binary seek cost per overlapping
-// segment, one unit per row header examined, and one unit per byte of a line
-// eligible for literal matching. This includes nonmatches and any lookahead
-// the visitor requests by continuing the scan. A nil meter allows unlimited
-// work. On error, the caller decides whether to discard rows already visited.
+// segment, and one unit per row header and candidate line byte examined.
+// For indexed ranges it also charges probe preparation, the range seek,
+// and each range considered or skipped. Nonmatches and lookahead also
+// consume work. A nil meter allows unlimited work. On error, the caller
+// decides whether to discard rows already visited.
 func (r *Reader) ScanWithWork(ctx context.Context, q Query, visit func(checkpoint.BlockRow) error, work *store.QueryWork) (err error) {
 	r.mu.Lock()
 	if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
@@ -106,6 +107,10 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	}
 
 	var h scanHeap
+	// One bounded probe array is shared by all cursors. It fits in the
+	// existing fixed scan allowance alongside their seek pages.
+	var probeBuffer [store.MaxByteGramProbes]uint64
+	var probes []uint64
 	scratch := checkpoint.BlockScratch{Work: work}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
@@ -125,8 +130,30 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			return !s.points[i].key.less(lower)
 		})
 		c := &cursor{source: segmentSource{seg: s, dir: g.dir}}
-		c.decoder = s.block.Cursor(&c.source, s.points[max(j-1, 0)].position)
-		if err := c.seek(ctx, lower, strict, end, work, &scratch); err != nil {
+		point := s.points[max(j-1, 0)]
+		c.decoder = s.block.Cursor(&c.source, point.position)
+		if len(q.Contains) >= store.ByteGramSize && len(s.search) != 0 {
+			if probes == nil {
+				if err := work.Charge(uint64(store.ByteGramProbeCount(q.Contains))); err != nil {
+					return err
+				}
+				probes = store.AppendByteGramProbes(probeBuffer[:0], q.Contains)
+			}
+			if err := work.Charge(uint64(bits.Len(uint(len(s.search))))); err != nil {
+				return err
+			}
+			c.nextRange = sort.Search(len(s.search), func(i int) bool {
+				return point.key.less(s.search[i].key)
+			}) - 1 // The first range always begins at the first seek point.
+			selected, err := c.selectRange(ctx, end, probes, work)
+			if err != nil {
+				return err
+			}
+			if !selected {
+				continue
+			}
+		}
+		if err := c.seek(ctx, lower, strict, end, probes, work, &scratch); err != nil {
 			return err
 		}
 		if c.ready {
@@ -157,7 +184,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				return err
 			}
 		}
-		if err := c.advance(ctx, end, work, &scratch); err != nil {
+		if err := c.advance(ctx, end, probes, work, &scratch); err != nil {
 			return err
 		}
 		if c.ready {
@@ -173,16 +200,17 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 }
 
 type cursor struct {
-	source  segmentSource
-	decoder checkpoint.BlockCursor
-	key     Position
-	lineLen int
-	ready   bool
+	source    segmentSource
+	decoder   checkpoint.BlockCursor
+	key       Position
+	lineLen   int
+	nextRange int
+	ready     bool
 }
 
-func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time.Time, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
+func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time.Time, probes []uint64, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
 	for {
-		if err := c.advance(ctx, end, work, scratch); err != nil {
+		if err := c.advance(ctx, end, probes, work, scratch); err != nil {
 			return err
 		}
 		if !c.ready || lower.less(c.key) || (!strict && !c.key.less(lower)) {
@@ -191,13 +219,20 @@ func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time
 	}
 }
 
-func (c *cursor) advance(ctx context.Context, end time.Time, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
+func (c *cursor) advance(ctx context.Context, end time.Time, probes []uint64, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	c.ready = false
 	if c.decoder.AtEnd() {
 		return nil
+	}
+	ranges := c.source.seg.search
+	if len(probes) != 0 && c.nextRange < len(ranges) && c.decoder.Position() == ranges[c.nextRange].position {
+		selected, err := c.selectRange(ctx, end, probes, work)
+		if err != nil || !selected {
+			return err
+		}
 	}
 	if err := work.Charge(1); err != nil {
 		return err
@@ -249,22 +284,34 @@ func (s *segment) readAt(dir *os.File, b []byte, offset int64) (err error) {
 	if offset < 0 || int64(len(b)) > s.stat.Size()-offset {
 		return corrupt(s.name, "read outside segment")
 	}
-	f, info, err := openRegular(dir, s.name)
+	f, err := s.openCaptured(dir)
 	if err != nil {
-		return segmentError(s.name, err)
+		return err
 	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-	}()
-	if !sameSegment(s.stat, info) {
-		return corrupt(s.name, "segment file changed")
-	}
+	defer func() { err = errors.Join(err, f.Close()) }()
 	if err := readExactAt(f, b, offset); err != nil {
 		return segmentError(s.name, err)
 	}
 	return nil
+}
+
+func (s *segment) checkIdentity(dir *os.File) error {
+	f, err := s.openCaptured(dir)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func (s *segment) openCaptured(dir *os.File) (*os.File, error) {
+	f, info, err := openRegular(dir, s.name)
+	if err != nil {
+		return nil, segmentError(s.name, err)
+	}
+	if !sameSegment(s.stat, info) {
+		return nil, errors.Join(corrupt(s.name, "segment file changed"), f.Close())
+	}
+	return f, nil
 }
 
 type scanHeap []*cursor

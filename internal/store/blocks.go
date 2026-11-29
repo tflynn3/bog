@@ -9,27 +9,9 @@ import (
 
 const blockSize = 128
 const blockBudget = 64 << 10
-const bitmapWords = 512 // 4 KiB
 
-type blockFilter struct {
-	bits [bitmapWords]uint64
-}
+type blockFilter = ByteGramFilter
 
-// Gram hashes are calculated within each decoded string, never across rows.
-func gramHash(s string) uint64 {
-	x := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24
-	x ^= x >> 16
-	x *= 0x7feb352d
-	x ^= x >> 15
-	x *= 0x846ca68b
-	return x ^ (x >> 16)
-}
-func (b *blockFilter) add(hash uint64) {
-	for i := uint64(0); i < 3; i++ {
-		bit := (hash + i*(hash>>32|1)) % (bitmapWords * 64)
-		b.bits[bit/64] |= uint64(1) << (bit % 64)
-	}
-}
 func buildBlock(rows []Row) *blockFilter {
 	size := 0
 	for _, row := range rows {
@@ -40,38 +22,17 @@ func buildBlock(rows []Row) *blockFilter {
 	}
 	b := new(blockFilter)
 	for _, row := range rows {
-		for i := 0; i+4 <= len(row.Line); i++ {
-			b.add(gramHash(row.Line[i : i+4]))
-		}
+		b.AddLine([]byte(row.Line))
 	}
 	return b
 }
 
-// literalProbes computes bit positions once for all blocks in a query.
 func literalProbes(literal string) []uint64 {
-	grams := len(literal) - 3
-	probes := min(grams, 32)
-	bits := make([]uint64, 0, probes*3)
-	for i := 0; i < probes; i++ {
-		pos := i * (grams - 1) / max(1, probes-1)
-		hash := gramHash(literal[pos : pos+4])
-		for j := uint64(0); j < 3; j++ {
-			bits = append(bits, (hash+j*(hash>>32|1))%(bitmapWords*64))
-		}
-	}
-	return bits
+	return AppendByteGramProbes(make([]uint64, 0, ByteGramProbeCount(literal)), literal)
 }
 
-func (b *blockFilter) mayContainProbes(bits []uint64) bool {
-	if b == nil {
-		return true
-	}
-	for _, bit := range bits {
-		if b.bits[bit/64]&(uint64(1)<<(bit%64)) == 0 {
-			return false
-		}
-	}
-	return true
+func (b *ByteGramFilter) mayContainProbes(bits []uint64) bool {
+	return b.MayContain(bits)
 }
 
 type latestHeap struct {

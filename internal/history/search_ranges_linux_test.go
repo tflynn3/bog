@@ -1,0 +1,264 @@
+package history
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/bits"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"bog/internal/checkpoint"
+	"bog/internal/store"
+	"bog/internal/wal"
+)
+
+const retainedTestRare = "fault=ECONNRESET/svc"
+const retainedTestAbsent = "fault=EPROTO/missing"
+
+func retainedSearchRows() []checkpoint.BlockRow {
+	rows := make([]checkpoint.BlockRow, 640)
+	padding := strings.Repeat(" worker=health path=/live", 39)
+	for i := range rows {
+		ts := epoch.Add(time.Duration(i/4) * time.Millisecond)
+		line := fmt.Sprintf("at %s edge row=%03d", ts.Format("2006-01-02T15:04:05.000Z"), i)
+		switch i {
+		case 388, 389, 392, 560:
+			line += " café/blue " + retainedTestRare
+		case 390:
+			line += " CAFÉ/blue fault=econnreset/svc"
+		}
+		rows[i] = row(ts, uint64(i), line+padding)
+	}
+	return rows
+}
+
+func dictionarySearchFixture(t *testing.T, rows []checkpoint.BlockRow) (string, manifest) {
+	t.Helper()
+	dir := privateDir(t)
+	log, err := wal.Open(dir, &store.Store{})
+	requireOK(t, err)
+	defer func() { requireOK(t, log.Close()) }()
+	for first := 0; first < len(rows); first += 64 {
+		var payload []byte
+		for _, r := range rows[first:min(first+64, len(rows))] {
+			payload = fmt.Appendf(payload, "{\"ts\":%q,\"line\":%q}\n", r.Row.TS.Format(time.RFC3339Nano), r.Row.Line)
+		}
+		appendFrame(t, log, payload)
+	}
+	root, directory := log.Directory()
+	prefix, err := log.Capture(t.Context())
+	requireOK(t, err)
+	defer func() { requireOK(t, prefix.Release()) }()
+	buf, err := root.ReadFile("bog.wal")
+	requireOK(t, err)
+	budget := checkpoint.NewBudget(checkpoint.Limits{checkpoint.StagingBytes: 8 << 20})
+	published, err := checkpoint.NewDictionaryPublisher(root, directory, budget).
+		PublishCaptured(t.Context(), prefix, prefix.CommittedEnd(), nil, prefix.NextOrdinal(), hashText(buf))
+	requireOK(t, err)
+	return dir, *published
+}
+
+func TestRetainedSearchRanges(t *testing.T) {
+	for _, dictionary := range []bool{false, true} {
+		name := "raw"
+		if dictionary {
+			name = "dictionary"
+		}
+		t.Run(name, func(t *testing.T) {
+			rows := retainedSearchRows()
+			var dir string
+			var m manifest
+			if dictionary {
+				dir, m = dictionarySearchFixture(t, rows)
+			} else {
+				dir, m = segmentFixture(t, [][]checkpoint.BlockRow{rows})
+			}
+
+			ctx := t.Context()
+			var cat Catalog
+			cleanup(t, cat.Close)
+			first, err := cat.Replace(ctx, dir)
+			requireOK(t, err)
+			if (first.DictionaryRows == uint64(len(rows))) != dictionary || len(cat.current.segments) != 1 {
+				t.Fatalf("unexpected fixture layout: %+v, segments %d", first, len(cat.current.segments))
+			}
+			reader, err := cat.AcquireCurrent()
+			requireOK(t, err)
+			cleanup(t, reader.Close)
+			seg := &cat.current.segments[0]
+			if len(seg.search) < 3 {
+				t.Fatalf("fixture only has %d ranges", len(seg.search))
+			}
+			for _, s := range seg.search {
+				_, skip := s.position.Coordinates()
+				if skip != 0 {
+					t.Fatalf("range starts %d records into a restart", skip)
+				}
+			}
+
+			baseline, _, err := loadAuthority(ctx, cat.current.dir, manifestName)
+			requireOK(t, err)
+			if len(baseline.segments[0].search) != 0 {
+				t.Fatal("validation-only load built search ranges")
+			}
+			checkRangeSelectivity(t, seg, retainedTestRare, 3)
+			checkRangeSelectivity(t, seg, retainedTestAbsent, 0)
+
+			absent := all
+			absent.Contains = retainedTestAbsent
+			probeBudget := uint64(1 + bits.Len(uint(len(seg.points))) + store.ByteGramProbeCount(absent.Contains))
+			rangeSeekBudget := uint64(bits.Len(uint(len(seg.search))))
+			absentBudget := probeBudget + rangeSeekBudget + uint64(len(seg.search))*2
+			for _, tc := range []struct {
+				name   string
+				budget uint64
+				err    error
+			}{
+				{"prepare probes", probeBudget - 1, store.ErrQueryWorkExhausted},
+				{"seek range", probeBudget + rangeSeekBudget - 1, store.ErrQueryWorkExhausted},
+				{"test range", probeBudget + rangeSeekBudget, store.ErrQueryWorkExhausted},
+				{"charge jump", probeBudget + rangeSeekBudget + 1, store.ErrQueryWorkExhausted},
+				{"all negative ranges", absentBudget, nil},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					work := store.NewQueryWork(ctx, tc.budget)
+					err := reader.ScanWithWork(ctx, absent, func(checkpoint.BlockRow) error {
+						t.Fatal("absent literal yielded a row")
+						return nil
+					}, work)
+					if !errors.Is(err, tc.err) {
+						t.Fatalf("scan returned %v, want %v", err, tc.err)
+					}
+					if tc.err == nil && !errors.Is(work.Charge(1), store.ErrQueryWorkExhausted) {
+						t.Fatal("exact budget left an unspent unit")
+					}
+				})
+			}
+			cancelScan, cancel := context.WithCancel(ctx)
+			defer cancel()
+			cancelAfterFirst := &cancelRangeCtx{Context: cancelScan, cancel: cancel, checks: 2}
+			c := cursor{source: segmentSource{seg: seg, dir: cat.current.dir}}
+			selected, err := c.selectRange(cancelAfterFirst, all.End, store.AppendByteGramProbes(nil, absent.Contains),
+				store.NewQueryWork(ctx, 2))
+			if selected || !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancel between negative ranges: selected=%t, err=%v", selected, err)
+			}
+
+			visit := func(checkpoint.BlockRow) error { return errors.New("unexpected match") }
+			if err := baseline.scan(ctx, absent, visit, store.NewQueryWork(ctx, absentBudget)); !errors.Is(err, store.ErrQueryWorkExhausted) {
+				t.Fatalf("exact scan with %d units returned %v", absentBudget, err)
+			}
+
+			rare := all
+			rare.Contains = retainedTestRare
+			checkRetainedSearchRows(t, reader, rare, []checkpoint.BlockRow{rows[388], rows[389], rows[392], rows[560]})
+			clipped := Query{Start: rows[388].Row.TS, End: rows[392].Row.TS, Contains: retainedTestRare}
+			checkRetainedSearchRows(t, reader, clipped, rows[388:390])
+			clipped.After = &Position{Time: rows[388].Row.TS, Ordinal: 388}
+			checkRetainedSearchRows(t, reader, clipped, rows[389:390])
+			clipped.After = nil
+			clipped.Contains = "é/"
+			checkRetainedSearchRows(t, reader, clipped, rows[388:390])
+			restoredStamp := all
+			restoredStamp.Contains = rows[388].Row.TS.Format("2006-01-02T15:04:05.000Z") + " edge"
+			checkRetainedSearchRows(t, reader, restoredStamp, rows[388:392])
+			for _, literal := range []string{"", "é/"} {
+				q := all
+				q.Contains = literal
+				if err := reader.ScanWithWork(ctx, q, visit, store.NewQueryWork(ctx, absentBudget)); !errors.Is(err, store.ErrQueryWorkExhausted) {
+					t.Fatalf("fallback for %q with %d units returned %v", literal, absentBudget, err)
+				}
+			}
+
+			// The resumed scan must use the retired generation while the new
+			// capture sees its own generation and metadata.
+			nextDir, _ := segmentFixture(t, [][]checkpoint.BlockRow{{row(epoch, 0, retainedTestRare+" successor")}})
+			_, err = cat.Replace(ctx, nextDir)
+			requireOK(t, err)
+			select {
+			case <-first.Drained:
+				t.Fatal("replacement drained a pinned generation")
+			default:
+			}
+			rare.After = &Position{Time: rows[388].Row.TS, Ordinal: 388}
+			checkRetainedSearchRows(t, reader, rare, []checkpoint.BlockRow{rows[389], rows[392], rows[560]})
+			fresh, err := cat.AcquireCurrent()
+			requireOK(t, err)
+			cleanup(t, fresh.Close)
+			rare.After = nil
+			checkRetainedSearchRows(t, fresh, rare, []checkpoint.BlockRow{row(epoch, 0, retainedTestRare+" successor")})
+
+			// Even when every range is negative, a substituted segment is
+			// detected using the original capture's file identity.
+			path := filepath.Join(dir, m.Segments[0].Name)
+			data, err := os.ReadFile(path)
+			requireOK(t, err)
+			requireOK(t, os.Rename(path, path+".previous"))
+			writeFile(t, path, data)
+			err = reader.ScanWithWork(ctx, absent, visit, store.NewQueryWork(ctx, absentBudget))
+			if !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("negative summaries masked a replaced segment: %v", err)
+			}
+			requireOK(t, reader.Close())
+			select {
+			case <-first.Drained:
+			default:
+				t.Fatal("retired generation failed to drain")
+			}
+		})
+	}
+}
+
+func checkRangeSelectivity(t *testing.T, s *segment, literal string, maxPossible int) {
+	t.Helper()
+	probes := store.AppendByteGramProbes(nil, literal)
+	possible := 0
+	for i := range s.search {
+		if s.search[i].filter.MayContain(probes) {
+			possible++
+		}
+	}
+	t.Logf("%q selects %d/%d ranges", literal, possible, len(s.search))
+	if possible > maxPossible {
+		t.Fatalf("possible ranges = %d, want at most %d", possible, maxPossible)
+	}
+}
+
+func checkRetainedSearchRows(t *testing.T, reader *Reader, q Query, want []checkpoint.BlockRow) {
+	t.Helper()
+	var got []checkpoint.BlockRow
+	err := reader.ScanWithWork(t.Context(), q, func(r checkpoint.BlockRow) error {
+		got = append(got, r)
+		return nil
+	}, store.NewQueryWork(t.Context(), 512<<10))
+	requireOK(t, err)
+	if !slices.Equal(got, want) {
+		ordinals := func(rows []checkpoint.BlockRow) []uint64 {
+			var out []uint64
+			for _, r := range rows {
+				out = append(out, r.Ordinal)
+			}
+			return out
+		}
+		t.Fatalf("scan %q returned ordinals %v, want %v (including exact lines)", q.Contains, ordinals(got), ordinals(want))
+	}
+}
+
+type cancelRangeCtx struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (c *cancelRangeCtx) Err() error {
+	c.checks--
+	if c.checks == 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}

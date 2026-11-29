@@ -12,12 +12,18 @@ import (
 	"bog/internal/ingest"
 )
 
-func (g *generation) validate(ctx context.Context, m manifest, buf []byte, events bool) error {
+func (g *generation) validate(ctx context.Context, m manifest, buf []byte, options validationOptions) error {
 	var localBits []byte
 	var scratch checkpoint.BlockScratch
 	var source bytes.Reader
 	var total uint64
 	var postings []ingest.Posting
+	// Each admitted generation keeps at most 4 MiB of filter bits. Divide
+	// the allowance among its segments, keeping retired generations independent.
+	var rangeLimit int
+	if options.search && len(g.segments) != 0 {
+		rangeLimit = checkpoint.MaxSegments / len(g.segments)
+	}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -29,7 +35,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, event
 		}
 		source.Reset(b)
 		build := false
-		if events {
+		if options.events {
 			valid, err := s.loadEvents(ctx, g.dir, m.NextOrdinal)
 			if err != nil {
 				return segmentError(s.name, err)
@@ -41,7 +47,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, event
 			postings = postings[:0]
 			index = &postings
 		}
-		if err := s.index(ctx, b, &scratch, m.NextOrdinal, index); err != nil {
+		if err := s.index(ctx, b, &scratch, m.NextOrdinal, index, rangeLimit); err != nil {
 			return err
 		}
 		if build {
@@ -85,12 +91,13 @@ func (s *segment) openVerifiedBlock(dir *os.File, meta checkpoint.Segment, b []b
 	return nil
 }
 
-func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.BlockScratch, nextOrdinal uint64, postings *[]ingest.Posting) error {
+func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.BlockScratch, nextOrdinal uint64, postings *[]ingest.Posting, rangeLimit int) error {
 	block := &s.block
 	count := block.Info.Rows
 	step := (count + maxSeekPoints - 1) / maxSeekPoints
 	s.points = make([]seekPoint, 0, (count+step-1)/step)
 	s.first = nextOrdinal
+	search := newSearchRangeBuilder(block.Info, rangeLimit)
 	var prev Position
 	i := 0
 	err := block.Walk(ctx, b, scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
@@ -102,6 +109,7 @@ func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.Block
 		if i%step == 0 {
 			s.points = append(s.points, seekPoint{key: key, position: pos})
 		}
+		search.add(key, pos, line)
 		if postings != nil {
 			if event, ok := ingest.MapEvent(string(line)); ok {
 				offset, skip := pos.Coordinates()
@@ -118,6 +126,7 @@ func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.Block
 		return segmentError(s.name, err)
 	}
 	s.lo, s.hi = block.Info.MinTime, block.Info.MaxTime
+	s.search = search.ranges
 	return nil
 }
 

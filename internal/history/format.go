@@ -35,6 +35,7 @@ type segment struct {
 	stat   os.FileInfo
 	lo, hi time.Time // Inclusive verified timestamp bounds.
 	points []seekPoint
+	search []searchRange
 	block  checkpoint.BlockReader
 	events segmentEvents
 
@@ -159,10 +160,15 @@ func ValidatePinnedAuthority(ctx context.Context, dir *os.File) (*checkpoint.Man
 }
 
 func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation, *checkpoint.Manifest, error) {
-	return loadAuthorityWithEvents(ctx, dir, name, false)
+	return loadGeneration(ctx, dir, name, validationOptions{})
 }
 
-func loadAuthorityWithEvents(ctx context.Context, dir *os.File, name string, events bool) (*generation, *checkpoint.Manifest, error) {
+type validationOptions struct {
+	search bool
+	events bool
+}
+
+func loadGeneration(ctx context.Context, dir *os.File, name string, options validationOptions) (*generation, *checkpoint.Manifest, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -188,7 +194,7 @@ func loadAuthorityWithEvents(ctx context.Context, dir *os.File, name string, eve
 		g.segments[i] = segment{name: s.Name, digest: sum}
 		maxSize = max(maxSize, int(s.Size))
 	}
-	if err := g.validate(ctx, m, make([]byte, maxSize), events); err != nil {
+	if err := g.validate(ctx, m, make([]byte, maxSize), options); err != nil {
 		return nil, nil, err
 	}
 	for _, segment := range g.segments {

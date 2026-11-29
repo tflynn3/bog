@@ -18,19 +18,22 @@ limited to one page; use [pagination](query-captures.md) to collect all
 matches and release the capture when done. Narrow the time range to the
 incident window, and URL-encode the literal as shown above.
 
-## Checkpointed search
+## Search across checkpoints and recent writes
 
 Bog validates checkpointed segments and builds in-memory filters for ranges
 in larger segments. For a literal of at least four **bytes**, those filters
 can skip ranges that cannot contain it. Possible matches are still checked
 against the original line; a filter is not itself proof of a match. Shorter
-literals and ranges without a usable filter use exact scanning. Bog also
-searches the committed WAL suffix, so checkpoint coverage does not determine
-which acknowledged rows are visible. Results preserve timestamp and append
-order across both sources.
+literals and ranges without a usable filter use exact scanning. Bog also maintains optional in-memory summaries for committed WAL frames.
+These can skip frames that cannot contain the literal, including frames with
+newly acknowledged rows that have not been checkpointed. A possible match
+is checked against the original line. If a frame has no usable summary, Bog
+scans it exactly. Summary memory is bounded; reaching that bound does not
+make rows invisible. Results preserve timestamp and append order across both
+sources, including after restart.
 
 Selective, longer markers can reduce work for rare or absent terms, but
-performance depends on the data, range, checkpoint layout, and suffix. The
+performance depends on the data, range, checkpoint layout, available summaries, and suffix. The
 optimization does not guarantee a latency or work budget. Inspect
 `GET /checkpointz` for the selected checkpoint's row count and size totals;
 it is not a count of all query-visible rows.

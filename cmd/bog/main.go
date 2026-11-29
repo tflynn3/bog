@@ -24,6 +24,7 @@ type config struct {
 	queryWorkBudget                    uint64
 	checkStorage                       bool
 	storageCheckJSON                   bool
+	startupErrorJSON                   bool
 }
 
 const defaultRetainedQueryWork = 1 << 30
@@ -38,6 +39,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs.StringVar(&c.dir, "data-dir", ".", "existing data directory")
 	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
 	storageCheckFormat := fs.String("storage-check-format", "text", "storage check output format (text or json)")
+	startupErrorFormat := fs.String("startup-error-format", "text", "startup storage error format (text or json)")
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "HTTP listen address")
 	fs.IntVar(&c.maxResponseBytes, "query-max-response-bytes", httpapi.DefaultQueryMaxResponseBytes, "maximum encoded NDJSON query response bytes")
 	fs.IntVar(&c.queryConcurrency, "query-concurrency", httpapi.DefaultQueryConcurrency, "maximum concurrent GET /query requests (503 when full)")
@@ -61,6 +63,13 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	default:
 		return c, fmt.Errorf("invalid storage-check-format %q (want text or json)", *storageCheckFormat)
 	}
+	switch *startupErrorFormat {
+	case "text":
+	case "json":
+		c.startupErrorJSON = true
+	default:
+		return c, fmt.Errorf("invalid startup-error-format %q (want text or json)", *startupErrorFormat)
+	}
 	if c.maxResponseBytes <= 0 {
 		return c, errors.New("query-max-response-bytes must be positive")
 	}
@@ -79,7 +88,7 @@ func run(c config) error {
 	}
 	storage, err := openRetained(c.dir)
 	if err != nil {
-		return fmt.Errorf("open data directory %q: %w", c.dir, err)
+		return &startupStorageError{dir: c.dir, err: err}
 	}
 	closeStartup := func(cause error) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -184,8 +193,8 @@ func main() {
 	}
 	err = run(c)
 	if err != nil {
-		if !errors.Is(err, errStorageCheckReported) {
-			log.Print(err)
+		if reportErr := reportRunError(os.Stderr, err, c.startupErrorJSON); reportErr != nil {
+			log.Printf("report Bog error: %v", reportErr)
 		}
 		os.Exit(1)
 	}

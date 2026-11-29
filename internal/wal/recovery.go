@@ -206,17 +206,11 @@ func rejectRestoreImage(root *os.Root) error {
 	return nil
 }
 
-func (l *Log) openWAL() (_ *os.File, err error) {
+func (l *Log) openWAL() (*os.File, error) {
 	f, err := openRegular(l.dir, walName, os.O_RDWR)
 	if !errors.Is(err, os.ErrNotExist) {
 		return f, err
 	}
-	// Failures while creating the first WAL are startup initialization errors.
-	defer func() {
-		if err != nil {
-			err = initializeWALError(err)
-		}
-	}()
 	// A marker without a WAL cannot be recovered by bootstrapping a new WAL.
 	if _, err := l.root.Lstat(markerName); err == nil {
 		return nil, errors.New("commit marker without WAL")
@@ -226,15 +220,19 @@ func (l *Log) openWAL() (_ *os.File, err error) {
 
 	// With neither authoritative name present, every staging file is orphaned.
 	if err := l.cleanOrphans(); err != nil {
-		return nil, err
+		return nil, storageOperationError(opPrepareBootstrapWAL, "prepare bootstrap WAL (clean up staging files)", err)
 	}
+	return l.bootstrapWAL(renameNoReplace)
+}
+
+func (l *Log) bootstrapWAL(noReplace func(*os.File, string, string) error) (*os.File, error) {
 	name, err := l.writeStaged(walStagePrefix, []byte(magic))
 	if err != nil {
-		return nil, err
+		return nil, storageOperationError(opPrepareBootstrapWAL, "prepare bootstrap WAL", err)
 	}
-	if err := renameNoReplace(l.dir, name, walName); err != nil {
+	if err := noReplace(l.dir, name, walName); err != nil {
 		if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("install WAL: %w", err)
+			return nil, storageOperationError(opPublishBootstrapWAL, "publish bootstrap WAL with "+noReplaceOperation, err)
 		}
 		if err := l.removeStage(name); err != nil {
 			return nil, err
@@ -301,29 +299,23 @@ func (l *Log) recoverOrdinary(f recoveryFile, check func(*os.File, int64, uint64
 	return nil
 }
 
-func (l *Log) initializeCommit(f recoveryFile, end int64) (err error) {
-	defer func() {
-		if err != nil {
-			err = initializeWALError(err)
-		}
-	}()
+func (l *Log) initializeCommit(f recoveryFile, end int64) error {
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync bootstrap WAL: %w", err)
+		return storageOperationError(opSyncBootstrapWAL, "sync bootstrap WAL", err)
 	}
 	if err := l.syncDir(); err != nil {
-		return fmt.Errorf("sync bootstrap WAL entry: %w", err)
+		return storageOperationError(opSyncBootstrapWAL, "sync bootstrap WAL entry", err)
 	}
-	if _, err := l.commit(end); err != nil {
-		return err
+	stage, err := l.commit(end)
+	switch stage {
+	case "marker_preparation":
+		return storageOperationError(opPrepareCommitMarker, "prepare commit marker", err)
+	case "marker_rename":
+		return storageOperationError(opRenameCommitMarker, "rename commit marker", err)
+	case "marker_sync":
+		return storageOperationError(opSyncCommitMarkerDirectory, "sync data directory after commit marker rename", err)
 	}
-	return nil
-}
-
-func initializeWALError(err error) error {
-	if errors.Is(err, syscall.ENOSPC) {
-		return fmt.Errorf("initialize writable WAL: %w; free space on the data filesystem and retry", err)
-	}
-	return fmt.Errorf("initialize writable WAL: %w", err)
+	return err
 }
 
 func finishReplay(f file, size, end int64) error {

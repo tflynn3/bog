@@ -10,9 +10,9 @@ import (
 	"syscall"
 )
 
-// StorageCheckError describes one failed preflight operation. Its metadata is
-// stable across paths and filesystems. The wrapped error retains syscall and
-// path details for diagnostics.
+// StorageCheckError describes a failed storage operation during preflight or
+// startup. Its metadata is stable across paths and filesystems. The wrapped
+// error retains syscall and path details for diagnostics.
 type StorageCheckError struct {
 	Reason    string
 	Operation string
@@ -28,6 +28,15 @@ const (
 	opOpenDataDirectoryParent = "open_data_directory_parent"
 	opLockDataDirectory       = "lock_data_directory"
 	opWriteDataDirectory      = "write_data_directory"
+
+	opPrepareBootstrapWAL       = "prepare_bootstrap_wal"
+	opPublishBootstrapWAL       = "publish_bootstrap_wal"
+	opSyncBootstrapWAL          = "sync_bootstrap_wal"
+	opPrepareCommitMarker       = "prepare_commit_marker"
+	opRenameCommitMarker        = "rename_commit_marker"
+	opSyncCommitMarkerDirectory = "sync_commit_marker_directory"
+
+	noReplaceOperation = "renameat2(RENAME_NOREPLACE)"
 )
 
 // CheckStorage exercises the filesystem operations needed for writable
@@ -89,7 +98,7 @@ func checkStorageFiles(locked lockedDirectory, noReplace func(*os.File, string, 
 		return storageOperationError("atomic_replace", replaceOp, err)
 	}
 
-	const occupiedOp, occupiedLabel = "rename_no_replace_occupied", "renameat2(RENAME_NOREPLACE) to occupied target"
+	const occupiedOp, occupiedLabel = "rename_no_replace_occupied", noReplaceOperation + " to occupied target"
 	if err := noReplace(locked.dir, target.name, occupied.name); err == nil {
 		return unsupportedStorageOperation(occupiedOp, occupiedLabel, errors.New("occupied scratch target was accepted"))
 	} else if !errors.Is(err, os.ErrExist) {
@@ -100,7 +109,7 @@ func checkStorageFiles(locked lockedDirectory, noReplace func(*os.File, string, 
 	}
 
 	// Atomic replacement vacated the original source name.
-	const absentOp, absentLabel = "rename_no_replace_absent", "renameat2(RENAME_NOREPLACE) to absent target"
+	const absentOp, absentLabel = "rename_no_replace_absent", noReplaceOperation + " to absent target"
 	if err := noReplace(locked.dir, target.name, source.name); err != nil {
 		return storageOperationError(absentOp, absentLabel, err)
 	}
@@ -209,35 +218,34 @@ func storageOperationError(operation, label string, err error) error {
 	if err == nil {
 		return nil
 	}
+	cause := primaryStorageError(err)
 	failure := &StorageCheckError{Operation: operation}
 	switch {
-	case operation == opLockDataDirectory && errors.Is(err, syscall.EWOULDBLOCK):
+	case operation == opLockDataDirectory && errors.Is(cause, syscall.EWOULDBLOCK):
 		failure.Reason = "directory_locked"
 		failure.NextStep = "Stop the Bog process using this directory and retry."
 		failure.err = fmt.Errorf("%s: data directory is locked: %w; stop the process using it and retry", label, err)
 		return failure
-	case errors.Is(err, syscall.EOPNOTSUPP), errors.Is(err, syscall.ENOSYS), errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.EXDEV):
+	case errors.Is(cause, syscall.EOPNOTSUPP), errors.Is(cause, syscall.ENOSYS), errors.Is(cause, syscall.EINVAL), errors.Is(cause, syscall.EXDEV):
 		return unsupportedStorageOperation(operation, label, err)
-	case errors.Is(err, syscall.EROFS):
+	case errors.Is(cause, syscall.EROFS):
 		failure.Reason = "read_only_filesystem"
 		failure.NextStep = "Use writable local storage."
-	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+	case errors.Is(cause, syscall.ENOSPC), errors.Is(cause, syscall.EDQUOT):
 		failure.Reason = "insufficient_space"
 		failure.NextStep = "Free space on the data filesystem and retry."
-	case errors.Is(err, os.ErrPermission) && operation == opOpenDataDirectoryParent:
+	case errors.Is(cause, os.ErrPermission) && operation == opOpenDataDirectoryParent:
 		failure.Reason = "parent_access_denied"
 		failure.NextStep = "Grant the service user read and search access to the parent directory and retry."
-		failure.err = fmt.Errorf("%s: %w; grant the service user read and search access to the parent directory", label, err)
-		return failure
-	case errors.Is(err, os.ErrPermission) && operation == opWriteDataDirectory:
+	case errors.Is(cause, os.ErrPermission) && (operation == opWriteDataDirectory ||
+		operation == opPrepareBootstrapWAL || operation == opPublishBootstrapWAL ||
+		operation == opPrepareCommitMarker || operation == opRenameCommitMarker):
 		failure.Reason = "data_directory_access_denied"
 		failure.NextStep = "Grant the service user write and search access to the data directory and retry."
-		failure.err = fmt.Errorf("%s: %w; grant the service user write and search access to the data directory", label, err)
-		return failure
-	case errors.Is(err, os.ErrPermission):
+	case errors.Is(cause, os.ErrPermission):
 		failure.Reason = "access_denied"
 		failure.NextStep = "Check the service user's access to the data directory and its parent."
-	case errors.Is(err, os.ErrNotExist) && operation == opOpenDataDirectory:
+	case errors.Is(cause, os.ErrNotExist) && operation == opOpenDataDirectory:
 		failure.Reason = "data_directory_not_found"
 		failure.NextStep = "Create the service-owned data directory or correct -data-dir."
 	default:
@@ -246,14 +254,34 @@ func storageOperationError(operation, label string, err error) error {
 	}
 	advice := strings.ToLower(failure.NextStep[:1]) + strings.TrimSuffix(failure.NextStep[1:], ".")
 	failure.err = fmt.Errorf("%s: %w; %s", label, err, advice)
+	if operation == opPublishBootstrapWAL {
+		failure.NextStep += " Verify local storage supports " + noReplaceOperation + "."
+	}
 	return failure
 }
 
+// Staging reports the original failure before cleanup errors. Commit can also
+// put an uncertainty sentinel before the underlying operation failure.
+func primaryStorageError(err error) error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if cause != ErrUncertain {
+				return primaryStorageError(cause)
+			}
+		}
+	}
+	return err
+}
+
 func unsupportedStorageOperation(operation, label string, err error) error {
+	nextStep := "Use compatible local storage."
+	if operation == opPublishBootstrapWAL {
+		nextStep = "Use local storage that supports " + noReplaceOperation + "."
+	}
 	return &StorageCheckError{
 		Reason:    "unsupported_filesystem_operation",
 		Operation: operation,
-		NextStep:  "Use compatible local storage.",
+		NextStep:  nextStep,
 		err:       fmt.Errorf("%s: unsupported filesystem operation: %w; use compatible local storage", label, err),
 	}
 }

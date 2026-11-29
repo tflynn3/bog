@@ -1,17 +1,19 @@
-# O1 journey
+# Bog 1.8 O1 journeys
 
 Run `run.sh` inside the pinned verifier image
-`docker.io/library/bog-verifier@sha256:a72c6c18395d0f0a316036adec627096475c7580f574715e3e6d277006dbda4a`.
+`docker.io/library/bog-verifier@sha256:0152933f52ffdecf05eae950b4e7b1b30e4945d3121ce36b2f416f137a365057`.
 Supply either `SLIPWAY_REPOSITORY`, `SLIPWAY_CANDIDATE_BRANCH`, and
 `SLIPWAY_CANDIDATE_COMMIT`, or `SLIPWAY_PARAM_REPOSITORY`,
 `SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. The commit must be a
 full lowercase SHA-1. The managed verifier fetches and checks the candidate.
-The wrapper selects `bog/1.6/O1/J1`, `bog/1.6/O1/J2`, and
-`bog/1.6/O1/J3` and returns the verifier's status. These journeys cover
-restart with existing history, permission diagnostics, and directory lock
-contention while an existing server continues to serve.
+The wrapper selects `bog/1.8/O1/J1`, `bog/1.8/O1/J2`, and
+`bog/1.8/O1/J3` and returns the verifier's status. These journeys cover
+missing data directory write access, a full filesystem after a successful
+preflight, and missing read access to the immediate parent of a data directory
+with acknowledged rows. Each journey verifies exact query results after the
+operator corrects the condition.
 
-## Managed qualification
+## Bog 0.4 managed qualification
 
 WorkflowRun `kagent/bog-journeys-check-o1-5b1acede-repin`
 (`489ef9fd-9d23-44bd-ac8b-2b11bd5b44ec`) passed `bog/0.4/O1/J1` in
@@ -29,7 +31,7 @@ filtering, literal rendering of timestamps and raw lines, stable pagination
 at 140 bytes across an acknowledged append, a fresh search that saw the new
 row, and an empty result. [Managed PASS record in #150](https://github.com/tflynn3/bog/issues/150#issuecomment-7245899767)
 
-## Frozen image rejection
+## Bog 0.4 frozen image rejection
 
 On 2026-11-28, the pinned Slipway verifier ran `bog/0.4/O1/J1` against
 `main` at `f35ca36d6606a1ad25a152aa7296084bb51c85a9` from

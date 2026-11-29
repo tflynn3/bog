@@ -78,6 +78,31 @@ The command leaves existing storage files untouched and exits before recovery
 or HTTP listener setup. A pass prints one line to stdout and exits 0. A
 failure reports the directory, operation, and next step on stderr and exits 1.
 
+## Diagnose storage failures during startup
+
+During normal Linux startup, failures opening or syncing the data directory's
+immediate parent or initializing the writable WAL and commit marker stop Bog
+before it binds the HTTP listener. Bog exits 1, leaves stdout empty, and reports
+the data directory, failed operation, and corrective action on stderr. The
+default is `-startup-error-format=text`.
+
+Service scripts can select `-startup-error-format=json`.
+
+```sh
+./bog -data-dir /path/to/data -startup-error-format=json
+```
+
+For a covered startup failure, stderr contains one newline-terminated JSON
+object with `data_dir`, `status` (`failed`), `reason`, `operation`, and
+`next_step`. This is the report for a full filesystem during WAL preparation.
+
+```json
+{"data_dir":"/path/to/data","status":"failed","reason":"insufficient_space","operation":"prepare_bootstrap_wal","next_step":"Free space on the data filesystem and retry."}
+```
+
+To request JSON for the preflight, use `-check-storage -storage-check-format=json`.
+The preflight writes its JSON result to stdout.
+
 ## Search indexed OCSF events
 
 Use `GET /events` with `start` and `end` (RFC3339, inclusive start and exclusive

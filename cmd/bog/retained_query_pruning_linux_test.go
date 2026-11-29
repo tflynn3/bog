@@ -18,6 +18,7 @@ import (
 
 	"bog/internal/httpapi"
 	"bog/internal/store"
+	"bog/internal/wal"
 )
 
 const rawPruningWorkBudget = 4_194_304
@@ -241,7 +242,7 @@ func retainedPruningFixtureLine(i int, rare string) string {
 	}
 	switch i {
 	case 12:
-		line = append(line, " ai5 alF ai>"...)
+		line = append(line, " a9n bdc cak"...)
 	case 1024, 12000:
 		line = append(line, " code=E7 error=OOM cost=€ state=Z"...)
 	case 1025, 11999:
@@ -572,7 +573,7 @@ func committedWALFixtureLine(i int, mixed, rare bool) string {
 	if !mixed {
 		switch i {
 		case 12:
-			line = append(line, " ai5 alF ai>"...)
+			line = append(line, " a9n bdc cak"...)
 		case 1024, 12000:
 			line = append(line, " code=OOM cost=€"...)
 		case 1025, 11999:
@@ -618,7 +619,7 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 	for _, literal := range []string{absentByteLiteral, "Z9", "EIO", "missing marker"} {
 		t.Run(literal, func(t *testing.T) {
 			req.Filter.Contains = literal
-			probes := uint64(store.ByteGramProbeCount(literal))
+			probes := uint64(store.RetainedByteGramProbeCount(literal))
 			budget := view.tail.SeekWork() + probes + 2*(1+probes)
 			for _, tc := range []struct {
 				name   string
@@ -640,5 +641,85 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestCommittedWALCommonFiveByteWork(t *testing.T) {
+	s, err := openRetained(privateDataDir(t))
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		requireCheckpointOK(t, s.close(ctx))
+	})
+	const total, batch = 12288, 64
+	var hits []store.Row
+	started := time.Now()
+	for first := 0; first < total; first += batch {
+		rows := make([]store.Row, 0, batch)
+		for i := first; i < first+batch; i++ {
+			rare := i == 1024 || i == 12287
+			row := store.Row{TS: fiveByteTimestamp(i), Line: incidentCodeFixtureLine(i, rare, true)}
+			rows = append(rows, row)
+			if rare {
+				hits = append(hits, row)
+			}
+		}
+		requireCheckpointOK(t, s.AppendContext(t.Context(), encodeCheckpointBatch(t, rows), rows))
+	}
+	t.Logf("committed and indexed %d rows in %s", total, time.Since(started))
+	s.mu.Lock()
+	view, err := s.pinLocked(t.Context())
+	s.mu.Unlock()
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, view.close()) })
+	req := httpapi.PageRequest{Limit: 10, Filter: httpapi.PageFilter{
+		Start: fiveByteTimestamp(0), End: fiveByteTimestamp(total),
+	}}
+	for _, tc := range []struct {
+		literal       string
+		want          []store.Row
+		maxCandidates int
+	}{
+		{"E502AX-retry", hits, 4},
+		{"E502BX-retry", nil, 5},
+	} {
+		req.Filter.Contains = tc.literal
+		probes := store.AppendRetainedByteGramProbes(nil, tc.literal)
+		fiveByteProbes := store.AppendByteGramProbes(nil, tc.literal)
+		candidates := 0
+		requireCheckpointOK(t, view.tail.Scan(req.Filter.Start, req.Filter.End, func(f wal.Frame) (bool, error) {
+			if !f.MayContain(fiveByteProbes) {
+				t.Fatalf("WAL frame %d lacks common five-byte fragments of %q", f.FirstOrdinal, tc.literal)
+			}
+			if f.MayContain(probes) {
+				candidates++
+			}
+			return false, nil
+		}, nil))
+		if candidates > tc.maxCandidates {
+			t.Fatalf("%q selects %d/%d WAL frames, want at most %d", tc.literal, candidates, view.tail.FrameCount(), tc.maxCandidates)
+		}
+		const budget = 512 << 10
+		work := store.NewQueryWork(t.Context(), budget)
+		page, err := view.page(t.Context(), req, nil, work)
+		requireCheckpointOK(t, err)
+		if len(page.Rows) != len(tc.want) || page.More {
+			t.Fatalf("query %q returned %d rows, more=%t, want %d exact rows and no continuation", tc.literal, len(page.Rows), page.More, len(tc.want))
+		}
+		for i, got := range page.Rows {
+			if !got.Row.TS.Equal(tc.want[i].TS) || got.Row.Line != tc.want[i].Line {
+				t.Fatalf("query %q changed row %d", tc.literal, i)
+			}
+		}
+		used := uint64(budget)
+		for n := uint64(budget); n > 0; n >>= 1 {
+			if err := work.Charge(n); err == nil {
+				used -= n
+			} else if !errors.Is(err, store.ErrQueryWorkExhausted) {
+				t.Fatal(err)
+			}
+		}
+		t.Logf("%q selects %d/%d WAL frames and uses %d units", tc.literal, candidates, view.tail.FrameCount(), used)
 	}
 }

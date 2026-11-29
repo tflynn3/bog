@@ -111,7 +111,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	// existing fixed scan allowance alongside their seek pages.
 	var probeBuffer [store.MaxByteGramProbes]uint64
 	var probes []uint64
-	probeCount := uint64(store.ByteGramProbeCount(q.Contains))
+	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
 	scratch := checkpoint.BlockScratch{Work: work}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
@@ -138,7 +138,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				if err := work.Charge(probeCount); err != nil {
 					return err
 				}
-				probes = store.AppendByteGramProbes(probeBuffer[:0], q.Contains)
+				probes = store.AppendRetainedByteGramProbes(probeBuffer[:0], q.Contains)
 			}
 			if err := work.Charge(uint64(bits.Len(uint(len(s.search))))); err != nil {
 				return err

@@ -10,6 +10,7 @@ import (
 
 	"bog/internal/checkpoint"
 	"bog/internal/ingest"
+	"bog/internal/store"
 )
 
 func (g *generation) validate(ctx context.Context, m manifest, buf []byte, options validationOptions) error {
@@ -22,7 +23,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	// the allowance among its segments, keeping retired generations independent.
 	var rangeLimit int
 	if options.search && len(g.segments) != 0 {
-		rangeLimit = checkpoint.MaxSegments / len(g.segments)
+		rangeLimit = generationSearchBitmapLimit / store.ByteGramFilterBytes / len(g.segments)
 	}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {

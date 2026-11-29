@@ -3,7 +3,6 @@ package wal
 import (
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"bog/internal/store"
 )
@@ -13,7 +12,7 @@ import (
 // Each bitmap also has one small bookkeeping node. A full budget merely
 // leaves subsequent frames on the exact scan path.
 const frameSearchByteLimit int64 = 8 << 20
-const frameSearchBitmapBytes = int64(unsafe.Sizeof(store.ByteGramFilter{}))
+const frameSearchBitmapBytes = int64(store.ByteGramFilterBytes)
 
 var frameSearchBytes atomic.Int64
 
@@ -72,7 +71,7 @@ func (s *frameSearch) discardUntil(keep *frameSearchSummary) {
 	}
 }
 
-// MayContain tests positions prepared by store.AppendByteGramProbes. False
+// MayContain tests positions prepared by store.AppendRetainedByteGramProbes. False
 // rules out a match. A positive or unavailable summary requires exact search.
 func (f Frame) MayContain(probes []uint64) bool {
 	if f.search == nil || len(probes) == 0 {

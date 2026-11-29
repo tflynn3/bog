@@ -266,7 +266,7 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 	// them. A frame without a summary still needs the exact scan below.
 	var probeBuffer [store.MaxByteGramProbes]uint64
 	var probes []uint64
-	probeCount := uint64(store.ByteGramProbeCount(q.Contains))
+	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
 	err := v.tail.Scan(lower, q.End, func(frame wal.Frame) (bool, error) {
 		if err := work.Charge(1); err != nil {
 			return false, err
@@ -285,7 +285,7 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 				return false, err
 			}
 			if probes == nil {
-				probes = store.AppendByteGramProbes(probeBuffer[:0], q.Contains)
+				probes = store.AppendRetainedByteGramProbes(probeBuffer[:0], q.Contains)
 			}
 			if !frame.MayContain(probes) {
 				return false, nil

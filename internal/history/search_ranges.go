@@ -8,7 +8,10 @@ import (
 	"bog/internal/store"
 )
 
-const searchRangeBytes = 64 << 10
+const (
+	searchRangeBytes            = 64 << 10
+	generationSearchBitmapLimit = 4 << 20
+)
 
 // A range covers complete lines from its start to the next range's start
 // (or the end of the segment). Positions come from the verified block walk.

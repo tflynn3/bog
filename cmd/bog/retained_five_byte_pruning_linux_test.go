@@ -18,7 +18,7 @@ import (
 	"bog/internal/store"
 )
 
-func TestRetainedFiveBytePruning(t *testing.T) {
+func TestRetainedIncidentCodePruning(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "bog")
 	buildCtx, cancelBuild := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancelBuild()
@@ -31,12 +31,12 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 		end            int
 		checkpointRows uint64
 		rare           []int
-		longer         bool
+		commonFive     bool
 	}{
 		{"checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}, false},
 		{"committed WAL", 12288, 64, 12288, 0, []int{1024, 12287, 12288}, false},
-		{"longer literals in checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}, true},
-		{"longer literals in committed WAL", 12288, 64, 12288, 0, []int{1024, 12287, 12288}, true},
+		{"common five-byte fragments in checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}, true},
+		{"common five-byte fragments in committed WAL", 12288, 64, 12288, 0, []int{1024, 12287}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := time.Now()
@@ -80,10 +80,10 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 					ms--
 				}
 				// The additional history match sits exactly at the exclusive end.
-				rare := slices.Contains(tc.rare, i) || tc.longer && tc.checkpointRows != 0 && i == tc.end
+				rare := slices.Contains(tc.rare, i) || tc.commonFive && tc.checkpointRows != 0 && i == tc.end
 				return store.Row{
 					TS:   fiveByteTimestamp(ms),
-					Line: incidentCodeFixtureLine(i, rare, tc.longer),
+					Line: incidentCodeFixtureLine(i, rare, tc.commonFive),
 				}
 			}
 			ingest := func(p *child, first, end int) {
@@ -131,7 +131,9 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 			}
 			checkCheckpoint := func() {
 				t.Helper()
-				rows := checkpoint(ctx)
+				statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				rows := checkpoint(statusCtx)
 				if rows < tc.checkpointRows || tc.checkpointRows == 0 && rows != 0 {
 					t.Fatalf("checkpoint has %d rows, want zero for WAL-only or at least %d", rows, tc.checkpointRows)
 				}
@@ -144,9 +146,11 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 					"limit":    {limit},
 				}
 			}
-			query := func(t *testing.T, ctx context.Context, params url.Values, more bool, ids ...int) (string, []byte) {
+			query := func(t *testing.T, params url.Values, more bool, ids ...int) (string, []byte) {
 				t.Helper()
-				h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+				queryCtx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				h, body := client.expectResponseContext(t, queryCtx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
 				cursors := h.Values("Bog-Next-Cursor")
 				if more && (len(cursors) != 1 || cursors[0] == "") || !more && len(cursors) != 0 {
 					t.Fatalf("query %v returned cursor headers %q, want one = %t", params, cursors, more)
@@ -174,7 +178,7 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 				return h.Get("Bog-Next-Cursor"), body
 			}
 			hit, miss := "E502A", "E502B"
-			if tc.longer {
+			if tc.commonFive {
 				hit, miss = "E502AX-retry", "E502BX-retry"
 			}
 			checkQueries := func(phase string) {
@@ -183,32 +187,33 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 					checkSelective := func(literal string, ids ...int) {
 						t.Run(literal, func(t *testing.T) {
 							params := queryParams(literal, "10")
-							if !tc.longer {
-								measureRawPruningLatency(t, literal, func() { query(t, ctx, params, false, ids...) })
+							if !tc.commonFive {
+								measureRawPruningLatency(t, literal, func() { query(t, params, false, ids...) })
 								return
 							}
 							started := time.Now()
-							queryCtx, cancel := context.WithDeadline(ctx, started.Add(time.Second))
-							defer cancel()
-							query(t, queryCtx, params, false, ids...)
-							elapsed := time.Since(started)
-							t.Logf("%q full-response latency: %s", literal, elapsed)
-							if elapsed > time.Second {
-								t.Errorf("%q took %s, want <= 1s", literal, elapsed)
-							}
+							query(t, params, false, ids...)
+							t.Logf("%q full-response latency: %s", literal, time.Since(started))
 						})
 					}
 					checkSelective(hit, tc.rare...)
 					checkSelective(miss)
-					if tc.checkpointRows != 0 {
-						if tc.longer {
-							checkSelective("E502AX", tc.rare...)
-							checkSelective("E502BX")
-						}
-						params := queryParams("E502", "1")
+					if tc.commonFive {
+						checkSelective("E502AX", tc.rare...)
+						checkSelective("E502BX")
+						params := queryParams(hit, "1")
 						params.Set("page", "1")
-						expectRawPruningWorkExhaustion(t, client, ctx, params)
+						cursor, _ := query(t, params, true, tc.rare[0])
+						params.Del("page")
+						params.Set("cursor", cursor)
+						_, terminal := query(t, params, false, tc.rare[1])
+						if _, replay := query(t, params, false, tc.rare[1]); !bytes.Equal(replay, terminal) {
+							t.Fatal("terminal cursor replay changed response bytes")
+						}
 					}
+					params := queryParams("E502", "1")
+					params.Set("page", "1")
+					expectRawPruningWorkExhaustion(t, client, ctx, params)
 				}) {
 					t.FailNow()
 				}
@@ -229,21 +234,21 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 					}
 				}
 				cancel()
-			} else {
+			} else if !tc.commonFive {
 				checkCheckpoint()
 				params := queryParams(hit, "1")
 				params.Set("page", "1")
-				cursor, _ := query(t, ctx, params, true, 1024)
+				cursor, _ := query(t, params, true, 1024)
 				ingest(p, tc.total, tc.total+1)
 				params.Del("page")
 				params.Set("cursor", cursor)
-				_, terminal := query(t, ctx, params, false, 12287)
-				if _, replay := query(t, ctx, params, false, 12287); !bytes.Equal(replay, terminal) {
+				_, terminal := query(t, params, false, 12287)
+				if _, replay := query(t, params, false, 12287); !bytes.Equal(replay, terminal) {
 					t.Fatal("terminal cursor replay changed response bytes")
 				}
 			}
-			checkQueries("before restart")
 			checkCheckpoint()
+			checkQueries("before restart")
 			checkCheckpointProcessMemory(t, p)
 			if tc.checkpointRows == 0 {
 				err := p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
@@ -268,11 +273,11 @@ func fiveByteTimestamp(ms int) time.Time {
 	return time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(ms) * time.Millisecond)
 }
 
-func incidentCodeFixtureLine(i int, rare, longer bool) string {
+func incidentCodeFixtureLine(i int, rare, commonFive bool) string {
 	line := make([]byte, 0, 1024)
 	switch i % 3 {
 	case 0:
-		if longer {
+		if commonFive {
 			line = fmt.Appendf(line, "app WARN req=%d ms=%d", i, i%503)
 		} else {
 			line = fmt.Appendf(line, "app WARN req=%d elapsed_ms=%d", i, i%503)
@@ -280,12 +285,16 @@ func incidentCodeFixtureLine(i int, rare, longer bool) string {
 	case 1:
 		line = fmt.Appendf(line, "access 192.0.2.%d GET /orders/%d 502", 1+i%254, i)
 	case 2:
-		line = fmt.Appendf(line, "kernel WARN dev=vd%d block=%d", i%8, i)
+		if commonFive {
+			line = fmt.Appendf(line, "kernel WARN dev=vd%d sector=%d", i%8, i)
+		} else {
+			line = fmt.Appendf(line, "kernel WARN dev=vd%d block=%d", i%8, i)
+		}
 	}
-	if longer {
-		line = append(line, " codes=E502C,F502AX-retry,F502BX-retry,e502AX-retry"...)
+	if commonFive {
+		line = append(line, " codes=E502A-cancel,F502AX-retry,E502B-cancel,F502BX-retry"...)
 		if rare {
-			line = append(line, " code=E502AX-retry"...)
+			line = append(line, " incident=E502AX-retry"...)
 		}
 	} else {
 		code := [...]string{"E502C", "F502A", "F502B"}[i%3]

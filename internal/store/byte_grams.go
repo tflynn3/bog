@@ -7,29 +7,33 @@ const (
 	threeGramSize = 3
 	fourGramSize  = 4
 	fiveGramSize  = 5
-	bitmapWords   = 512 // 4 KiB per filter
-	byteBits      = 1 << 8
-	pairBits      = 4 << 10
-	threeGramBits = 14 << 10
-	// Split the former four-byte region, giving more space to the
-	// five-byte region because it can contain more distinct windows.
-	fourGramBits = 6 << 10
-	pairOffset   = byteBits
-	threeOffset  = pairOffset + pairBits
-	fourOffset   = threeOffset + threeGramBits
-	fiveOffset   = fourOffset + fourGramBits
-	fiveGramBits = bitmapWords*64 - fiveOffset
-	gramHashes   = 3
-	sampledGrams = 32
+	sixGramSize   = 6
+	// ByteGramFilterBytes is the backing size of one summary.
+	ByteGramFilterBytes = 4 << 10
+	bitmapWords         = ByteGramFilterBytes / 8
+	byteBits            = 1 << 8
+	pairBits            = 4 << 10
+	// Leave room for a separate six-byte region while keeping the four-byte
+	// allocation that serves short literals in densely populated summaries.
+	threeGramBits = 10 << 10
+	fourGramBits  = 6 << 10
+	fiveGramBits  = 4 << 10
+	pairOffset    = byteBits
+	threeOffset   = pairOffset + pairBits
+	fourOffset    = threeOffset + threeGramBits
+	fiveOffset    = fourOffset + fourGramBits
+	sixOffset     = fiveOffset + fiveGramBits
+	sixGramBits   = bitmapWords*64 - sixOffset
+	gramHashes    = 3
+	sampledGrams  = 32
 	// MaxByteGramProbes bounds per-query probe storage and testing.
 	MaxByteGramProbes = sampledGrams * gramHashes
 )
 
 // ByteGramFilter summarizes complete lines in a 4 KiB bitmap. It records
-// individual bytes exactly and hashes two- through five-byte windows into
-// separate regions. A five-byte probe tests the entire window, even when
-// both of its four-byte fragments occur separately in the same summary.
-// A zero filter summarizes no lines. Publish a populated filter read-only.
+// individual bytes exactly and hashes two- through six-byte windows into
+// separate regions. A zero filter summarizes no lines. Publish a populated
+// filter read-only.
 type ByteGramFilter struct {
 	bits [bitmapWords]uint64
 }
@@ -48,6 +52,10 @@ func fourByteGram[T string | []byte](s T) uint64 {
 
 func fiveByteGram[T string | []byte](s T) uint64 {
 	return fourByteGram(s) | uint64(s[4])<<32
+}
+
+func sixByteGram[T string | []byte](s T) uint64 {
+	return fiveByteGram(s) | uint64(s[5])<<40
 }
 
 func gramHash(x uint64) uint64 {
@@ -87,18 +95,28 @@ func (b *ByteGramFilter) AddLine(line []byte) {
 	for i := 0; i+fiveGramSize <= len(line); i++ {
 		b.addGram(fiveByteGram(line[i:]), fiveOffset, fiveGramBits)
 	}
-}
-
-func gramSize(literal string) int {
-	return min(len(literal), fiveGramSize)
-}
-
-// ByteGramProbeCount returns the number of positions needed for literal.
-func ByteGramProbeCount(literal string) int {
-	if len(literal) <= ByteGramSize {
-		return len(literal)
+	for i := 0; i+sixGramSize <= len(line); i++ {
+		b.addGram(sixByteGram(line[i:]), sixOffset, sixGramBits)
 	}
-	return min(len(literal)-gramSize(literal)+1, sampledGrams) * gramHashes
+}
+
+// ByteGramProbeCount returns the number of positions for the in-memory
+// Store's probes, which use windows up to five bytes.
+func ByteGramProbeCount(literal string) int {
+	return byteGramProbeCount(len(literal), fiveGramSize)
+}
+
+// RetainedByteGramProbeCount returns the number of positions needed by
+// AppendRetainedByteGramProbes.
+func RetainedByteGramProbeCount(literal string) int {
+	return byteGramProbeCount(len(literal), sixGramSize)
+}
+
+func byteGramProbeCount(length, maxSize int) int {
+	if length <= ByteGramSize {
+		return length
+	}
+	return min(length-min(length, maxSize)+1, sampledGrams) * gramHashes
 }
 
 // AppendByteGramProbes appends one position for a single byte, hash positions
@@ -106,15 +124,27 @@ func ByteGramProbeCount(literal string) int {
 // spaced five-byte windows of a longer literal, including both endpoints.
 // An empty literal adds no probes.
 func AppendByteGramProbes(dst []uint64, literal string) []uint64 {
+	return appendByteGramProbes(dst, literal, fiveGramSize)
+}
+
+// AppendRetainedByteGramProbes appends positions for the retained search.
+// It tests one complete window for literals through six bytes and up to
+// 32 evenly spaced six-byte windows (including both ends) for longer literals.
+// A single byte uses its exact position. An empty literal adds no probes.
+func AppendRetainedByteGramProbes(dst []uint64, literal string) []uint64 {
+	return appendByteGramProbes(dst, literal, sixGramSize)
+}
+
+func appendByteGramProbes(dst []uint64, literal string, maxSize int) []uint64 {
 	switch len(literal) {
 	case 0:
 		return dst
 	case ByteGramSize:
 		return append(dst, uint64(literal[0]))
 	}
-	size := gramSize(literal)
+	size := min(len(literal), maxSize)
 	grams := len(literal) - size + 1
-	probes := ByteGramProbeCount(literal) / gramHashes
+	probes := min(grams, sampledGrams)
 	for i := 0; i < probes; i++ {
 		pos := int(uint64(i) * uint64(grams-1) / uint64(max(1, probes-1)))
 		var gram, offset, width uint64
@@ -127,6 +157,8 @@ func AppendByteGramProbes(dst []uint64, literal string) []uint64 {
 			gram, offset, width = fourByteGram(literal[pos:]), fourOffset, fourGramBits
 		case fiveGramSize:
 			gram, offset, width = fiveByteGram(literal[pos:]), fiveOffset, fiveGramBits
+		case sixGramSize:
+			gram, offset, width = sixByteGram(literal[pos:]), sixOffset, sixGramBits
 		}
 		hash := gramHash(gram)
 		for j := range uint64(gramHashes) {
@@ -136,9 +168,8 @@ func AppendByteGramProbes(dst []uint64, literal string) []uint64 {
 	return dst
 }
 
-// MayContain reports whether all bits prepared by AppendByteGramProbes are
-// present. Only false is conclusive. Empty probes and a nil filter allow
-// the exact scan.
+// MayContain reports whether all probed bits are present. Only false is
+// conclusive. Empty probes and a nil filter allow the exact scan.
 func (b *ByteGramFilter) MayContain(probes []uint64) bool {
 	if b == nil {
 		return true

@@ -29,7 +29,7 @@ func retainedSearchRows() []checkpoint.BlockRow {
 		var marker string
 		switch i {
 		case 12:
-			line += " 6K h0 d+ ai5 alF ai>" // Collisions for E7 and OOM.
+			line += " 6K h0 d+ a9n bdc cak" // Collisions for E7 and OOM.
 		case 388, 389, 392, 560:
 			line += " café/blue cost=€ code=OOM marker=E7 " + retainedTestRare
 			marker = " Y"
@@ -122,14 +122,14 @@ func TestRetainedSearchRanges(t *testing.T) {
 			checkRangeSelectivity(t, seg, "y", 1)
 			checkRangeSelectivity(t, seg, "?", 0)
 			for _, literal := range []string{"E7", "OOM"} {
-				if !seg.search[0].filter.MayContain(store.AppendByteGramProbes(nil, literal)) {
+				if !seg.search[0].filter.MayContain(store.AppendRetainedByteGramProbes(nil, literal)) {
 					t.Fatalf("first range must be a false-positive candidate for %q", literal)
 				}
 			}
 
 			absent := all
-			absent.Contains = "?"
-			probeBudget := uint64(1 + bits.Len(uint(len(seg.points))) + store.ByteGramProbeCount(absent.Contains))
+			absent.Contains = "??????"
+			probeBudget := uint64(1 + bits.Len(uint(len(seg.points))) + store.RetainedByteGramProbeCount(absent.Contains))
 			rangeSeekBudget := uint64(bits.Len(uint(len(seg.search))))
 			absentBudget := probeBudget + rangeSeekBudget + uint64(len(seg.search))*2
 			for _, tc := range []struct {
@@ -162,7 +162,7 @@ func TestRetainedSearchRanges(t *testing.T) {
 			defer cancel()
 			cancelAfterFirst := &cancelRangeCtx{Context: cancelScan, cancel: cancel, checks: 2}
 			c := cursor{source: segmentSource{seg: seg, dir: cat.current.dir}}
-			selected, err := c.selectRange(cancelAfterFirst, all.End, store.AppendByteGramProbes(nil, absent.Contains),
+			selected, err := c.selectRange(cancelAfterFirst, all.End, store.AppendRetainedByteGramProbes(nil, absent.Contains),
 				store.NewQueryWork(ctx, 2))
 			if selected || !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancel between negative ranges: selected=%t, err=%v", selected, err)
@@ -274,7 +274,7 @@ func TestRetainedFiveByteRangeSelectivity(t *testing.T) {
 				t.Fatalf("fixture only has %d ranges", len(seg.search))
 			}
 			for _, fragment := range []string{"E502", "502A", "502B"} {
-				probes := store.AppendByteGramProbes(nil, fragment)
+				probes := store.AppendRetainedByteGramProbes(nil, fragment)
 				for i := range seg.search {
 					if !seg.search[i].filter.MayContain(probes) {
 						t.Fatalf("range %d lacks four-byte baseline fragment %q", i, fragment)
@@ -292,9 +292,74 @@ func TestRetainedFiveByteRangeSelectivity(t *testing.T) {
 	}
 }
 
+func TestRetainedCommonFiveByteRangeWork(t *testing.T) {
+	const hit, miss = "E502AX-retry", "E502BX-retry"
+	rows := retainedSearchRows()
+	for i := range rows {
+		var line strings.Builder
+		fmt.Fprintf(&line, "app WARN req=%d ms=%d codes=E502A-cancel,F502AX-retry,E502B-cancel,F502BX-retry", i, i%503)
+		if i == 128 || i == 560 {
+			line.WriteString(" incident=" + hit)
+		}
+		for j := 0; line.Len() < 980; j++ {
+			fmt.Fprintf(&line, " hop=%d peer=10.0.0.%d route=/svc/%d", j, 1+(i+j)%61, (i+j)%31)
+		}
+		rows[i].Row.Line = line.String()[:980]
+	}
+	dir, _ := dictionarySearchFixture(t, rows)
+	var catalog Catalog
+	cleanup(t, catalog.Close)
+	started := time.Now()
+	_, err := catalog.Replace(t.Context(), dir)
+	requireOK(t, err)
+	t.Logf("checkpoint validation and indexing for %d rows: %s", len(rows), time.Since(started))
+	reader, err := catalog.AcquireCurrent()
+	requireOK(t, err)
+	cleanup(t, reader.Close)
+	seg := &catalog.current.segments[0]
+	for _, tc := range []struct {
+		literal       string
+		want          []checkpoint.BlockRow
+		maxCandidates int
+	}{
+		{hit, []checkpoint.BlockRow{rows[128], rows[560]}, 3},
+		{miss, nil, 0},
+	} {
+		q := all
+		q.Contains = tc.literal
+		// Five-byte probing gives a reproducible comparison on the same ranges.
+		fiveByteProbes := store.AppendByteGramProbes(nil, tc.literal)
+		for i := range seg.search {
+			if !seg.search[i].filter.MayContain(fiveByteProbes) {
+				t.Fatalf("range %d lacks common five-byte fragments of %q", i, tc.literal)
+			}
+		}
+		checkRangeSelectivity(t, seg, tc.literal, tc.maxCandidates)
+		const budget = 512 << 10
+		work := store.NewQueryWork(t.Context(), budget)
+		var got []checkpoint.BlockRow
+		requireOK(t, reader.ScanWithWork(t.Context(), q, func(r checkpoint.BlockRow) error {
+			got = append(got, r)
+			return nil
+		}, work))
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("scan %q returned %d rows, want %d exact rows", q.Contains, len(got), len(tc.want))
+		}
+		used := uint64(budget)
+		for n := uint64(budget); n > 0; n >>= 1 {
+			if err := work.Charge(n); err == nil {
+				used -= n
+			} else if !errors.Is(err, store.ErrQueryWorkExhausted) {
+				t.Fatal(err)
+			}
+		}
+		t.Logf("%q scan work: %d units", q.Contains, used)
+	}
+}
+
 func checkRangeSelectivity(t *testing.T, s *segment, literal string, maxPossible int) {
 	t.Helper()
-	probes := store.AppendByteGramProbes(nil, literal)
+	probes := store.AppendRetainedByteGramProbes(nil, literal)
 	possible := 0
 	for i := range s.search {
 		if s.search[i].filter.MayContain(probes) {

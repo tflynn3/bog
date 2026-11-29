@@ -89,31 +89,24 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 		a.openQuery(w, ctx, params, work)
 		return
 	}
-	var capture *queryCapture
-	if _, pinned := a.captures.source.(PageSourceOrdinaryCapture); pinned {
-		capture, err = a.captures.reserve(a.initResources().captures)
-		if err != nil {
-			writeQueryError(w, err)
-			return
-		}
-		defer a.captures.done(capture, true)
-	}
-	response := a.newQueryResponse()
-	defer response.release()
+	a.ordinaryQuery(w, ctx, params, work)
+}
+
+func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params queryParams, work *store.QueryWork) {
 	req := PageRequest{Filter: params.filter, Limit: params.limit}
 	defer func() {
-		if capture == nil && req.Capture != "" {
+		if req.Capture != "" {
 			a.captures.releaseTransient(req.Capture)
 		}
 	}()
+	response := a.newQueryResponse()
+	defer response.release()
 	for {
 		var more bool
 		err := a.withPage(ctx, req, work, func(result PageResult) error {
-			if req.Capture == "" && result.Capture != "" {
+			// Take ownership before inspecting rows or charging encoding work.
+			if req.Capture == "" {
 				req.Capture = result.Capture
-				if capture != nil {
-					capture.sourceID = result.Capture
-				}
 			}
 			if len(result.Rows) > req.Limit {
 				return errPageSourceContract

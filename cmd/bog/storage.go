@@ -88,7 +88,7 @@ func openRetained(path string) (_ *retained, err error) {
 		checkpoint.StagingBytes:      4 << 30,
 		checkpoint.ReplayTailBytes:   wal.MaxTailBytes,
 		checkpoint.PinnedGenerations: 4,
-		checkpoint.LiveCaptures:      72, // 64 HTTP cursors plus transient reads and publication.
+		checkpoint.LiveCaptures:      73, // 64 paginated captures + 8 concurrent queries + 1 maintenance reader.
 	})
 	s := &retained{
 		catalog: history.NewEventCatalog(budget), budget: budget, views: make(map[string]*retainedView),

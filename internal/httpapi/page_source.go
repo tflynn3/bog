@@ -22,12 +22,12 @@ var (
 // response writes and stops admitting resumes before releasing it.
 // Snapshot IDs and positions are nonempty UTF-8 strings of at most 1024 bytes.
 // More requires at least one returned row and proof of another match. Sources
-// may return fewer rows than requested, and HTTP will fill the response using
+// may return at most Limit rows, and HTTP will fill short responses using
 // successive scans. After acquisition, results may omit Capture or repeat the
-// requested ID. Ordinary requests return at most Limit rows. A source may return a
-// transient Capture and positions when it needs multiple scans to fill the
-// response. HTTP releases it after response delivery and never issues a
-// continuation cursor for it.
+// requested ID. An ordinary request (Snapshot false) may acquire a transient
+// Capture, even for a single scan. HTTP owns it for that request, reuses it
+// for any internal fills, and releases it after delivery or on failure,
+// including cancellation. It uses no cursor registry slot and issues no cursor.
 // HTTP replays the same source anchor and limit even if the client changes
 // limits. The command injects the coordinated retained adapter for #53.
 type PageSource interface {
@@ -39,12 +39,6 @@ type PageSource interface {
 	Release(capture string) error
 }
 
-// PageSourceOrdinaryCapture marks sources that pin a view even for requests
-// without a cursor. HTTP charges those pins against the issuer's capture limit.
-type PageSourceOrdinaryCapture interface {
-	PinsOrdinaryQueries()
-}
-
 type PageFilter struct {
 	Start, End time.Time // UTC, half-open
 	Contains   string    // case-sensitive literal
@@ -54,7 +48,7 @@ type PageRequest struct {
 	Filter    PageFilter
 	Limit     int
 	Snapshot  bool
-	Capture   string       // empty for acquisition or ordinary queries
+	Capture   string       // empty on the initial call, set to reuse a view
 	After     PagePosition // exclusive, empty at the beginning
 	ScanBytes uint64       // reservation passed to the source by the issuing API
 }
@@ -69,7 +63,7 @@ type PageRow struct {
 }
 
 type PageResult struct {
-	Capture   string // nonempty for successful snapshot acquisition
+	Capture   string // nonempty on acquisition of a snapshot or transient view
 	Rows      []PageRow
 	More      bool      // a further match exists after the last returned row
 	ExpiresAt time.Time // optional on acquisition; HTTP caps it at 15 minutes

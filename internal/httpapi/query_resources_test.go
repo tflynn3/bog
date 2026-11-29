@@ -66,13 +66,15 @@ func (g *resourceTestGate) wait(ctx context.Context) {
 type resourceScanGateKey struct{}
 
 type resourcePageSource struct {
-	rows    []PageRow
-	calls   atomic.Int32
-	mu      sync.Mutex
-	next    uint64
-	live    map[string]bool
-	expires time.Time
-	release *resourceTestGate
+	rows      []PageRow
+	transient bool
+	calls     atomic.Int32
+	releases  atomic.Int32
+	mu        sync.Mutex
+	next      uint64
+	live      map[string]bool
+	expires   time.Time
+	release   *resourceTestGate
 }
 
 func newResourcePageSource() *resourcePageSource {
@@ -110,18 +112,22 @@ func (s *resourcePageSource) Page(ctx context.Context, req PageRequest, work *st
 	}
 	scratch := make([]PageRow, 0, len(s.rows))
 	more := false
+	limit := req.Limit
+	if s.transient && !req.Snapshot {
+		limit = min(limit, 1) // Force internal fills to reuse the transient view.
+	}
 	for _, r := range s.rows[start:] {
 		if !strings.Contains(r.Row.Line, req.Filter.Contains) {
 			continue
 		}
-		if len(scratch) == req.Limit {
-			more = req.Snapshot
+		if len(scratch) == limit {
+			more = req.Snapshot || s.transient
 			break
 		}
 		scratch = append(scratch, r)
 	}
 	id := req.Capture
-	if req.Snapshot {
+	if req.Snapshot || s.transient {
 		s.mu.Lock()
 		switch {
 		case id == "":
@@ -143,6 +149,7 @@ func (s *resourcePageSource) Page(ctx context.Context, req PageRequest, work *st
 }
 
 func (s *resourcePageSource) Release(id string) error {
+	s.releases.Add(1)
 	if s.release != nil && id == "1" {
 		s.release.wait(context.Background())
 	}
@@ -423,11 +430,99 @@ func TestQueryResourceScanChargeThroughConsumption(t *testing.T) {
 	})
 }
 
+func TestOrdinaryQueryWithFullCaptureRegistry(t *testing.T) {
+	source := newResourcePageSource()
+	source.transient = true
+	a := NewWithPageSourceAndQueryResources(source, nil, 512, 1, 32768, QueryResourceLimits{512, fixtureScanBytes, maxQueryCaptures})
+	closeRetirementTestAPI(t, a)
+	tokens := make(map[string]bool, maxQueryCaptures)
+	var token string
+	for range maxQueryCaptures {
+		token = issueCapture(t, a)
+		if tokens[token] {
+			t.Fatal("duplicate cursor")
+		}
+		tokens[token] = true
+	}
+	opening := "&page=1&limit=1"
+	assertQueryRejection(t, requestCapturePage(a, opening), 503, ErrQueryCapacityExhausted.Error())
+	first := jsonRow(t, source.rows[0].Row)
+	terminal := jsonRow(t, source.rows[1].Row) + jsonRow(t, source.rows[2].Row)
+	calls := source.calls.Load()
+	out := requestCapturePage(a, "&limit=3")
+	assertRetainedPage(t, out, first+terminal)
+	if len(out.Header().Values("Bog-Next-Cursor")) != 0 || source.pinned() != maxQueryCaptures || source.releases.Load() != 1 || source.calls.Load()-calls != 3 {
+		t.Fatalf("ordinary query: headers=%v pins=%d releases=%d calls=%d", out.Header(), source.pinned(), source.releases.Load(), source.calls.Load()-calls)
+	}
+	for range 2 {
+		if got := assertRetainedPage(t, requestCapturePage(a, "&cursor="+token), terminal); got != "" {
+			t.Fatalf("terminal replay returned cursor %q", got)
+		}
+	}
+	assertQueryRejection(t, requestCapturePage(a, opening), 503, ErrQueryCapacityExhausted.Error())
+}
+
+func TestOrdinaryQueryReleasesCaptureOnPreparationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		responseBytes   uint64
+		work            uint64
+		invalidPosition bool
+		status          int
+		message         string
+	}{
+		{"invalid position", 512, 32768, true, 500, "query failed"},
+		{"work exhaustion", 512, 1, false, 503, "query work budget exhausted"},
+		{"aggregate response exhaustion", 50, 32768, false, 503, ErrQueryResponseCapacityExhausted.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newResourcePageSource()
+			source.transient = true
+			if tc.invalidPosition {
+				source.rows[0].Position = ""
+			}
+			a := NewWithPageSourceAndQueryResources(source, nil, 512, 1, tc.work, QueryResourceLimits{tc.responseBytes, fixtureScanBytes, 0})
+			closeRetirementTestAPI(t, a)
+			assertQueryRejection(t, requestCapturePage(a, "&limit=3"), tc.status, tc.message)
+			if pins, releases := source.pinned(), source.releases.Load(); pins != 0 || releases != 1 {
+				t.Fatalf("failed preparation left %d pins after %d releases", pins, releases)
+			}
+			if r := a.initResources(); r.scan.used != 0 || r.response.used != 0 {
+				t.Fatalf("failed preparation leaked %d scan and %d response bytes", r.scan.used, r.response.used)
+			}
+		})
+	}
+}
+
+func TestOrdinaryQueryReleasesCaptureAcquiredDuringCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := newResourcePageSource()
+		source.transient = true
+		a := NewWithPageSourceAndQueryResources(source, nil, 512, 1, 32768, QueryResourceLimits{512, fixtureScanBytes, 0})
+		closeRetirementTestAPI(t, a)
+		gate := newResourceTestGate(t)
+		ctx, cancel := context.WithCancel(context.WithValue(t.Context(), resourceScanGateKey{}, gate))
+		defer cancel()
+		out := httptest.NewRecorder()
+		done := serveResourceRequest(a, out, ctx, "")
+		waitForAdmission(t, gate.entered, "transient acquisition")
+		cancel()
+		waitForAdmission(t, done, "cancelled ordinary query")
+		assertQueryRejection(t, out, 408, "request cancelled")
+		if pins, releases := source.pinned(), source.releases.Load(); pins != 0 || releases != 1 {
+			t.Fatalf("cancellation left %d pins after %d releases", pins, releases)
+		}
+	})
+}
+
 func TestQueryResourcesCloseDrainsOrdinaryDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		source := newResourcePageSource()
-		limits := QueryResourceLimits{256, fixtureScanBytes, 1}
-		a := NewWithPageSourceAndQueryResources(source, nil, 256, 2, 32768, limits)
+		source.transient = true
+		source.release = newResourceTestGate(t)
+		defer source.release.unblock()
+		limits := QueryResourceLimits{256, fixtureScanBytes, 0}
+		a := NewWithPageSourceAndQueryResources(source, nil, 256, 1, 32768, limits)
 		other := NewWithPageSourceAndQueryResources(source, nil, 256, 2, 32768, limits)
 		closeRetirementTestAPI(t, other)
 		g := newResourceTestGate(t)
@@ -435,6 +530,10 @@ func TestQueryResourcesCloseDrainsOrdinaryDelivery(t *testing.T) {
 		w := &resourceBodyWriter{ResponseRecorder: httptest.NewRecorder(), gate: g, ctx: t.Context(), err: io.ErrShortWrite}
 		done := serveResourceRequest(a, w, t.Context(), "")
 		waitForAdmission(t, g.entered, "ordinary delivery")
+		if source.pinned() != 1 || source.releases.Load() != 0 {
+			t.Fatal("ordinary view must stay pinned through delivery")
+		}
+		assertQueryRejection(t, requestCapturePage(a, ""), 503, ErrQueryCapacityExhausted.Error())
 		if out := requestCapturePage(other, ""); out.Code != http.StatusOK {
 			t.Fatalf("different issuer: %d %s", out.Code, out.Body)
 		}
@@ -445,12 +544,22 @@ func TestQueryResourcesCloseDrainsOrdinaryDelivery(t *testing.T) {
 		}
 		assertQueryRejection(t, requestCapturePage(a, ""), 503, ErrQueryCapacityExhausted.Error())
 		g.unblock()
+		waitForAdmission(t, source.release.entered, "transient release")
+		ctx, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		if err := a.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("close during ordinary release: %v", err)
+		}
+		source.release.unblock()
 		waitForAdmission(t, done, "failed ordinary delivery")
 		if err := a.Close(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if got := a.initResources().response.used; got != 0 {
 			t.Fatalf("failed delivery leaked %d response bytes", got)
+		}
+		if pins, releases := source.pinned(), source.releases.Load(); pins != 0 || releases != 2 {
+			t.Fatalf("delivery left %d pins after %d releases across both issuers", pins, releases)
 		}
 	})
 }

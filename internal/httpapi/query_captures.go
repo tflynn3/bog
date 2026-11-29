@@ -157,8 +157,8 @@ func (s *queryCaptures) retireByID(id uint64) error {
 	return nil
 }
 
-// releaseTransient handles compatibility sources that return a view from an
-// ordinary query without declaring their pin requirement before acquisition.
+// releaseTransient releases an ordinary query's view before finishQuery
+// allows the issuer to finish draining.
 func (s *queryCaptures) releaseTransient(id string) {
 	if err := s.source.Release(id); err != nil {
 		log.Printf("release query capture: %v", err)

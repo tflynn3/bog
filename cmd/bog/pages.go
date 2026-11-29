@@ -42,8 +42,6 @@ type retainedView struct {
 	id       string
 }
 
-func (*retained) PinsOrdinaryQueries() {}
-
 func (v *retainedView) close() error { return errors.Join(v.reader.Close(), v.tail.Release()) }
 
 func (s *retained) pinLocked(ctx context.Context) (view *retainedView, err error) {

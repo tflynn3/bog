@@ -48,9 +48,13 @@ curl --get 'http://127.0.0.1:8080/query' \
   --data-urlencode 'limit=10'
 ```
 
-For longer literals, five-byte windows can prune ranges even when their
-four-byte fragments are common. A successful empty response confirms a miss
-only for the selected snapshot and range; a budget refusal is not a miss.
+For literals of six bytes or more, retained search probes six-byte windows.
+These can prune checkpoint ranges and committed WAL frames even when the
+code's five-byte fragments are common. A successful empty response confirms
+a miss only for the selected snapshot and range; a budget refusal is not a miss.
+The v1.19.0 retained-search tests exercise both hits and misses in checkpointed
+history and the committed WAL with common five-byte fragments at a 4,194,304-unit
+work budget. This is a tested fixture, not a guarantee for every dataset.
 
 ## Search across checkpoints and recent writes
 
@@ -68,7 +72,7 @@ scans it exactly. Summary memory is bounded; reaching that bound does not
 make rows invisible. Results preserve timestamp and append order across both
 sources, including after restart.
 
-Filters operate on bytes, including the bytes of UTF-8 characters. One-byte literals use byte membership; two- through five-byte literals probe the complete byte sequence. Longer literals sample up to 32 five-byte windows, including the first and last. Selective
+Filters operate on bytes, including the bytes of UTF-8 characters. One-byte literals use byte membership; two- through five-byte literals probe the complete byte sequence. Retained search samples up to 32 six-byte windows for longer literals, including the first and last. Selective
 markers can reduce work for rare or absent terms, but performance depends on
 the data, range, checkpoint layout, available summaries, and suffix. The optimization does not guarantee a latency or work
 budget. Inspect

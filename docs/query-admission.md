@@ -1,12 +1,12 @@
 # Query admission and work limits
 
-Bog applies these limits to each `GET /query`, including first pages and
-continuations. All three flags require positive values.
+The server applies these limits to `GET /query` and `GET /events`, including
+first pages and continuations. All three flags require positive values.
 
 | Flag | Default | Unit |
 | --- | ---: | --- |
 | `-query-concurrency` | 8 | In-flight query handlers per server |
-| `-query-work-budget` | 134217728 | Work units per request |
+| `-query-work-budget` | 1073741824 | Work units per request |
 | `-query-max-response-bytes` | 33554432 | Encoded NDJSON bytes per response |
 
 A query acquires a slot immediately or returns 503. It holds that slot through
@@ -45,11 +45,8 @@ and cursor work fit within the issuing budget for any valid client row limit,
 including a smaller one. A fixed-budget walk may still encounter temporary
 admission saturation or expire.
 
-For the composed #53 release gate, the retained-history capacity fixtures need
-a work budget sized for full-walk certification. The larger fixture uses
-393216 seed rows with 1024-byte lines, so measuring the complete restart walk
-alone exceeds the default budget. Keep the deliberately small budgets in the
-fixed-budget release probe.
+Opening a paginated query certifies the walk within its work budget. A large
+result set may require a higher budget even when each requested page is small.
 
 ## HTTP responses
 

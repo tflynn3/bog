@@ -74,6 +74,8 @@ Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain ex
 
 Use `DELETE /query?cursor=TOKEN` when you finish or abandon a walk. Supply any cursor from that walk, including the one used to request its final page. Retirement uses only the cursor and returns an empty 204, including on repeats. Missing, malformed, or foreign cursors return 400 with `invalid cursor\n`, even when the request includes search bounds. After retirement, new continuations with the original bounds and filter return 410 with `query capture expired\n` and no next cursor. Requests already using the capture can finish before its slot becomes available.
 
+For a step-by-step walk and retirement request, see [query captures](docs/guides/query-captures.md). Keep continuations on the issuing process; after a restart, begin a new walk.
+
 `/events` requires `start`, `end`, and `class_uid`; its optional `limit` has the same range. Filters are exact and case-sensitive, and all supplied filters must match.
 
 | `class_uid` | Supported input | Optional filters |
@@ -101,6 +103,7 @@ For preflight, disk-full recovery, startup diagnostics, and restoring file acces
 
 - [Storage operations and recovery](docs/guides/storage-operations.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
+- [Query captures and retirement](docs/guides/query-captures.md)
 - [Ingest retry contract](docs/ingest-retries.md)
 - [Exporter](cmd/bog-export/README.md) and [backup verifier](cmd/bog-verify/README.md)
 - [System architecture](docs/architecture/SYSTEM.md) and [architecture decisions](docs/adr/0001-single-writer-retained-history.md)

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -52,15 +53,19 @@ func TestParseEvents(t *testing.T) {
 
 type testEventSource struct {
 	*legacyPageSource
-	opened int
-	closed int
-	scan   func(*store.QueryWork, func(EventRow) error) error
+	opened  int
+	closed  int
+	openErr error
+	scan    func(*store.QueryWork, func(EventRow) error) error
 }
 
 func (*testEventSource) EventScanBytes(EventRequest) uint64 { return 1 }
 
 func (s *testEventSource) OpenEvents(context.Context, EventRequest, *store.QueryWork) (EventCapture, error) {
 	s.opened++
+	if s.openErr != nil {
+		return nil, s.openErr
+	}
 	return s, nil
 }
 
@@ -74,6 +79,54 @@ func (s *testEventSource) Close() error {
 }
 
 const testAuthenticationURL = "/events?class_uid=3002&start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z"
+
+type unavailableEventSource struct{ *testEventSource }
+
+func (*unavailableEventSource) EventAvailability() error { return ErrEventIndexUnavailable }
+
+func TestEventIndexUnavailableResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		checkEarly    bool
+		wantOpenCalls int
+	}{
+		{name: "before reservations", checkEarly: true},
+		{name: "from OpenEvents", wantOpenCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &testEventSource{
+				legacyPageSource: &legacyPageSource{store: &store.Store{}},
+				openErr:          fmt.Errorf("private cause: %w", ErrEventIndexUnavailable),
+			}
+			var source PageSource = events
+			limits := DefaultQueryResourceLimits()
+			if tc.checkEarly {
+				source = &unavailableEventSource{events}
+				limits.ScanBytes, limits.Captures = 0, 0
+			}
+			a := NewWithPageSourceAndQueryResources(source, nil, 1024, 1, 1024, limits)
+			defer func() {
+				if err := a.Close(t.Context()); err != nil {
+					t.Error(err)
+				}
+			}()
+			bad := httptest.NewRecorder()
+			a.ServeHTTP(bad, httptest.NewRequest(http.MethodGet, testAuthenticationURL+"&limit=0", nil))
+			if bad.Code != http.StatusBadRequest || events.opened != 0 {
+				t.Fatalf("invalid request = %d %q, opened %d captures", bad.Code, bad.Body, events.opened)
+			}
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequest(http.MethodGet, testAuthenticationURL, nil))
+			if out.Code != http.StatusServiceUnavailable || out.Body.String() != "event index unavailable\n" ||
+				out.Header().Get("Bog-Next-Cursor") != "" || !strings.HasPrefix(out.Header().Get("Content-Type"), "text/plain") {
+				t.Fatalf("events = %d %v %q", out.Code, out.Header(), out.Body)
+			}
+			if events.opened != tc.wantOpenCalls || events.closed != 0 {
+				t.Fatalf("OpenEvents called %d times and Close called %d times", events.opened, events.closed)
+			}
+		})
+	}
+}
 
 func TestEventResponseIsPreparedBeforeHeaders(t *testing.T) {
 	line := `Jan 2 00:00:00 host sshd[42]: Accepted password for a&" from 192.0.2.10 port 4242 ssh2`

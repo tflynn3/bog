@@ -21,11 +21,16 @@ type compactionJob struct {
 	delay  time.Duration
 }
 
+var errCompactionUnavailable = errors.New("compaction unavailable")
+
 func (s *retained) Append(payload []byte, rows []store.Row) error {
 	return s.AppendContext(context.Background(), payload, rows)
 }
 
 func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []store.Row) error {
+	if s.eventIndexUnavailable {
+		return syscall.ENOSPC
+	}
 	deadline := time.Now().Add(time.Second)
 	var retry *time.Timer
 	defer func() {
@@ -132,7 +137,7 @@ func (s *retained) startMaintenance(manual bool) {
 func (s *retained) nextCompaction(ctx context.Context, manual bool) compactionJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopping.Load() {
+	if s.eventIndexUnavailable || s.stopping.Load() {
 		return compactionJob{}
 	}
 	if s.pending.cutoff != 0 {
@@ -169,6 +174,9 @@ func checkpointDue(c *wal.Capture, covered int64) bool {
 }
 
 func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
+	if s.eventIndexUnavailable {
+		return errCompactionUnavailable
+	}
 	s.mu.Lock()
 	if len(s.retired) >= maxRetired-1 {
 		s.mu.Unlock()

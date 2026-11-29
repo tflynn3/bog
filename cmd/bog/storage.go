@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,9 @@ type retained struct {
 	publisher *checkpoint.Publisher
 	catalog   *history.Catalog
 	budget    *checkpoint.Budget
+
+	// Set during recovery and fixed for this owner's lifetime.
+	eventIndexUnavailable bool
 
 	// mu pairs the installed catalog generation with the WAL selector and
 	// protects view ownership and maintenance status.
@@ -95,7 +99,11 @@ func openRetained(path string) (_ *retained, err error) {
 			return errors.Join(err, s.catalog.Close())
 		}
 		if err := w.EnableEventSearch(ctx); err != nil {
-			return errors.Join(err, s.catalog.Close())
+			if !errors.Is(err, wal.ErrEventIndexNoSpace) {
+				return errors.Join(err, s.catalog.Close())
+			}
+			s.eventIndexUnavailable = true
+			log.Printf("event index unavailable: %v", err)
 		}
 		return nil
 	})

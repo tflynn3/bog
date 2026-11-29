@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -53,12 +57,19 @@ func eventRequest(t *testing.T, h http.Handler, method, path string, rows ...sto
 
 func eventServer(t *testing.T, dir string, work uint64) (*retained, http.Handler) {
 	t.Helper()
+	return eventServerWithControl(t, dir, work, false)
+}
+
+func eventServerWithControl(t *testing.T, dir string, work uint64, capacity bool) (*retained, http.Handler) {
+	t.Helper()
 	s, err := openRetained(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := s.close(context.Background()); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.close(ctx); err != nil {
 			t.Error(err)
 		}
 	})
@@ -67,7 +78,7 @@ func eventServer(t *testing.T, dir string, work uint64) (*retained, http.Handler
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	h, api := newReadyHandler(ctx, config{maxResponseBytes: 32 << 20, queryConcurrency: 2, queryWorkBudget: work}, s, probe, false)
+	h, api := newReadyHandler(ctx, config{maxResponseBytes: 32 << 20, queryConcurrency: 2, queryWorkBudget: work}, s, probe, capacity)
 	t.Cleanup(func() {
 		cancel()
 		ctx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
@@ -77,6 +88,223 @@ func eventServer(t *testing.T, dir string, work uint64) (*retained, http.Handler
 		}
 	})
 	return s, h
+}
+
+func TestFullDiskEventIndexRestart(t *testing.T) {
+	mount := os.Getenv("SLIPWAY_PARAM_ENOSPC_MOUNT")
+	if mount == "" {
+		t.Skip("requires a dedicated tmpfs via SLIPWAY_PARAM_ENOSPC_MOUNT")
+	}
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(mount, &fs); err != nil {
+		t.Fatal(err)
+	}
+	const tmpfsMagic = 0x01021994
+	if fs.Type != tmpfsMagic || fs.Frsize <= 0 || fs.Blocks > (256<<20)/uint64(fs.Frsize) || fs.Bavail != fs.Blocks {
+		t.Fatalf("want an empty dedicated tmpfs of at most 256 MiB: %+v", fs)
+	}
+	binary := filepath.Join(t.TempDir(), "bog")
+	buildCtx, cancelBuild := context.WithTimeout(t.Context(), time.Minute)
+	defer cancelBuild()
+	if out, err := exec.CommandContext(buildCtx, "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build bog: %v\n%s", err, out)
+	}
+	for _, layout := range []string{"ordinary", "selected"} {
+		t.Run(layout, func(t *testing.T) {
+			base, err := os.MkdirTemp(mount, "event-index-restart-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(base); err != nil {
+					t.Error(err)
+				}
+			})
+			dir := filepath.Join(base, "data")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			seed := []store.Row{
+				eventTestRow(1, "/target"),
+				{TS: eventEpoch.Add(2 * time.Second), Line: "Jan 2 00:00:02 host sshd[42]: Failed password for ana from 192.0.2.10 port 4242 ssh2"},
+				eventTestRow(2, "/target"),
+				{TS: eventEpoch.Add(3 * time.Second), Line: "raw application log"},
+			}
+			reposted := eventTestRow(4, "/target")
+			const bounds = "start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z"
+			urls := []string{"/events?" + bounds + "&class_uid=3002", eventURL}
+			request := func(t *testing.T, h http.Handler, method, path string, status int, rows ...store.Row) string {
+				t.Helper()
+				w := eventRequest(t, h, method, path, rows...)
+				if w.Code != status {
+					t.Fatalf("%s %s = %d %q, want %d", method, path, w.Code, w.Body, status)
+				}
+				return w.Body.String()
+			}
+			checkRaw := func(t *testing.T, h http.Handler, want []store.Row) {
+				t.Helper()
+				body := request(t, h, http.MethodGet, "/query?"+bounds, http.StatusOK)
+				dec := json.NewDecoder(strings.NewReader(body))
+				for i, row := range want {
+					var got store.Row
+					if err := dec.Decode(&got); err != nil || got != row {
+						t.Fatalf("raw row %d = %+v, %v, want %+v", i, got, err, row)
+					}
+				}
+				if err := dec.Decode(new(store.Row)); err != io.EOF {
+					t.Fatalf("raw query after %d rows: want EOF, got %v", len(want), err)
+				}
+			}
+			var marker, tail string
+			var savedEvents [2]string
+			if !t.Run("acknowledge", func(t *testing.T) {
+				s, h := eventServer(t, dir, 1<<20)
+				request(t, h, http.MethodPost, "/ingest", http.StatusNoContent, seed[:1]...)
+				if layout == "selected" {
+					if err := s.compact(t.Context(), compactionJob{cutoff: 1}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				request(t, h, http.MethodPost, "/ingest", http.StatusNoContent, seed[1:]...)
+				for i, url := range urls {
+					savedEvents[i] = request(t, h, http.MethodGet, url, http.StatusOK)
+					if savedEvents[i] == "" {
+						t.Fatalf("%s returned no seed events", url)
+					}
+				}
+				marker, tail = "bog.commit", "bog.wal"
+				if layout == "selected" {
+					a, err := s.wal.ReadAuthority()
+					if err != nil {
+						t.Fatal(err)
+					}
+					marker, tail = wal.AuthorityName, a.Tail
+				}
+			}) {
+				return
+			}
+			read := func(t *testing.T, name string) []byte {
+				t.Helper()
+				b, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			savedMarker, savedTail := read(t, marker), read(t, tail)
+			filler := filepath.Join(base, "fill")
+			fill := func(t *testing.T) {
+				t.Helper()
+				var fs syscall.Statfs_t
+				if err := syscall.Statfs(base, &fs); err != nil {
+					t.Fatal(err)
+				}
+				f, err := os.OpenFile(filler, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(syscall.Fallocate(int(f.Fd()), 0, 0, int64(fs.Bavail)*int64(fs.Frsize)), f.Close()); err != nil {
+					t.Fatalf("fill tmpfs: %v", err)
+				}
+			}
+			if !t.Run("unrelated startup ENOSPC", func(t *testing.T) {
+				fill(t)
+				s, err := openRetained(dir)
+				if err == nil {
+					t.Fatal(errors.Join(errors.New("startup succeeded without space to register a history pin"), s.close(t.Context())))
+				}
+				if !errors.Is(err, syscall.ENOSPC) || !strings.Contains(err.Error(), ".bog-history-pin-") {
+					t.Fatalf("startup failure = %v, want history pin ENOSPC", err)
+				}
+				if err := os.Remove(filler); err != nil {
+					t.Fatal(err)
+				}
+			}) || !t.Run("crash", func(t *testing.T) {
+				// Crash recovery can reclaim the abandoned generation pin's
+				// block and use it to register the new pin.
+				probe, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				addr := probe.Addr().String()
+				if err := probe.Close(); err != nil {
+					t.Fatal(err)
+				}
+				p := startChild(t, binary, dir, addr, "")
+				newServiceClient(addr).waitReady(t, p)
+				err = p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) {
+					t.Fatalf("SIGKILL = %v: %s", err, p.logs.String())
+				}
+				if status, ok := exit.Sys().(syscall.WaitStatus); !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+					t.Fatalf("SIGKILL = %v: %s", err, p.logs.String())
+				}
+			}) {
+				return
+			}
+			if !t.Run("full disk", func(t *testing.T) {
+				fill(t)
+				s, h := eventServerWithControl(t, dir, 1<<20, true)
+				s.startMaintenance(true)
+				t.Cleanup(s.stopMaintenance)
+				if !s.eventIndexUnavailable {
+					t.Fatal("full-disk startup enabled event indexing")
+				}
+				request(t, h, http.MethodGet, "/healthz", http.StatusOK)
+				for _, url := range urls {
+					if got := request(t, h, http.MethodGet, url, http.StatusServiceUnavailable); got != "event index unavailable\n" {
+						t.Fatalf("%s body = %q", url, got)
+					}
+				}
+				checkRaw(t, h, seed)
+				outcome := s.LastCommitOutcome()
+				if got := request(t, h, http.MethodPost, "/ingest", http.StatusServiceUnavailable, reposted); got != "disk full\n" {
+					t.Fatalf("ingest body = %q", got)
+				}
+				if err := os.Remove(filler); err != nil {
+					t.Fatal(err)
+				}
+				// Even after space returns, this owner must restart before changing committed storage.
+				if got := request(t, h, http.MethodPost, "/ingest", http.StatusServiceUnavailable, reposted); got != "disk full\n" {
+					t.Fatalf("ingest body after freeing space = %q", got)
+				}
+				if got := request(t, h, http.MethodPost, "/_capacity/compaction?action=start&cutoff=4", http.StatusServiceUnavailable); got != "compaction unavailable\n" {
+					t.Fatalf("compaction body = %q", got)
+				}
+				if err := s.compact(t.Context(), compactionJob{cutoff: 4}); !errors.Is(err, errCompactionUnavailable) {
+					t.Fatalf("checkpoint advancement = %v", err)
+				}
+				if s.LastCommitOutcome() != outcome || !bytes.Equal(read(t, marker), savedMarker) || !bytes.Equal(read(t, tail), savedTail) {
+					t.Fatal("refused work changed commit diagnostics, marker, or tail")
+				}
+				capture, err := s.wal.Capture(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ordinal := capture.NextOrdinal()
+				if err := capture.Release(); err != nil {
+					t.Fatal(err)
+				}
+				if ordinal != uint64(len(seed)) {
+					t.Fatalf("next ordinal = %d, want %d", ordinal, len(seed))
+				}
+				checkRaw(t, h, seed)
+			}) {
+				return
+			}
+			t.Run("restart with space", func(t *testing.T) {
+				_, h := eventServer(t, dir, 1<<20)
+				for i, url := range urls {
+					if got := request(t, h, http.MethodGet, url, http.StatusOK); got != savedEvents[i] {
+						t.Fatalf("%s after restart = %q, want %q", url, got, savedEvents[i])
+					}
+				}
+				request(t, h, http.MethodPost, "/ingest", http.StatusNoContent, reposted)
+				checkRaw(t, h, append(seed, reposted))
+			})
+		})
+	}
 }
 
 func requireEvents(t *testing.T, w *httptest.ResponseRecorder, want ...store.Row) {

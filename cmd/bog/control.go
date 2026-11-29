@@ -77,6 +77,9 @@ func (s *retained) compactionHandler(api *httpapi.API) http.HandlerFunc {
 }
 
 func (s *retained) observeCompaction(r *http.Request, action string, cutoff uint64) (status compactionStatus, code int, err error) {
+	if action == "start" && s.eventIndexUnavailable {
+		return status, http.StatusServiceUnavailable, errCompactionUnavailable
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, err := s.wal.Capture(r.Context())
@@ -95,7 +98,7 @@ func (s *retained) observeCompaction(r *http.Request, action string, cutoff uint
 		case !whole || cutoff < s.current.Boundary.NextOrdinal:
 			return status, http.StatusBadRequest, errors.New("cutoff must be a committed frame boundary")
 		case s.running || s.stopping.Load():
-			return status, http.StatusServiceUnavailable, errors.New("compaction unavailable")
+			return status, http.StatusServiceUnavailable, errCompactionUnavailable
 		default:
 			s.running, s.failed, s.pending, s.requested = true, nil, compactionJob{cutoff, manualPublicationDelay}, cutoff
 			s.signalMaintenance()

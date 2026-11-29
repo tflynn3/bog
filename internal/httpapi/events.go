@@ -74,11 +74,25 @@ func parseEvents(r *http.Request) (EventRequest, error) {
 
 var errEventResponseFull = errors.New("event response full")
 
+func writeEventSourceError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrEventIndexUnavailable) {
+		http.Error(w, ErrEventIndexUnavailable.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	writeQueryError(w, err)
+}
+
 func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource) {
 	req, err := parseEvents(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if availability, ok := source.(EventSourceAvailability); ok {
+		if err := availability.EventAvailability(); err != nil {
+			writeEventSourceError(w, err)
+			return
+		}
 	}
 	if !a.captures.startQuery() {
 		writeQueryError(w, ErrQueryCapacityExhausted)
@@ -114,7 +128,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 	work := store.NewQueryWork(ctx, a.queryWorkBudget)
 	capture, err := source.OpenEvents(ctx, req, work)
 	if err != nil {
-		writeQueryError(w, err)
+		writeEventSourceError(w, err)
 		return
 	}
 	defer func() {

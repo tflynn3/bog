@@ -10,16 +10,32 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"syscall"
 	"time"
 
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
 
+// ErrEventIndexNoSpace reports that startup could not create the event spool
+// or write its postings and disposed of the failed rebuild successfully.
+var ErrEventIndexNoSpace = errors.New("no space to rebuild WAL event index")
+
+type eventSpoolNoSpace struct{ error }
+
+func (err eventSpoolNoSpace) Unwrap() error { return err.error }
+
+type eventSpool interface {
+	io.ReaderAt
+	io.WriterAt
+	io.Closer
+	Truncate(int64) error
+}
+
 // Event postings are private derived data, one spool per WAL inode. The
 // capture file owns the spool until all references to that inode drain.
 type eventTail struct {
-	file *os.File
+	file eventSpool
 	end  int64 // first unused byte, under the WAL I/O mutex
 }
 
@@ -31,7 +47,7 @@ func (l *Log) openEventTail() (*eventTail, error) {
 	name := walStagePrefix + hex.EncodeToString(nonce[:])
 	f, err := openRegular(l.dir, name, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
-		return nil, err
+		return nil, eventSpoolCreateError(err)
 	}
 	// A process exit releases the spool. Normal WAL staging recovery also
 	// recognizes the name if the process dies before unlink.
@@ -39,6 +55,15 @@ func (l *Log) openEventTail() (*eventTail, error) {
 		return nil, errors.Join(err, f.Close())
 	}
 	return &eventTail{file: f}, nil
+}
+
+func eventSpoolCreateError(err error) error {
+	// openRegular also validates the new file and can join validation and
+	// close errors. Only its direct openat failure is a creation failure.
+	if pathErr, ok := err.(*os.PathError); ok && pathErr.Op == "openat" && pathErr.Err == syscall.ENOSPC {
+		return eventSpoolNoSpace{err}
+	}
+	return err
 }
 
 func (t *eventTail) close() error {
@@ -50,7 +75,11 @@ func (t *eventTail) close() error {
 
 // EnableEventSearch rebuilds the derived index before the runtime begins
 // serving. The owner has already validated and selected a bounded suffix.
-func (l *Log) EnableEventSearch(ctx context.Context) (err error) {
+func (l *Log) EnableEventSearch(ctx context.Context) error {
+	return l.enableEventSearch(ctx, l.openEventTail)
+}
+
+func (l *Log) enableEventSearch(ctx context.Context, openTail func() (*eventTail, error)) (err error) {
 	l.ioMu.Lock()
 	defer l.ioMu.Unlock()
 	if l.captures != nil && l.captures.events != nil {
@@ -60,17 +89,19 @@ func (l *Log) EnableEventSearch(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, c.Release()) }()
-	tail, err := l.openEventTail()
+	var tail *eventTail
+	defer func() {
+		cleanupErr := errors.Join(tail.close(), c.Release())
+		if cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		} else if _, ok := err.(eventSpoolNoSpace); ok {
+			err = fmt.Errorf("%w: %w", ErrEventIndexNoSpace, err)
+		}
+	}()
+	tail, err = openTail()
 	if err != nil {
 		return err
 	}
-	installed := false
-	defer func() {
-		if !installed {
-			err = errors.Join(err, tail.close())
-		}
-	}()
 
 	frames := append([]Frame(nil), c.lease.frames...)
 	writer := eventTailWriter{tail: tail}
@@ -98,7 +129,7 @@ func (l *Log) EnableEventSearch(ctx context.Context) (err error) {
 	l.bounds.eventFrames, l.bounds.eventRowBytes = eventFrames, eventRowBytes
 	tail.end = writer.next
 	l.mu.Unlock()
-	installed = true
+	tail = nil // Ownership transferred to l.captures.
 	return nil
 }
 
@@ -151,7 +182,12 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 	offset := &eventTailOffset{file: w.tail.file, next: w.next}
 	w.dirty = true
 	if err := ingest.WritePostings(offset, w.rows); err != nil {
-		return fmt.Errorf("write WAL event postings: %w", err)
+		cause := fmt.Errorf("write WAL event postings: %w", err)
+		pathErr, _ := err.(*os.PathError)
+		if err == syscall.ENOSPC || pathErr != nil && pathErr.Err == syscall.ENOSPC {
+			return eventSpoolNoSpace{cause}
+		}
+		return cause
 	}
 	f.eventBase, f.eventCount = w.next, len(w.rows)
 	w.next = offset.next
@@ -159,7 +195,7 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 }
 
 type eventTailOffset struct {
-	file *os.File
+	file io.WriterAt
 	next int64
 }
 

@@ -14,8 +14,9 @@ import (
 )
 
 var (
-	_ httpapi.EventSource          = (*retained)(nil)
-	_ httpapi.EventSourceScanBound = (*retained)(nil)
+	_ httpapi.EventSource             = (*retained)(nil)
+	_ httpapi.EventSourceAvailability = (*retained)(nil)
+	_ httpapi.EventSourceScanBound    = (*retained)(nil)
 )
 
 // Event scans hold one candidate per overlapping run and retrieve one row at
@@ -33,7 +34,17 @@ func (s *retained) EventScanBytes(req httpapi.EventRequest) uint64 {
 	return eventScanBound(frames, s.current.EventSegments, rowBytes, s.current.MaxLineBytes)
 }
 
+func (s *retained) EventAvailability() error {
+	if s.eventIndexUnavailable {
+		return httpapi.ErrEventIndexUnavailable
+	}
+	return nil
+}
+
 func (s *retained) OpenEvents(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork) (httpapi.EventCapture, error) {
+	if err := s.EventAvailability(); err != nil {
+		return nil, err
+	}
 	if err := work.Charge(1); err != nil {
 		return nil, err
 	}

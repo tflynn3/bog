@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"bog/internal/store"
@@ -33,6 +34,25 @@ func writeQueryError(w http.ResponseWriter, err error) {
 			http.Error(w, oversized.Error(), http.StatusUnprocessableEntity)
 			return
 		}
+		http.Error(w, "query failed", http.StatusInternalServerError)
+	}
+}
+
+// ServeQueryRetirement retires a capture using the cursor query parameter.
+// The caller is responsible for routing and method validation.
+func (a *API) ServeQueryRetirement(w http.ResponseWriter, r *http.Request) {
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	tokens := params["cursor"]
+	if err != nil || len(tokens) != 1 || tokens[0] == "" {
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+		return
+	}
+	switch a.RetireQueryCapture(tokens[0]) {
+	case nil:
+		w.WriteHeader(http.StatusNoContent)
+	case store.ErrInvalidQueryCursor:
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+	default:
 		http.Error(w, "query failed", http.StatusInternalServerError)
 	}
 }

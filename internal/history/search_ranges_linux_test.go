@@ -27,10 +27,12 @@ func retainedSearchRows() []checkpoint.BlockRow {
 		ts := epoch.Add(time.Duration(i/4) * time.Millisecond)
 		line := fmt.Sprintf("at %s edge row=%03d", ts.Format("2006-01-02T15:04:05.000Z"), i)
 		switch i {
+		case 12:
+			line += " a2h c6t gyn" // Together these grams set all three bits for OOM.
 		case 388, 389, 392, 560:
-			line += " café/blue " + retainedTestRare
+			line += " café/blue cost=€ code=OOM " + retainedTestRare
 		case 390:
-			line += " CAFÉ/blue fault=econnreset/svc"
+			line += " CAFÉ/blue code=oom fault=econnreset/svc"
 		}
 		rows[i] = row(ts, uint64(i), line+padding)
 	}
@@ -108,9 +110,14 @@ func TestRetainedSearchRanges(t *testing.T) {
 			}
 			checkRangeSelectivity(t, seg, retainedTestRare, 3)
 			checkRangeSelectivity(t, seg, retainedTestAbsent, 0)
+			checkRangeSelectivity(t, seg, "OOM", 4)
+			checkRangeSelectivity(t, seg, "EIO", 0)
+			if !seg.search[0].filter.MayContain(store.AppendByteGramProbes(nil, "OOM")) {
+				t.Fatal("first range must be a false-positive candidate for OOM")
+			}
 
 			absent := all
-			absent.Contains = retainedTestAbsent
+			absent.Contains = "EIO"
 			probeBudget := uint64(1 + bits.Len(uint(len(seg.points))) + store.ByteGramProbeCount(absent.Contains))
 			rangeSeekBudget := uint64(bits.Len(uint(len(seg.search))))
 			absentBudget := probeBudget + rangeSeekBudget + uint64(len(seg.search))*2
@@ -154,20 +161,21 @@ func TestRetainedSearchRanges(t *testing.T) {
 				t.Fatalf("exact scan with %d units returned %v", absentBudget, err)
 			}
 
-			rare := all
-			rare.Contains = retainedTestRare
-			checkRetainedSearchRows(t, reader, rare, []checkpoint.BlockRow{rows[388], rows[389], rows[392], rows[560]})
-			clipped := Query{Start: rows[388].Row.TS, End: rows[392].Row.TS, Contains: retainedTestRare}
-			checkRetainedSearchRows(t, reader, clipped, rows[388:390])
-			clipped.After = &Position{Time: rows[388].Row.TS, Ordinal: 388}
-			checkRetainedSearchRows(t, reader, clipped, rows[389:390])
-			clipped.After = nil
-			clipped.Contains = "é/"
-			checkRetainedSearchRows(t, reader, clipped, rows[388:390])
+			for _, literal := range []string{retainedTestRare, "OOM", "€"} {
+				q := all
+				q.Contains = literal
+				checkRetainedSearchRows(t, reader, q, []checkpoint.BlockRow{rows[388], rows[389], rows[392], rows[560]})
+				clipped := Query{Start: rows[388].Row.TS, End: rows[392].Row.TS, Contains: literal}
+				checkRetainedSearchRows(t, reader, clipped, rows[388:390])
+				clipped.After = &Position{Time: rows[388].Row.TS, Ordinal: 388}
+				checkRetainedSearchRows(t, reader, clipped, rows[389:390])
+			}
+			checkRetainedSearchRows(t, reader, Query{Start: all.Start, End: all.End, Contains: "oom"}, rows[390:391])
+			checkRetainedSearchRows(t, reader, Query{Start: all.Start, End: all.End, Contains: retainedTestAbsent}, nil)
 			restoredStamp := all
 			restoredStamp.Contains = rows[388].Row.TS.Format("2006-01-02T15:04:05.000Z") + " edge"
 			checkRetainedSearchRows(t, reader, restoredStamp, rows[388:392])
-			for _, literal := range []string{"", "é/"} {
+			for _, literal := range []string{"", "ZZ"} {
 				q := all
 				q.Contains = literal
 				if err := reader.ScanWithWork(ctx, q, visit, store.NewQueryWork(ctx, absentBudget)); !errors.Is(err, store.ErrQueryWorkExhausted) {
@@ -177,7 +185,8 @@ func TestRetainedSearchRanges(t *testing.T) {
 
 			// The resumed scan must use the retired generation while the new
 			// capture sees its own generation and metadata.
-			nextDir, _ := segmentFixture(t, [][]checkpoint.BlockRow{{row(epoch, 0, retainedTestRare+" successor")}})
+			successor := row(epoch, 0, retainedTestRare+" code=OOM successor")
+			nextDir, _ := segmentFixture(t, [][]checkpoint.BlockRow{{successor}})
 			_, err = cat.Replace(ctx, nextDir)
 			requireOK(t, err)
 			select {
@@ -185,13 +194,15 @@ func TestRetainedSearchRanges(t *testing.T) {
 				t.Fatal("replacement drained a pinned generation")
 			default:
 			}
+			rare := all
+			rare.Contains = "OOM"
 			rare.After = &Position{Time: rows[388].Row.TS, Ordinal: 388}
 			checkRetainedSearchRows(t, reader, rare, []checkpoint.BlockRow{rows[389], rows[392], rows[560]})
 			fresh, err := cat.AcquireCurrent()
 			requireOK(t, err)
 			cleanup(t, fresh.Close)
 			rare.After = nil
-			checkRetainedSearchRows(t, fresh, rare, []checkpoint.BlockRow{row(epoch, 0, retainedTestRare+" successor")})
+			checkRetainedSearchRows(t, fresh, rare, []checkpoint.BlockRow{successor})
 
 			// Even when every range is negative, a substituted segment is
 			// detected using the original capture's file identity.

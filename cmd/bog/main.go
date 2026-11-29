@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"bog/internal/httpapi"
+	"bog/internal/wal"
 )
 
 type config struct {
 	dir, addr                          string
 	maxResponseBytes, queryConcurrency int
 	queryWorkBudget                    uint64
+	checkStorage                       bool
 }
 
 const defaultRetainedQueryWork = 1 << 30
@@ -34,6 +36,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs := flag.NewFlagSet("bog", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&c.dir, "data-dir", ".", "existing data directory")
+	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "HTTP listen address")
 	fs.IntVar(&c.maxResponseBytes, "query-max-response-bytes", httpapi.DefaultQueryMaxResponseBytes, "maximum encoded NDJSON query response bytes")
 	fs.IntVar(&c.queryConcurrency, "query-concurrency", httpapi.DefaultQueryConcurrency, "maximum concurrent GET /query requests (503 when full)")
@@ -63,6 +66,16 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 }
 
 func run(c config) error {
+	if c.checkStorage {
+		if err := wal.CheckStorage(c.dir); err != nil {
+			return err
+		}
+		const passed = "storage check passed: directory lock, file sync, data directory sync, parent directory sync, atomic replace, renameat2(RENAME_NOREPLACE)"
+		if _, err := fmt.Fprintln(os.Stdout, passed); err != nil {
+			return fmt.Errorf("report storage check for %q: %w", c.dir, err)
+		}
+		return nil
+	}
 	storage, err := openRetained(c.dir)
 	if err != nil {
 		return fmt.Errorf("open data directory %q: %w", c.dir, err)

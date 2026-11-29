@@ -1,12 +1,15 @@
 # O1 journey
 
 Run `run.sh` inside the pinned verifier image
-`docker.io/library/bog-verifier@sha256:0f55740160ef1677156e734d0681d67ae88f7f4033896cbf7d2be6b6996f9b25`.
+`docker.io/library/bog-verifier@sha256:a72c6c18395d0f0a316036adec627096475c7580f574715e3e6d277006dbda4a`.
 Supply either `SLIPWAY_REPOSITORY`, `SLIPWAY_CANDIDATE_BRANCH`, and
 `SLIPWAY_CANDIDATE_COMMIT`, or `SLIPWAY_PARAM_REPOSITORY`,
 `SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. The commit must be a
 full lowercase SHA-1. The managed verifier fetches and checks the candidate.
-The wrapper selects `bog/1.5/O1/J1` and `bog/1.5/O1/J2` and returns the verifier's status.
+The wrapper selects `bog/1.6/O1/J1`, `bog/1.6/O1/J2`, and
+`bog/1.6/O1/J3` and returns the verifier's status. These journeys cover
+restart with existing history, permission diagnostics, and directory lock
+contention while an existing server continues to serve.
 
 ## Managed qualification
 

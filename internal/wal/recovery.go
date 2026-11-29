@@ -49,59 +49,107 @@ func OpenRuntime(dir string, recover func(*Log) error) (*Log, error) {
 }
 
 func openOwner(dir string, s *store.Store, recover func(*Log) error) (_ *Log, err error) {
-	root, err := os.OpenRoot(dir)
+	locked, err := openLockedDirectory(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, root.Close())
+			err = errors.Join(err, locked.close())
+		}
+	}()
+	parent, err := openDataDirectoryParent(locked.dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(syncDataDirectoryParent(parent), closeStorageHandle("data directory parent", parent)); err != nil {
+		return nil, err
+	}
+	l := &Log{s: s, root: locked.root, dir: locked.dir, syncDir: locked.dir.Sync}
+	if err := recover(l); err != nil {
+		return nil, errors.Join(fmt.Errorf("recover storage on filesystem %#x: %w", locked.fsType, err), l.closeFiles())
+	}
+	if l.f == nil {
+		return nil, errors.Join(errors.New("missing writable WAL after recovery"), l.closeFiles())
+	}
+	// Transfer both directory handles and the lock to the recovered Log.
+	return l, nil
+}
+
+type lockedDirectory struct {
+	root   *os.Root
+	dir    *os.File
+	fsType int64
+}
+
+// close releases the root and then closes the descriptor holding the lock.
+func (d lockedDirectory) close() error {
+	return errors.Join(closeStorageHandle("data directory root", d.root), closeStorageHandle("locked data directory", d.dir))
+}
+
+// openLockedDirectory transfers both handles and the inode lock on success.
+// On failure it closes every handle it opened.
+func openLockedDirectory(dir string) (_ lockedDirectory, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return lockedDirectory{}, storageOperationError("open data directory", err)
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, closeStorageHandle("data directory root", root))
 		}
 	}()
 	d, err := root.Open(".")
 	if err != nil {
-		return nil, err
+		return lockedDirectory{}, storageOperationError("open pinned data directory", err)
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, d.Close())
+			err = errors.Join(err, closeStorageHandle("pinned data directory", d))
 		}
 	}()
 
 	info, err := d.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat pinned data directory: %w", err)
+		return lockedDirectory{}, storageOperationError("stat pinned data directory", err)
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || st.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
-		return nil, errors.New("data directory must be owned by the service user and not group- or world-writable")
+		return lockedDirectory{}, errors.New("data directory must be owned by the service user and not group- or world-writable")
 	}
 	var fs syscall.Statfs_t
 	if err := syscall.Fstatfs(int(d.Fd()), &fs); err != nil {
-		return nil, fmt.Errorf("probe pinned data filesystem: %w", err)
+		return lockedDirectory{}, storageOperationError("probe pinned data filesystem", err)
 	}
 	// Lock the pinned directory inode so replacing a pathname cannot bypass it.
 	if err := syscall.Flock(int(d.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, fmt.Errorf("lock data directory on filesystem %#x: %w", fs.Type, err)
+		op := fmt.Sprintf("lock data directory on filesystem %#x", fs.Type)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return lockedDirectory{}, fmt.Errorf("%s: data directory is locked: %w; stop the process using it and retry", op, err)
+		}
+		return lockedDirectory{}, storageOperationError(op, err)
 	}
-	l := &Log{s: s, root: root, dir: d, syncDir: d.Sync}
-	parent, err := openParent(d)
+	return lockedDirectory{root: root, dir: d, fsType: int64(fs.Type)}, nil
+}
+
+// openDataDirectoryParent pins the immediate parent of the locked directory.
+func openDataDirectoryParent(dir *os.File) (*os.File, error) {
+	parent, err := openParent(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			return nil, fmt.Errorf("open data directory parent: %w; grant the service user read and search access to the parent directory", err)
 		}
-		return nil, fmt.Errorf("open data directory parent: %w", err)
+		return nil, storageOperationError("open data directory parent", err)
 	}
-	if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
-		return nil, fmt.Errorf("sync data directory parent: %w", err)
-	}
-	if err := recover(l); err != nil {
-		return nil, errors.Join(fmt.Errorf("recover storage on filesystem %#x: %w", fs.Type, err), l.closeFiles())
-	}
-	if l.f == nil {
-		return nil, errors.New("missing writable WAL after recovery")
-	}
-	return l, nil
+	return parent, nil
+}
+
+func syncDataDirectoryParent(parent *os.File) error {
+	return storageOperationError("sync data directory parent", parent.Sync())
+}
+
+func closeStorageHandle(name string, handle io.Closer) error {
+	return storageOperationError("close "+name, handle.Close())
 }
 
 // Directory returns the borrowed handles held for the owner's lifetime.

@@ -60,6 +60,24 @@ curl -i 'localhost:8080/query?start=2025-01-01T00:00:00Z&end=2025-01-02T00:00:00
 
 The cursor captures published rows at the first request; later appends do not appear in that walk. Rows with identical timestamps retain append order, including duplicates. Bounds may use equivalent time zones, `contains` must be identical (omission means empty), and `limit` may change between requests. The final page has no cursor header. Cursors are authenticated, expire when the process restarts, and invalid or mismatched cursors return 400. `page` accepts only `1`, and cannot be combined with `cursor`; an empty cursor is invalid. First-page requests must leave room within the 1 MiB request header limit for a continuation cursor and ordinary headers; oversized queries return 400. The encoded NDJSON body is limited to 32 MiB by default. Set `-query-max-response-bytes` to lower the per-response cap. Queries share an aggregate 32 MiB encoded-response budget. The limit includes JSON escaping and each record’s newline. An ordinary query may return a short 200 response without a cursor when the byte limit is reached. If the first matching record cannot fit, the server returns 422; increase the limit to retrieve it. Use `page=1` and follow `Bog-Next-Cursor` as shown above to retrieve the full snapshot. See [query response limits](docs/query-response-limits.md).
 
+## Check storage before startup
+
+Run the preflight as the service user on Linux while Bog is stopped:
+
+```sh
+./bog -data-dir /path/to/data -check-storage
+```
+
+The check takes the same exclusive directory lock as the server. It uses
+temporary files to test file sync, atomic replacement, and
+`renameat2(RENAME_NOREPLACE)`. It also syncs the data directory and its
+immediate parent. The service user needs read, write, and search access to
+the data directory and read and search access to its parent.
+
+The command leaves existing storage files untouched and exits before recovery
+or HTTP listener setup. A pass prints one line to stdout and exits 0. A
+failure reports the directory, operation, and next step on stderr and exits 1.
+
 ## Search indexed OCSF events
 
 Use `GET /events` with `start` and `end` (RFC3339, inclusive start and exclusive

@@ -17,14 +17,20 @@ func TestByteGramFilter(t *testing.T) {
 	filter.AddLine([]byte("E7"))
 	filter.AddLine([]byte{0, 0xff, 0})
 	filter.AddLine(nil)
-	filter.AddLine([]byte("x"))
+	filter.AddLine([]byte("Q"))
 	for _, tc := range []struct {
 		literal string
 		probes  int
 		want    bool
 	}{
 		{"", 0, true},
-		{"Z", 0, true},
+		{"Z", 1, false},
+		{"z", 1, true}, // Trailing byte of a multi-byte line.
+		{"Q", 1, true}, // Only byte of its line.
+		{"q", 1, false},
+		{"?", 1, false},
+		{"\x00", 1, true},
+		{"\xff", 1, true},
 		{"é", 3, true},
 		{"É", 3, false},
 		{"é/", 3, true},
@@ -59,6 +65,28 @@ func TestByteGramFilter(t *testing.T) {
 				t.Fatal("unavailable filter rejected exact scanning")
 			}
 		})
+	}
+}
+
+func TestByteGramSingleBytePresence(t *testing.T) {
+	var even, odd ByteGramFilter
+	var evens [128]byte
+	for i := range evens {
+		evens[i] = byte(2 * i)
+		odd.AddLine([]byte{byte(2*i + 1)})
+	}
+	even.AddLine(evens[:])
+
+	var buffer = [2]uint64{12345}
+	for i := range 256 {
+		literal := string([]byte{byte(i)})
+		probes := AppendByteGramProbes(buffer[:1], literal)
+		if count := ByteGramProbeCount(literal); count != 1 || len(probes) != 2 || probes[0] != 12345 {
+			t.Fatalf("count = %d, appended probes = %v for byte %#02x", count, probes, i)
+		}
+		if even.MayContain(probes[1:]) != (i%2 == 0) || odd.MayContain(probes[1:]) != (i%2 == 1) {
+			t.Fatalf("incorrect presence for byte %#02x", i)
+		}
 	}
 }
 

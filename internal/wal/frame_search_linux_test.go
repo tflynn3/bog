@@ -49,7 +49,7 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
 	before := mustCapture(t, l)
-	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"left\\u2603\\u0000needle\\nRESET code=OOM cost=\\u20ac unit=\\u00b5 marker=E7\"}\n")
+	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"left\\u2603\\u0000needle\\nRESET code=OOM cost=\\u20ac unit=\\u00b5 marker=E7 Z\"}\n")
 	rows, err := store.Decode(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +57,7 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 	if err := l.Append(payload, rows); err != nil {
 		t.Fatal(err)
 	}
-	const collision = "6K h0 d+ ai5 alF ai> code=oom marker=e7"
+	const collision = "6K h0 d+ ai5 alF ai> code=oom marker=e7 z"
 	appendSearchLine(t, l, collision) // False positives for E7 and OOM.
 	if before.FrameCount() != 0 {
 		t.Fatal("append changed a preceding capture's membership")
@@ -67,13 +67,15 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 		if got := c.FrameCount(); got != 2 {
 			t.Fatalf("capture has %d frames, want 2", got)
 		}
-		absent := store.AppendByteGramProbes(nil, "Z9")
-		for i, frame := range c.lease.frames {
-			if frame.MayContain(absent) {
-				t.Fatalf("frame %d did not prune Z9", i)
+		for _, literal := range []string{"?", "Z9"} {
+			absent := store.AppendByteGramProbes(nil, literal)
+			for i, frame := range c.lease.frames {
+				if frame.MayContain(absent) {
+					t.Fatalf("frame %d did not prune %q", i, literal)
+				}
 			}
+			t.Logf("%q selects 0/2 frames", literal)
 		}
-		t.Log("Z9 selects 0/2 frames")
 		for _, tc := range []struct {
 			literal  string
 			possible bool
@@ -83,7 +85,9 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 			{"needle", true, true},
 			{"NEEDLE", false, false},
 			{`\u2603`, false, false},
-			{"Z", true, false},
+			{"Z", true, true},
+			{"?", false, false},
+			{"\x00", true, true},
 			{"E7", true, true},
 			{"µ", true, true},
 			{"\x00n", true, true},
@@ -110,7 +114,10 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 				t.Fatalf("second frame must be a false-positive candidate for %q", literal)
 			}
 		}
-		for _, literal := range []string{"e7", "oom"} {
+		if c.lease.frames[0].MayContain(store.AppendByteGramProbes(nil, "z")) {
+			t.Fatal("uppercase-only frame admitted the lowercase probe")
+		}
+		for _, literal := range []string{"z", "e7", "oom"} {
 			lower, err := scanSearchTest(c, literal)
 			if err != nil || len(lower) != 1 || lower[0].Line != collision {
 				t.Fatalf("lowercase query %q = %v, %v", literal, lower, err)
@@ -132,13 +139,16 @@ func TestFrameSearchPrunesBeforeReadAndChecksCandidates(t *testing.T) {
 	if n, err := l.f.(*os.File).WriteAt([]byte("!"), c.lease.frames[0].Start+frameHeader); n != 1 || err != nil {
 		t.Fatalf("corrupt committed test payload: wrote %d, %v", n, err)
 	}
-	for _, literal := range []string{"OM", "OOM", "incident marker"} {
+	for _, literal := range []string{"M", "OM", "OOM", "incident marker"} {
 		found, err := scanSearchTest(c, literal)
 		if err != nil || len(found) != 1 || found[0].Line != "incident marker OOM" {
 			t.Fatalf("scan %q through pruned frame = %v, %v", literal, found, err)
 		}
 	}
-	for _, literal := range []string{"noise", "noi", "no", "Z", ""} {
+	if found, err := scanSearchTest(c, "Z"); err != nil || len(found) != 0 {
+		t.Fatalf("absent scan through pruned frames = %v, %v", found, err)
+	}
+	for _, literal := range []string{"noise", "noi", "no", "n", ""} {
 		if _, err := scanSearchTest(c, literal); err == nil || !strings.Contains(err.Error(), "invalid WAL checksum") {
 			t.Errorf("scan %q: got %v, want checksum error", literal, err)
 		}
@@ -276,6 +286,13 @@ func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
 	}
 	if got, err := scanSearchTest(c, "ee"); err != nil || !slices.Equal(got, rows) {
 		t.Fatalf("exact fallback = %v, %v, want %v", got, err, rows)
+	}
+	oneByte := store.AppendByteGramProbes(nil, "d")
+	if c.lease.frames[0].MayContain(oneByte) || !c.lease.frames[1].MayContain(oneByte) {
+		t.Fatal("single-byte probe did not prune the summarized frame and allow fallback")
+	}
+	if got, err := scanSearchTest(c, "d"); err != nil || !slices.Equal(got, rows) {
+		t.Fatalf("single-byte fallback = %v, %v, want %v", got, err, rows)
 	}
 	a := Authority{Generation: strings.Repeat("a", 64), CoveredOffset: int64(len(magic)),
 		CommittedEnd: c.CommittedEnd(), CommittedOrdinal: c.NextOrdinal()}

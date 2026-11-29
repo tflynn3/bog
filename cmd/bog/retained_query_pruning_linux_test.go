@@ -21,7 +21,7 @@ import (
 )
 
 const rawPruningWorkBudget = 4_194_304
-const unindexedAbsentLiteral = "?"
+const absentByteLiteral = "?"
 
 func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	const (
@@ -74,8 +74,8 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 		payload := make([]byte, 0, batchRows*1024)
 		for i := first; i < first+batchRows; i++ {
 			line := retainedPruningFixtureLine(i, rare)
-			if strings.Contains(line, unindexedAbsentLiteral) {
-				t.Fatalf("row %d contains the short negative control %q", i, unindexedAbsentLiteral)
+			if strings.Contains(line, absentByteLiteral) {
+				t.Fatalf("row %d contains the short negative control %q", i, absentByteLiteral)
 			}
 			ts := stamp(i)
 			row := store.Row{TS: ts, Line: line}
@@ -160,8 +160,23 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 		literal string
 		rows    []store.Row
 	}{
+		{"Z", markedRows}, {"z", lowercaseRows}, {absentByteLiteral, nil},
 		{"E7", markedRows}, {"=E7", markedRows}, {"e=E7", markedRows}, {"e7", lowercaseRows}, {"Z9", nil},
 		{rare, rareRows}, {absent, nil}, {"OOM", markedRows}, {"EIO", nil}, {"oom", lowercaseRows}, {"€", markedRows},
+	}
+	checkBoundsAndDenseByte := func(ctx context.Context) {
+		t.Helper()
+		params.Set("end", stamp(12000).Format(time.RFC3339Nano))
+		query(ctx, "Z", false, markedRows[:1])
+		params.Set("end", stamp(checkpointRows).Format(time.RFC3339Nano))
+
+		// Opening a cursor over the dense literal must certify all pages.
+		params.Set("limit", "1")
+		query(ctx, "=", false, []store.Row{{TS: stamp(0), Line: retainedPruningFixtureLine(0, rare)}})
+		params.Set("page", "1")
+		expectRawPruningWorkExhaustion(t, client, ctx, params)
+		params.Del("page")
+		params.Set("limit", "10")
 	}
 	queryCtx, cancelQuery := context.WithTimeout(t.Context(), 50*time.Second)
 	defer cancelQuery()
@@ -170,17 +185,7 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	}
 	walk(queryCtx, "E7")
 	walk(queryCtx, "OOM")
-	params.Set("contains", unindexedAbsentLiteral)
-	expectRawPruningWorkExhaustion(t, client, queryCtx, params)
-
-	// A common trigram fits an ordinary page but exhausts the opening's
-	// work budget when its certification must scan the remaining matches.
-	params.Set("limit", "1")
-	query(queryCtx, "hop", false, []store.Row{{TS: stamp(0), Line: retainedPruningFixtureLine(0, rare)}})
-	params.Set("page", "1")
-	expectRawPruningWorkExhaustion(t, client, queryCtx, params)
-	params.Del("page")
-	params.Set("limit", "10")
+	checkBoundsAndDenseByte(queryCtx)
 	cancelQuery()
 	checkCheckpointProcessMemory(t, p)
 	stop(p)
@@ -195,6 +200,7 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	}
 	walk(t.Context(), "E7")
 	walk(t.Context(), "OOM")
+	checkBoundsAndDenseByte(t.Context())
 	checkCheckpointProcessMemory(t, p)
 	stop(p)
 }
@@ -237,12 +243,14 @@ func retainedPruningFixtureLine(i int, rare string) string {
 	case 12:
 		line = append(line, " ai5 alF ai>"...)
 	case 1024, 12000:
-		line = append(line, " code=E7 error=OOM cost=€"...)
+		line = append(line, " code=E7 error=OOM cost=€ state=Z"...)
 	case 1025, 11999:
-		line = append(line, " code=e7 error=oom"...)
+		line = append(line, " code=e7 error=oom state=z"...)
 	case 15000, 16000:
 		line = append(line, ' ')
 		line = append(line, rare...)
+	case 16384:
+		line = append(line, " state=Z"...)
 	}
 	for j := 0; len(line) < 980; j++ {
 		line = fmt.Appendf(line, " hop=%d peer=10.0.%d.%d route=/svc/%d",
@@ -311,8 +319,8 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 					payload := make([]byte, 0, (hi-i)*1024)
 					for j := i; j < hi; j++ {
 						row := fixture(j)
-						if strings.Contains(row.Line, unindexedAbsentLiteral) {
-							t.Fatalf("row %d contains the short negative control %q", j, unindexedAbsentLiteral)
+						if strings.Contains(row.Line, absentByteLiteral) {
+							t.Fatalf("row %d contains the short negative control %q", j, absentByteLiteral)
 						}
 						payload = fmt.Appendf(payload, "{\"ts\":\"%s\",\"line\":\"%s\"}\n", row.TS.Format(checkpointJourneyMillis), row.Line)
 					}
@@ -429,6 +437,7 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 					literal string
 					ids     []int
 				}{
+					{"Z", []int{1024, 12287}}, {"z", []int{1025, 11999}}, {absentByteLiteral, nil},
 					{"Z9", nil}, {"µ", []int{1024, 12287}}, {rare, tc.matches}, {absent, nil},
 					{"OOM", []int{1024, 12000}}, {"EIO", nil},
 				} {
@@ -460,9 +469,7 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 					params.Set("limit", "10")
 				}
 				checkThreeByteQueries(queryCtx)
-				params.Set("contains", unindexedAbsentLiteral)
-				expectRawPruningWorkExhaustion(t, client, queryCtx, params)
-				params.Set("contains", "hop")
+				params.Set("contains", "=")
 				params.Set("limit", "1")
 				query(queryCtx, false, 0)
 				params.Set("page", "1")
@@ -472,17 +479,40 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 
 				// Append a matching row at the timestamp of the last captured
 				// match. Only a fresh query can see the newly acknowledged row.
-				params.Set("contains", "µ")
 				params.Set("page", "1")
 				params.Set("limit", "1")
-				cursor, _ := query(queryCtx, true, 1024)
+				walks := []struct {
+					literal string
+					cursor  string
+				}{{literal: "Z"}, {literal: "µ"}}
+				for i := range walks {
+					params.Set("contains", walks[i].literal)
+					walks[i].cursor, _ = query(queryCtx, true, 1024)
+				}
 				ingest(queryCtx, 12288, 12289, 2*time.Second)
 				params.Del("page")
-				params.Set("cursor", cursor)
-				query(queryCtx, false, 12287)
+				for _, walk := range walks {
+					params.Set("contains", walk.literal)
+					params.Set("cursor", walk.cursor)
+					_, terminal := query(queryCtx, false, 12287)
+					if _, replay := query(queryCtx, false, 12287); !bytes.Equal(replay, terminal) {
+						t.Fatalf("terminal %q cursor replay changed body bytes", walk.literal)
+					}
+				}
 				params.Del("cursor")
 				params.Set("limit", "10")
-				query(queryCtx, false, 1024, 12287, 12288)
+				checkAppendedQueries := func(ctx context.Context) {
+					t.Helper()
+					for _, literal := range []string{"Z", "µ"} {
+						params.Set("contains", literal)
+						query(ctx, false, 1024, 12287, 12288)
+					}
+					params.Set("contains", "z")
+					query(ctx, false, 1025, 11999)
+					params.Set("contains", absentByteLiteral)
+					query(ctx, false)
+				}
+				checkAppendedQueries(queryCtx)
 				assertCheckpoint(queryCtx, 0)
 				cancel()
 				checkCheckpointProcessMemory(t, p)
@@ -500,8 +530,7 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 				query(ctx, false)
 				params.Set("contains", "Z9")
 				query(ctx, false)
-				params.Set("contains", "µ")
-				query(ctx, false, 1024, 12287, 12288)
+				checkAppendedQueries(ctx)
 				checkThreeByteQueries(ctx)
 				checkCheckpointProcessMemory(t, p)
 			}
@@ -547,11 +576,11 @@ func committedWALFixtureLine(i int, mixed, rare bool) string {
 		case 1024, 12000:
 			line = append(line, " code=OOM cost=€"...)
 		case 1025, 11999:
-			line = append(line, " code=oom"...)
+			line = append(line, " code=oom state=z"...)
 		}
 		switch i {
 		case 1024, 12287, 12288:
-			line = append(line, " unit=µ"...)
+			line = append(line, " unit=µ state=Z"...)
 		}
 	}
 	for j := 0; len(line) < 980; j++ {
@@ -586,7 +615,7 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 	req := httpapi.PageRequest{Limit: 1, Filter: httpapi.PageFilter{
 		Start: start, End: start.Add(time.Minute),
 	}}
-	for _, literal := range []string{"Z9", "EIO", "missing marker"} {
+	for _, literal := range []string{absentByteLiteral, "Z9", "EIO", "missing marker"} {
 		t.Run(literal, func(t *testing.T) {
 			req.Filter.Contains = literal
 			probes := uint64(store.ByteGramProbeCount(literal))
@@ -600,9 +629,13 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 				{"one unit short", budget - 1, store.ErrQueryWorkExhausted},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					page, err := view.page(t.Context(), req, nil, store.NewQueryWork(t.Context(), tc.budget))
+					work := store.NewQueryWork(t.Context(), tc.budget)
+					page, err := view.page(t.Context(), req, nil, work)
 					if !errors.Is(err, tc.err) || len(page.Rows) != 0 || page.More {
 						t.Fatalf("negative page = %+v, %v, want empty page, %v", page, err, tc.err)
+					}
+					if tc.err == nil && !errors.Is(work.Charge(1), store.ErrQueryWorkExhausted) {
+						t.Fatal("exact budget left an unspent unit")
 					}
 				})
 			}

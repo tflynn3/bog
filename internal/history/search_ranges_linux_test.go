@@ -26,15 +26,18 @@ func retainedSearchRows() []checkpoint.BlockRow {
 	for i := range rows {
 		ts := epoch.Add(time.Duration(i/4) * time.Millisecond)
 		line := fmt.Sprintf("at %s edge row=%03d", ts.Format("2006-01-02T15:04:05.000Z"), i)
+		var marker string
 		switch i {
 		case 12:
 			line += " 6K h0 d+ ai5 alF ai>" // Collisions for E7 and OOM.
 		case 388, 389, 392, 560:
 			line += " café/blue cost=€ code=OOM marker=E7 " + retainedTestRare
+			marker = " Y"
 		case 390:
 			line += " CAFÉ/blue code=oom marker=e7 fault=econnreset/svc"
+			marker = " y"
 		}
-		rows[i] = row(ts, uint64(i), line+padding)
+		rows[i] = row(ts, uint64(i), line+padding+marker)
 	}
 	return rows
 }
@@ -115,6 +118,9 @@ func TestRetainedSearchRanges(t *testing.T) {
 			checkRangeSelectivity(t, seg, "E7", 4)
 			checkRangeSelectivity(t, seg, "Z9", 0)
 			checkRangeSelectivity(t, seg, "é", 3)
+			checkRangeSelectivity(t, seg, "Y", 3)
+			checkRangeSelectivity(t, seg, "y", 1)
+			checkRangeSelectivity(t, seg, "?", 0)
 			for _, literal := range []string{"E7", "OOM"} {
 				if !seg.search[0].filter.MayContain(store.AppendByteGramProbes(nil, literal)) {
 					t.Fatalf("first range must be a false-positive candidate for %q", literal)
@@ -122,7 +128,7 @@ func TestRetainedSearchRanges(t *testing.T) {
 			}
 
 			absent := all
-			absent.Contains = "Z9"
+			absent.Contains = "?"
 			probeBudget := uint64(1 + bits.Len(uint(len(seg.points))) + store.ByteGramProbeCount(absent.Contains))
 			rangeSeekBudget := uint64(bits.Len(uint(len(seg.search))))
 			absentBudget := probeBudget + rangeSeekBudget + uint64(len(seg.search))*2
@@ -135,6 +141,7 @@ func TestRetainedSearchRanges(t *testing.T) {
 				{"seek range", probeBudget + rangeSeekBudget - 1, store.ErrQueryWorkExhausted},
 				{"test range", probeBudget + rangeSeekBudget, store.ErrQueryWorkExhausted},
 				{"charge jump", probeBudget + rangeSeekBudget + 1, store.ErrQueryWorkExhausted},
+				{"one unit short", absentBudget - 1, store.ErrQueryWorkExhausted},
 				{"all negative ranges", absentBudget, nil},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -166,7 +173,7 @@ func TestRetainedSearchRanges(t *testing.T) {
 				t.Fatalf("exact scan with %d units returned %v", absentBudget, err)
 			}
 
-			for _, literal := range []string{retainedTestRare, "OOM", "€", "E7", "é"} {
+			for _, literal := range []string{retainedTestRare, "OOM", "€", "E7", "é", "Y"} {
 				q := all
 				q.Contains = literal
 				checkRetainedSearchRows(t, reader, q, []checkpoint.BlockRow{rows[388], rows[389], rows[392], rows[560]})
@@ -177,15 +184,18 @@ func TestRetainedSearchRanges(t *testing.T) {
 			}
 			checkRetainedSearchRows(t, reader, Query{Start: all.Start, End: all.End, Contains: "oom"}, rows[390:391])
 			checkRetainedSearchRows(t, reader, Query{Start: all.Start, End: all.End, Contains: "e7"}, rows[390:391])
+			checkRetainedSearchRows(t, reader, Query{Start: all.Start, End: all.End, Contains: "y"}, rows[390:391])
+			checkRetainedSearchRows(t, reader, Query{Start: all.Start, End: all.End, Contains: "Z9"}, nil)
 			checkRetainedSearchRows(t, reader, Query{Start: all.Start, End: all.End, Contains: retainedTestAbsent}, nil)
 			restoredStamp := all
 			restoredStamp.Contains = rows[388].Row.TS.Format("2006-01-02T15:04:05.000Z") + " edge"
 			checkRetainedSearchRows(t, reader, restoredStamp, rows[388:392])
+			// Every fixture line has an in-line timestamp ending in Z.
 			for _, literal := range []string{"", "Z"} {
 				q := all
 				q.Contains = literal
 				if err := reader.ScanWithWork(ctx, q, visit, store.NewQueryWork(ctx, absentBudget)); !errors.Is(err, store.ErrQueryWorkExhausted) {
-					t.Fatalf("fallback for %q with %d units returned %v", literal, absentBudget, err)
+					t.Fatalf("dense scan for %q with %d units returned %v", literal, absentBudget, err)
 				}
 			}
 

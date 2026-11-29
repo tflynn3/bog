@@ -37,6 +37,20 @@ func writeQueryError(w http.ResponseWriter, err error) {
 	}
 }
 
+// ServeQueryRetirement serves retirement on routes that have checked the method.
+func (a *API) ServeQueryRetirement(w http.ResponseWriter, r *http.Request) {
+	id, err := a.queryCaptureID(r.URL.Query().Get("cursor"))
+	if err != nil {
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+		return
+	}
+	if err := a.captures.retireByID(id); err != nil {
+		http.Error(w, "query failed", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *API) query(w http.ResponseWriter, r *http.Request) {
 	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
 	tokenSize := cursorTokenSize

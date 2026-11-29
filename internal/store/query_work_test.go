@@ -86,9 +86,9 @@ func TestQueryWorkBoundaries(t *testing.T) {
 		{"block candidates after Bloom", "needle", large(32768, "xxxx", true, false, false, true), true, 1 + 16 + 16 + 512*5 + 256 + 127*5 + 7, 1, false},
 		{"bounded merge", "needle", large(32768, "xxxx", false, true, true, false), true, 2*(1+15+15) + 2*7, 1, true},
 		{"per-run Bloom fallback", "needle", large(32768, "xxxx", false, true, false, true), true, 2*(1+15+15+15) + 512*5 + 256 + 127*5 + 7, 1, false},
-		// Each block contains all three grams, so Bloom selection gives up
+		// Each block contains both five-byte windows, so Bloom selection gives up
 		// after 65 blocks and the merge must revisit the bounded scan's rows.
-		{"merge after Bloom false positives", "abcdef", large(32768, "abcd bcde cdef", true, true, false, false), true, 2*(1+15+15) + 512*15 + 65 + 32768*15, 0, false},
+		{"merge after Bloom false positives", "abcdef", large(32768, "abcde | bcdef!", true, true, false, false), true, 2*(1+15+15) + 512*15 + 65 + 32768*15, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, budget := range []uint64{tc.budget - 1, tc.budget} {

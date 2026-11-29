@@ -132,7 +132,7 @@ func TestPositionedMatchMemoryScanPaths(t *testing.T) {
 		{"implicit merge and Bloom", false, true, false, "xxxx", 24},
 		{"explicit block candidates", true, false, false, "xxxx", 49},
 		{"explicit ordered scan resets before block scan", true, true, true, "xxxx", 2000},
-		{"reject block selection and resume merge", true, true, false, "need eedl edle", 192},
+		{"reject block selection and resume merge", true, true, false, "needl | eedle!", 192},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rows := make([]Row, count)

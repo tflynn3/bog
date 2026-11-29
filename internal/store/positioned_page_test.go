@@ -101,7 +101,7 @@ func TestPositionedPageTraversal(t *testing.T) {
 		{"explicit block candidates", true, false, "needle", "xxxx"},
 		{"multiple implicit Bloom", false, true, "needle", "xxxx"},
 		{"multiple explicit block candidates", true, true, "needle", "xxxx"},
-		{"merge after Bloom false positives", true, true, "abcdef", "abcd bcde cdef"},
+		{"merge after Bloom false positives", true, true, "abcdef", "abcde | bcdef!"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rows := make([]Row, count)

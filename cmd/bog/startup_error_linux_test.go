@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
@@ -28,16 +29,16 @@ func TestStartupErrorCommand(t *testing.T) {
 	}
 	const jsonFlag = "-startup-error-format=json"
 	const query = "/query?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z&limit=10"
-	assertRow := func(t *testing.T, client serviceClient, row string) {
+	assertRows := func(t *testing.T, client serviceClient, rows string) {
 		t.Helper()
-		if got := client.expect(t, http.MethodGet, query, "", http.StatusOK); string(got) != row {
-			t.Fatalf("query = %q, want %q", got, row)
+		if got := client.expect(t, http.MethodGet, query, "", http.StatusOK); string(got) != rows {
+			t.Fatalf("query = %q, want %q", got, rows)
 		}
 	}
 	start := func(t *testing.T, dir string, addr *net.TCPAddr, client serviceClient) *child {
 		t.Helper()
 		p := startChild(t, binary, dir, addr.String(), "", jsonFlag)
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		defer cancel()
 		waitForCrashTestHealth(t, ctx, client, p, addr.Port)
 		return p
@@ -73,7 +74,7 @@ func TestStartupErrorCommand(t *testing.T) {
 		p := start(t, dir, addr, client)
 		const row = `{"ts":"2026-01-02T00:00:00Z","line":"service=checkout level=INFO request=41 path=/orders"}` + "\n"
 		client.expect(t, http.MethodPost, "/ingest", row, http.StatusNoContent)
-		assertRow(t, client, row)
+		assertRows(t, client, row)
 		stop(t, p)
 	})
 
@@ -105,7 +106,7 @@ func TestStartupErrorCommand(t *testing.T) {
 		p := start(t, dir, addr, client)
 		const row = `{"ts":"2026-01-02T00:00:01Z","line":"192.0.2.41 - - [02/Jan/2026:00:00:01 +0000] \"GET /health HTTP/1.1\" 200 17"}` + "\n"
 		client.expect(t, http.MethodPost, "/ingest", row, http.StatusNoContent)
-		assertRow(t, client, row)
+		assertRows(t, client, row)
 		stop(t, p)
 	})
 
@@ -126,9 +127,103 @@ func TestStartupErrorCommand(t *testing.T) {
 			"Grant the service user read and search access to the parent directory and retry.")
 		restore()
 		p = start(t, dir, addr, client)
-		assertRow(t, client, row)
+		assertRows(t, client, row)
 		stop(t, p)
 	})
+
+	for _, tc := range []struct {
+		file      string
+		mode      os.FileMode
+		operation string
+		label     string
+		nextStep  string
+		firstRow  string
+		nextRow   string
+		crash     bool
+	}{
+		{
+			file:      "bog.wal",
+			mode:      0400,
+			operation: "open_existing_wal",
+			label:     "open existing WAL",
+			nextStep:  "Restore owner read and write access on bog.wal, then retry.",
+			firstRow:  `{"ts":"2026-01-02T00:00:01Z","line":"checkout INFO request=41 path=/orders created"}` + "\n",
+		},
+		{
+			file:      "bog.commit",
+			mode:      0000,
+			operation: "open_commit_marker",
+			label:     "open commit marker",
+			nextStep:  "Restore owner read access on bog.commit, then retry.",
+			firstRow:  `{"ts":"2026-01-02T00:00:01Z","line":"scheduler WARN job=72 queue=email attempt=2"}` + "\n",
+			nextRow:   `{"ts":"2026-01-02T00:00:02Z","line":"scheduler INFO job=72 queue=email attempt=3 sent"}` + "\n",
+			crash:     true,
+		},
+	} {
+		t.Run(tc.file+" permissions after acknowledged ingest", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("requires a non-root service user")
+			}
+			dir := privateDataDir(t)
+			addr, client := startupTestAddress(t)
+			p := start(t, dir, addr, client)
+			client.expect(t, http.MethodPost, "/ingest", tc.firstRow, http.StatusNoContent)
+			if tc.crash {
+				err := p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) {
+					t.Fatalf("server exit = %v, want SIGKILL: %s", err, p.logs.String())
+				}
+				status, ok := exit.Sys().(syscall.WaitStatus)
+				if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+					t.Fatalf("server exit = %v, want SIGKILL: %s", err, p.logs.String())
+				}
+			} else {
+				stop(t, p)
+			}
+
+			path := filepath.Join(dir, tc.file)
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.crash {
+				expectJSONStorageCheck(t, binary, dir, addr.String(), storageCheckResult{})
+			}
+
+			l, err := wal.OpenRuntime(dir, func(l *wal.Log) error { return l.OpenOrdinary(nil) })
+			if l != nil {
+				if err := l.Close(); err != nil {
+					t.Error(err)
+				}
+			}
+			var pathErr *os.PathError
+			if !errors.Is(err, syscall.EACCES) || !errors.As(err, &pathErr) || pathErr.Op != "openat" || pathErr.Path != tc.file {
+				t.Fatalf("ordinary recovery = %v, want openat %s: %v", err, tc.file, syscall.EACCES)
+			}
+
+			stderr := runFailingStartup(t, binary, dir, client, 1)
+			if !strings.Contains(stderr, dir) {
+				t.Errorf("startup stderr = %q, want data directory %q", stderr, dir)
+			}
+			for _, want := range []string{tc.label, strings.TrimSuffix(tc.nextStep, ".")} {
+				if !strings.Contains(strings.ToLower(stderr), strings.ToLower(want)) {
+					t.Errorf("startup stderr = %q, want %q", stderr, want)
+				}
+			}
+			stderr = runFailingStartup(t, binary, dir, client, 1, jsonFlag)
+			requireStartupJSON(t, stderr, dir, "storage_file_access_denied", tc.operation, tc.nextStep)
+
+			if err := os.Chmod(path, 0600); err != nil {
+				t.Fatal(err)
+			}
+			p = start(t, dir, addr, client)
+			if tc.nextRow != "" {
+				client.expect(t, http.MethodPost, "/ingest", tc.nextRow, http.StatusNoContent)
+			}
+			assertRows(t, client, tc.firstRow+tc.nextRow)
+			stop(t, p)
+		})
+	}
 
 	t.Run("invalid format", func(t *testing.T) {
 		dir := privateDataDir(t)
@@ -200,17 +295,19 @@ func runFailingStartup(t *testing.T, binary, dir string, client serviceClient, s
 	go func() { done <- cmd.Wait() }()
 	tick := time.NewTicker(2 * time.Millisecond)
 	defer tick.Stop()
-	for {
-		resp, probeErr := client.http.Do(req)
+	probeRefused := func() error {
+		resp, err := client.http.Do(req)
 		if resp != nil {
-			t.Errorf("HTTP responded during failed startup: %s", resp.Status)
-			if err := resp.Body.Close(); err != nil {
-				t.Errorf("close health response: %v", err)
-			}
-			cancel()
+			return errors.Join(fmt.Errorf("health probe got HTTP %s", resp.Status), resp.Body.Close(), err)
 		}
-		if probeErr != nil && !errors.Is(probeErr, syscall.ECONNREFUSED) && ctx.Err() == nil {
-			t.Errorf("health probe: %v", probeErr)
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return fmt.Errorf("health probe = %v, want connection refusal", err)
+		}
+		return nil
+	}
+	for {
+		if err := probeRefused(); err != nil && ctx.Err() == nil {
+			t.Error(err)
 			cancel()
 		}
 		select {
@@ -219,11 +316,18 @@ func runFailingStartup(t *testing.T, binary, dir string, client serviceClient, s
 			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != status || stdout.Len() != 0 {
 				t.Fatalf("startup = %v (%v), stdout %q, stderr %q, want exit %d and empty stdout", err, ctx.Err(), stdout.String(), stderr.String(), status)
 			}
+			if err := probeRefused(); err != nil {
+				t.Fatalf("after startup exit: %v", err)
+			}
 			return stderr.String()
 		case <-tick.C:
 		case <-ctx.Done():
-			<-done
-			t.Fatalf("startup failed to exit as expected: %v, stderr %q", ctx.Err(), stderr.String())
+			select {
+			case err := <-done:
+				t.Fatalf("startup canceled: %v, exit %v, stderr %q", ctx.Err(), err, stderr.String())
+			case <-time.After(2 * time.Second):
+				t.Fatalf("startup did not reap within 2s of cancellation: %v", ctx.Err())
+			}
 		}
 	}
 }

@@ -1,17 +1,19 @@
-# Bog 1.8 O1 journeys
+# Bog 1.9 O1 journeys
 
-Run `run.sh` inside the pinned verifier image
-`docker.io/library/bog-verifier@sha256:0152933f52ffdecf05eae950b4e7b1b30e4945d3121ce36b2f416f137a365057`.
+Run `run.sh` inside the Bog 1.9 acceptance image
+`docker.io/library/bog-verifier@sha256:ad471fa4bdb5b543d7b2c50a1ca297228ca04c8b701c7155bf6dba6b3f4423e4`.
 Supply either `SLIPWAY_REPOSITORY`, `SLIPWAY_CANDIDATE_BRANCH`, and
 `SLIPWAY_CANDIDATE_COMMIT`, or `SLIPWAY_PARAM_REPOSITORY`,
 `SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. The commit must be a
 full lowercase SHA-1. The managed verifier fetches and checks the candidate.
-The wrapper selects `bog/1.8/O1/J1`, `bog/1.8/O1/J2`, and
-`bog/1.8/O1/J3` and returns the verifier's status. These journeys cover
-missing data directory write access, a full filesystem after a successful
-preflight, and missing read access to the immediate parent of a data directory
-with acknowledged rows. Each journey verifies exact query results after the
-operator corrects the condition.
+The wrapper selects `bog/1.9/O1/J1` and `bog/1.9/O1/J2` and returns the
+verifier's status. J1 checks startup diagnostics for an existing WAL
+without owner write access after a clean shutdown. J2 checks diagnostics
+for an existing commit marker without owner read access after a crash.
+Both verify exact query results after the operator restores access.
+
+The prior Bog 1.8 verifier image was
+`docker.io/library/bog-verifier@sha256:0152933f52ffdecf05eae950b4e7b1b30e4945d3121ce36b2f416f137a365057`.
 
 ## Bog 0.4 managed qualification
 

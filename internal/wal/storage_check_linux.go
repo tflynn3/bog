@@ -28,6 +28,8 @@ const (
 	opOpenDataDirectoryParent = "open_data_directory_parent"
 	opLockDataDirectory       = "lock_data_directory"
 	opWriteDataDirectory      = "write_data_directory"
+	opOpenExistingWAL         = "open_existing_wal"
+	opOpenCommitMarker        = "open_commit_marker"
 
 	opPrepareBootstrapWAL       = "prepare_bootstrap_wal"
 	opPublishBootstrapWAL       = "publish_bootstrap_wal"
@@ -214,6 +216,15 @@ func (s *storageScratch) remove(name string) error {
 	return errors.New("scratch name refers to an unowned entry")
 }
 
+// openRegular can also fail while validating or closing an opened file.
+// Only a permission denial from openat itself calls for restoring access.
+func existingStorageFileOpenError(operation, label string, err error) error {
+	if pathErr, ok := err.(*os.PathError); ok && pathErr.Op == "openat" && errors.Is(pathErr.Err, os.ErrPermission) {
+		return storageOperationError(operation, label, err)
+	}
+	return err
+}
+
 func storageOperationError(operation, label string, err error) error {
 	if err == nil {
 		return nil
@@ -234,6 +245,12 @@ func storageOperationError(operation, label string, err error) error {
 	case errors.Is(cause, syscall.ENOSPC), errors.Is(cause, syscall.EDQUOT):
 		failure.Reason = "insufficient_space"
 		failure.NextStep = "Free space on the data filesystem and retry."
+	case errors.Is(cause, os.ErrPermission) && operation == opOpenExistingWAL:
+		failure.Reason = "storage_file_access_denied"
+		failure.NextStep = "Restore owner read and write access on bog.wal, then retry."
+	case errors.Is(cause, os.ErrPermission) && operation == opOpenCommitMarker:
+		failure.Reason = "storage_file_access_denied"
+		failure.NextStep = "Restore owner read access on bog.commit, then retry."
 	case errors.Is(cause, os.ErrPermission) && operation == opOpenDataDirectoryParent:
 		failure.Reason = "parent_access_denied"
 		failure.NextStep = "Grant the service user read and search access to the parent directory and retry."

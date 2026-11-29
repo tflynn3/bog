@@ -209,7 +209,7 @@ func rejectRestoreImage(root *os.Root) error {
 func (l *Log) openWAL() (*os.File, error) {
 	f, err := openRegular(l.dir, walName, os.O_RDWR)
 	if !errors.Is(err, os.ErrNotExist) {
-		return f, err
+		return f, existingStorageFileOpenError(opOpenExistingWAL, "open existing WAL", err)
 	}
 	// A marker without a WAL cannot be recovered by bootstrapping a new WAL.
 	if _, err := l.root.Lstat(markerName); err == nil {
@@ -368,7 +368,7 @@ func (l *Log) committedEnd(size int64) (int64, bool, error) {
 		return size, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, false, existingStorageFileOpenError(opOpenCommitMarker, "open commit marker", err)
 	}
 	end, err := readCommitMarker(marker, size)
 	return end, true, errors.Join(err, marker.Close())

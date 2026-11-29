@@ -23,12 +23,14 @@ type compactionJob struct {
 
 var errCompactionUnavailable = errors.New("compaction unavailable")
 
+const maintenanceInterval = 250 * time.Millisecond
+
 func (s *retained) Append(payload []byte, rows []store.Row) error {
 	return s.AppendContext(context.Background(), payload, rows)
 }
 
 func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []store.Row) error {
-	if s.eventIndexUnavailable {
+	if !s.eventIndexReady.Load() {
 		return syscall.ENOSPC
 	}
 	deadline := time.Now().Add(time.Second)
@@ -89,20 +91,36 @@ func (s *retained) startMaintenance(manual bool) {
 	s.auto = !manual
 	go func() {
 		defer close(s.done)
-		ticker := time.NewTicker(250 * time.Millisecond)
+		ticker := time.NewTicker(maintenanceInterval)
 		defer ticker.Stop()
 		for ctx.Err() == nil {
+			retryEventIndex := false
 			select {
 			case <-ctx.Done():
 				return
 			case <-s.wake:
 			case <-ticker.C:
+				retryEventIndex = true
 			}
 			if ctx.Err() != nil {
 				return
 			}
 			if err := s.reclaim(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("reclaim retained history: %v", err)
+			}
+			if retryEventIndex && !s.eventIndexReady.Load() {
+				switch err := s.rebuildEventIndex(ctx); {
+				case err == nil:
+				case err == ctx.Err():
+					return
+				case errors.Is(err, wal.ErrEventIndexNoSpace):
+					// Space may still be exhausted. Wait a full interval even
+					// if a tick arrived while building the discarded spool.
+					ticker.Reset(maintenanceInterval)
+				default:
+					s.fatal <- fmt.Errorf("rebuild WAL event index: %w", err)
+					return
+				}
 			}
 			job := s.nextCompaction(ctx, manual)
 			if job.cutoff == 0 {
@@ -137,7 +155,7 @@ func (s *retained) startMaintenance(manual bool) {
 func (s *retained) nextCompaction(ctx context.Context, manual bool) compactionJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.eventIndexUnavailable || s.stopping.Load() {
+	if !s.eventIndexReady.Load() || s.stopping.Load() {
 		return compactionJob{}
 	}
 	if s.pending.cutoff != 0 {
@@ -174,7 +192,7 @@ func checkpointDue(c *wal.Capture, covered int64) bool {
 }
 
 func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
-	if s.eventIndexUnavailable {
+	if !s.eventIndexReady.Load() {
 		return errCompactionUnavailable
 	}
 	s.mu.Lock()

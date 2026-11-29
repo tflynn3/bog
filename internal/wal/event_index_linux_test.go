@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -197,39 +198,45 @@ func TestEventIndexRecoveryClassification(t *testing.T) {
 			case "event index frame ordinal mismatch":
 				writeFrame(replayTestFrame(bytes.Repeat([]byte(" "), len(payload))))
 			}
-			var spool *failingEventSpool
-			err = l.enableEventSearch(t.Context(), func() (*eventTail, error) {
-				if tc.createErr != nil {
-					return nil, eventSpoolCreateError(tc.createErr)
+			attempts := 1
+			if tc.degrade {
+				attempts = 3
+			}
+			for range attempts {
+				var spool *failingEventSpool
+				err = l.enableEventSearch(t.Context(), func() (*eventTail, error) {
+					if tc.createErr != nil {
+						return nil, eventSpoolCreateError(tc.createErr)
+					}
+					tail, err := l.openEventTail()
+					if err != nil {
+						return nil, err
+					}
+					spool = &failingEventSpool{eventSpool: tail.file, writeErr: tc.writeErr, closeErr: tc.closeErr}
+					tail.file = spool
+					return tail, nil
+				})
+				if err == nil || errors.Is(err, ErrEventIndexNoSpace) != tc.degrade {
+					t.Fatalf("rebuild = %v, want recoverable = %t", err, tc.degrade)
 				}
-				tail, err := l.openEventTail()
-				if err != nil {
-					return nil, err
+				for _, cause := range []error{tc.createErr, tc.writeErr, tc.closeErr} {
+					if cause != nil && !errors.Is(err, cause) {
+						t.Errorf("rebuild = %v, missing %v", err, cause)
+					}
 				}
-				spool = &failingEventSpool{eventSpool: tail.file, writeErr: tc.writeErr, closeErr: tc.closeErr}
-				tail.file = spool
-				return tail, nil
-			})
-			if err == nil || errors.Is(err, ErrEventIndexNoSpace) != tc.degrade {
-				t.Fatalf("rebuild = %v, want recoverable = %t", err, tc.degrade)
-			}
-			for _, cause := range []error{tc.createErr, tc.writeErr, tc.closeErr} {
-				if cause != nil && !errors.Is(err, cause) {
-					t.Errorf("rebuild = %v, missing %v", err, cause)
+				if tc.frameErr != "" && !strings.Contains(err.Error(), tc.frameErr) {
+					t.Errorf("rebuild = %v, missing %q", err, tc.frameErr)
 				}
-			}
-			if tc.frameErr != "" && !strings.Contains(err.Error(), tc.frameErr) {
-				t.Errorf("rebuild = %v, missing %q", err, tc.frameErr)
-			}
-			if spool != nil && (spool.closes != 1 || tc.writeErr != nil && spool.writes != 2) {
-				t.Fatalf("spool got %d writes and %d closes", spool.writes, spool.closes)
-			}
-			if !slices.Equal(l.frames, frames) || l.bounds != bounds || l.committed != committed ||
-				l.captures.events != nil || l.captures.refs != 1 {
-				t.Fatal("failed rebuild published metadata or leaked a capture")
-			}
-			if staged, err := filepath.Glob(filepath.Join(dir, walStagePrefix+"*")); err != nil || len(staged) != 0 {
-				t.Fatalf("spool entries = %v, %v", staged, err)
+				if spool != nil && (spool.closes != 1 || tc.writeErr != nil && spool.writes != 2) {
+					t.Fatalf("spool got %d writes and %d closes", spool.writes, spool.closes)
+				}
+				if !slices.Equal(l.frames, frames) || l.bounds != bounds || l.committed != committed ||
+					l.captures.events != nil || l.captures.refs != 1 {
+					t.Fatal("failed rebuild published metadata or leaked a capture")
+				}
+				if staged, err := filepath.Glob(filepath.Join(dir, walStagePrefix+"*")); err != nil || len(staged) != 0 {
+					t.Fatalf("spool entries = %v, %v", staged, err)
+				}
 			}
 			if tc.frameErr != "" {
 				writeFrame(replayTestFrame(payload))
@@ -242,6 +249,194 @@ func TestEventIndexRecoveryClassification(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEventIndexPublicationDuringRawCaptures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cancel   bool
+		closeErr error
+	}{
+		{name: "publish"},
+		{name: "cancel after final write", cancel: true},
+		{name: "cancel with cleanup failure", cancel: true, closeErr: syscall.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := OpenRuntime(t.TempDir(), func(l *Log) error { return l.OpenOrdinary(nil) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := l.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			payload, rows := testBatch(t, "Jan 2 00:00:00 host sshd[42]: Failed password for ana from 192.0.2.10 port 4242 ssh2")
+			if err := l.Append(payload, rows); err != nil {
+				t.Fatal(err)
+			}
+			raw := append([]byte(magic), replayTestFrame(payload)...)
+			before := mustCapture(t, l)
+			wrote, resume := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			defer unblock()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var spool *pausedEventSpool
+			done := make(chan error, 1)
+			go func() {
+				done <- l.enableEventSearch(ctx, func() (*eventTail, error) {
+					tail, err := l.openEventTail()
+					if err != nil {
+						return nil, err
+					}
+					spool = &pausedEventSpool{eventSpool: tail.file, wrote: wrote, resume: resume, closeErr: tc.closeErr}
+					tail.file = spool
+					return tail, nil
+				})
+			}()
+			select {
+			case err := <-done:
+				t.Fatalf("rebuild exited before writing the spool: %v", err)
+			case <-wrote:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the spool write")
+			}
+
+			// Acquire a raw snapshot while rebuild I/O is deliberately blocked.
+			type result struct {
+				capture *Capture
+				err     error
+			}
+			acquired := make(chan result)
+			go func() {
+				c, err := l.Capture(t.Context())
+				select {
+				case acquired <- result{c, err}:
+				case <-t.Context().Done():
+					if c != nil {
+						// The test may already have timed out waiting for us.
+						if err := c.Release(); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			}()
+			during := waitCaptureTest(t, acquired)
+			if during.err != nil {
+				t.Fatal(during.err)
+			}
+			defer func() {
+				if err := during.capture.Release(); err != nil {
+					t.Error(err)
+				}
+			}()
+			checkCapture(t, during.capture, raw, 1)
+			if frames, rowBytes := l.EventScanStats(); frames != 0 || rowBytes != 0 {
+				t.Fatalf("unpublished scan bounds = %d, %d", frames, rowBytes)
+			}
+
+			start := rows[0].TS
+			end := start.Add(time.Second)
+			scanned, scanDone := make(chan store.Row, 1), make(chan error, 1)
+			keepReading := make(chan struct{})
+			finishScan := sync.OnceFunc(func() { close(keepReading) })
+			defer finishScan()
+			go func() {
+				scanDone <- during.capture.Scan(start, end, func(Frame) (bool, error) { return true, nil },
+					func(_ uint64, row store.Row) error {
+						scanned <- row
+						<-keepReading
+						return nil
+					})
+			}()
+			if got := waitCaptureTest(t, scanned); got != rows[0] {
+				t.Fatalf("row during rebuild = %+v, want %+v", got, rows[0])
+			}
+			if tc.cancel {
+				cancel()
+			}
+			unblock()
+			err = waitCaptureTest(t, done)
+			if tc.cancel {
+				if tc.closeErr == nil && err != context.Canceled {
+					t.Fatalf("canceled rebuild = %v", err)
+				}
+				if tc.closeErr != nil && (!errors.Is(err, context.Canceled) || !errors.Is(err, tc.closeErr) ||
+					errors.Is(err, ErrEventIndexNoSpace)) {
+					t.Fatalf("canceled rebuild with failed cleanup = %v", err)
+				}
+				if !spool.closed {
+					t.Fatal("canceled rebuild left the spool open")
+				}
+				canceled := mustCapture(t, l)
+				if n, size := canceled.EventScanStats(); n != 0 || size != 0 || canceled.lease.events != nil {
+					t.Fatalf("canceled rebuild published spool or bounds (%d, %d)", n, size)
+				}
+				if err := l.EnableEventSearch(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			finishScan()
+			if err := waitCaptureTest(t, scanDone); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, c := range []*Capture{before, during.capture} {
+				checkCapture(t, c, raw, 1)
+				if n, size := c.EventScanStats(); n != 0 || size != 0 || c.lease.events != nil || c.lease.frames[0].eventCount != 0 {
+					t.Fatalf("old snapshot picked up event postings or bounds (%d, %d)", n, size)
+				}
+			}
+			current := mustCapture(t, l)
+			checkCapture(t, current, raw, 1)
+			if n, size := current.EventScanStats(); n != 1 || size != len(payload) {
+				t.Fatalf("published scan bounds = %d, %d", n, size)
+			}
+			seen := 0
+			key := (ingest.EventFilter{ClassUID: ingest.Authentication}).IndexKey()
+			if err := current.EventRuns(start, end, nil, func(run ingest.EventRun) error {
+				seen++
+				first, err := run.Seek(key, start, nil)
+				if err != nil {
+					return err
+				}
+				p, err := run.Read(first, nil)
+				if err != nil {
+					return err
+				}
+				got, err := run.Load(p, nil)
+				if err == nil && (p.Key != key || p.Ordinal != 0 || got != rows[0]) {
+					return errors.New("indexed locator does not match the committed row")
+				}
+				return err
+			}); err != nil || seen != 1 {
+				t.Fatalf("published runs = %d, %v", seen, err)
+			}
+		})
+	}
+}
+
+type pausedEventSpool struct {
+	eventSpool
+	wrote    chan<- struct{}
+	resume   <-chan struct{}
+	closeErr error
+	closed   bool
+}
+
+func (s *pausedEventSpool) WriteAt(p []byte, offset int64) (int, error) {
+	n, err := s.eventSpool.WriteAt(p, offset)
+	close(s.wrote)
+	<-s.resume
+	return n, err
+}
+
+func (s *pausedEventSpool) Close() error {
+	s.closed = true
+	return errors.Join(s.eventSpool.Close(), s.closeErr)
 }
 
 type failingEventSpool struct {

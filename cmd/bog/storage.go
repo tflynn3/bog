@@ -36,8 +36,9 @@ type retained struct {
 	catalog   *history.Catalog
 	budget    *checkpoint.Budget
 
-	// Set during recovery and fixed for this owner's lifetime.
-	eventIndexUnavailable bool
+	// Opens after the WAL publishes its derived postings. Event search, append,
+	// and compaction share this gate. Raw captures are available independently.
+	eventIndexReady atomic.Bool
 
 	// mu pairs the installed catalog generation with the WAL selector and
 	// protects view ownership and maintenance status.
@@ -98,11 +99,10 @@ func openRetained(path string) (_ *retained, err error) {
 		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
 			return errors.Join(err, s.catalog.Close())
 		}
-		if err := w.EnableEventSearch(ctx); err != nil {
+		if err := s.rebuildEventIndex(ctx); err != nil {
 			if !errors.Is(err, wal.ErrEventIndexNoSpace) {
 				return errors.Join(err, s.catalog.Close())
 			}
-			s.eventIndexUnavailable = true
 			log.Printf("event index unavailable: %v", err)
 		}
 		return nil

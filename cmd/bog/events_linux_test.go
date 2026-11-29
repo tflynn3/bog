@@ -144,16 +144,7 @@ func TestFullDiskEventIndexRestart(t *testing.T) {
 			checkRaw := func(t *testing.T, h http.Handler, want []store.Row) {
 				t.Helper()
 				body := request(t, h, http.MethodGet, "/query?"+bounds, http.StatusOK)
-				dec := json.NewDecoder(strings.NewReader(body))
-				for i, row := range want {
-					var got store.Row
-					if err := dec.Decode(&got); err != nil || got != row {
-						t.Fatalf("raw row %d = %+v, %v, want %+v", i, got, err, row)
-					}
-				}
-				if err := dec.Decode(new(store.Row)); err != io.EOF {
-					t.Fatalf("raw query after %d rows: want EOF, got %v", len(want), err)
-				}
+				requireRawEventRows(t, strings.NewReader(body), want)
 			}
 			var marker, tail string
 			var savedEvents [2]string
@@ -193,22 +184,8 @@ func TestFullDiskEventIndexRestart(t *testing.T) {
 			}
 			savedMarker, savedTail := read(t, marker), read(t, tail)
 			filler := filepath.Join(base, "fill")
-			fill := func(t *testing.T) {
-				t.Helper()
-				var fs syscall.Statfs_t
-				if err := syscall.Statfs(base, &fs); err != nil {
-					t.Fatal(err)
-				}
-				f, err := os.OpenFile(filler, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := errors.Join(syscall.Fallocate(int(f.Fd()), 0, 0, int64(fs.Bavail)*int64(fs.Frsize)), f.Close()); err != nil {
-					t.Fatalf("fill tmpfs: %v", err)
-				}
-			}
 			if !t.Run("unrelated startup ENOSPC", func(t *testing.T) {
-				fill(t)
+				fillEventTestDisk(t, filler, 0)
 				s, err := openRetained(dir)
 				if err == nil {
 					t.Fatal(errors.Join(errors.New("startup succeeded without space to register a history pin"), s.close(t.Context())))
@@ -244,13 +221,10 @@ func TestFullDiskEventIndexRestart(t *testing.T) {
 				return
 			}
 			if !t.Run("full disk", func(t *testing.T) {
-				fill(t)
+				fillEventTestDisk(t, filler, 0)
 				s, h := eventServerWithControl(t, dir, 1<<20, true)
 				s.startMaintenance(true)
 				t.Cleanup(s.stopMaintenance)
-				if !s.eventIndexUnavailable {
-					t.Fatal("full-disk startup enabled event indexing")
-				}
 				request(t, h, http.MethodGet, "/healthz", http.StatusOK)
 				for _, url := range urls {
 					if got := request(t, h, http.MethodGet, url, http.StatusServiceUnavailable); got != "event index unavailable\n" {
@@ -261,13 +235,6 @@ func TestFullDiskEventIndexRestart(t *testing.T) {
 				outcome := s.LastCommitOutcome()
 				if got := request(t, h, http.MethodPost, "/ingest", http.StatusServiceUnavailable, reposted); got != "disk full\n" {
 					t.Fatalf("ingest body = %q", got)
-				}
-				if err := os.Remove(filler); err != nil {
-					t.Fatal(err)
-				}
-				// Even after space returns, this owner must restart before changing committed storage.
-				if got := request(t, h, http.MethodPost, "/ingest", http.StatusServiceUnavailable, reposted); got != "disk full\n" {
-					t.Fatalf("ingest body after freeing space = %q", got)
 				}
 				if got := request(t, h, http.MethodPost, "/_capacity/compaction?action=start&cutoff=4", http.StatusServiceUnavailable); got != "compaction unavailable\n" {
 					t.Fatalf("compaction body = %q", got)
@@ -290,20 +257,221 @@ func TestFullDiskEventIndexRestart(t *testing.T) {
 					t.Fatalf("next ordinal = %d, want %d", ordinal, len(seed))
 				}
 				checkRaw(t, h, seed)
+				if err := os.Remove(filler); err != nil {
+					t.Fatal(err)
+				}
+				deadline := time.NewTimer(5 * time.Second)
+				defer deadline.Stop()
+				tick := time.NewTicker(20 * time.Millisecond)
+				defer tick.Stop()
+				for s.EventAvailability() != nil {
+					select {
+					case err := <-s.fatal:
+						t.Fatal(err)
+					case <-deadline.C:
+						t.Fatal("event index did not recover with manual compaction enabled")
+					case <-tick.C:
+					}
+				}
+				for i, url := range urls {
+					if got := request(t, h, http.MethodGet, url, http.StatusOK); got != savedEvents[i] {
+						t.Fatalf("%s after live recovery = %q, want %q", url, got, savedEvents[i])
+					}
+				}
+				request(t, h, http.MethodPost, "/ingest", http.StatusNoContent, reposted)
+				checkRaw(t, h, append(seed, reposted))
+				request(t, h, http.MethodPost, "/_capacity/compaction?action=start&cutoff=4", http.StatusOK)
 			}) {
 				return
 			}
 			t.Run("restart with space", func(t *testing.T) {
 				_, h := eventServer(t, dir, 1<<20)
-				for i, url := range urls {
-					if got := request(t, h, http.MethodGet, url, http.StatusOK); got != savedEvents[i] {
-						t.Fatalf("%s after restart = %q, want %q", url, got, savedEvents[i])
-					}
-				}
-				request(t, h, http.MethodPost, "/ingest", http.StatusNoContent, reposted)
 				checkRaw(t, h, append(seed, reposted))
 			})
 		})
+	}
+	t.Run("default command", func(t *testing.T) {
+		testLiveEventIndexRecovery(t, binary, mount)
+	})
+}
+
+func fillEventTestDisk(t *testing.T, filler string, leaveBlocks uint64) {
+	t.Helper()
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(filepath.Dir(filler), &fs); err != nil {
+		t.Fatal(err)
+	}
+	if fs.Bavail <= leaveBlocks {
+		t.Fatalf("cannot fill tmpfs with %d available blocks and leave %d", fs.Bavail, leaveBlocks)
+	}
+	f, err := os.OpenFile(filler, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocErr := syscall.Fallocate(int(f.Fd()), 0, 0, int64(fs.Bavail-leaveBlocks)*int64(fs.Frsize))
+	if err := errors.Join(allocErr, f.Close()); err != nil {
+		t.Fatalf("fill tmpfs: %v", err)
+	}
+	if err := syscall.Statfs(filepath.Dir(filler), &fs); err != nil {
+		t.Fatal(err)
+	}
+	if fs.Bavail != leaveBlocks {
+		t.Fatalf("available tmpfs blocks = %d, want %d", fs.Bavail, leaveBlocks)
+	}
+}
+
+func testLiveEventIndexRecovery(t *testing.T, binary, mount string) {
+	t.Helper()
+	base, err := os.MkdirTemp(mount, "event-index-live-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(base); err != nil {
+			t.Error(err)
+		}
+	})
+	dir, filler := filepath.Join(base, "data"), filepath.Join(base, "fill")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.Addr().(*net.TCPAddr)
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	client := newServiceClient(addr.String())
+	client.http.Timeout = 2 * time.Second
+	start := func() *child {
+		t.Helper()
+		p := startChild(t, binary, dir, addr.String(), "")
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		waitForCrashTestHealth(t, ctx, client, p, addr.Port)
+		return p
+	}
+	stop := func(p *child) {
+		t.Helper()
+		if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+			t.Fatalf("SIGTERM: %v: %s", err, p.logs.String())
+		}
+	}
+
+	const seedCount = 960
+	const query = "?start=2026-01-02T00:00:00Z&end=2026-01-02T01:00:00Z&limit=1000"
+	classes := []int{4002, 3002}
+	indexed := make([][]store.Row, len(classes))
+	rows := make([]store.Row, seedCount+1)
+	var seed, next bytes.Buffer
+	enc := json.NewEncoder(&seed)
+	for i := range rows {
+		ts := eventEpoch.Add(time.Duration(i) * time.Second)
+		clock, k := ts.Format("15:04:05"), i/3
+		n, d, a := 1000+k, k%10, 100+k%100
+		var line string
+		switch i % 3 {
+		case 0:
+			line = fmt.Sprintf(`192.0.2.%d - - [02/Jan/2026:%s +0000] "GET /items/%d?id=%d HTTP/1.1" 200 123`, a, clock, d, n)
+		case 1:
+			line = fmt.Sprintf("Jan  2 %s host sshd[%d]: Failed password for user%d from 198.51.100.%d port %d ssh2", clock, n, d, a, 20000+k)
+		case 2:
+			line = fmt.Sprintf("worker INFO job=%d queue=q%d latency_ms=%d", n, d, a)
+		}
+		rows[i] = store.Row{TS: ts, Line: line}
+		if i == seedCount {
+			enc = json.NewEncoder(&next)
+		} else if kind := i % 3; kind < len(classes) {
+			indexed[kind] = append(indexed[kind], rows[i])
+		}
+		if err := enc.Encode(rows[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seed.Len() != 110080 || next.Len() != 126 {
+		t.Fatalf("fixture sizes = %d and %d bytes", seed.Len(), next.Len())
+	}
+	initial := start()
+	client.expect(t, http.MethodPost, "/ingest", seed.String(), http.StatusNoContent)
+	stop(initial)
+
+	fillEventTestDisk(t, filler, 1)
+	p := start()
+	eventPath := func(class int) string { return "/events" + query + "&class_uid=" + fmt.Sprint(class) }
+	for _, class := range classes {
+		if got := client.expect(t, http.MethodGet, eventPath(class), "", http.StatusServiceUnavailable); string(got) != "event index unavailable\n" {
+			t.Fatalf("class %d while full: %q", class, got)
+		}
+	}
+	if got := client.expect(t, http.MethodPost, "/ingest", next.String(), http.StatusServiceUnavailable); string(got) != "disk full\n" {
+		t.Fatalf("ingest while full: %q", got)
+	}
+	body := client.expect(t, http.MethodGet, "/query"+query, "", http.StatusOK)
+	requireRawEventRows(t, bytes.NewReader(body), rows[:seedCount])
+
+	if err := os.Remove(filler); err != nil {
+		t.Fatal(err)
+	}
+	recovered, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for i, class := range classes {
+		req, err := http.NewRequestWithContext(recovered, http.MethodGet, client.base+eventPath(class), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			resp, err := client.http.Do(req)
+			if err != nil {
+				t.Fatalf("poll event recovery for class %d: %v", class, err)
+			}
+			body := serviceResponse(t, resp)
+			if resp.StatusCode == http.StatusOK {
+				requireEventRows(t, bytes.NewReader(body), indexed[i]...)
+				break
+			}
+			if resp.StatusCode != http.StatusServiceUnavailable || string(body) != "event index unavailable\n" {
+				t.Fatalf("class %d during recovery = %d %q", class, resp.StatusCode, body)
+			}
+			select {
+			case <-recovered.Done():
+				t.Fatalf("class %d did not recover within 15s: %v", class, recovered.Err())
+			case <-tick.C:
+			}
+		}
+	}
+
+	client.expect(t, http.MethodPost, "/ingest", next.String(), http.StatusNoContent)
+	body = client.expect(t, http.MethodGet, eventPath(4002), "", http.StatusOK)
+	requireEventRows(t, bytes.NewReader(body), append(indexed[0], rows[seedCount])...)
+	err = p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("SIGKILL: %v: %s", err, p.logs.String())
+	}
+	if status, ok := exit.Sys().(syscall.WaitStatus); !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("SIGKILL: %v: %s", err, p.logs.String())
+	}
+	p = start()
+	body = client.expect(t, http.MethodGet, "/query"+query, "", http.StatusOK)
+	requireRawEventRows(t, bytes.NewReader(body), rows)
+	stop(p)
+}
+
+func requireRawEventRows(t *testing.T, body io.Reader, want []store.Row) {
+	t.Helper()
+	dec := json.NewDecoder(body)
+	for i, row := range want {
+		var got store.Row
+		if err := dec.Decode(&got); err != nil || got != row {
+			t.Fatalf("raw row %d = %+v, %v, want %+v", i, got, err, row)
+		}
+	}
+	if err := dec.Decode(new(store.Row)); err != io.EOF {
+		t.Fatalf("raw query after %d rows: want EOF, got %v", len(want), err)
 	}
 }
 
@@ -313,7 +481,12 @@ func requireEvents(t *testing.T, w *httptest.ResponseRecorder, want ...store.Row
 		w.Header().Get("Bog-Next-Cursor") != "" {
 		t.Fatalf("events = %d %v %q", w.Code, w.Header(), w.Body)
 	}
-	dec := json.NewDecoder(w.Body)
+	requireEventRows(t, w.Body, want...)
+}
+
+func requireEventRows(t *testing.T, body io.Reader, want ...store.Row) {
+	t.Helper()
+	dec := json.NewDecoder(body)
 	for i, row := range want {
 		var got struct {
 			TS    time.Time
@@ -340,8 +513,8 @@ func requireEvents(t *testing.T, w *httptest.ResponseRecorder, want ...store.Row
 			t.Fatalf("row %d = %+v for %+v", i, got, row)
 		}
 	}
-	if dec.More() {
-		t.Fatal("unexpected additional records")
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		t.Fatalf("event query after %d rows: want EOF, got %v", len(want), err)
 	}
 }
 

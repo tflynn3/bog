@@ -77,7 +77,7 @@ func (s *retained) compactionHandler(api *httpapi.API) http.HandlerFunc {
 }
 
 func (s *retained) observeCompaction(r *http.Request, action string, cutoff uint64) (status compactionStatus, code int, err error) {
-	if action == "start" && s.eventIndexUnavailable {
+	if action == "start" && !s.eventIndexReady.Load() {
 		return status, http.StatusServiceUnavailable, errCompactionUnavailable
 	}
 	s.mu.Lock()

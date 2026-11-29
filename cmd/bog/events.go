@@ -35,7 +35,7 @@ func (s *retained) EventScanBytes(req httpapi.EventRequest) uint64 {
 }
 
 func (s *retained) EventAvailability() error {
-	if s.eventIndexUnavailable {
+	if !s.eventIndexReady.Load() {
 		return httpapi.ErrEventIndexUnavailable
 	}
 	return nil

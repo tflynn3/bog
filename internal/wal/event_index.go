@@ -17,8 +17,8 @@ import (
 	"bog/internal/store"
 )
 
-// ErrEventIndexNoSpace reports that startup could not create the event spool
-// or write its postings and disposed of the failed rebuild successfully.
+// ErrEventIndexNoSpace identifies spool creation or posting writes that ran
+// out of space and whose cleanup succeeded.
 var ErrEventIndexNoSpace = errors.New("no space to rebuild WAL event index")
 
 type eventSpoolNoSpace struct{ error }
@@ -47,6 +47,10 @@ func (l *Log) openEventTail() (*eventTail, error) {
 	name := walStagePrefix + hex.EncodeToString(nonce[:])
 	f, err := openRegular(l.dir, name, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
+		if pathErr, ok := err.(*os.PathError); !ok || pathErr.Op != "openat" {
+			// Validation after exclusive creation closed the descriptor.
+			return nil, errors.Join(err, l.removeStage(name))
+		}
 		return nil, eventSpoolCreateError(err)
 	}
 	// A process exit releases the spool. Normal WAL staging recovery also
@@ -73,8 +77,11 @@ func (t *eventTail) close() error {
 	return t.file.Close()
 }
 
-// EnableEventSearch rebuilds the derived index before the runtime begins
-// serving. The owner has already validated and selected a bounded suffix.
+// EnableEventSearch rebuilds the derived index for the selected, validated
+// suffix. It serializes with append, replacement, and descriptor shutdown,
+// while raw captures can proceed during the rebuild. Existing captures keep
+// their original frames and scan bounds. ErrEventIndexNoSpace marks a clean
+// space refusal. Clean cancellation returns ctx.Err() directly.
 func (l *Log) EnableEventSearch(ctx context.Context) error {
 	return l.enableEventSearch(ctx, l.openEventTail)
 }
@@ -82,10 +89,16 @@ func (l *Log) EnableEventSearch(ctx context.Context) error {
 func (l *Log) enableEventSearch(ctx context.Context, openTail func() (*eventTail, error)) (err error) {
 	l.ioMu.Lock()
 	defer l.ioMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if l.captures != nil && l.captures.events != nil {
 		return errors.New("WAL event index already enabled")
 	}
-	c, err := l.Capture(ctx)
+	// The owner reference stays live under ioMu. Check cancellation during
+	// preparation and again at publication so a clean cancellation is returned
+	// directly and can be distinguished from a failure joined with cleanup.
+	c, err := l.Capture(context.WithoutCancel(ctx))
 	if err != nil {
 		return err
 	}
@@ -98,6 +111,9 @@ func (l *Log) enableEventSearch(ctx context.Context, openTail func() (*eventTail
 			err = fmt.Errorf("%w: %w", ErrEventIndexNoSpace, err)
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tail, err = openTail()
 	if err != nil {
 		return err
@@ -125,10 +141,16 @@ func (l *Log) enableEventSearch(ctx context.Context, openTail func() (*eventTail
 		}
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := l.admissionError(); err != nil {
+		return err
+	}
+	tail.end = writer.next
 	l.frames, l.captures.events = frames, tail
 	l.bounds.eventFrames, l.bounds.eventRowBytes = eventFrames, eventRowBytes
-	tail.end = writer.next
-	l.mu.Unlock()
 	tail = nil // Ownership transferred to l.captures.
 	return nil
 }

@@ -459,7 +459,7 @@ func fillEventTestDisk(t *testing.T, filler string) {
 	requireEventTestFreeBlocks(t, filepath.Dir(filler), 0)
 }
 
-func requireEventTestFreeBlocks(t *testing.T, dir string, want uint64) {
+func requireEventTestFreeBlocks(t *testing.T, dir string, want uint64) int64 {
 	t.Helper()
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs(dir, &fs); err != nil {
@@ -468,6 +468,7 @@ func requireEventTestFreeBlocks(t *testing.T, dir string, want uint64) {
 	if fs.Bavail != want {
 		t.Fatalf("available tmpfs blocks = %d, want %d", fs.Bavail, want)
 	}
+	return int64(fs.Frsize)
 }
 
 func requireHistoryPinCount(t *testing.T, dir string, want int) {
@@ -548,13 +549,14 @@ func testLiveEventIndexRecovery(t *testing.T, binary, mount string) {
 		}
 	}
 
-	const seedCount = 960
-	const query = "?start=2026-01-02T00:00:00Z&end=2026-01-02T01:00:00Z&limit=1000"
+	const seedCount = 1500
+	const rowBytes = 192
+	const bounds = "?start=2026-01-02T00:00:00Z&end=2026-01-02T00:25:01Z"
 	classes := []int{4002, 3002}
 	indexed := make([][]store.Row, len(classes))
 	rows := make([]store.Row, seedCount+1)
-	var seed, next bytes.Buffer
-	enc := json.NewEncoder(&seed)
+	seed := make([]byte, 0, seedCount*rowBytes)
+	var next []byte
 	for i := range rows {
 		ts := eventEpoch.Add(time.Duration(i) * time.Second)
 		clock, k := ts.Format("15:04:05"), i/3
@@ -569,71 +571,109 @@ func testLiveEventIndexRecovery(t *testing.T, binary, mount string) {
 			line = fmt.Sprintf("worker INFO job=%d queue=q%d latency_ms=%d", n, d, a)
 		}
 		rows[i] = store.Row{TS: ts, Line: line}
+		dst := &seed
 		if i == seedCount {
-			enc = json.NewEncoder(&next)
+			dst = &next
 		} else if kind := i % 3; kind < len(classes) {
 			indexed[kind] = append(indexed[kind], rows[i])
 		}
-		if err := enc.Encode(rows[i]); err != nil {
+		b, err := json.Marshal(rows[i])
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	if seed.Len() != 110080 || next.Len() != 126 {
-		t.Fatalf("fixture sizes = %d and %d bytes", seed.Len(), next.Len())
+		if len(b) >= rowBytes {
+			t.Fatalf("row %d exceeds the fixture width: %d bytes", i, len(b))
+		}
+		*dst = append(*dst, b...)
+		*dst = append(*dst, strings.Repeat(" ", rowBytes-1-len(b))...)
+		*dst = append(*dst, '\n')
 	}
 	initial := start()
-	client.expect(t, http.MethodPost, "/ingest", seed.String(), http.StatusNoContent)
+	client.expect(t, http.MethodPost, "/ingest", string(seed), http.StatusNoContent)
 	stop(initial)
 
 	fillEventTestDisk(t, filler)
 	p := start()
-	requireEventTestFreeBlocks(t, dir, 0)
-	eventPath := func(class int) string { return "/events" + query + "&class_uid=" + fmt.Sprint(class) }
-	for _, class := range classes {
-		if got := client.expect(t, http.MethodGet, eventPath(class), "", http.StatusServiceUnavailable); string(got) != "event index unavailable\n" {
-			t.Fatalf("class %d while full: %q", class, got)
+	blockSize := requireEventTestFreeBlocks(t, dir, 0)
+	checkRecovery := func(writes httpapi.WriteStatus, available uint64) {
+		t.Helper()
+		assertServiceReadiness(t, client.expect(t, http.MethodGet, "/ready", "", http.StatusServiceUnavailable), false, "event_index_recovering", "")
+		status := readDatabaseStatus(t, client)
+		if status.WriteStatus != writes || status.EventSearchStatus != httpapi.EventSearchRecovering ||
+			status.FilesystemAvailableBytes == nil || *status.FilesystemAvailableBytes != available {
+			t.Fatalf("/statusz = %+v, want %s and recovering with %d available bytes", status, writes, available)
 		}
 	}
-	if got := client.expect(t, http.MethodPost, "/ingest", next.String(), http.StatusServiceUnavailable); string(got) != "disk full\n" {
-		t.Fatalf("ingest while full: %q", got)
+	checkRecovery(httpapi.WriteDiskFull, 0)
+	page := client.expect(t, http.MethodGet, "/", "", http.StatusOK)
+	if got := browserStatusField(t, page, "event-search-status"); got != "Event index recovering. Raw search is available." {
+		t.Fatalf("initial event search status = %q", got)
 	}
-	body := client.expect(t, http.MethodGet, "/query"+query, "", http.StatusOK)
-	requireRawEventRows(t, bytes.NewReader(body), rows[:seedCount])
+	walkRaw := func(want []store.Row) {
+		t.Helper()
+		const limit = 750
+		const path = "/query" + bounds + "&limit=750"
+		paging := "&page=1"
+		for start := 0; start < len(want); start += limit {
+			end := min(start+limit, len(want))
+			headers, body := client.expectResponse(t, http.MethodGet, path+paging, "", http.StatusOK)
+			requireRawEventRows(t, bytes.NewReader(body), want[start:end])
+			cursor := headers.Get("Bog-Next-Cursor")
+			if (cursor != "") != (end < len(want)) {
+				t.Fatalf("raw cursor after row %d of %d = %q", end, len(want), cursor)
+			}
+			paging = "&cursor=" + url.QueryEscape(cursor)
+		}
+	}
+	eventPath := func(class int) string { return "/events" + bounds + "&limit=1000&class_uid=" + fmt.Sprint(class) }
+	checkRefusals := func() {
+		t.Helper()
+		for _, class := range classes {
+			if got := client.expect(t, http.MethodGet, eventPath(class), "", http.StatusServiceUnavailable); string(got) != "event index unavailable\n" {
+				t.Fatalf("class %d during recovery: %q", class, got)
+			}
+		}
+		if got := client.expect(t, http.MethodPost, "/ingest", string(next), http.StatusServiceUnavailable); string(got) != "disk full\n" {
+			t.Fatalf("ingest during recovery: %q", got)
+		}
+	}
+	walkRaw(rows[:seedCount])
+	checkRefusals()
 
+	info, err := os.Stat(filler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filler, info.Size()-2*blockSize); err != nil {
+		t.Fatal(err)
+	}
+	// Span the periodic readiness sample and several maintenance ticks.
+	tick := time.NewTicker(maintenanceInterval)
+	defer tick.Stop()
+	for range 5 {
+		<-tick.C
+		checkRecovery(httpapi.WriteNotReady, uint64(2*blockSize))
+		requireHistoryPinCount(t, dir, 0)
+	}
+	checkPublicationExclusion(t, dir, true)
+	client.expect(t, http.MethodGet, "/healthz", "", http.StatusOK)
+	checkRefusals()
+	walkRaw(rows[:seedCount])
 	if err := os.Remove(filler); err != nil {
 		t.Fatal(err)
 	}
-	recovered, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer tick.Stop()
-	for i, class := range classes {
-		req, err := http.NewRequestWithContext(recovered, http.MethodGet, client.base+eventPath(class), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for {
-			resp, err := client.http.Do(req)
-			if err != nil {
-				t.Fatalf("poll event recovery for class %d: %v", class, err)
-			}
-			body := serviceResponse(t, resp)
-			if resp.StatusCode == http.StatusOK {
-				requireEventRows(t, bytes.NewReader(body), indexed[i]...)
-				break
-			}
-			if resp.StatusCode != http.StatusServiceUnavailable || string(body) != "event index unavailable\n" {
-				t.Fatalf("class %d during recovery = %d %q", class, resp.StatusCode, body)
-			}
-			select {
-			case <-recovered.Done():
-				t.Fatalf("class %d did not recover within 15s: %v", class, recovered.Err())
-			case <-tick.C:
-			}
-		}
+	client.waitReady(t, p)
+	status := readDatabaseStatus(t, client)
+	if status.WriteStatus != httpapi.WriteReady || status.EventSearchStatus != httpapi.EventSearchReady {
+		t.Fatalf("/statusz after recovery = %+v", status)
 	}
-
-	client.expect(t, http.MethodPost, "/ingest", next.String(), http.StatusNoContent)
+	for i, class := range classes {
+		body := client.expect(t, http.MethodGet, eventPath(class), "", http.StatusOK)
+		requireEventRows(t, bytes.NewReader(body), indexed[i]...)
+	}
+	client.expect(t, http.MethodPost, "/ingest", string(next), http.StatusNoContent)
+	body := client.expect(t, http.MethodGet, "/query?start=2026-01-02T00:25:00Z&end=2026-01-02T00:25:01Z", "", http.StatusOK)
+	requireRawEventRows(t, bytes.NewReader(body), rows[seedCount:])
 	body = client.expect(t, http.MethodGet, eventPath(4002), "", http.StatusOK)
 	requireEventRows(t, bytes.NewReader(body), append(indexed[0], rows[seedCount])...)
 	err = p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
@@ -645,8 +685,7 @@ func testLiveEventIndexRecovery(t *testing.T, binary, mount string) {
 		t.Fatalf("SIGKILL: %v: %s", err, p.logs.String())
 	}
 	p = start()
-	body = client.expect(t, http.MethodGet, "/query"+query, "", http.StatusOK)
-	requireRawEventRows(t, bytes.NewReader(body), rows)
+	walkRaw(rows)
 	stop(p)
 }
 

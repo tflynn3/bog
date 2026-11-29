@@ -78,8 +78,9 @@ func testBrowserHistorySearch(t *testing.T, binary, addr string) {
 		t.Fatal("GET /ui/events.js did not serve the embedded event search script")
 	}
 	status := readDatabaseStatus(t, client)
-	if status.WriteStatus != httpapi.WriteReady || status.FilesystemAvailableBytes == nil || *status.FilesystemAvailableBytes == 0 ||
-		browserStatusField(t, html, "write-status") != "Ready" {
+	if status.WriteStatus != httpapi.WriteReady || status.EventSearchStatus != httpapi.EventSearchReady ||
+		status.FilesystemAvailableBytes == nil || *status.FilesystemAvailableBytes == 0 ||
+		browserStatusField(t, html, "write-status") != "Ready" || browserStatusField(t, html, "event-search-status") != "Ready" {
 		t.Fatalf("status after restart = %+v", status)
 	}
 	if status.DataDirectoryAllocatedBytes == nil || *status.DataDirectoryAllocatedBytes != duAllocatedBytes(t, dir) ||
@@ -246,7 +247,8 @@ func testDatabaseStatusWithKernelENOSPC(t *testing.T, binary, addr string) {
 			t.Fatalf("page write status = %q, want %q, Online health, and positive availability = %t", got, label, positive)
 		}
 		got := readDatabaseStatus(t, client)
-		if got.WriteStatus != want || got.FilesystemAvailableBytes == nil || (*got.FilesystemAvailableBytes > 0) != positive {
+		if got.WriteStatus != want || got.EventSearchStatus != httpapi.EventSearchReady ||
+			got.FilesystemAvailableBytes == nil || (*got.FilesystemAvailableBytes > 0) != positive {
 			t.Fatalf("status = %+v, want %s and positive availability = %t", got, want, positive)
 		}
 	}

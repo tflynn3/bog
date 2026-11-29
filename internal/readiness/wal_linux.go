@@ -34,9 +34,14 @@ func NewHandler(ctx context.Context, dir string, log Appender, newAPI func(Appen
 // Cancel ctx before closing dir. Cancellation stops subsequent samples and
 // discards an in-flight result without waiting for the syscall. The probe
 // holds a reference to dir's descriptor until the syscall returns.
+// If log implements EventIndexReady, its installed index also gates writes.
 func NewHandlerForDirectory(ctx context.Context, dir *os.File, log Appender, newAPI func(Appender) http.Handler) *DirectoryHandler {
 	statfs := func(fs *syscall.Statfs_t) error { return statOpenDirectory(dir, fs) }
-	return &DirectoryHandler{readyHandler: newHandler(ctx, statfs, log, newAPI), statfs: statfs}
+	h := newHandler(ctx, statfs, log, newAPI)
+	if index, ok := log.(interface{ EventIndexReady() bool }); ok {
+		h.eventIndexReady = index.EventIndexReady
+	}
+	return &DirectoryHandler{readyHandler: h, statfs: statfs}
 }
 
 // DirectoryHandler serves the API and exposes live write-readiness evidence
@@ -46,15 +51,16 @@ type DirectoryHandler struct {
 	statfs func(*syscall.Statfs_t) error
 }
 
-// Snapshot describes write readiness and the current available filesystem
-// bytes. A nil AvailableBytes indicates a measurement failure.
+// Snapshot describes write readiness, index recovery, and current available
+// filesystem bytes. A nil AvailableBytes indicates a measurement failure.
 type Snapshot struct {
-	Ready          bool
-	DiskFull       bool
-	AvailableBytes *uint64
+	Ready                bool
+	DiskFull             bool
+	EventIndexRecovering bool
+	AvailableBytes       *uint64
 }
 
-// Snapshot combines the shared WAL outcome with a fresh filesystem probe.
+// Snapshot combines the WAL outcome and index state with a fresh filesystem probe.
 // A durable commit cannot override this probe's headroom, and this probe does
 // not replace the periodic evidence used by /ready.
 func (h *DirectoryHandler) Snapshot() (Snapshot, error) {
@@ -69,11 +75,13 @@ func (h *DirectoryHandler) Snapshot() (Snapshot, error) {
 			available = new(bytes)
 		}
 	}
-	current := h.snapshot(&sample{at: at, headroom: hasHeadroom(fs), failed: err != nil})
+	recovering := h.eventIndexRecovering()
+	current := h.snapshot(&sample{at: at, headroom: hasHeadroom(fs), failed: err != nil}, recovering)
 	return Snapshot{
-		Ready:          current.Ready,
-		DiskFull:       available != nil && *available == 0 || current.Reason == "wal_rollback" && current.Category == "enospc",
-		AvailableBytes: available,
+		Ready:                current.Ready,
+		DiskFull:             available != nil && *available == 0 || current.Reason == "wal_rollback" && current.Category == "enospc",
+		EventIndexRecovering: recovering,
+		AvailableBytes:       available,
 	}, err
 }
 

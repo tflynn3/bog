@@ -352,15 +352,21 @@ func TestBrowserOptionalLiveAsset(t *testing.T) {
 
 func TestBrowserDatabaseStatus(t *testing.T) {
 	const full = "Disk full. Free space to resume writes."
+	const recovery = "Event index recovering. Raw search is available."
 	const na = "Unavailable"
 	db := DatabaseStatus{
-		Health: "online", WriteStatus: WriteReady, ResidentMemoryBudgetBytes: 268435456,
+		Health: "online", WriteStatus: WriteReady, EventSearchStatus: EventSearchReady, ResidentMemoryBudgetBytes: 268435456,
 		ResidentMemoryBytes: new(uint64(15728640)), DataDirectoryAllocatedBytes: new(uint64(16384)),
 		FilesystemAvailableBytes: new(uint64(1048576)),
 	}
 	diskFull := db
 	diskFull.WriteStatus = WriteDiskFull
 	diskFull.FilesystemAvailableBytes = new(uint64)
+	recoveringFull := diskFull
+	recoveringFull.EventSearchStatus = EventSearchRecovering
+	recovering := recoveringFull
+	recovering.WriteStatus = WriteNotReady
+	recovering.FilesystemAvailableBytes = new(uint64(8192))
 	rollback := db
 	rollback.WriteStatus = WriteDiskFull
 	failed := DatabaseStatus{Health: "online", WriteStatus: WriteNotReady, ResidentMemoryBudgetBytes: 268435456}
@@ -370,12 +376,14 @@ func TestBrowserDatabaseStatus(t *testing.T) {
 		values []string
 		warn   bool
 	}{
-		{"empty", &BrowserStatus{Database: db}, []string{"Online", "Ready", "No checkpoint yet", "15728640", "268435456", "16384", "1048576"}, false},
-		{"compressed", &BrowserStatus{db, 176, 100}, []string{"Online", "Ready", "1.76", "15728640", "268435456", "16384", "1048576"}, false},
-		{"disk full", &BrowserStatus{Database: diskFull}, []string{"Online", full, "No checkpoint yet", "15728640", "268435456", "16384", "0"}, true},
-		{"last write rolled back", &BrowserStatus{Database: rollback}, []string{"Online", full, "No checkpoint yet", "15728640", "268435456", "16384", "1048576"}, true},
-		{"unavailable measurements", &BrowserStatus{failed, 123, 0}, []string{"Online", "Not ready", na, na, "268435456", na, na}, false},
-		{"no provider", nil, []string{na, na, na, na, na, na, na}, false},
+		{"empty", &BrowserStatus{Database: db}, []string{"Online", "Ready", "Ready", "No checkpoint yet", "15728640", "268435456", "16384", "1048576"}, false},
+		{"compressed", &BrowserStatus{db, 176, 100}, []string{"Online", "Ready", "Ready", "1.76", "15728640", "268435456", "16384", "1048576"}, false},
+		{"disk full", &BrowserStatus{Database: diskFull}, []string{"Online", full, "Ready", "No checkpoint yet", "15728640", "268435456", "16384", "0"}, true},
+		{"recovering on full disk", &BrowserStatus{Database: recoveringFull}, []string{"Online", full, recovery, "No checkpoint yet", "15728640", "268435456", "16384", "0"}, true},
+		{"recovering with headroom", &BrowserStatus{Database: recovering}, []string{"Online", "Not ready", recovery, "No checkpoint yet", "15728640", "268435456", "16384", "8192"}, false},
+		{"last write rolled back", &BrowserStatus{Database: rollback}, []string{"Online", full, "Ready", "No checkpoint yet", "15728640", "268435456", "16384", "1048576"}, true},
+		{"unavailable measurements", &BrowserStatus{failed, 123, 0}, []string{"Online", "Not ready", na, na, na, "268435456", na, na}, false},
+		{"no provider", nil, []string{na, na, na, na, na, na, na, na}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var provider BrowserStatusProvider
@@ -398,6 +406,7 @@ func TestBrowserDatabaseStatus(t *testing.T) {
 			fields := []struct{ label, id string }{
 				{"Database health", "database-health"},
 				{"Write status", "write-status"},
+				{"Event search", "event-search-status"},
 				{"Checkpoint compression ratio", "checkpoint-compression-ratio"},
 				{"Resident memory (bytes)", "resident-memory-bytes"},
 				{"Resident memory budget (bytes)", "resident-memory-budget-bytes"},

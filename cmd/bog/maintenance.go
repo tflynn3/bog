@@ -30,7 +30,7 @@ func (s *retained) Append(payload []byte, rows []store.Row) error {
 }
 
 func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []store.Row) error {
-	if !s.eventIndexReady.Load() {
+	if !s.EventIndexReady() {
 		return syscall.ENOSPC
 	}
 	deadline := time.Now().Add(time.Second)
@@ -105,10 +105,24 @@ func (s *retained) startMaintenance(manual bool) {
 			if ctx.Err() != nil {
 				return
 			}
-			if s.startupPin {
-				if !tick {
+			recovering := !s.EventIndexReady()
+			if !tick && (s.startupPin || recovering) {
+				continue
+			}
+			if recovering {
+				var fs syscall.Statfs_t
+				// Storage keeps dir open until the maintenance worker drains.
+				if err := syscall.Fstatfs(int(s.dir.Fd()), &fs); err != nil {
+					s.fatal <- fmt.Errorf("stat filesystem for event index recovery: %w", err)
+					return
+				}
+				if fs.Bavail <= 2 {
+					// Pin promotion and the event spool both allocate blocks.
+					// Keep the lock-backed pin until there's room to retry.
 					continue
 				}
+			}
+			if s.startupPin {
 				promoted, err := s.catalog.PromoteStartupPin(ctx)
 				if err != nil {
 					if err != ctx.Err() {
@@ -135,7 +149,7 @@ func (s *retained) startMaintenance(manual bool) {
 			if err := s.reclaim(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("reclaim retained history: %v", err)
 			}
-			if tick && !s.eventIndexReady.Load() {
+			if recovering {
 				switch err := s.rebuildEventIndex(ctx); {
 				case err == nil:
 				case err == ctx.Err():
@@ -182,7 +196,7 @@ func (s *retained) startMaintenance(manual bool) {
 func (s *retained) nextCompaction(ctx context.Context, manual bool) compactionJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.eventIndexReady.Load() || s.stopping.Load() {
+	if !s.EventIndexReady() || s.stopping.Load() {
 		return compactionJob{}
 	}
 	if s.pending.cutoff != 0 {
@@ -219,7 +233,7 @@ func checkpointDue(c *wal.Capture, covered int64) bool {
 }
 
 func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
-	if !s.eventIndexReady.Load() {
+	if !s.EventIndexReady() {
 		return errCompactionUnavailable
 	}
 	s.mu.Lock()

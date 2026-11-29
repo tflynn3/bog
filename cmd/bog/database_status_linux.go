@@ -52,7 +52,7 @@ func newBrowserStatusProvider(ctx context.Context, snapshot func() (readiness.Sn
 		}
 		status := httpapi.DatabaseStatus{
 			Health: "online", WriteStatus: httpapi.WriteNotReady, ResidentMemoryBudgetBytes: residentMemoryBudget,
-			DataDirectoryAllocatedBytes: readAllocation(requestCtx),
+			EventSearchStatus: httpapi.EventSearchReady, DataDirectoryAllocatedBytes: readAllocation(requestCtx),
 		}
 		if err := requestCtx.Err(); err != nil {
 			return httpapi.BrowserStatus{}, err
@@ -62,6 +62,9 @@ func newBrowserStatusProvider(ctx context.Context, snapshot func() (readiness.Sn
 			log.Printf("measure filesystem availability: %v", err)
 		}
 		status.FilesystemAvailableBytes = current.AvailableBytes
+		if current.EventIndexRecovering {
+			status.EventSearchStatus = httpapi.EventSearchRecovering
+		}
 		switch {
 		case current.DiskFull:
 			status.WriteStatus = httpapi.WriteDiskFull

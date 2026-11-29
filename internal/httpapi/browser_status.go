@@ -16,15 +16,23 @@ const (
 	WriteDiskFull WriteStatus = "disk_full"
 )
 
+type EventSearchStatus string
+
+const (
+	EventSearchReady      EventSearchStatus = "ready"
+	EventSearchRecovering EventSearchStatus = "recovering"
+)
+
 // DatabaseStatus contains the observations shared by the browser page and
 // /statusz. A nil byte count represents an unavailable measurement.
 type DatabaseStatus struct {
-	Health                      string      `json:"health"`
-	WriteStatus                 WriteStatus `json:"write_status"`
-	FilesystemAvailableBytes    *uint64     `json:"filesystem_available_bytes"`
-	DataDirectoryAllocatedBytes *uint64     `json:"data_directory_allocated_bytes"`
-	ResidentMemoryBytes         *uint64     `json:"resident_memory_bytes"`
-	ResidentMemoryBudgetBytes   uint64      `json:"resident_memory_budget_bytes"`
+	Health                      string            `json:"health"`
+	WriteStatus                 WriteStatus       `json:"write_status"`
+	EventSearchStatus           EventSearchStatus `json:"event_search_status"`
+	FilesystemAvailableBytes    *uint64           `json:"filesystem_available_bytes"`
+	DataDirectoryAllocatedBytes *uint64           `json:"data_directory_allocated_bytes"`
+	ResidentMemoryBytes         *uint64           `json:"resident_memory_bytes"`
+	ResidentMemoryBudgetBytes   uint64            `json:"resident_memory_budget_bytes"`
 }
 
 // BrowserStatus adds byte totals from the selected checkpoint generation.
@@ -58,13 +66,13 @@ func (h browserHandler) serveStatusJSON(w http.ResponseWriter, r *http.Request) 
 const unavailable = "Unavailable"
 
 type browserStatusView struct {
-	Health, Write, Compression, RSS, Budget, Allocated, Available string
-	DiskFull                                                      bool
+	Health, Write, EventSearch, Compression, RSS, Budget, Allocated, Available string
+	DiskFull                                                                   bool
 }
 
 func renderBrowserStatus(snapshot *BrowserStatus) browserStatusView {
 	view := browserStatusView{
-		Health: unavailable, Write: unavailable, Compression: unavailable,
+		Health: unavailable, Write: unavailable, EventSearch: unavailable, Compression: unavailable,
 		RSS: unavailable, Budget: unavailable, Allocated: unavailable, Available: unavailable,
 	}
 	if snapshot == nil {
@@ -82,6 +90,12 @@ func renderBrowserStatus(snapshot *BrowserStatus) browserStatusView {
 		view.Write = "Ready"
 	case WriteNotReady:
 		view.Write = "Not ready"
+	}
+	switch db.EventSearchStatus {
+	case EventSearchReady:
+		view.EventSearch = "Ready"
+	case EventSearchRecovering:
+		view.EventSearch = "Event index recovering. Raw search is available."
 	}
 	view.RSS = browserByteCount(db.ResidentMemoryBytes)
 	view.Budget = strconv.FormatUint(db.ResidentMemoryBudgetBytes, 10)

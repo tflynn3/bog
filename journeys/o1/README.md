@@ -1,12 +1,12 @@
 # O1 journey
 
 Run `run.sh` inside the pinned verifier image
-`docker.io/library/bog-verifier@sha256:332474a45c05dec20c6130052ab6f538c851e6e5fd56138fcaef48f765c27238`.
+`docker.io/library/bog-verifier@sha256:0f55740160ef1677156e734d0681d67ae88f7f4033896cbf7d2be6b6996f9b25`.
 Supply either `SLIPWAY_REPOSITORY`, `SLIPWAY_CANDIDATE_BRANCH`, and
 `SLIPWAY_CANDIDATE_COMMIT`, or `SLIPWAY_PARAM_REPOSITORY`,
 `SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. The commit must be a
 full lowercase SHA-1. The managed verifier fetches and checks the candidate.
-The wrapper selects `bog/1.3/O1/J1` and `bog/1.3/O1/J2` and returns the verifier's status.
+The wrapper selects `bog/1.4/O1/J1` and returns the verifier's status.
 
 ## Managed qualification
 
@@ -14,7 +14,9 @@ WorkflowRun `kagent/bog-journeys-check-o1-5b1acede-repin`
 (`489ef9fd-9d23-44bd-ac8b-2b11bd5b44ec`) passed `bog/0.4/O1/J1` in
 1.5 seconds on Linux arm64 against `main@5b1acede16d72021da74f9d1542897fb1c4c1fa6`.
 The job was `workflow-489ef9fd-9d23-44bd-ac8b-2b11bd5b44ec-verify-0-1`.
-Its pod reported the image digest above, and its verifier report recorded
+Its pod reported image digest
+`sha256:332474a45c05dec20c6130052ab6f538c851e6e5fd56138fcaef48f765c27238`,
+and its verifier report recorded
 Bog binary SHA-256 `b00a61cf7a35737b7dcf7f4ac868f29c3cc5e2eaf31d722cb801a7af2a3f61da`.
 
 Verifier revision `45f61a46c079a7368f61bf40610835dd25617590` removed

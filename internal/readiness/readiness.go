@@ -91,7 +91,7 @@ func (m *monitor) observe(result outcome) {
 	m.outcome = result
 }
 
-func (m *monitor) snapshot(now time.Time, fresh *sample) status {
+func (m *monitor) snapshot(now time.Time, fresh *sample, eventIndexRecovering bool) status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch m.outcome.state {
@@ -99,13 +99,15 @@ func (m *monitor) snapshot(now time.Time, fresh *sample) status {
 		return status{Reason: "recovery_required", Category: m.outcome.cause}
 	case rolledBack:
 		return status{Reason: "wal_rollback", Category: m.outcome.cause}
-	case durable:
-		if fresh == nil && m.outcome.at.After(m.sample.at) && now.Sub(m.outcome.at) < maxEvidenceAge {
-			return status{Ready: true, Reason: "ready"}
-		}
+	}
+	if eventIndexRecovering {
+		return status{Reason: "event_index_recovering"}
 	}
 	if fresh != nil {
 		return fresh.status(now)
+	}
+	if m.outcome.state == durable && m.outcome.at.After(m.sample.at) && now.Sub(m.outcome.at) < maxEvidenceAge {
+		return status{Ready: true, Reason: "ready"}
 	}
 	return m.sample.status(now)
 }
@@ -126,16 +128,21 @@ func (s sample) status(now time.Time) status {
 }
 
 type readyHandler struct {
-	api     http.Handler
-	monitor *monitor
-	latest  func() outcome
+	api             http.Handler
+	monitor         *monitor
+	latest          func() outcome
+	eventIndexReady func() bool
 }
 
-func (h *readyHandler) snapshot(fresh *sample) status {
+func (h *readyHandler) eventIndexRecovering() bool {
+	return h.eventIndexReady != nil && !h.eventIndexReady()
+}
+
+func (h *readyHandler) snapshot(fresh *sample, eventIndexRecovering bool) status {
 	if h.latest != nil {
 		h.monitor.observe(h.latest())
 	}
-	return h.monitor.snapshot(time.Now(), fresh)
+	return h.monitor.snapshot(time.Now(), fresh, eventIndexRecovering)
 }
 
 // ServeHTTP adds an exact, uncached GET /ready route to the API. Its probes
@@ -151,7 +158,7 @@ func (h *readyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	current := h.snapshot(nil)
+	current := h.snapshot(nil, h.eventIndexRecovering())
 	w.Header().Set("Content-Type", "application/json")
 	if !current.Ready {
 		w.WriteHeader(http.StatusServiceUnavailable)

@@ -258,6 +258,7 @@ func TestDirectorySnapshotCombinesLiveHeadroomAndWALOutcome(t *testing.T) {
 	appender := &outcomeAppender{latest: func() wal.CommitOutcome { return commit }}
 	var fs syscall.Statfs_t
 	var probeErr error
+	var recovering bool
 	h := &DirectoryHandler{
 		readyHandler: handlerForMonitor(m, appender, func(Appender) http.Handler { return http.NotFoundHandler() }),
 		statfs: func(dst *syscall.Statfs_t) error {
@@ -265,15 +266,22 @@ func TestDirectorySnapshotCombinesLiveHeadroomAndWALOutcome(t *testing.T) {
 			return probeErr
 		},
 	}
+	h.eventIndexReady = func() bool { return !recovering }
 	for _, tc := range []struct {
-		name     string
-		blocks   uint64
-		state    wal.CommitState
-		category string
-		probeErr error
-		ready    bool
-		diskFull bool
+		name       string
+		blocks     uint64
+		state      wal.CommitState
+		category   string
+		probeErr   error
+		ready      bool
+		diskFull   bool
+		recovering bool
 	}{
+		{name: "recovering on full filesystem", diskFull: true, recovering: true},
+		{name: "recovering with write headroom", blocks: 2, recovering: true},
+		{name: "recovering with failed disk probe", probeErr: syscall.EIO, recovering: true},
+		{name: "finished index cannot hide low headroom", blocks: 1},
+		{name: "finished index with headroom", blocks: 3, ready: true},
 		{name: "full before an append", diskFull: true},
 		{name: "durable evidence cannot hide a full filesystem", state: wal.CommitDurable, diskFull: true},
 		{name: "rollback on full filesystem", state: wal.CommitRolledBack, category: "enospc", diskFull: true},
@@ -288,12 +296,13 @@ func TestDirectorySnapshotCombinesLiveHeadroomAndWALOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fs = syscall.Statfs_t{Bavail: tc.blocks, Frsize: 4096}
 			probeErr = tc.probeErr
+			recovering = tc.recovering
 			if tc.state != "" {
 				commit = wal.CommitOutcome{State: tc.state, At: time.Now(), Category: tc.category}
 			}
 			got, err := h.Snapshot()
-			if !errors.Is(err, tc.probeErr) || got.Ready != tc.ready || got.DiskFull != tc.diskFull {
-				t.Fatalf("snapshot = %+v, %v, want ready=%t disk_full=%t error=%v", got, err, tc.ready, tc.diskFull, tc.probeErr)
+			if !errors.Is(err, tc.probeErr) || got.Ready != tc.ready || got.DiskFull != tc.diskFull || got.EventIndexRecovering != tc.recovering {
+				t.Fatalf("snapshot = %+v, %v, want ready=%t disk_full=%t recovering=%t error=%v", got, err, tc.ready, tc.diskFull, tc.recovering, tc.probeErr)
 			}
 			if tc.probeErr != nil {
 				if got.AvailableBytes != nil {

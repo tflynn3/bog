@@ -1,10 +1,10 @@
 #!/bin/sh
-# Run inside the pinned bog-verifier image documented in README.md.
+# Run with the verifier entrypoint supplied for the active release.
 set -eu
 
 fail() { printf 'O1 journey: %s\n' "$1" >&2; exit 2; }
 runner=${BOG_VERIFIER_ENTRYPOINT:-/verifier/verify.sh}
-[ -x "$runner" ] || fail "managed verifier entrypoint unavailable: $runner"
+[ -x "$runner" ] || fail "verifier entrypoint unavailable at $runner; set BOG_VERIFIER_ENTRYPOINT to the entrypoint for the active release"
 
 # Accept either the managed lease inputs or the general verifier parameters,
 # but never let the verifier silently choose its default repository or branch.
@@ -25,5 +25,5 @@ SLIPWAY_PARAM_REPOSITORY=$repository
 SLIPWAY_PARAM_BRANCH=$branch
 SLIPWAY_PARAM_COMMIT=$commit
 export SLIPWAY_PARAM_REPOSITORY SLIPWAY_PARAM_BRANCH SLIPWAY_PARAM_COMMIT
-export SLIPWAY_PARAM_MODE=journeys SLIPWAY_PARAM_JOURNEYS=bog/1.9/O1/J1,bog/1.9/O1/J2
+export SLIPWAY_PARAM_MODE=journeys SLIPWAY_PARAM_JOURNEYS=bog/1.10/O1/J1,bog/1.10/O1/J2
 exec "$runner"

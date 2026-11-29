@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bog/internal/store"
@@ -92,6 +93,9 @@ func TestLiveQueryAdmissionThroughWriteFailure(t *testing.T) {
 	cancel()
 	assertQueryRejection(t, request(ctx, "GET", queryBounds, ""), 408, "request cancelled")
 	assertQueryRejection(t, request(background, "GET", queryBounds, ""), 503, "query capacity exhausted")
+	for _, path := range []string{"/query", queryBounds, queryBounds + "&cursor=bad"} {
+		assertQueryRejection(t, request(background, http.MethodDelete, path, ""), http.StatusBadRequest, "invalid cursor")
+	}
 
 	for _, tc := range []struct {
 		method, path, body string
@@ -186,4 +190,46 @@ func TestQueryAdmissionCancelledAndInvalidLimit(t *testing.T) {
 			queryAdmission(limit, h)
 		}()
 	}
+}
+
+func TestRoutedRetirementWithAdmissionOccupied(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := captureFixtureSource()
+		a := NewWithPageSource(source, nil, 4096, 2, DefaultQueryWorkBudget)
+		closeRetirementTestAPI(t, a)
+		token := issueCapture(t, a)
+		other := issueCapture(t, a)
+		source.store.Publish([]store.Row{{TS: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), Line: "backfill"}})
+		gate := newResourceTestGate(t)
+		defer gate.unblock()
+		writer := &resourceBodyWriter{ResponseRecorder: httptest.NewRecorder(), gate: gate, ctx: t.Context()}
+		done := serveResourceRequest(a, writer, t.Context(), "&cursor="+token)
+		waitForAdmission(t, gate.entered, "resume to reach response delivery")
+		otherGate := newResourceTestGate(t)
+		defer otherGate.unblock()
+		otherWriter := &resourceBodyWriter{ResponseRecorder: httptest.NewRecorder(), gate: otherGate, ctx: t.Context()}
+		otherDone := serveResourceRequest(a, otherWriter, t.Context(), "&cursor="+other)
+		waitForAdmission(t, otherGate.entered, "second resume to reach response delivery")
+		assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusServiceUnavailable, "query capacity exhausted")
+		out := httptest.NewRecorder()
+		a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, "/query?start=bad&end=bad&contains=other&cursor="+token, nil))
+		if out.Code != http.StatusNoContent || out.Body.Len() != 0 {
+			t.Fatalf("release: %d %q", out.Code, out.Body.String())
+		}
+		otherGate.unblock()
+		waitForAdmission(t, otherDone, "second resume completion")
+		assertRetirementTerminalPage(t, otherWriter.ResponseRecorder)
+		assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusGone, "query capture expired")
+		if source.releases.Load() != 0 {
+			t.Fatal("released while resume was admitted")
+		}
+		gate.unblock()
+		waitForAdmission(t, done, "resume completion")
+		assertRetirementTerminalPage(t, writer.ResponseRecorder)
+		if got := source.releases.Load(); got != 1 {
+			t.Fatalf("resume completion left %d releases, want 1", got)
+		}
+		assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusGone, "query capture expired")
+		assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+other))
+	})
 }

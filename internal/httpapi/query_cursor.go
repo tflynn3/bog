@@ -134,16 +134,23 @@ func (a *API) decodeLegacyCursor(token string) (legacyCursor, error) {
 // An authenticated token for an already retired capture succeeds. If the
 // capture is idle, RetireQueryCapture returns the result of releasing it.
 func (a *API) RetireQueryCapture(token string) error {
+	_, err := a.retireQueryCapture(token)
+	return err
+}
+
+func (a *API) retireQueryCapture(token string) (authenticated bool, err error) {
+	id, err := a.queryCaptureID(token)
+	if err != nil {
+		return false, err
+	}
+	return true, a.captures.retireByID(id)
+}
+
+func (a *API) queryCaptureID(token string) (uint64, error) {
 	if a.legacy != nil {
 		cursor, err := a.decodeLegacyCursor(token)
-		if err != nil {
-			return err
-		}
-		return a.captures.retireByID(cursor.capture)
+		return cursor.capture, err
 	}
 	cursor, err := a.decodeCursor(token)
-	if err != nil {
-		return err
-	}
-	return a.captures.retireByID(cursor.Capture)
+	return cursor.Capture, err
 }

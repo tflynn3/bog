@@ -37,6 +37,14 @@ func writeQueryError(w http.ResponseWriter, err error) {
 	}
 }
 
+func (a *API) retireQuery(w http.ResponseWriter, r *http.Request) {
+	if err := a.RetireQueryCapture(r.URL.Query().Get("cursor")); err != nil {
+		writeQueryError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *API) query(w http.ResponseWriter, r *http.Request) {
 	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
 	tokenSize := cursorTokenSize

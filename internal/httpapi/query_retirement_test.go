@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,7 +24,24 @@ func closeRetirementTestAPI(t *testing.T, a *API) {
 	})
 }
 
-func TestRetireQueryCaptureRejectsInvalidTokens(t *testing.T) {
+func deleteQueryCapture(h http.Handler, token string) *httptest.ResponseRecorder {
+	path := "/query"
+	if token != "" {
+		path += "?cursor=" + url.QueryEscape(token)
+	}
+	out := httptest.NewRecorder()
+	h.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, path, nil))
+	return out
+}
+
+func assertQueryRetired(t *testing.T, out *httptest.ResponseRecorder) {
+	t.Helper()
+	if out.Code != http.StatusNoContent || out.Body.Len() != 0 || out.Header().Get("Bog-Next-Cursor") != "" {
+		t.Fatalf("retirement: status=%d headers=%v body=%q", out.Code, out.Header(), out.Body.String())
+	}
+}
+
+func TestQueryRetirementRejectsInvalidTokens(t *testing.T) {
 	source := captureFixtureSource()
 	a := NewWithPageSource(source, nil, 4096, 1, DefaultQueryWorkBudget)
 	closeRetirementTestAPI(t, a)
@@ -40,22 +58,31 @@ func TestRetireQueryCaptureRejectsInvalidTokens(t *testing.T) {
 	for _, tc := range []struct {
 		name, token string
 	}{
-		{"empty", ""},
+		{"missing", ""},
 		{"short", token[:len(token)-1]},
 		{"invalid encoding", "!" + token[1:]},
 		{"tampered", string(tampered)},
 		{"foreign issuer", foreignToken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := a.RetireQueryCapture(tc.token); !errors.Is(err, store.ErrInvalidQueryCursor) {
-				t.Fatalf("retire error = %v, want invalid cursor", err)
-			}
+			assertQueryRejection(t, deleteQueryCapture(a, tc.token), http.StatusBadRequest, "invalid cursor")
 			if got := source.releases.Load(); got != 0 {
 				t.Fatalf("invalid token caused %d releases", got)
 			}
 			assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+token))
 		})
 	}
+	for _, path := range []string{
+		queryBounds,
+		queryBounds + "&cursor=bad&page=1&limit=1&contains=ignored",
+	} {
+		out := httptest.NewRecorder()
+		a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, path, nil))
+		assertQueryRejection(t, out, http.StatusBadRequest, "invalid cursor")
+	}
+	out := httptest.NewRecorder()
+	a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, queryBounds+"&cursor="+url.QueryEscape(token)+"&contains=wrong&page=invalid&limit=invalid", nil))
+	assertQueryRetired(t, out)
 }
 
 func assertRetirementTerminalPage(t *testing.T, out *httptest.ResponseRecorder) {
@@ -66,29 +93,81 @@ func assertRetirementTerminalPage(t *testing.T, out *httptest.ResponseRecorder) 
 	}
 }
 
-func TestRetireQueryCaptureKeepsTerminalInputReplayableUntilRetired(t *testing.T) {
+func TestQueryRetirementReclaimsOneSlotAtCapacity(t *testing.T) {
 	source := captureFixtureSource()
-	a := NewWithPageSource(source, nil, 4096, 1, DefaultQueryWorkBudget)
+	a := NewWithPageSourceAndQueryResources(source, nil, 4096, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
 	closeRetirementTestAPI(t, a)
-	token := issueCapture(t, a)
+	cursors := make(map[string]bool, maxQueryCaptures+1)
+	open := func() string {
+		t.Helper()
+		token := issueCapture(t, a)
+		if cursors[token] {
+			t.Fatal("opening returned a duplicate cursor")
+		}
+		cursors[token] = true
+		return token
+	}
+	assertExhausted := func() {
+		t.Helper()
+		assertQueryRejection(t, requestCapturePage(a, "&page=1&limit=1"), http.StatusServiceUnavailable, "query capacity exhausted")
+	}
+	token, other := open(), open()
+	for range maxQueryCaptures - 2 {
+		open()
+	}
+	assertExhausted()
+
 	path := "&cursor=" + token
-	other := issueCapture(t, a)
 	for range 2 {
 		assertRetirementTerminalPage(t, requestCapturePage(a, path))
 	}
+	assertExhausted()
 	if got := source.releases.Load(); got != 0 {
 		t.Fatalf("terminal requests caused %d releases", got)
 	}
-	for range 2 {
-		if err := a.RetireQueryCapture(token); err != nil {
-			t.Fatal(err)
-		}
-		assertQueryRejection(t, requestCapturePage(a, path), http.StatusGone, "query capture expired")
-		if got := source.releases.Load(); got != 1 {
-			t.Fatalf("retirement left %d releases, want 1", got)
-		}
+	assertQueryRetired(t, deleteQueryCapture(a, token))
+	assertQueryRejection(t, requestCapturePage(a, path), http.StatusGone, "query capture expired")
+	replacement := open()
+	assertQueryRetired(t, deleteQueryCapture(a, token))
+	assertExhausted()
+	if got := source.releases.Load(); got != 1 {
+		t.Fatalf("retirement left %d releases, want 1", got)
 	}
 	assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+other))
+	assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+replacement))
+}
+
+func TestQueryRetirementBypassesOccupiedGETAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := &blockingReplaySource{
+			trackedPageSource: captureFixtureSource(),
+			entered:           make(chan struct{}),
+			proceed:           make(chan struct{}),
+		}
+		a := NewWithPageSource(source, nil, 4096, 1, DefaultQueryWorkBudget)
+		closeRetirementTestAPI(t, a)
+		token := issueCapture(t, a)
+		path := "&cursor=" + token
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		source.block.Store(true)
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequestWithContext(ctx, http.MethodGet, queryBounds+path, nil))
+			result <- out
+		}()
+		waitForAdmission(t, source.entered, "resume to occupy GET admission")
+		assertQueryRejection(t, requestCapturePage(a, path), http.StatusServiceUnavailable, "query capacity exhausted")
+		assertQueryRetired(t, deleteQueryCapture(a, token))
+		if got := source.releases.Load(); got != 0 {
+			t.Fatalf("retirement caused %d releases during admitted resume", got)
+		}
+
+		close(source.proceed)
+		assertRetirementTerminalPage(t, waitForAdmission(t, result, "admitted resume to finish"))
+		assertQueryRejection(t, requestCapturePage(a, path), http.StatusGone, "query capture expired")
+	})
 }
 
 func TestLegacyRetirementAuthenticatesExpiredCursor(t *testing.T) {
@@ -172,18 +251,14 @@ func TestRetireQueryCaptureDrainsAdmittedResume(t *testing.T) {
 	})
 }
 
-func TestRetireQueryCaptureReturnsIdleReleaseError(t *testing.T) {
+func TestQueryRetirementReturnsIdleReleaseError(t *testing.T) {
 	source := captureFixtureSource()
 	source.closeErr = errors.New("release failed")
 	a := NewWithPageSource(source, nil, 4096, 1, DefaultQueryWorkBudget)
 	closeRetirementTestAPI(t, a)
 	token := issueCapture(t, a)
-	if err := a.RetireQueryCapture(token); !errors.Is(err, source.closeErr) {
-		t.Fatalf("retirement error = %v, want %v", err, source.closeErr)
-	}
-	if err := a.RetireQueryCapture(token); err != nil {
-		t.Fatalf("repeat retirement: %v", err)
-	}
+	assertQueryRejection(t, deleteQueryCapture(a, token), http.StatusInternalServerError, source.closeErr.Error())
+	assertQueryRetired(t, deleteQueryCapture(a, token))
 	assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusGone, "query capture expired")
 	if got := source.releases.Load(); got != 1 {
 		t.Fatalf("retirement left %d releases, want 1", got)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -50,6 +51,9 @@ func TestRetireQueryCaptureRejectsInvalidTokens(t *testing.T) {
 			if err := a.RetireQueryCapture(tc.token); !errors.Is(err, store.ErrInvalidQueryCursor) {
 				t.Fatalf("retire error = %v, want invalid cursor", err)
 			}
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, "/query?cursor="+url.QueryEscape(tc.token), nil))
+			assertQueryRejection(t, out, http.StatusBadRequest, "invalid cursor")
 			if got := source.releases.Load(); got != 0 {
 				t.Fatalf("invalid token caused %d releases", got)
 			}

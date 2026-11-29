@@ -31,9 +31,12 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 		end            int
 		checkpointRows uint64
 		rare           []int
+		longer         bool
 	}{
-		{"checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}},
-		{"committed WAL", 12288, 64, 12288, 0, []int{1024, 12287, 12288}},
+		{"checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}, false},
+		{"committed WAL", 12288, 64, 12288, 0, []int{1024, 12287, 12288}, false},
+		{"longer literals in checkpointed history", 20480, 512, 16384, 16384, []int{1024, 12000}, true},
+		{"longer literals in committed WAL", 12288, 64, 12288, 0, []int{1024, 12287, 12288}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := time.Now()
@@ -42,13 +45,17 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 					t.Errorf("journey including process cleanup took %s, want <= 115s", elapsed)
 				}
 			})
-			ctx, cancel := context.WithTimeout(t.Context(), 113*time.Second)
+			deadline := started.Add(113 * time.Second)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
 			defer cancel()
 			addr, client := startupTestAddress(t)
 			client.http.Timeout = 2 * time.Second
 			client.http.CheckRedirect = func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			}
+			ingestHTTP := *client.http
+			ingestHTTP.Timeout = 0 // The complete ingest has a 30-second deadline.
+			ingestClient := serviceClient{base: client.base, http: &ingestHTTP}
 			dir := privateDataDir(t)
 			start := func() *child {
 				t.Helper()
@@ -63,7 +70,7 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 			}
 			stop := func(p *child) {
 				t.Helper()
-				if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+				if err := p.signalAndWait(t, syscall.SIGTERM, min(4*time.Second, time.Until(deadline))); err != nil {
 					t.Fatalf("shutdown: %v\n%s", err, p.logs.String())
 				}
 			}
@@ -72,18 +79,35 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 				if tc.checkpointRows == 0 && i == tc.end {
 					ms--
 				}
+				// The additional history match sits exactly at the exclusive end.
+				rare := slices.Contains(tc.rare, i) || tc.longer && tc.checkpointRows != 0 && i == tc.end
 				return store.Row{
 					TS:   fiveByteTimestamp(ms),
-					Line: fiveByteFixtureLine(i, slices.Contains(tc.rare, i)),
+					Line: incidentCodeFixtureLine(i, rare, tc.longer),
 				}
 			}
-			ingest := func(first, end int) {
+			ingest := func(p *child, first, end int) {
 				t.Helper()
 				started := time.Now()
 				ingestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				defer cancel()
 				acknowledged := 0
-				for i := first; i < end; i += tc.batch {
+				i := first
+				defer func() {
+					if i >= end {
+						return
+					}
+					hi := min(i+tc.batch, end)
+					t.Logf("ingest PID %d: rows [%d,%d) (%d bytes) failed after %d acknowledged batches in %s",
+						p.cmd.Process.Pid, i, hi, (hi-i)*1024, acknowledged, time.Since(started))
+					select {
+					case err := <-p.done:
+						p.reaped = true
+						t.Logf("server exited during ingest: %v\n%s", err, p.logs.String())
+					default:
+					}
+				}()
+				for ; i < end; i += tc.batch {
 					hi := min(i+tc.batch, end)
 					payload := make([]byte, 0, (hi-i)*1024)
 					for j := i; j < hi; j++ {
@@ -95,7 +119,7 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 					}
 					// The client disables keep-alives and redirects. Submit each
 					// batch once and count it only after its 204.
-					client.expectResponseContext(t, ingestCtx, http.MethodPost, "/ingest", string(payload), http.StatusNoContent)
+					ingestClient.expectResponseContext(t, ingestCtx, http.MethodPost, "/ingest", string(payload), http.StatusNoContent)
 					acknowledged++
 				}
 				t.Logf("rows [%d,%d): %d batches acknowledged with 204 in %s", first, end, acknowledged, time.Since(started))
@@ -112,14 +136,16 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 					t.Fatalf("checkpoint has %d rows, want zero for WAL-only or at least %d", rows, tc.checkpointRows)
 				}
 			}
-			params := url.Values{
-				"start": {fiveByteTimestamp(0).Format(checkpointJourneyMillis)},
-				"end":   {fiveByteTimestamp(tc.end).Format(checkpointJourneyMillis)},
-				"limit": {"10"},
+			queryParams := func(literal, limit string) url.Values {
+				return url.Values{
+					"start":    {fiveByteTimestamp(0).Format(checkpointJourneyMillis)},
+					"end":      {fiveByteTimestamp(tc.end).Format(checkpointJourneyMillis)},
+					"contains": {literal},
+					"limit":    {limit},
+				}
 			}
-			query := func(t *testing.T, literal string, more bool, ids ...int) (string, []byte) {
+			query := func(t *testing.T, ctx context.Context, params url.Values, more bool, ids ...int) (string, []byte) {
 				t.Helper()
-				params.Set("contains", literal)
 				h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
 				cursors := h.Values("Bog-Next-Cursor")
 				if more && (len(cursors) != 1 || cursors[0] == "") || !more && len(cursors) != 0 {
@@ -127,7 +153,7 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 				}
 				if len(ids) == 0 {
 					if len(body) != 0 {
-						t.Fatalf("absent literal %q returned %d bytes", literal, len(body))
+						t.Fatalf("absent literal %q returned %d bytes", params.Get("contains"), len(body))
 					}
 					return "", body
 				}
@@ -138,34 +164,58 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 				}
 				for j, id := range ids {
 					want := fixture(id)
-					if !got[j].TS.Equal(want.TS) || got[j].Line != want.Line {
-						t.Fatalf("result %d differs from fixture row %d in timestamp or exact line", j, id)
+					if !got[j].TS.Equal(want.TS) {
+						t.Fatalf("result %d (fixture row %d) timestamp = %s, want %s", j, id, got[j].TS, want.TS)
+					}
+					if got[j].Line != want.Line {
+						t.Fatalf("result %d differs from the exact line of fixture row %d", j, id)
 					}
 				}
 				return h.Get("Bog-Next-Cursor"), body
 			}
+			hit, miss := "E502A", "E502B"
+			if tc.longer {
+				hit, miss = "E502AX-retry", "E502BX-retry"
+			}
 			checkQueries := func(phase string) {
 				t.Helper()
-				t.Run(phase, func(t *testing.T) {
-					t.Run("rare", func(t *testing.T) {
-						measureRawPruningLatency(t, "E502A", func() { query(t, "E502A", false, tc.rare...) })
-					})
-					t.Run("absent", func(t *testing.T) {
-						measureRawPruningLatency(t, "E502B", func() { query(t, "E502B", false) })
-					})
+				if !t.Run(phase, func(t *testing.T) {
+					checkSelective := func(literal string, ids ...int) {
+						t.Run(literal, func(t *testing.T) {
+							params := queryParams(literal, "10")
+							if !tc.longer {
+								measureRawPruningLatency(t, literal, func() { query(t, ctx, params, false, ids...) })
+								return
+							}
+							started := time.Now()
+							queryCtx, cancel := context.WithDeadline(ctx, started.Add(time.Second))
+							defer cancel()
+							query(t, queryCtx, params, false, ids...)
+							elapsed := time.Since(started)
+							t.Logf("%q full-response latency: %s", literal, elapsed)
+							if elapsed > time.Second {
+								t.Errorf("%q took %s, want <= 1s", literal, elapsed)
+							}
+						})
+					}
+					checkSelective(hit, tc.rare...)
+					checkSelective(miss)
 					if tc.checkpointRows != 0 {
-						params.Set("contains", "E502")
+						if tc.longer {
+							checkSelective("E502AX", tc.rare...)
+							checkSelective("E502BX")
+						}
+						params := queryParams("E502", "1")
 						params.Set("page", "1")
-						params.Set("limit", "1")
-						defer params.Del("page")
-						defer params.Set("limit", "10")
 						expectRawPruningWorkExhaustion(t, client, ctx, params)
 					}
-				})
+				}) {
+					t.FailNow()
+				}
 			}
 
 			p := start()
-			ingest(0, tc.total)
+			ingest(p, 0, tc.total)
 			if tc.checkpointRows != 0 {
 				publishCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				defer cancel()
@@ -181,18 +231,16 @@ func TestRetainedFiveBytePruning(t *testing.T) {
 				cancel()
 			} else {
 				checkCheckpoint()
+				params := queryParams(hit, "1")
 				params.Set("page", "1")
-				params.Set("limit", "1")
-				cursor, _ := query(t, "E502A", true, 1024)
-				ingest(12288, 12289)
+				cursor, _ := query(t, ctx, params, true, 1024)
+				ingest(p, tc.total, tc.total+1)
 				params.Del("page")
 				params.Set("cursor", cursor)
-				_, terminal := query(t, "E502A", false, 12287)
-				if _, replay := query(t, "E502A", false, 12287); !bytes.Equal(replay, terminal) {
+				_, terminal := query(t, ctx, params, false, 12287)
+				if _, replay := query(t, ctx, params, false, 12287); !bytes.Equal(replay, terminal) {
 					t.Fatal("terminal cursor replay changed response bytes")
 				}
-				params.Del("cursor")
-				params.Set("limit", "10")
 			}
 			checkQueries("before restart")
 			checkCheckpoint()
@@ -220,22 +268,33 @@ func fiveByteTimestamp(ms int) time.Time {
 	return time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(ms) * time.Millisecond)
 }
 
-func fiveByteFixtureLine(i int, rare bool) string {
+func incidentCodeFixtureLine(i int, rare, longer bool) string {
 	line := make([]byte, 0, 1024)
 	switch i % 3 {
 	case 0:
-		line = fmt.Appendf(line, "app WARN req=%d elapsed_ms=%d", i, i%503)
+		if longer {
+			line = fmt.Appendf(line, "app WARN req=%d ms=%d", i, i%503)
+		} else {
+			line = fmt.Appendf(line, "app WARN req=%d elapsed_ms=%d", i, i%503)
+		}
 	case 1:
 		line = fmt.Appendf(line, "access 192.0.2.%d GET /orders/%d 502", 1+i%254, i)
 	case 2:
 		line = fmt.Appendf(line, "kernel WARN dev=vd%d block=%d", i%8, i)
 	}
-	code := [...]string{"E502C", "F502A", "F502B"}[i%3]
-	if rare {
-		code = "E502A"
+	if longer {
+		line = append(line, " codes=E502C,F502AX-retry,F502BX-retry,e502AX-retry"...)
+		if rare {
+			line = append(line, " code=E502AX-retry"...)
+		}
+	} else {
+		code := [...]string{"E502C", "F502A", "F502B"}[i%3]
+		if rare {
+			code = "E502A"
+		}
+		line = append(line, " code="...)
+		line = append(line, code...)
 	}
-	line = append(line, " code="...)
-	line = append(line, code...)
 	for j := 0; len(line) < 980; j++ {
 		line = fmt.Appendf(line, " hop=%d peer=10.0.0.%d route=/svc/%d", j, 1+(i+j)%61, (i+j)%31)
 	}

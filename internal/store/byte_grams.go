@@ -90,10 +90,7 @@ func (b *ByteGramFilter) AddLine(line []byte) {
 }
 
 func gramSize(literal string) int {
-	if len(literal) == fiveGramSize {
-		return fiveGramSize
-	}
-	return min(len(literal), fourGramSize)
+	return min(len(literal), fiveGramSize)
 }
 
 // ByteGramProbeCount returns the number of positions needed for literal.
@@ -106,7 +103,8 @@ func ByteGramProbeCount(literal string) int {
 
 // AppendByteGramProbes appends one position for a single byte, hash positions
 // for a complete two- to five-byte literal, or positions for up to 32 evenly
-// spaced four-byte windows of a longer literal. An empty literal adds no probes.
+// spaced five-byte windows of a longer literal, including both endpoints.
+// An empty literal adds no probes.
 func AppendByteGramProbes(dst []uint64, literal string) []uint64 {
 	switch len(literal) {
 	case 0:

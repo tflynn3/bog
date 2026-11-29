@@ -8,6 +8,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
+- Skip irrelevant ranges in larger checkpointed segments when searching for selective literals of at least four bytes.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Authentication and HTTP Activity events derived from supported log lines.
 - Inspect database status, search history, and follow newly committed rows in the browser.
@@ -73,6 +74,8 @@ Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain ex
 
 `GET /query` requires RFC3339 `start` and `end` and accepts a case-sensitive literal `contains` and a `limit` (default 500, 1–1000). The half-open interval is `[start,end)`. Results are NDJSON ordered by timestamp and append order, including duplicates. Add `page=1` to start a snapshot walk and send each `Bog-Next-Cursor` as `cursor` with the same bounds and filter until the header is absent. Cursors are process-local. An invalid or mismatched cursor returns 400, and an expired capture returns 410. A byte-limited ordinary query can be short without a cursor, so use pagination for a complete walk. See the [pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md).
 
+For rare incident markers, checkpointed raw search can skip ranges that cannot contain a literal of at least four bytes. Exact matching still decides the result, and the committed WAL suffix is searched too. See [raw search guidance](docs/guides/raw-search.md) for examples and limits.
+
 Use `DELETE /query?cursor=TOKEN` when you finish or abandon a walk. Supply any cursor from that walk, including the one used to request its final page. Retirement uses only the cursor and returns an empty 204, including on repeats. Missing, malformed, or foreign cursors return 400 with `invalid cursor\n`, even when the request includes search bounds. After retirement, new continuations with the original bounds and filter return 410 with `query capture expired\n` and no next cursor. Requests already using the capture can finish before its slot becomes available.
 
 For a step-by-step walk and retirement request, see [query captures](docs/guides/query-captures.md). Keep continuations on the issuing process; after a restart, begin a new walk.
@@ -107,6 +110,7 @@ For preflight, disk-full recovery, startup diagnostics, and restoring file acces
 - [Storage operations and recovery](docs/guides/storage-operations.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)
+- [Searching raw logs for incident markers](docs/guides/raw-search.md)
 - [Ingest retry contract](docs/ingest-retries.md)
 - [Exporter](cmd/bog-export/README.md) and [backup verifier](cmd/bog-verify/README.md)
 - [System architecture](docs/architecture/SYSTEM.md) and [architecture decisions](docs/adr/0001-single-writer-retained-history.md)

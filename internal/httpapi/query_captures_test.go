@@ -38,8 +38,8 @@ func (s *trackedPageSource) Page(ctx context.Context, req PageRequest, work *sto
 func (s *trackedPageSource) Release(capture string) error {
 	s.releases.Add(1)
 	err := s.legacyPageSource.Release(capture)
-	if capture == "1" {
-		err = errors.Join(err, s.closeErr)
+	if err == nil && capture == "1" {
+		return s.closeErr
 	}
 	return err
 }

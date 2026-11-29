@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bog/internal/store"
@@ -186,4 +187,68 @@ func TestQueryAdmissionCancelledAndInvalidLimit(t *testing.T) {
 			queryAdmission(limit, h)
 		}()
 	}
+}
+
+func TestRoutedRetirementCapacityAndAuthentication(t *testing.T) {
+	source := captureFixtureSource()
+	a := NewWithPageSourceAndQueryResources(source, nil, 4096, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+	closeRetirementTestAPI(t, a)
+	foreign := NewWithPageSource(captureFixtureSource(), nil, 4096, 1, DefaultQueryWorkBudget)
+	closeRetirementTestAPI(t, foreign)
+	foreignToken := issueCapture(t, foreign)
+	tokens := make([]string, 64)
+	for i := range tokens {
+		tokens[i] = issueCapture(t, a)
+	}
+	request := func(path string) *httptest.ResponseRecorder {
+		out := httptest.NewRecorder()
+		a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, path, nil))
+		return out
+	}
+	for _, path := range []string{"/query", queryBounds, "/query?cursor=bad", "/query?cursor=" + foreignToken} {
+		assertQueryRejection(t, request(path), http.StatusBadRequest, "invalid cursor")
+	}
+	assertQueryRejection(t, requestCapturePage(a, "&page=1&limit=1"), http.StatusServiceUnavailable, "query capacity exhausted")
+	old := tokens[0]
+	for i := 0; i < 2; i++ {
+		out := request("/query?cursor=" + old)
+		if out.Code != http.StatusNoContent || out.Body.Len() != 0 {
+			t.Fatalf("release: %d %q", out.Code, out.Body.String())
+		}
+		if i == 0 {
+			tokens[0] = issueCapture(t, a)
+		} else {
+			break
+		}
+	}
+	assertQueryRejection(t, requestCapturePage(a, "&cursor="+old), http.StatusGone, "query capture expired")
+	// Repeating an old retirement must not free the replacement slot.
+	assertQueryRejection(t, requestCapturePage(a, "&page=1&limit=1"), http.StatusServiceUnavailable, "query capacity exhausted")
+	assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+tokens[1]))
+	assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+tokens[0]))
+}
+
+func TestRoutedRetirementWithAdmissionOccupied(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := &blockingReplaySource{trackedPageSource: captureFixtureSource(), entered: make(chan struct{}), proceed: make(chan struct{})}
+		a := NewWithPageSource(source, nil, 4096, 1, DefaultQueryWorkBudget)
+		closeRetirementTestAPI(t, a)
+		token := issueCapture(t, a)
+		source.block.Store(true)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- requestCapturePage(a, "&cursor="+token) }()
+		waitForAdmission(t, source.entered, "resume to occupy admission")
+		assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusServiceUnavailable, "query capacity exhausted")
+		out := httptest.NewRecorder()
+		a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, "/query?cursor="+token, nil))
+		if out.Code != http.StatusNoContent || out.Body.Len() != 0 {
+			t.Fatalf("release: %d %q", out.Code, out.Body.String())
+		}
+		if source.releases.Load() != 0 {
+			t.Fatal("released while resume was admitted")
+		}
+		close(source.proceed)
+		assertRetirementTerminalPage(t, waitForAdmission(t, done, "resume completion"))
+		assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusGone, "query capture expired")
+	})
 }

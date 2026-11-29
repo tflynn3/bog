@@ -38,6 +38,20 @@ can still produce possible matches; Bog checks those against the original
 lines. A successful empty response confirms no match in the selected snapshot
 and range, while a work-budget error does not.
 
+## Search for a longer incident code
+
+```sh
+curl --get 'http://127.0.0.1:8080/query' \
+  --data-urlencode 'start=2025-01-01T00:00:00Z' \
+  --data-urlencode 'end=2025-01-02T00:00:00Z' \
+  --data-urlencode 'contains=E1234567' \
+  --data-urlencode 'limit=10'
+```
+
+For longer literals, five-byte windows can prune ranges even when their
+four-byte fragments are common. A successful empty response confirms a miss
+only for the selected snapshot and range; a budget refusal is not a miss.
+
 ## Search across checkpoints and recent writes
 
 Bog validates checkpointed segments and builds in-memory filters for ranges
@@ -54,7 +68,7 @@ scans it exactly. Summary memory is bounded; reaching that bound does not
 make rows invisible. Results preserve timestamp and append order across both
 sources, including after restart.
 
-Filters operate on bytes, including the bytes of UTF-8 characters. One-byte literals use byte membership; two- through five-byte literals probe the complete byte sequence. Longer literals sample up to 32 four-byte windows. Selective
+Filters operate on bytes, including the bytes of UTF-8 characters. One-byte literals use byte membership; two- through five-byte literals probe the complete byte sequence. Longer literals sample up to 32 five-byte windows, including the first and last. Selective
 markers can reduce work for rare or absent terms, but performance depends on
 the data, range, checkpoint layout, available summaries, and suffix. The optimization does not guarantee a latency or work
 budget. Inspect

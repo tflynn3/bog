@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"syscall"
 
@@ -111,7 +112,23 @@ func (a *API) handler(concurrency int) http.Handler {
 	queryRoutes := http.NewServeMux()
 	queryRoutes.HandleFunc("/query", a.query)
 	query := queryAdmission(concurrency, queryRoutes)
-	mux.Handle("/query", queryGET(query))
+	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			query.ServeHTTP(w, r)
+			return
+		case http.MethodDelete:
+			params, err := url.ParseQuery(r.URL.RawQuery)
+			// A bounded search without a cursor keeps its GET-only behavior.
+			if err == nil && params.Has("start") && params.Has("end") && !params.Has("cursor") {
+				break
+			}
+			a.ServeQueryRetirement(w, r)
+			return
+		}
+		w.Header().Set("Allow", "GET, DELETE")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	})
 	if source, ok := a.captures.source.(EventSource); ok {
 		queryRoutes.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
 			a.events(w, r, source)

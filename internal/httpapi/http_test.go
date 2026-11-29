@@ -235,14 +235,15 @@ func TestMethodNotAllowedAdvertisesSupportedMethod(t *testing.T) {
 		path, method, allow string
 	}{
 		{"/healthz", http.MethodHead, http.MethodGet},
-		{"/query", http.MethodPost, http.MethodGet},
+		{"/query", http.MethodPost, "GET, DELETE"},
+		{"/query", http.MethodHead, "GET, DELETE"},
 		{"/ingest", http.MethodGet, http.MethodPost},
 	} {
-		t.Run(tc.path, func(t *testing.T) {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			out := httptest.NewRecorder()
 			h.ServeHTTP(out, httptest.NewRequest(tc.method, tc.path, nil))
-			if out.Code != http.StatusMethodNotAllowed || out.Header().Get("Allow") != tc.allow {
-				t.Fatalf("status=%d Allow=%q", out.Code, out.Header().Get("Allow"))
+			if out.Code != http.StatusMethodNotAllowed || out.Header().Get("Allow") != tc.allow || out.Body.Len() != 0 {
+				t.Fatalf("status=%d Allow=%q body=%q", out.Code, out.Header().Get("Allow"), out.Body.String())
 			}
 		})
 	}

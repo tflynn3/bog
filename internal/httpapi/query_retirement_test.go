@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,6 +22,33 @@ func closeRetirementTestAPI(t *testing.T, a *API) {
 			t.Errorf("close API: %v", err)
 		}
 	})
+}
+
+func TestQueryRetirementRequiresSingleEncodedCursor(t *testing.T) {
+	source := captureFixtureSource()
+	a := NewWithPageSource(source, nil, 4096, 1, DefaultQueryWorkBudget)
+	closeRetirementTestAPI(t, a)
+	token := issueCapture(t, a)
+	const path = "/query?start=2025-03-14T12%3A00%3A00.000000000Z&end=2025-03-14T12%3A00%3A00.000000005Z"
+	for _, tc := range []struct{ name, suffix string }{
+		{"missing", ""},
+		{"empty", "&cursor="},
+		{"duplicate", "&cursor=" + token + "&cursor=" + token},
+		{"duplicate encoded key", "&cursor=" + token + "&%63ursor="},
+		{"malformed cursor encoding", "&cursor=%ZZ"},
+		{"valid cursor with malformed duplicate", "&cursor=" + token + "&cursor=%ZZ"},
+		{"malformed query encoding", "&cursor=" + token + "&contains=%ZZ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, path+tc.suffix, nil))
+			assertQueryRejection(t, out, http.StatusBadRequest, "invalid cursor")
+			if got := source.releases.Load(); got != 0 {
+				t.Fatalf("invalid query caused %d releases", got)
+			}
+			assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+token))
+		})
+	}
 }
 
 func TestRetireQueryCaptureRejectsInvalidTokens(t *testing.T) {
@@ -50,12 +78,16 @@ func TestRetireQueryCaptureRejectsInvalidTokens(t *testing.T) {
 			if err := a.RetireQueryCapture(tc.token); !errors.Is(err, store.ErrInvalidQueryCursor) {
 				t.Fatalf("retire error = %v, want invalid cursor", err)
 			}
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, "/query?cursor="+url.QueryEscape(tc.token), nil))
+			assertQueryRejection(t, out, http.StatusBadRequest, "invalid cursor")
 			if got := source.releases.Load(); got != 0 {
 				t.Fatalf("invalid token caused %d releases", got)
 			}
 			assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+token))
 		})
 	}
+	assertRetirementTerminalPage(t, requestCapturePage(foreign, "&cursor="+foreignToken))
 }
 
 func assertRetirementTerminalPage(t *testing.T, out *httptest.ResponseRecorder) {
@@ -117,10 +149,15 @@ func TestLegacyRetirementAuthenticatesExpiredCursor(t *testing.T) {
 			if err := a.RetireQueryCapture(invalid); !errors.Is(err, store.ErrInvalidQueryCursor) {
 				t.Fatalf("retiring invalid cursor returned %v", err)
 			}
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, "/query?cursor="+url.QueryEscape(invalid), nil))
+			assertQueryRejection(t, out, http.StatusBadRequest, "invalid cursor")
 		}
 		for range 2 {
-			if err := a.RetireQueryCapture(token); err != nil {
-				t.Fatalf("retire expired cursor: %v", err)
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, "/query?cursor="+url.QueryEscape(token), nil))
+			if out.Code != http.StatusNoContent || out.Body.Len() != 0 {
+				t.Fatalf("retire expired cursor: status=%d body=%q", out.Code, out.Body.String())
 			}
 		}
 	})

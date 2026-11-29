@@ -29,6 +29,11 @@ type child struct {
 
 func startChild(t *testing.T, binary, dir, addr, cwd string, flags ...string) *child {
 	t.Helper()
+	return startChildWithReapTimeout(t, 5*time.Second, binary, dir, addr, cwd, flags...)
+}
+
+func startChildWithReapTimeout(t *testing.T, reapTimeout time.Duration, binary, dir, addr, cwd string, flags ...string) *child {
+	t.Helper()
 	args := append([]string{"-data-dir", dir, "-addr", addr}, flags...)
 	p := &child{cmd: exec.Command(binary, args...), done: make(chan error, 1)}
 	p.cmd.Dir = cwd
@@ -45,7 +50,7 @@ func startChild(t *testing.T, binary, dir, addr, cwd string, flags ...string) *c
 			}
 			select {
 			case <-p.done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(reapTimeout):
 				t.Error("reap timed out")
 			}
 		}

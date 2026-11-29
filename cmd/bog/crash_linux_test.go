@@ -117,7 +117,7 @@ func waitForCrashTestHealth(t *testing.T, ctx context.Context, client serviceCli
 			p.reaped = true
 			t.Fatalf("server exited before /healthz succeeded: %v: %s", err, p.logs.String())
 		case <-ctx.Done():
-			t.Fatalf("/healthz did not return 200 within 10s: %s", last)
+			t.Fatalf("/healthz did not return 200: %v (last response: %s)", ctx.Err(), last)
 		default:
 		}
 		resp, err := client.http.Do(req)

@@ -235,14 +235,16 @@ func TestMethodNotAllowedAdvertisesSupportedMethod(t *testing.T) {
 		path, method, allow string
 	}{
 		{"/healthz", http.MethodHead, http.MethodGet},
-		{"/query", http.MethodPost, http.MethodGet},
+		{"/query", http.MethodPost, "GET, DELETE"},
+		{"/query", http.MethodHead, "GET, DELETE"},
+		{queryBounds, http.MethodPut, "GET, DELETE"},
 		{"/ingest", http.MethodGet, http.MethodPost},
 	} {
-		t.Run(tc.path, func(t *testing.T) {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			out := httptest.NewRecorder()
 			h.ServeHTTP(out, httptest.NewRequest(tc.method, tc.path, nil))
-			if out.Code != http.StatusMethodNotAllowed || out.Header().Get("Allow") != tc.allow {
-				t.Fatalf("status=%d Allow=%q", out.Code, out.Header().Get("Allow"))
+			if out.Code != http.StatusMethodNotAllowed || out.Header().Get("Allow") != tc.allow || out.Body.Len() != 0 {
+				t.Fatalf("status=%d Allow=%q body=%q", out.Code, out.Header().Get("Allow"), out.Body.String())
 			}
 		})
 	}
@@ -252,5 +254,27 @@ func TestMethodNotAllowedAdvertisesSupportedMethod(t *testing.T) {
 		if out.Code != http.StatusOK || out.Body.Len() != 0 || out.Header().Get("Content-Length") != "0" {
 			t.Fatalf("GET %s: status=%d headers=%v body=%q", path, out.Code, out.Header(), out.Body.String())
 		}
+	}
+}
+
+func TestQueryRetirementReturnsIdleReleaseError(t *testing.T) {
+	source := captureFixtureSource()
+	source.closeErr = errors.New("source release error")
+	a := NewWithPageSource(source, nil, 4096, 1, DefaultQueryWorkBudget)
+	closeRetirementTestAPI(t, a)
+	token := issueCapture(t, a)
+	path := "/query?cursor=" + url.QueryEscape(token)
+
+	out := httptest.NewRecorder()
+	a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, path, nil))
+	assertQueryRejection(t, out, http.StatusInternalServerError, "release failed")
+	out = httptest.NewRecorder()
+	a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, path, nil))
+	if out.Code != http.StatusNoContent || out.Body.Len() != 0 {
+		t.Fatalf("repeat retirement: status=%d body=%q", out.Code, out.Body.String())
+	}
+	assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusGone, "query capture expired")
+	if got := source.releases.Load(); got != 1 {
+		t.Fatalf("source releases = %d, want 1", got)
 	}
 }

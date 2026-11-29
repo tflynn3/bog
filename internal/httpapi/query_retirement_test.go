@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,6 +22,14 @@ func closeRetirementTestAPI(t *testing.T, a *API) {
 			t.Errorf("close API: %v", err)
 		}
 	})
+}
+
+func TestQueryRetirementRequiresCursorWithSearchBounds(t *testing.T) {
+	a := NewWithPageSource(captureFixtureSource(), nil, 4096, 1, DefaultQueryWorkBudget)
+	closeRetirementTestAPI(t, a)
+	out := httptest.NewRecorder()
+	a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, queryBounds, nil))
+	assertQueryRejection(t, out, http.StatusBadRequest, "invalid cursor")
 }
 
 func TestRetireQueryCaptureRejectsInvalidTokens(t *testing.T) {
@@ -50,12 +59,16 @@ func TestRetireQueryCaptureRejectsInvalidTokens(t *testing.T) {
 			if err := a.RetireQueryCapture(tc.token); !errors.Is(err, store.ErrInvalidQueryCursor) {
 				t.Fatalf("retire error = %v, want invalid cursor", err)
 			}
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, "/query?cursor="+url.QueryEscape(tc.token), nil))
+			assertQueryRejection(t, out, http.StatusBadRequest, "invalid cursor")
 			if got := source.releases.Load(); got != 0 {
 				t.Fatalf("invalid token caused %d releases", got)
 			}
 			assertRetirementTerminalPage(t, requestCapturePage(a, "&cursor="+token))
 		})
 	}
+	assertRetirementTerminalPage(t, requestCapturePage(foreign, "&cursor="+foreignToken))
 }
 
 func assertRetirementTerminalPage(t *testing.T, out *httptest.ResponseRecorder) {

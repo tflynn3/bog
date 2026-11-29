@@ -28,6 +28,7 @@ type Frame struct {
 	eventBase                 int64
 	eventCount                int
 	eventRowBytes             int
+	search                    *frameSearchSummary
 }
 
 func (f *Frame) add(row store.Row) error {
@@ -79,12 +80,13 @@ func readFrame(input io.Reader, pos, end int64, header *[frameHeader]byte, paylo
 }
 
 func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordinal uint64,
-	visit func([]byte) error, index func(Frame) error, events *eventTailWriter,
+	visit func([]byte) error, index func(Frame) error, events *eventTailWriter, search *frameSearch,
 ) error {
 	r := bufio.NewReaderSize(io.NewSectionReader(input, start, end-start), 64<<10)
 	var payload []byte
 	var header [frameHeader]byte
-	for pos := start; pos < end; {
+	pos := start
+	for i := 0; pos < end; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -92,7 +94,15 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 			return err
 		}
 		frame := Frame{Start: pos, End: pos + frameHeader + int64(len(payload)), FirstOrdinal: ordinal, NextOrdinal: ordinal}
-		if err := store.VisitDecoded(payload, frame.add); err != nil {
+		if i < MaxLiveFrames {
+			frame.search = search.prepare()
+		}
+		// VisitDecoded supplies validated rows. Keep the summary private
+		// until the complete frame passes validation.
+		if err := store.VisitDecoded(payload, func(row store.Row) error {
+			frame.search.addLine(row.Line)
+			return frame.add(row)
+		}); err != nil {
 			return fmt.Errorf("invalid WAL payload at %d: %w", pos, err)
 		}
 		if visit != nil {
@@ -123,7 +133,7 @@ func ValidatePrefix(input io.ReaderAt, end int64, ordinal uint64) error {
 	err := scanFrames(context.Background(), input, int64(len(magic)), end, 0, nil, func(f Frame) error {
 		next = f.NextOrdinal
 		return nil
-	}, nil)
+	}, nil, nil)
 	if err != nil {
 		return err
 	}

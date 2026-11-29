@@ -1,0 +1,270 @@
+package wal
+
+import (
+	"errors"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"bog/internal/store"
+)
+
+func openFrameSearchTestLog(t *testing.T, dir string, recover func(*Log) error) *Log {
+	t.Helper()
+	l, err := OpenRuntime(dir, recover)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeLog(t, l) })
+	return l
+}
+
+func recoverOrdinarySearchTest(l *Log) error { return l.OpenOrdinary(nil) }
+
+func appendSearchLine(t *testing.T, l *Log, line string) {
+	t.Helper()
+	payload, rows := testBatch(t, line)
+	if err := l.Append(payload, rows); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func scanSearchTest(c *Capture, literal string) ([]store.Row, error) {
+	probes := store.AppendByteGramProbes(nil, literal)
+	var rows []store.Row
+	err := c.Scan(time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), func(f Frame) (bool, error) {
+		return f.MayContain(probes), nil
+	}, func(_ uint64, row store.Row) error {
+		if strings.Contains(row.Line, literal) {
+			rows = append(rows, row)
+		}
+		return nil
+	})
+	return rows, err
+}
+
+func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
+	dir := t.TempDir()
+	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	before := mustCapture(t, l)
+	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"left\\u2603\\u0000needle\\nRESET\"}\n")
+	rows, err := store.Decode(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(payload, rows); err != nil {
+		t.Fatal(err)
+	}
+	if before.FrameCount() != 0 {
+		t.Fatal("append changed a preceding capture's membership")
+	}
+	check := func(t *testing.T, c *Capture) {
+		t.Helper()
+		for _, tc := range []struct {
+			literal  string
+			possible bool
+			match    bool
+		}{
+			{"☃\x00needle\nRESET", true, true},
+			{"needle", true, true},
+			{"NEEDLE", false, false},
+			{`\u2603`, false, false},
+			{"zzz", true, false},
+			{"SET", true, true},
+			{"", true, true},
+		} {
+			frame := c.lease.frames[0]
+			if got := frame.MayContain(store.AppendByteGramProbes(nil, tc.literal)); got != tc.possible {
+				t.Errorf("MayContain(%q) = %t, want %t", tc.literal, got, tc.possible)
+			}
+			got, err := scanSearchTest(c, tc.literal)
+			var want []store.Row
+			if tc.match {
+				want = rows
+			}
+			if err != nil || !slices.Equal(got, want) {
+				t.Errorf("scan %q = %v, %v, want %v", tc.literal, got, err, want)
+			}
+		}
+	}
+	live := mustCapture(t, l)
+	t.Run("committed", func(t *testing.T) { check(t, live) })
+	closeLog(t, l)
+	l = openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	t.Run("recovered", func(t *testing.T) { check(t, mustCapture(t, l)) })
+}
+
+func TestFrameSearchPrunesBeforeReadAndChecksCandidates(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	appendSearchLine(t, l, "noise")
+	appendSearchLine(t, l, "incident marker")
+	c := mustCapture(t, l)
+	if n, err := l.f.(*os.File).WriteAt([]byte("!"), c.lease.frames[0].Start+frameHeader); n != 1 || err != nil {
+		t.Fatalf("corrupt committed test payload: wrote %d, %v", n, err)
+	}
+	found, err := scanSearchTest(c, "incident marker")
+	if err != nil || len(found) != 1 || found[0].Line != "incident marker" {
+		t.Fatalf("scan through pruned frame = %v, %v", found, err)
+	}
+	for _, literal := range []string{"noise", "zzz", ""} {
+		if _, err := scanSearchTest(c, literal); err == nil || !strings.Contains(err.Error(), "invalid WAL checksum") {
+			t.Errorf("scan %q: got %v, want checksum error", literal, err)
+		}
+	}
+}
+
+func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
+	baseline := frameSearchBytes.Load()
+	dir := t.TempDir()
+	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	appendSearchLine(t, l, "covered")
+	appendSearchLine(t, l, "surviving marker")
+	old := mustCapture(t, l)
+	cutoff, ok := old.Cutoff(1)
+	if !ok {
+		t.Fatal("missing first frame boundary")
+	}
+	a := Authority{Generation: strings.Repeat("a", 64), CoveredOffset: cutoff, NextOrdinal: 1,
+		CommittedEnd: old.CommittedEnd(), CommittedOrdinal: old.NextOrdinal()}
+	wrong := a
+	wrong.CommittedOrdinal++
+	if _, err := l.Activate(t.Context(), wrong, old); err == nil || !strings.Contains(err.Error(), "ordinal mismatch") {
+		t.Fatalf("invalid replacement: %v", err)
+	}
+	if got := frameSearchBytes.Load() - baseline; got != 2*frameSearchBitmapBytes {
+		t.Fatalf("failed staging left %d charged bytes", got)
+	}
+	retired, err := l.Activate(t.Context(), a, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absent := store.AppendByteGramProbes(nil, "not present anywhere")
+	fresh := mustCapture(t, l)
+	if fresh.FrameCount() != 1 || fresh.lease.frames[0].MayContain(absent) || old.FrameCount() != 2 ||
+		old.lease.frames[1].MayContain(absent) {
+		t.Fatal("retarget changed held membership or lost pruning")
+	}
+	if got := frameSearchBytes.Load() - baseline; got != 3*frameSearchBitmapBytes {
+		t.Fatalf("pinned predecessor and selected successor charge = %d bytes", got)
+	}
+	// Keep the old summary live through an admitted scan even when its
+	// capture is released from another goroutine.
+	started, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- old.Scan(time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), func(f Frame) (bool, error) {
+			if f.FirstOrdinal == 0 {
+				close(started)
+				<-resume
+			}
+			if f.MayContain(absent) {
+				return false, errors.New("in-flight scan lost summary")
+			}
+			return true, nil
+		}, func(uint64, store.Row) error { return nil })
+	}()
+	defer func() { close(resume) }()
+	waitCaptureTest(t, started)
+	if err := old.Release(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-retired.Drained:
+		t.Fatal("tail drained while its scan was still admitted")
+	default:
+	}
+	resume <- struct{}{}
+	if err := waitCaptureTest(t, done); err != nil {
+		t.Fatal(err)
+	}
+	waitCaptureTest(t, retired.Drained)
+	if got := frameSearchBytes.Load() - baseline; got != frameSearchBitmapBytes || !old.lease.frames[1].MayContain(absent) {
+		t.Fatalf("drained tail left summary backing, charge = %d bytes", got)
+	}
+	if err := fresh.Release(); err != nil {
+		t.Fatal(err)
+	}
+	closeLog(t, l)
+	if got := frameSearchBytes.Load(); got != baseline {
+		t.Fatalf("closed log charge = %d, baseline %d", got, baseline)
+	}
+	recoverSelected := func(validate func(*Capture) error) func(*Log) error {
+		return func(l *Log) error {
+			a, err := l.ReadAuthority()
+			if err != nil {
+				return err
+			}
+			return l.OpenSelected(a, validate)
+		}
+	}
+	rejected := errors.New("test generation validation failure")
+	if failed, err := OpenRuntime(dir, recoverSelected(func(*Capture) error { return rejected })); !errors.Is(err, rejected) {
+		if failed != nil {
+			err = errors.Join(err, failed.Close())
+		}
+		t.Fatalf("failed selected recovery = %v", err)
+	}
+	if got := frameSearchBytes.Load(); got != baseline {
+		t.Fatalf("failed selected recovery charge = %d, baseline %d", got, baseline)
+	}
+	reopened := openFrameSearchTestLog(t, dir, recoverSelected(func(*Capture) error { return nil }))
+	selected := mustCapture(t, reopened)
+	if selected.FrameCount() != 1 || selected.lease.frames[0].MayContain(absent) {
+		t.Fatal("selected recovery lost pruning")
+	}
+	if rows, err := scanSearchTest(selected, "surviving marker"); err != nil || len(rows) != 1 || rows[0].Line != "surviving marker" {
+		t.Fatalf("selected recovery query = %v, %v", rows, err)
+	}
+}
+
+func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	var pressure frameSearch
+	defer pressure.discardUntil(nil)
+	for frameSearchBytes.Load() < frameSearchByteLimit-frameSearchBitmapBytes {
+		if pressure.prepare() == nil {
+			t.Fatal("summary capacity exhausted early")
+		}
+	}
+	payload, rows := testBatch(t, "needle")
+	l.f = &failingFile{File: l.f.(*os.File), syncFail: true}
+	if err := l.Append(payload, rows); err == nil || !strings.Contains(err.Error(), "sync failure") || errors.Is(err, ErrUncertain) {
+		t.Fatalf("failed append = %v, want clean sync rollback", err)
+	}
+	if got := frameSearchBytes.Load(); got != frameSearchByteLimit-frameSearchBitmapBytes {
+		t.Fatalf("failed append left summary reservation: %d bytes", got)
+	}
+	appendSearchLine(t, l, "noise")
+	appendSearchLine(t, l, "needle")
+	c := mustCapture(t, l)
+	probes := store.AppendByteGramProbes(nil, "needle")
+	if c.FrameCount() != 2 || c.lease.frames[0].MayContain(probes) || !c.lease.frames[1].MayContain(probes) ||
+		c.lease.frames[1].search != nil || frameSearchBytes.Load() != frameSearchByteLimit {
+		t.Fatal("full budget did not retain summary coverage and use conservative fallback")
+	}
+	if got, err := scanSearchTest(c, "needle"); err != nil || !slices.Equal(got, rows) {
+		t.Fatalf("exact fallback = %v, %v, want %v", got, err, rows)
+	}
+	a := Authority{Generation: strings.Repeat("a", 64), CoveredOffset: int64(len(magic)),
+		CommittedEnd: c.CommittedEnd(), CommittedOrdinal: c.NextOrdinal()}
+	retired, err := l.Activate(t.Context(), a, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := mustCapture(t, l)
+	if fresh.FrameCount() != 2 || !fresh.lease.frames[0].MayContain(probes) || frameSearchBytes.Load() != frameSearchByteLimit {
+		t.Fatal("staged successor exceeded the cap or used the predecessor's reservation")
+	}
+	if err := c.Release(); err != nil {
+		t.Fatal(err)
+	}
+	waitCaptureTest(t, retired.Drained)
+	appendSearchLine(t, l, "more noise")
+	next := mustCapture(t, l)
+	if next.lease.frames[2].MayContain(probes) || !next.lease.frames[0].MayContain(probes) ||
+		frameSearchBytes.Load() != frameSearchByteLimit {
+		t.Fatal("drain failed to restore summary capacity or changed published fallback")
+	}
+}

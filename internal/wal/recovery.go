@@ -181,15 +181,21 @@ func (l *Log) OpenOrdinary(check func(*os.File, int64, uint64) error) (err error
 	if err != nil {
 		return err
 	}
+	if l.s == nil {
+		capture.search = new(frameSearch)
+	}
+	// Recovery is private until openOwner returns.
+	l.captures = capture
 	defer func() {
 		if err != nil {
+			l.captures, l.frames, l.bounds = nil, nil, frameBounds{}
 			err = errors.Join(err, capture.release())
 		}
 	}()
 	if err := l.recoverOrdinary(f, check); err != nil {
 		return err
 	}
-	l.f, l.captures = f, capture
+	l.f = f
 	return nil
 }
 
@@ -339,6 +345,10 @@ func (l *Log) scanRecovery(f io.ReaderAt, start, end int64, ordinal uint64, buil
 	if builder != nil {
 		visit = builder.DecodeFrame
 	}
+	var search *frameSearch
+	if l.captures != nil {
+		search = l.captures.search
+	}
 	err := scanFrames(context.Background(), f, start, end, ordinal, visit, func(frame Frame) error {
 		next = frame.NextOrdinal
 		if l.s == nil && len(l.frames) <= MaxLiveFrames {
@@ -346,7 +356,7 @@ func (l *Log) scanRecovery(f io.ReaderAt, start, end int64, ordinal uint64, buil
 			l.addFrame(frame)
 		}
 		return nil
-	}, nil)
+	}, nil, search)
 	return next, err
 }
 

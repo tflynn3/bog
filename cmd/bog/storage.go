@@ -12,6 +12,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"bog/internal/backup"
 	"bog/internal/checkpoint"
@@ -67,6 +68,12 @@ type retained struct {
 	// Maintenance owns this flag through drain. The selected view is known,
 	// but the publisher still holds staging charges for unfinished cleanup.
 	cleanupPending bool
+
+	// Startup hands these to maintenance, then shutdown takes over after
+	// maintenance drains. Reclamation needs the publication lock released
+	// by a successful pin handoff.
+	startupPin     bool
+	startupRetired []string
 }
 
 type retiredGeneration struct {
@@ -158,8 +165,8 @@ func (s *retained) recover(ctx context.Context) error {
 }
 
 // A crash can leave the initial ordinary files behind after the selector
-// and its generation are durable. There are no live runtime pins at startup.
-// The canonical manifest of a restore belongs to the initial restore point.
+// and its generation are durable. Startup has no live captures of those
+// files. The canonical manifest of a restore belongs to the restore point.
 func (s *retained) recoverOrdinaryRetirement(restored bool) error {
 	names := []string{"bog.wal", "bog.commit"}
 	if !restored {
@@ -210,6 +217,14 @@ func (s *retained) recoverRetiredGenerations(ctx context.Context) error {
 		name = checkpoint.GenerationManifestName(id)
 		predecessorNames = append(predecessorNames, name)
 	}
+	if s.startupPin {
+		s.startupRetired = predecessorNames
+		return nil
+	}
+	return s.reclaimRecoveredGenerations(ctx, predecessorNames)
+}
+
+func (s *retained) reclaimRecoveredGenerations(ctx context.Context, predecessorNames []string) error {
 	if err := s.catalog.ReclaimSelected(ctx, s.dir, s.current.ID); err != nil {
 		return err
 	}
@@ -254,12 +269,7 @@ func (s *retained) recoverSelected(ctx context.Context, a wal.Authority) error {
 		if err := history.RecoverPins(ctx, s.dir); err != nil {
 			return fmt.Errorf("recover history pins: %w", err)
 		}
-		ticket, err := s.catalog.ReserveReplacement(ctx)
-		if err != nil {
-			return err
-		}
-		defer ticket.Close()
-		if err := s.install(ctx, ticket, point.Generation, false); err != nil {
+		if err := s.installStartup(ctx, point.Generation, false); err != nil {
 			return err
 		}
 		s.ordinal = a.Sequence
@@ -330,6 +340,7 @@ func (s *retained) recoverRestorePreparation() error {
 
 func (s *retained) recoverOrdinary(ctx context.Context) (err error) {
 	var previous *checkpoint.Manifest
+	var id [32]byte
 	err = s.wal.OpenOrdinary(func(f *os.File, end int64, ordinal uint64) error {
 		err := s.publisher.RecoverCaptured(func() (*checkpoint.Manifest, error) {
 			m, err := history.ValidatePinnedAuthority(ctx, s.dir)
@@ -349,14 +360,14 @@ func (s *retained) recoverOrdinary(ctx context.Context) (err error) {
 			if m.SourceSHA256 != hex.EncodeToString(digest[:]) {
 				return nil, errors.New("ordinary checkpoint WAL prefix checksum mismatch")
 			}
+			_, id, err = s.readManifest(ordinaryManifest)
+			if err != nil {
+				return nil, err
+			}
 			previous = m
 			return m, nil
 		})
 		if errors.Is(err, checkpoint.ErrPublicationUncertain) && previous != nil {
-			_, id, err := s.readManifest(ordinaryManifest)
-			if err != nil {
-				return err
-			}
 			sum, err := rangeDigest(f, previous.CoveredOffset, end)
 			if err != nil {
 				return err
@@ -389,6 +400,20 @@ func (s *retained) recoverOrdinary(ctx context.Context) (err error) {
 	defer func() { err = errors.Join(err, c.Release()) }()
 	end, ordinal := c.CommittedEnd(), c.NextOrdinal()
 	migrate := checkpointDue(c, 8) || previous != nil && previous.NextOrdinal != 0
+	if migrate && previous != nil && end-previous.CoveredOffset <= wal.MaxTailBytes && c.FrameCount() <= wal.MaxLiveFrames {
+		var fs syscall.Statfs_t
+		if err := syscall.Fstatfs(int(s.dir.Fd()), &fs); err != nil {
+			return fmt.Errorf("stat filesystem for ordinary checkpoint migration: %w", err)
+		}
+		if fs.Bavail == 0 {
+			// Validated history and a bounded committed suffix can serve
+			// immediately. Maintenance can advance once space returns.
+			if err := s.installStartup(ctx, id, true); err != nil {
+				return err
+			}
+			return s.checkBoundary(previous.CoveredOffset, previous.NextOrdinal)
+		}
+	}
 	target, next := int64(8), uint64(0)
 	if migrate {
 		target, next = end, ordinal
@@ -401,10 +426,10 @@ func (s *retained) recoverOrdinary(ctx context.Context) (err error) {
 		if _, err := s.publisher.PublishCaptured(ctx, c, target, previous, next, hex.EncodeToString(sum[:])); err != nil {
 			return err
 		}
-	}
-	_, id, err := s.readManifest(ordinaryManifest)
-	if err != nil {
-		return err
+		_, id, err = s.readManifest(ordinaryManifest)
+		if err != nil {
+			return err
+		}
 	}
 	if migrate {
 		sel := wal.Authority{
@@ -413,12 +438,10 @@ func (s *retained) recoverOrdinary(ctx context.Context) (err error) {
 		}
 		return s.activate(ctx, sel, id, c)
 	}
-	ticket, err := s.catalog.ReserveReplacement(ctx)
-	if err != nil {
+	if err := s.installStartup(ctx, id, true); err != nil {
 		return err
 	}
-	defer ticket.Close()
-	return s.install(ctx, ticket, id, true)
+	return s.checkBoundary(target, next)
 }
 
 func (s *retained) activate(ctx context.Context, a wal.Authority, id [32]byte, input io.ReaderAt) (err error) {
@@ -455,7 +478,7 @@ func (s *retained) activate(ctx context.Context, a wal.Authority, id [32]byte, i
 	if err != nil {
 		return err
 	}
-	return s.install(ctx, ticket, id, false)
+	return s.installSelected(ctx, ticket, id)
 }
 
 func (s *retained) checkBoundary(at int64, ordinal uint64) error {
@@ -465,18 +488,23 @@ func (s *retained) checkBoundary(at int64, ordinal uint64) error {
 	return nil
 }
 
-func (s *retained) install(ctx context.Context, ticket *history.Replacement, id [32]byte, ordinary bool) error {
-	var g history.Generation
-	var err error
+func (s *retained) installStartup(ctx context.Context, id history.GenerationID, ordinary bool) error {
+	g, lockPinned, err := s.catalog.InstallStartup(ctx, s.dir, id, ordinary)
+	if err != nil {
+		return err
+	}
 	name := checkpoint.GenerationManifestName(id)
 	if ordinary {
 		name = ordinaryManifest
-		g, err = ticket.ReplacePinned(ctx, s.dir)
-	} else {
-		g, err = ticket.ReplaceSelected(ctx, s.dir, id)
 	}
+	s.current, s.manifest, s.startupPin = g, name, lockPinned
+	return nil
+}
+
+func (s *retained) installSelected(ctx context.Context, ticket *history.Replacement, id history.GenerationID) error {
+	g, err := ticket.ReplaceSelected(ctx, s.dir, id)
 	if g.Drained != nil {
-		s.current, s.manifest = g, name
+		s.current, s.manifest = g, checkpoint.GenerationManifestName(id)
 	}
 	return err
 }

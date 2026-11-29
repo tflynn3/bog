@@ -22,6 +22,75 @@ const (
 	pinTestRuns = 300
 )
 
+func TestInstallStartupPin(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selected bool
+		wantErr  error
+	}{
+		{name: "ordinary"},
+		{name: "selected", selected: true},
+		{name: "manifest changed", wantErr: ErrIntegrity},
+		{name: "publication in progress", wantErr: syscall.EWOULDBLOCK},
+		{name: "staging needs recovery", wantErr: checkpoint.ErrPublicationUncertain},
+		{name: "canceled", wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := row(epoch, 0, "kept")
+			path, _ := segmentFixture(t, [][]checkpoint.BlockRow{{want}})
+			dir, _, err := openDirectory(path)
+			requireOK(t, err)
+			cleanup(t, dir.Close)
+			_, id, err := readManifest(dir, manifestName)
+			requireOK(t, err)
+			ctx := t.Context()
+			if tc.selected {
+				requireOK(t, os.Rename(filepath.Join(path, manifestName), filepath.Join(path, checkpoint.GenerationManifestName(id))))
+			}
+			switch tc.wantErr {
+			case ErrIntegrity:
+				id[0] ^= 1
+			case syscall.EWOULDBLOCK:
+				lock, err := checkpoint.LockPublication(dir, true)
+				requireOK(t, err)
+				cleanup(t, lock.Close)
+			case checkpoint.ErrPublicationUncertain:
+				requireOK(t, os.Mkdir(filepath.Join(path, ".bog-checkpoint-stage"), 0700))
+			case context.Canceled:
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			}
+
+			var c Catalog
+			cleanup(t, c.Close)
+			g, lockPinned, err := c.InstallStartup(ctx, dir, id, !tc.selected)
+			if lockPinned || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("startup lockPinned=%t, error=%v, want regular pin or %v", lockPinned, err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if g != (Generation{}) {
+					t.Fatalf("installed a generation after failed validation: %+v", g)
+				}
+				_, err := c.AcquireCurrent()
+				assertExpired(t, err, GenerationID{})
+				return
+			}
+			r, err := c.Acquire(id)
+			requireOK(t, err)
+			cleanup(t, r.Close)
+			pin := r.gen.pin.Name()
+			requireOK(t, c.Close())
+			assertSegment(t, path, pin, true)
+			if got := scanRows(t, r, all); !slices.Equal(got, []checkpoint.BlockRow{want}) {
+				t.Fatalf("startup rows = %v, want %v", got, want)
+			}
+			requireOK(t, r.Close())
+			assertSegment(t, path, pin, false)
+		})
+	}
+}
+
 // The helper intentionally leaves all references open so the parent can check
 // both cross-process protection and the kernel's release on abrupt exit.
 func TestGenerationPinProcess(t *testing.T) {

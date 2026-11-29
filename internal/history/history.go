@@ -68,14 +68,15 @@ type Catalog struct {
 }
 
 type generation struct {
-	info     Generation
-	drained  chan struct{}
-	refs     atomic.Int64
-	dir      *os.File
-	dirInfo  os.FileInfo
-	pin      *os.File
-	charge   *checkpoint.Reservation
-	segments []segment
+	info            Generation
+	drained         chan struct{}
+	refs            atomic.Int64
+	dir             *os.File
+	dirInfo         os.FileInfo
+	pin             *os.File
+	publicationLock *os.File // Protects a startup generation until pin registration succeeds.
+	charge          *checkpoint.Reservation
+	segments        []segment
 }
 
 func (g *generation) release() error {
@@ -118,7 +119,7 @@ func (c *Catalog) replaceWith(ctx context.Context, open directoryOpener) (Genera
 		return Generation{}, err
 	}
 	defer ticket.Close()
-	return ticket.install(ctx, manifestName, open)
+	return ticket.replace(ctx, manifestName, open)
 }
 
 // Acquire pins id if it is current. Already acquired readers keep their

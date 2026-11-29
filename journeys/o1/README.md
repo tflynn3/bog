@@ -6,7 +6,7 @@ Supply either `SLIPWAY_REPOSITORY`, `SLIPWAY_CANDIDATE_BRANCH`, and
 `SLIPWAY_CANDIDATE_COMMIT`, or `SLIPWAY_PARAM_REPOSITORY`,
 `SLIPWAY_PARAM_BRANCH`, and `SLIPWAY_PARAM_COMMIT`. The commit must be a
 full lowercase SHA-1. The managed verifier fetches and checks the candidate.
-The wrapper selects only `bog/0.4/O1/J1` and returns its status.
+The wrapper selects `bog/1.3/O1/J1` and `bog/1.3/O1/J2` and returns the verifier's status.
 
 ## Managed qualification
 

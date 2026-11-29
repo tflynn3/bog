@@ -51,9 +51,15 @@ Acquire captures one generation. A reader can scan it after a swap, including
 when its first scan begins after the swap. A request for an ID other than the
 current ID returns `*ExpiredError`. Readers and in-flight scans hold separate
 references. `Generation.Drained` closes once the generation has been retired
-and all of those references are gone. A generation holds one shared advisory
-lock and one open descriptor per segment until it drains, including for
-segments shared by several generations.
+and all of those references are gone. A generation normally holds a directory
+descriptor and a shared lock on a record listing the segments it protects.
+
+For a validated startup generation, a clean ENOSPC during pin registration
+allows `Catalog.InstallStartup` to retain the exclusive publication lock as
+the generation's pin. Publication and reclamation wait while this lock is
+held. `Catalog.PromoteStartupPin` registers a regular pin under the same lock
+before releasing it. If shutdown intervenes, the final generation reference
+releases the lock.
 
 Call `Catalog.Reclaim(ctx, dir)` to reclaim segments observed by that
 catalog in retired generations. It validates the current on-disk checkpoint

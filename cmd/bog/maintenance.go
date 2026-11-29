@@ -94,21 +94,48 @@ func (s *retained) startMaintenance(manual bool) {
 		ticker := time.NewTicker(maintenanceInterval)
 		defer ticker.Stop()
 		for ctx.Err() == nil {
-			retryEventIndex := false
+			tick := false
 			select {
 			case <-ctx.Done():
 				return
 			case <-s.wake:
 			case <-ticker.C:
-				retryEventIndex = true
+				tick = true
 			}
 			if ctx.Err() != nil {
 				return
 			}
+			if s.startupPin {
+				if !tick {
+					continue
+				}
+				promoted, err := s.catalog.PromoteStartupPin(ctx)
+				if err != nil {
+					if err != ctx.Err() {
+						s.fatal <- fmt.Errorf("promote startup history pin: %w", err)
+					}
+					return
+				}
+				if !promoted {
+					continue
+				}
+				s.startupPin = false
+			}
+			if len(s.startupRetired) != 0 {
+				if err := s.reclaimStartup(ctx); err != nil {
+					if errors.Is(err, syscall.EWOULDBLOCK) {
+						continue
+					}
+					if err != ctx.Err() {
+						s.fatal <- fmt.Errorf("reclaim startup history: %w", err)
+					}
+					return
+				}
+			}
 			if err := s.reclaim(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("reclaim retained history: %v", err)
 			}
-			if retryEventIndex && !s.eventIndexReady.Load() {
+			if tick && !s.eventIndexReady.Load() {
 				switch err := s.rebuildEventIndex(ctx); {
 				case err == nil:
 				case err == ctx.Err():
@@ -299,7 +326,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	pruneUnselectedIndexes = false
 	old := retiredGeneration{s.current, s.manifest, tail, s.manifest == ordinaryManifest}
 	// A durable selector must finish activation even on shutdown.
-	activateErr := s.install(context.WithoutCancel(ctx), ticket, selected.Generation, false)
+	activateErr := s.installSelected(context.WithoutCancel(ctx), ticket, selected.Generation)
 	if activateErr != nil {
 		s.wal.Fence(activateErr)
 		return errors.Join(wal.ErrUncertain, err, activateErr, closeErr)
@@ -323,6 +350,9 @@ func drained(ch <-chan struct{}) bool {
 }
 
 func (s *retained) reclaim(ctx context.Context) error {
+	if s.startupPin {
+		return nil
+	}
 	if s.cleanupPending {
 		if err := s.finishPublicationCleanup(ctx); err != nil {
 			return err
@@ -379,6 +409,17 @@ func (s *retained) reclaim(ctx context.Context) error {
 	return nil
 }
 
+func (s *retained) reclaimStartup(ctx context.Context) error {
+	if err := s.reclaimRecoveredGenerations(ctx, s.startupRetired); err != nil {
+		return err
+	}
+	if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
+		return err
+	}
+	s.startupRetired = nil
+	return nil
+}
+
 func (s *retained) finishPublicationCleanup(ctx context.Context) (err error) {
 	s.mu.Lock()
 	view, err := s.pinLocked(ctx)
@@ -430,13 +471,26 @@ func (s *retained) close(ctx context.Context) error {
 	if active != 0 {
 		return fmt.Errorf("%d retained captures still active", active)
 	}
-	err := s.reclaim(ctx)
+	var err error
+	if !s.startupPin && len(s.startupRetired) != 0 {
+		err = s.reclaimStartup(ctx)
+	}
+	if err == nil {
+		err = s.reclaim(ctx)
+	}
 	if errors.Is(err, checkpoint.ErrPublicationUncertain) || errors.Is(err, syscall.EWOULDBLOCK) {
 		// Keep interrupted staging and obsolete files for locked recovery.
 		err = nil
 	}
 	if err := errors.Join(err, s.catalog.Close(), ctx.Err()); err != nil {
 		return err
+	}
+	if !drained(s.current.Drained) {
+		select {
+		case <-s.current.Drained:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return s.wal.Close()
 }

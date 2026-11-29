@@ -25,27 +25,32 @@ const (
 	maxPinSize     = pinOverhead + checkpoint.MaxSegments*segmentNameSize
 )
 
-// registerPin holds the publication lock shared. The staging name reserves
-// the token until rename and lets reclamation recognize interrupted writes.
-func (g *generation) registerPin(ctx context.Context) (err error) {
+// registerPin runs under the publication lock. The staging name reserves the
+// token until rename. noSpace is true only if allocation failed and all
+// partially created state was cleaned up.
+func (g *generation) registerPin(ctx context.Context) (noSpace bool, err error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	var nonce [pinTokenBytes]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
+		return false, err
 	}
 	token := hex.EncodeToString(nonce[:])
 	name, staged := pinPrefix+token, pinStagePrefix+token
 	dirFD := int(g.dir.Fd())
 	fd, err := openat(dirFD, staged, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
-		return &os.PathError{Op: "create generation pin", Path: staged, Err: err}
+		return errors.Is(err, syscall.ENOSPC), &os.PathError{Op: "create generation pin", Path: staged, Err: err}
 	}
 	f := os.NewFile(uintptr(fd), name)
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, unlinkPin(g.dir, staged), f.Close())
+			cleanupErr := errors.Join(unlinkPin(g.dir, staged), f.Close())
+			if cleanupErr != nil {
+				noSpace = false
+				err = errors.Join(err, cleanupErr)
+			}
 		}
 	}()
 	// All registrants reserve the staging name before checking the active
@@ -53,16 +58,16 @@ func (g *generation) registerPin(ctx context.Context) (err error) {
 	// rename, even if the token was generated before.
 	existing, _, err := openRegular(g.dir, name)
 	if err == nil {
-		return errors.Join(&os.PathError{Op: "reserve generation pin", Path: name, Err: os.ErrExist}, existing.Close())
+		return false, errors.Join(&os.PathError{Op: "reserve generation pin", Path: name, Err: os.ErrExist}, existing.Close())
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
 	if err := f.Chmod(0600); err != nil {
-		return err
+		return false, err
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-		return &os.PathError{Op: "lock generation pin", Path: staged, Err: err}
+		return false, &os.PathError{Op: "lock generation pin", Path: staged, Err: err}
 	}
 	b := make([]byte, 0, pinOverhead+len(g.segments)*segmentNameSize)
 	b = append(b, pinMagic...)
@@ -71,19 +76,22 @@ func (g *generation) registerPin(ctx context.Context) (err error) {
 	}
 	sum := sha256.Sum256(b)
 	if _, err := f.Write(append(b, sum[:]...)); err != nil {
-		return err
+		return errors.Is(err, syscall.ENOSPC), err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if err := renameat(dirFD, staged, name); err != nil {
-		return &os.LinkError{Op: "install generation pin", Old: staged, New: name, Err: err}
+		return errors.Is(err, syscall.ENOSPC), &os.LinkError{Op: "install generation pin", Old: staged, New: name, Err: err}
 	}
 	g.pin = f
-	return nil
+	return false, nil
 }
 
 func (g *generation) releasePin() (err error) {
+	if g.publicationLock != nil {
+		return g.publicationLock.Close()
+	}
 	defer func() { err = errors.Join(err, g.pin.Close()) }()
 	lock, err := checkpoint.LockPublication(g.dir, false)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
@@ -95,6 +103,31 @@ func (g *generation) releasePin() (err error) {
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
 	return unlinkPin(g.dir, g.pin.Name())
+}
+
+// PromoteStartupPin installs the regular pin before releasing the publication
+// lock. It returns false without an error on a clean ENOSPC, in which case the
+// generation and all its readers remain protected by the lock. An installed
+// generation with a regular pin returns true.
+func (c *Catalog) PromoteStartupPin(ctx context.Context) (bool, error) {
+	c.replace.Lock()
+	defer c.replace.Unlock()
+	g := c.current
+	if g == nil {
+		return false, os.ErrClosed
+	}
+	if g.publicationLock == nil {
+		return true, nil
+	}
+	if noSpace, err := g.registerPin(ctx); err != nil {
+		if noSpace {
+			return false, nil
+		}
+		return false, err
+	}
+	lock := g.publicationLock
+	g.publicationLock = nil
+	return true, lock.Close()
 }
 
 func unlinkPin(dir *os.File, name string) error {

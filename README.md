@@ -8,7 +8,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
-- Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers and newly acknowledged logs.
+- Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, five-byte incident codes, and newly acknowledged logs.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Authentication and HTTP Activity events derived from supported log lines.
 - Inspect database status, search history, and follow newly committed rows in the browser.
@@ -74,7 +74,7 @@ Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain ex
 
 `GET /query` requires RFC3339 `start` and `end` and accepts a case-sensitive literal `contains` and a `limit` (default 500, 1–1000). The half-open interval is `[start,end)`. Results are NDJSON ordered by timestamp and append order, including duplicates. Add `page=1` to start a snapshot walk and send each `Bog-Next-Cursor` as `cursor` with the same bounds and filter until the header is absent. Cursors are process-local. An invalid or mismatched cursor returns 400, and an expired capture returns 410. A byte-limited ordinary query can be short without a cursor, so use pagination for a complete walk. See the [pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md).
 
-For rare incident markers such as `!` or `E7`, raw search can skip checkpoint ranges and committed WAL frames that cannot contain a nonempty literal, including a one-byte marker. This includes newly acknowledged rows that have not yet reached a checkpoint. Exact matching still decides the result; unavailable summaries fall back to scanning. See [raw search guidance](docs/guides/raw-search.md) for examples and limits.
+For rare incident markers such as `!`, `E7`, or the five-byte code `E1234`, raw search can skip checkpoint ranges and committed WAL frames that cannot contain a nonempty literal. Five-byte filters can distinguish a complete code even when similar fragments are common. This includes newly acknowledged rows that have not yet reached a checkpoint. Exact matching still decides the result; unavailable summaries fall back to scanning. See [raw search guidance](docs/guides/raw-search.md) for examples and limits.
 
 Use `DELETE /query?cursor=TOKEN` when you finish or abandon a walk. Supply any cursor from that walk, including the one used to request its final page. Retirement uses only the cursor and returns an empty 204, including on repeats. Missing, malformed, or foreign cursors return 400 with `invalid cursor\n`, even when the request includes search bounds. After retirement, new continuations with the original bounds and filter return 410 with `query capture expired\n` and no next cursor. Requests already using the capture can finish before its slot becomes available.
 

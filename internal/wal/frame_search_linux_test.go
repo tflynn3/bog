@@ -49,7 +49,7 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
 	before := mustCapture(t, l)
-	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"left\\u2603\\u0000needle\\nRESET code=OOM cost=\\u20ac unit=\\u00b5 marker=E7 Z\"}\n")
+	payload := []byte("{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"left\\u2603\\u0000needle\\nRESET code=OOM cost=\\u20ac unit=\\u00b5 marker=E7 Z E502C F502A F502B E502A\"}\n")
 	rows, err := store.Decode(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +57,7 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 	if err := l.Append(payload, rows); err != nil {
 		t.Fatal(err)
 	}
-	const collision = "6K h0 d+ ai5 alF ai> code=oom marker=e7 z"
+	const collision = "6K h0 d+ ai5 alF ai> code=oom marker=e7 z E502C F502A F502B"
 	appendSearchLine(t, l, collision) // False positives for E7 and OOM.
 	if before.FrameCount() != 0 {
 		t.Fatal("append changed a preceding capture's membership")
@@ -67,7 +67,7 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 		if got := c.FrameCount(); got != 2 {
 			t.Fatalf("capture has %d frames, want 2", got)
 		}
-		for _, literal := range []string{"?", "Z9"} {
+		for _, literal := range []string{"?", "Z9", "E502B"} {
 			absent := store.AppendByteGramProbes(nil, literal)
 			for i, frame := range c.lease.frames {
 				if frame.MayContain(absent) {
@@ -76,6 +76,18 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 			}
 			t.Logf("%q selects 0/2 frames", literal)
 		}
+		for _, fragment := range []string{"E502", "502A", "502B"} {
+			probes := store.AppendByteGramProbes(nil, fragment)
+			for i, frame := range c.lease.frames {
+				if !frame.MayContain(probes) {
+					t.Fatalf("frame %d lacks four-byte baseline fragment %q", i, fragment)
+				}
+			}
+		}
+		if c.lease.frames[1].MayContain(store.AppendByteGramProbes(nil, "E502A")) {
+			t.Fatal("five-byte hit admitted the near-miss frame")
+		}
+		t.Log("E502A selects 1/2 frames, each four-byte fragment selects 2/2")
 		for _, tc := range []struct {
 			literal  string
 			possible bool
@@ -95,6 +107,8 @@ func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
 			{"EIO", false, false},
 			{"€", true, true},
 			{"SET", true, true},
+			{"E502A", true, true},
+			{"E502B", false, false},
 		} {
 			frame := c.lease.frames[0]
 			if got := frame.MayContain(store.AppendByteGramProbes(nil, tc.literal)); got != tc.possible {

@@ -241,6 +241,57 @@ func TestRetainedSearchRanges(t *testing.T) {
 	}
 }
 
+func TestRetainedFiveByteRangeSelectivity(t *testing.T) {
+	for _, dictionary := range []bool{false, true} {
+		name := "raw"
+		if dictionary {
+			name = "dictionary"
+		}
+		t.Run(name, func(t *testing.T) {
+			rows := retainedSearchRows()
+			for i := range rows {
+				code := [...]string{"E502C", "F502A", "F502B"}[i%3]
+				if i == 128 || i == 560 {
+					code = "E502A"
+				}
+				rows[i].Row.Line += " code=" + code
+			}
+			var dir string
+			if dictionary {
+				dir, _ = dictionarySearchFixture(t, rows)
+			} else {
+				dir, _ = segmentFixture(t, [][]checkpoint.BlockRow{rows})
+			}
+			var catalog Catalog
+			cleanup(t, catalog.Close)
+			_, err := catalog.Replace(t.Context(), dir)
+			requireOK(t, err)
+			reader, err := catalog.AcquireCurrent()
+			requireOK(t, err)
+			cleanup(t, reader.Close)
+			seg := &catalog.current.segments[0]
+			if len(seg.search) <= 2 {
+				t.Fatalf("fixture only has %d ranges", len(seg.search))
+			}
+			for _, fragment := range []string{"E502", "502A", "502B"} {
+				probes := store.AppendByteGramProbes(nil, fragment)
+				for i := range seg.search {
+					if !seg.search[i].filter.MayContain(probes) {
+						t.Fatalf("range %d lacks four-byte baseline fragment %q", i, fragment)
+					}
+				}
+				t.Logf("four-byte fragment %q selects all %d ranges", fragment, len(seg.search))
+			}
+			checkRangeSelectivity(t, seg, "E502A", 2)
+			checkRangeSelectivity(t, seg, "E502B", 0)
+			hit, miss := all, all
+			hit.Contains, miss.Contains = "E502A", "E502B"
+			checkRetainedSearchRows(t, reader, hit, []checkpoint.BlockRow{rows[128], rows[560]})
+			checkRetainedSearchRows(t, reader, miss, nil)
+		})
+	}
+}
+
 func checkRangeSelectivity(t *testing.T, s *segment, literal string, maxPossible int) {
 	t.Helper()
 	probes := store.AppendByteGramProbes(nil, literal)

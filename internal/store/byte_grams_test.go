@@ -103,6 +103,41 @@ func TestByteGramPairFalsePositive(t *testing.T) {
 	}
 }
 
+func TestByteGramCompleteFiveByteWindow(t *testing.T) {
+	var filter ByteGramFilter
+	filter.AddLine([]byte("E502C F502A F502B"))
+	filter.AddLine([]byte("E502"))
+	filter.AddLine([]byte("A"))
+	filter.AddLine([]byte{0, 1, 2, 3, 0xff})
+	for _, tc := range []struct {
+		literal string
+		want    bool
+	}{
+		{"E502", true},
+		{"502A", true},
+		{"502B", true},
+		{"E502C", true},
+		{"F502A", true},
+		{"E502A", false},
+		{"E502B", false},
+		{"\x00\x01\x02\x03\xff", true},
+		{"\x00\x01\x02\x03\x00", false},
+	} {
+		var dst [MaxByteGramProbes]uint64
+		probes := AppendByteGramProbes(dst[:0], tc.literal)
+		if len(probes) != gramHashes || ByteGramProbeCount(tc.literal) != len(probes) {
+			t.Errorf("probe count for %q = %d, want %d", tc.literal, len(probes), gramHashes)
+		}
+		if got := filter.MayContain(probes); got != tc.want {
+			t.Errorf("MayContain(%q) = %t, want %t", tc.literal, got, tc.want)
+		}
+	}
+	filter.AddLine([]byte("E502A"))
+	if !filter.MayContain(AppendByteGramProbes(nil, "E502A")) {
+		t.Fatal("filter rejected the complete five-byte match")
+	}
+}
+
 func TestByteGramFilterSize(t *testing.T) {
 	if size := unsafe.Sizeof(ByteGramFilter{}); size != 4<<10 {
 		t.Fatalf("filter size = %d bytes, want 4 KiB", size)
@@ -111,10 +146,13 @@ func TestByteGramFilterSize(t *testing.T) {
 
 func TestByteGramProbesSampleLongLiterals(t *testing.T) {
 	literal := "ABCD" + strings.Repeat("1234", 144) + "WXYZ"
-	probes := AppendByteGramProbes(nil, literal)
-	if len(probes) != MaxByteGramProbes {
-		t.Fatalf("probe count for long literal = %d, want %d", len(probes), MaxByteGramProbes)
+	var buffer = [MaxByteGramProbes + 1]uint64{12345}
+	got := AppendByteGramProbes(buffer[:1], literal)
+	if len(got) != len(buffer) || ByteGramProbeCount(literal) != MaxByteGramProbes ||
+		&got[0] != &buffer[0] || got[0] != 12345 {
+		t.Fatal("long literal exceeded the bounded scratch or changed the prefix")
 	}
+	probes := got[1:]
 	if first := AppendByteGramProbes(nil, "ABCD"); !slices.Equal(probes[:len(first)], first) {
 		t.Fatal("sampling missed the first gram")
 	}
@@ -125,5 +163,8 @@ func TestByteGramProbesSampleLongLiterals(t *testing.T) {
 	filter.AddLine([]byte("prefix " + literal + " suffix"))
 	if !filter.MayContain(probes) {
 		t.Fatal("filter rejected a long substring")
+	}
+	if filter.MayContain(AppendByteGramProbes(buffer[:0], literal[:len(literal)-1]+"!")) {
+		t.Fatal("filter missed the changed trailing window")
 	}
 }

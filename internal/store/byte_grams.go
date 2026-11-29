@@ -5,24 +5,30 @@ const (
 	ByteGramSize  = 1
 	pairGramSize  = 2
 	threeGramSize = 3
-	longGramSize  = 4
+	fourGramSize  = 4
+	fiveGramSize  = 5
 	bitmapWords   = 512 // 4 KiB per filter
 	byteBits      = 1 << 8
 	pairBits      = 4 << 10
 	threeGramBits = 14 << 10
-	pairOffset    = byteBits
-	threeOffset   = pairOffset + pairBits
-	longOffset    = threeOffset + threeGramBits
-	longGramBits  = bitmapWords*64 - longOffset
-	gramHashes    = 3
-	sampledGrams  = 32
+	// Split the former four-byte region, giving more space to the
+	// five-byte region because it can contain more distinct windows.
+	fourGramBits = 6 << 10
+	pairOffset   = byteBits
+	threeOffset  = pairOffset + pairBits
+	fourOffset   = threeOffset + threeGramBits
+	fiveOffset   = fourOffset + fourGramBits
+	fiveGramBits = bitmapWords*64 - fiveOffset
+	gramHashes   = 3
+	sampledGrams = 32
 	// MaxByteGramProbes bounds per-query probe storage and testing.
 	MaxByteGramProbes = sampledGrams * gramHashes
 )
 
 // ByteGramFilter summarizes complete lines in a 4 KiB bitmap. It records
-// individual bytes exactly and hashes two-, three-, and four-byte windows
-// into separate regions.
+// individual bytes exactly and hashes two- through five-byte windows into
+// separate regions. A five-byte probe tests the entire window, even when
+// both of its four-byte fragments occur separately in the same summary.
 // A zero filter summarizes no lines. Publish a populated filter read-only.
 type ByteGramFilter struct {
 	bits [bitmapWords]uint64
@@ -34,6 +40,14 @@ func pairGram[T string | []byte](s T) uint64 {
 
 func threeByteGram[T string | []byte](s T) uint64 {
 	return pairGram(s) | uint64(s[2])<<16
+}
+
+func fourByteGram[T string | []byte](s T) uint64 {
+	return threeByteGram(s) | uint64(s[3])<<24
+}
+
+func fiveByteGram[T string | []byte](s T) uint64 {
+	return fourByteGram(s) | uint64(s[4])<<32
 }
 
 func gramHash(x uint64) uint64 {
@@ -67,13 +81,19 @@ func (b *ByteGramFilter) AddLine(line []byte) {
 	for i := 0; i+threeGramSize <= len(line); i++ {
 		b.addGram(threeByteGram(line[i:]), threeOffset, threeGramBits)
 	}
-	for i := 0; i+longGramSize <= len(line); i++ {
-		b.addGram(threeByteGram(line[i:])|uint64(line[i+threeGramSize])<<24, longOffset, longGramBits)
+	for i := 0; i+fourGramSize <= len(line); i++ {
+		b.addGram(fourByteGram(line[i:]), fourOffset, fourGramBits)
+	}
+	for i := 0; i+fiveGramSize <= len(line); i++ {
+		b.addGram(fiveByteGram(line[i:]), fiveOffset, fiveGramBits)
 	}
 }
 
 func gramSize(literal string) int {
-	return min(len(literal), longGramSize)
+	if len(literal) == fiveGramSize {
+		return fiveGramSize
+	}
+	return min(len(literal), fourGramSize)
 }
 
 // ByteGramProbeCount returns the number of positions needed for literal.
@@ -85,8 +105,8 @@ func ByteGramProbeCount(literal string) int {
 }
 
 // AppendByteGramProbes appends one position for a single byte, hash positions
-// for a two- or three-byte window, or positions for up to 32 evenly spaced
-// four-byte windows. An empty literal adds no probes.
+// for a complete two- to five-byte literal, or positions for up to 32 evenly
+// spaced four-byte windows of a longer literal. An empty literal adds no probes.
 func AppendByteGramProbes(dst []uint64, literal string) []uint64 {
 	switch len(literal) {
 	case 0:
@@ -105,9 +125,10 @@ func AppendByteGramProbes(dst []uint64, literal string) []uint64 {
 			gram, offset, width = pairGram(literal[pos:]), pairOffset, pairBits
 		case threeGramSize:
 			gram, offset, width = threeByteGram(literal[pos:]), threeOffset, threeGramBits
-		case longGramSize:
-			gram = threeByteGram(literal[pos:]) | uint64(literal[pos+threeGramSize])<<24
-			offset, width = longOffset, longGramBits
+		case fourGramSize:
+			gram, offset, width = fourByteGram(literal[pos:]), fourOffset, fourGramBits
+		case fiveGramSize:
+			gram, offset, width = fiveByteGram(literal[pos:]), fiveOffset, fiveGramBits
 		}
 		hash := gramHash(gram)
 		for j := range uint64(gramHashes) {

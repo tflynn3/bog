@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bog/internal/store"
@@ -92,6 +93,9 @@ func TestLiveQueryAdmissionThroughWriteFailure(t *testing.T) {
 	cancel()
 	assertQueryRejection(t, request(ctx, "GET", queryBounds, ""), 408, "request cancelled")
 	assertQueryRejection(t, request(background, "GET", queryBounds, ""), 503, "query capacity exhausted")
+	for _, path := range []string{"/query", queryBounds, queryBounds + "&cursor=bad"} {
+		assertQueryRejection(t, request(background, http.MethodDelete, path, ""), http.StatusBadRequest, "invalid cursor")
+	}
 
 	for _, tc := range []struct {
 		method, path, body string
@@ -186,4 +190,38 @@ func TestQueryAdmissionCancelledAndInvalidLimit(t *testing.T) {
 			queryAdmission(limit, h)
 		}()
 	}
+}
+
+func TestRoutedRetirementWithAdmissionOccupied(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := &blockingReplaySource{trackedPageSource: captureFixtureSource(), entered: make(chan struct{}), proceed: make(chan struct{})}
+		a := NewWithPageSource(source, nil, 4096, 1, DefaultQueryWorkBudget)
+		closeRetirementTestAPI(t, a)
+		token := issueCapture(t, a)
+		source.block.Store(true)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequestWithContext(ctx, http.MethodGet, queryBounds+"&cursor="+token, nil))
+			done <- out
+		}()
+		waitForAdmission(t, source.entered, "resume to occupy admission")
+		assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusServiceUnavailable, "query capacity exhausted")
+		out := httptest.NewRecorder()
+		a.ServeHTTP(out, httptest.NewRequest(http.MethodDelete, "/query?cursor="+token, nil))
+		if out.Code != http.StatusNoContent || out.Body.Len() != 0 {
+			t.Fatalf("release: %d %q", out.Code, out.Body.String())
+		}
+		if source.releases.Load() != 0 {
+			t.Fatal("released while resume was admitted")
+		}
+		close(source.proceed)
+		assertRetirementTerminalPage(t, waitForAdmission(t, done, "resume completion"))
+		if got := source.releases.Load(); got != 1 {
+			t.Fatalf("resume completion left %d releases, want 1", got)
+		}
+		assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusGone, "query capture expired")
+	})
 }

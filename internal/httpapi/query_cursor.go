@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 
 	"bog/internal/store"
 )
@@ -20,6 +21,10 @@ const (
 )
 
 var cursorTokenSize = base64.RawURLEncoding.EncodedLen(cursorSize)
+
+// Distinguish authentication failures from errors returned by the source
+// while preserving the invalid cursor error for callers of RetireQueryCapture.
+var errInvalidRetirementCursor = fmt.Errorf("%w", store.ErrInvalidQueryCursor)
 
 // Cursor encoding and authentication process bounded tokens and positions in
 // blocks. The base token charge covers fixed setup, including HMAC padding.
@@ -134,16 +139,18 @@ func (a *API) decodeLegacyCursor(token string) (legacyCursor, error) {
 // An authenticated token for an already retired capture succeeds. If the
 // capture is idle, RetireQueryCapture returns the result of releasing it.
 func (a *API) RetireQueryCapture(token string) error {
+	id, err := a.queryCaptureID(token)
+	if err != nil {
+		return errInvalidRetirementCursor
+	}
+	return a.captures.retireByID(id)
+}
+
+func (a *API) queryCaptureID(token string) (uint64, error) {
 	if a.legacy != nil {
 		cursor, err := a.decodeLegacyCursor(token)
-		if err != nil {
-			return err
-		}
-		return a.captures.retireByID(cursor.capture)
+		return cursor.capture, err
 	}
 	cursor, err := a.decodeCursor(token)
-	if err != nil {
-		return err
-	}
-	return a.captures.retireByID(cursor.Capture)
+	return cursor.Capture, err
 }

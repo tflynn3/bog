@@ -201,8 +201,11 @@ func (l *Log) OpenSelected(a Authority, validateGeneration func(*Capture) error)
 	if err != nil {
 		return err
 	}
+	reader.search = new(frameSearch)
+	l.captures = reader
 	defer func() {
 		if err != nil {
+			l.captures, l.frames, l.bounds = nil, nil, frameBounds{}
 			err = errors.Join(err, reader.release())
 		}
 	}()
@@ -249,7 +252,7 @@ func (l *Log) OpenSelected(a Authority, validateGeneration func(*Capture) error)
 	if err := errors.Join(l.cleanOrphans(), l.dir.Sync()); err != nil {
 		return err
 	}
-	l.f, l.captures, l.authority, l.suffix = f, reader, a, sum
+	l.f, l.authority, l.suffix = f, a, sum
 	l.committed, l.offset = boundary, a.CommittedEnd-a.TailBase
 	return nil
 }
@@ -318,11 +321,13 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 	var reader *captureFile
 	var events *eventTailWriter
 	var guard string
+	search := new(frameSearch)
 	installed := false
 	defer func() {
 		if installed {
 			return
 		}
+		search.discardUntil(nil)
 		err = errors.Join(err, f.Close())
 		if reader != nil {
 			err = errors.Join(err, reader.release())
@@ -395,7 +400,7 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		frames = append(frames, frame)
 		next = frame.NextOrdinal
 		return nil
-	}, events)
+	}, events, search)
 	if err != nil {
 		return RetiredTail{}, fmt.Errorf("validate copied WAL suffix: %w", err)
 	}
@@ -443,6 +448,7 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 
 	l.mu.Lock()
 	old, oldReader, oldName := l.f, l.captures, l.authority.Tail
+	reader.search = search
 	l.f, l.captures, l.authority, l.suffix = f, reader, a, sum
 	l.offset, l.frames, l.bounds = size, frames, bounds
 	l.committed = captureBoundary{a.CommittedEnd, a.CommittedOrdinal}

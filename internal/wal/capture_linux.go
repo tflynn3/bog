@@ -35,6 +35,7 @@ type captureFile struct {
 	identity FileIdentity
 	base     int64
 	events   *eventTail
+	search   *frameSearch
 	drained  chan struct{}
 	mu       sync.Mutex
 	refs     int
@@ -75,6 +76,9 @@ func (f *captureFile) releaseLocked() error {
 	last := f.refs == 0
 	f.mu.Unlock()
 	if last {
+		if f.search != nil {
+			f.search.discardUntil(nil)
+		}
 		err := errors.Join(f.events.close(), f.f.Close())
 		close(f.drained)
 		return err
@@ -170,7 +174,21 @@ func (c *Capture) framesInRange(start, end time.Time, work *store.QueryWork) ([]
 }
 
 // Scan visits the captured frames selected by allow, in append order.
-func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), visit func(uint64, store.Row) error) error {
+func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), visit func(uint64, store.Row) error) (err error) {
+	f := c.lease.file
+	f.mu.Lock()
+	if c.lease.released {
+		f.mu.Unlock()
+		return os.ErrClosed
+	}
+	f.refs++
+	f.mu.Unlock()
+	defer func() {
+		if closeErr := f.release(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	input := logicalReader{f.f, f.base}
 	frames, err := c.framesInRange(start, end, nil)
 	if err != nil {
 		return err
@@ -185,7 +203,7 @@ func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), vi
 		if !selected {
 			continue
 		}
-		if err := readFrame(io.NewSectionReader(c, frame.Start, frame.End-frame.Start), frame.Start, frame.End, &header, &payload); err != nil {
+		if err := readFrame(io.NewSectionReader(input, frame.Start, frame.End-frame.Start), frame.Start, frame.End, &header, &payload); err != nil {
 			return err
 		}
 		next := frame.FirstOrdinal

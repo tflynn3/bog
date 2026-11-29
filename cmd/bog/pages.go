@@ -262,6 +262,10 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 		lower = after.Time
 	}
 	var tail tailPrefix
+	// The fixed scan allowance includes one probe array for the tail.
+	var probeBuffer [store.MaxByteGramProbes]uint64
+	var probes []uint64
+	probeCount := uint64(store.ByteGramProbeCount(q.Contains))
 	err := v.tail.Scan(lower, q.End, func(frame wal.Frame) (bool, error) {
 		if err := work.Charge(1); err != nil {
 			return false, err
@@ -270,6 +274,20 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 			after != nil && (frame.MaxTime.Before(after.Time) ||
 				frame.MaxTime.Equal(after.Time) && frame.NextOrdinal-1 <= after.Ordinal) {
 			return false, nil
+		}
+		if probeCount != 0 {
+			if probes == nil {
+				if err := work.Charge(probeCount); err != nil {
+					return false, err
+				}
+				probes = store.AppendByteGramProbes(probeBuffer[:0], q.Contains)
+			}
+			if err := work.Charge(probeCount); err != nil {
+				return false, err
+			}
+			if !frame.MayContain(probes) {
+				return false, nil
+			}
 		}
 		return true, work.Charge(uint64(frame.End-frame.Start) / 4096)
 	}, func(ordinal uint64, row store.Row) error {

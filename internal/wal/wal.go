@@ -236,6 +236,23 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		len(l.frames)+len(group) > MaxLiveFrames) {
 		return "admission", ErrCapacity
 	}
+	if tail := l.captures; tail != nil && tail.search != nil {
+		keep := tail.search.head
+		defer func() {
+			if err != nil {
+				tail.search.discardUntil(keep)
+			}
+		}()
+		for i, req := range group {
+			summary := tail.search.prepare()
+			if summary != nil {
+				for _, row := range req.rows {
+					summary.addLine(row.Line)
+				}
+				prepared[i].search = summary
+			}
+		}
+	}
 	var events *eventTailWriter
 	if tail := l.captures; tail != nil && tail.events != nil {
 		events = &eventTailWriter{tail: tail.events, next: tail.events.end}

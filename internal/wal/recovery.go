@@ -87,7 +87,10 @@ func openOwner(dir string, s *store.Store, recover func(*Log) error) (_ *Log, er
 	l := &Log{s: s, root: root, dir: d, syncDir: d.Sync}
 	parent, err := openParent(d)
 	if err != nil {
-		return nil, fmt.Errorf("open parent of pinned data directory: %w", err)
+		if errors.Is(err, os.ErrPermission) {
+			return nil, fmt.Errorf("open data directory parent: %w; grant the service user read and search access to the parent directory", err)
+		}
+		return nil, fmt.Errorf("open data directory parent: %w", err)
 	}
 	if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
 		return nil, fmt.Errorf("sync data directory parent: %w", err)
@@ -148,11 +151,17 @@ func rejectRestoreImage(root *os.Root) error {
 	return nil
 }
 
-func (l *Log) openWAL() (*os.File, error) {
+func (l *Log) openWAL() (_ *os.File, err error) {
 	f, err := openRegular(l.dir, walName, os.O_RDWR)
 	if !errors.Is(err, os.ErrNotExist) {
 		return f, err
 	}
+	// Failures while creating the first WAL are startup initialization errors.
+	defer func() {
+		if err != nil {
+			err = initializeWALError(err)
+		}
+	}()
 	// A marker without a WAL cannot be recovered by bootstrapping a new WAL.
 	if _, err := l.root.Lstat(markerName); err == nil {
 		return nil, errors.New("commit marker without WAL")
@@ -223,13 +232,7 @@ func (l *Log) recoverOrdinary(f recoveryFile, check func(*os.File, int64, uint64
 		return err
 	}
 	if !hasMarker {
-		if err := f.Sync(); err != nil {
-			return fmt.Errorf("sync bootstrap WAL: %w", err)
-		}
-		if err := l.syncDir(); err != nil {
-			return fmt.Errorf("sync bootstrap WAL entry: %w", err)
-		}
-		if _, err := l.commit(end); err != nil {
+		if err := l.initializeCommit(f, end); err != nil {
 			return err
 		}
 	} else if err := l.syncDir(); err != nil {
@@ -241,6 +244,31 @@ func (l *Log) recoverOrdinary(f recoveryFile, check func(*os.File, int64, uint64
 	l.offset = end
 	l.committed = captureBoundary{end: end, nextOrdinal: next}
 	return nil
+}
+
+func (l *Log) initializeCommit(f recoveryFile, end int64) (err error) {
+	defer func() {
+		if err != nil {
+			err = initializeWALError(err)
+		}
+	}()
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync bootstrap WAL: %w", err)
+	}
+	if err := l.syncDir(); err != nil {
+		return fmt.Errorf("sync bootstrap WAL entry: %w", err)
+	}
+	if _, err := l.commit(end); err != nil {
+		return err
+	}
+	return nil
+}
+
+func initializeWALError(err error) error {
+	if errors.Is(err, syscall.ENOSPC) {
+		return fmt.Errorf("initialize writable WAL: %w; free space on the data filesystem and retry", err)
+	}
+	return fmt.Errorf("initialize writable WAL: %w", err)
 }
 
 func finishReplay(f file, size, end int64) error {

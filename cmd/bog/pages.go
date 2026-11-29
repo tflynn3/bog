@@ -262,7 +262,8 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 		lower = after.Time
 	}
 	var tail tailPrefix
-	// The fixed scan allowance includes one probe array for the tail.
+	// Charge for the three- or four-byte probes before building or testing
+	// them. A frame without a summary still needs the exact scan below.
 	var probeBuffer [store.MaxByteGramProbes]uint64
 	var probes []uint64
 	probeCount := uint64(store.ByteGramProbeCount(q.Contains))
@@ -276,14 +277,15 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 			return false, nil
 		}
 		if probeCount != 0 {
+			probeWork := probeCount
 			if probes == nil {
-				if err := work.Charge(probeCount); err != nil {
-					return false, err
-				}
-				probes = store.AppendByteGramProbes(probeBuffer[:0], q.Contains)
+				probeWork += probeCount // Prepare the shared probes once.
 			}
-			if err := work.Charge(probeCount); err != nil {
+			if err := work.Charge(probeWork); err != nil {
 				return false, err
+			}
+			if probes == nil {
+				probes = store.AppendByteGramProbes(probeBuffer[:0], q.Contains)
 			}
 			if !frame.MayContain(probes) {
 				return false, nil

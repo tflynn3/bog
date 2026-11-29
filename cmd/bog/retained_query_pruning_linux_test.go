@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -19,9 +20,11 @@ import (
 	"bog/internal/store"
 )
 
+const rawPruningWorkBudget = 4_194_304
+const unindexedAbsentLiteral = "ZZ"
+
 func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	const (
-		workBudget     = 4_194_304
 		batchRows      = 512
 		totalRows      = 20480
 		checkpointRows = 16384
@@ -44,10 +47,10 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	start := func() *child {
 		t.Helper()
 		started := time.Now()
-		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 		defer cancel()
 		p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "",
-			"-query-work-budget="+strconv.Itoa(workBudget))
+			"-query-work-budget="+strconv.Itoa(rawPruningWorkBudget))
 		waitForCrashTestHealth(t, ctx, client, p, addr.Port)
 		t.Logf("time to healthy listener: %s", time.Since(started))
 		return p
@@ -63,7 +66,7 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 	p := start()
 	epoch := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	stamp := func(i int) time.Time { return epoch.Add(time.Duration(i) * 200 * time.Millisecond) }
-	var want []store.Row
+	var rareRows, oomRows, lowercaseRows []store.Row
 	ingestCtx, cancelIngest := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancelIngest()
 	ingestStarted := time.Now()
@@ -71,9 +74,18 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 		payload := make([]byte, 0, batchRows*1024)
 		for i := first; i < first+batchRows; i++ {
 			line := retainedPruningFixtureLine(i, rare)
+			if strings.Contains(line, unindexedAbsentLiteral) {
+				t.Fatalf("row %d contains the short negative control %q", i, unindexedAbsentLiteral)
+			}
 			ts := stamp(i)
-			if i == 15000 || i == 16000 {
-				want = append(want, store.Row{TS: ts, Line: line})
+			row := store.Row{TS: ts, Line: line}
+			switch i {
+			case 1024, 12000:
+				oomRows = append(oomRows, row)
+			case 1025, 11999:
+				lowercaseRows = append(lowercaseRows, row)
+			case 15000, 16000:
+				rareRows = append(rareRows, row)
 			}
 			payload = fmt.Appendf(payload, "{\"ts\":\"%s\",\"line\":\"%s\"}\n", ts.Format(checkpointJourneyMillis), line)
 		}
@@ -110,57 +122,105 @@ func TestRetainedRawQueryWorkBudget(t *testing.T) {
 		"end":   {stamp(checkpointRows).Format(time.RFC3339Nano)},
 		"limit": {"10"},
 	}
-	query := func(ctx context.Context, literal string) time.Duration {
+	query := func(ctx context.Context, literal string, wantCursor bool, want []store.Row) string {
 		t.Helper()
 		params.Set("contains", literal)
-		began := time.Now()
 		header, body := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
-		elapsed := time.Since(began)
-		if next := header.Values("Bog-Next-Cursor"); len(next) != 0 {
-			t.Fatalf("ordinary query issued cursor %q", next)
+		cursors := header.Values("Bog-Next-Cursor")
+		if wantCursor && (len(cursors) != 1 || cursors[0] == "") || !wantCursor && len(cursors) != 0 {
+			t.Fatalf("query %q returned cursor headers %q, want one = %t", literal, cursors, wantCursor)
 		}
-		if literal == absent {
+		if len(want) == 0 {
 			if len(body) != 0 {
-				t.Fatalf("absent literal returned %s", body)
+				t.Fatalf("absent literal %q returned %q", literal, body)
 			}
 		} else {
 			got, err := store.Decode(body)
 			requireCheckpointOK(t, err)
 			if !slices.EqualFunc(got, want, func(a, b store.Row) bool { return a.TS.Equal(b.TS) && a.Line == b.Line }) {
-				t.Fatalf("rare literal returned %d rows or changed exact lines/order, want rows 15000 and 16000", len(got))
+				t.Fatalf("query %q returned %d rows or changed exact lines/order, want %d exact fixture rows", literal, len(got), len(want))
 			}
 		}
-		return elapsed
+		return header.Get("Bog-Next-Cursor")
+	}
+	walk := func(ctx context.Context) {
+		t.Helper()
+		params.Set("page", "1")
+		params.Set("limit", "1")
+		// Opening must pay for lookahead and certification within the same budget.
+		cursor := query(ctx, "OOM", true, oomRows[:1])
+		params.Del("page")
+		params.Set("cursor", cursor)
+		query(ctx, "OOM", false, oomRows[1:])
+		params.Del("cursor")
+		params.Set("limit", "10")
+	}
+	searches := []struct {
+		literal string
+		rows    []store.Row
+	}{
+		{rare, rareRows}, {absent, nil}, {"OOM", oomRows}, {"EIO", nil},
 	}
 	queryCtx, cancelQuery := context.WithTimeout(t.Context(), 50*time.Second)
 	defer cancelQuery()
-	var times [2][20]time.Duration
-	for i := range times[0] {
-		times[0][i] = query(queryCtx, rare)
-		times[1][i] = query(queryCtx, absent)
+	for _, search := range searches {
+		measureRawPruningLatency(t, search.literal, func() { query(queryCtx, search.literal, false, search.rows) })
 	}
-	params.Set("contains", "ZZZ")
-	header, body := client.expectResponseContext(t, queryCtx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusServiceUnavailable)
-	if string(body) != "query work budget exhausted\n" || len(header.Values("Bog-Next-Cursor")) != 0 {
-		t.Fatalf("exhausted query returned body %q and cursor %q", body, header.Get("Bog-Next-Cursor"))
-	}
+	query(queryCtx, "oom", false, lowercaseRows)
+	query(queryCtx, "€", false, oomRows)
+	walk(queryCtx)
+	params.Set("contains", unindexedAbsentLiteral)
+	expectRawPruningWorkExhaustion(t, client, queryCtx, params)
+
+	// A common trigram fits an ordinary page but exhausts the opening's
+	// work budget when its certification must scan the remaining matches.
+	params.Set("limit", "1")
+	query(queryCtx, "hop", false, []store.Row{{TS: stamp(0), Line: retainedPruningFixtureLine(0, rare)}})
+	params.Set("page", "1")
+	expectRawPruningWorkExhaustion(t, client, queryCtx, params)
+	params.Del("page")
+	params.Set("limit", "10")
 	cancelQuery()
-	for i, literal := range []string{rare, absent} {
-		slices.Sort(times[i][:])
-		p95 := times[i][18]
-		t.Logf("%s full-response p95: %s", literal, p95)
-		if p95 > time.Second {
-			t.Errorf("%s full-response p95 = %s, want <= 1s", literal, p95)
-		}
-	}
 	checkCheckpointProcessMemory(t, p)
 	stop(p)
 
 	p = start()
-	query(t.Context(), rare)
-	query(t.Context(), absent)
+	h, body := client.expectResponseContext(t, t.Context(), http.MethodGet, "/checkpointz", "", http.StatusOK)
+	if ready := decodeCheckpointStatus(t, h, body); ready.Rows < checkpointRows {
+		t.Fatalf("restart selected %d checkpoint rows, want at least %d", ready.Rows, checkpointRows)
+	}
+	for _, search := range searches {
+		query(t.Context(), search.literal, false, search.rows)
+	}
+	query(t.Context(), "oom", false, lowercaseRows)
+	query(t.Context(), "€", false, oomRows)
+	walk(t.Context())
 	checkCheckpointProcessMemory(t, p)
 	stop(p)
+}
+
+func expectRawPruningWorkExhaustion(t *testing.T, client serviceClient, ctx context.Context, params url.Values) {
+	t.Helper()
+	header, body := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusServiceUnavailable)
+	if string(body) != "query work budget exhausted\n" || len(header.Values("Bog-Next-Cursor")) != 0 {
+		t.Fatalf("exhausted query %v returned body %q and cursor %q", params, body, header.Get("Bog-Next-Cursor"))
+	}
+}
+
+func measureRawPruningLatency(t *testing.T, literal string, query func()) {
+	t.Helper()
+	var timings [20]time.Duration
+	for i := range timings {
+		began := time.Now()
+		query()
+		timings[i] = time.Since(began)
+	}
+	slices.Sort(timings[:])
+	p95 := timings[18]
+	t.Logf("%q full-response p95: %s", literal, p95)
+	if p95 > time.Second {
+		t.Errorf("%q full-response p95 = %s, want <= 1s", literal, p95)
+	}
 }
 
 func retainedPruningFixtureLine(i int, rare string) string {
@@ -173,7 +233,14 @@ func retainedPruningFixtureLine(i int, rare string) string {
 	case 2:
 		line = fmt.Appendf(line, "kernel INFO dev=vd%d block=%d io_retry", i%8, i)
 	}
-	if i == 15000 || i == 16000 {
+	switch i {
+	case 12:
+		line = append(line, " a2h c6t gyn"...)
+	case 1024, 12000:
+		line = append(line, " code=OOM cost=€"...)
+	case 1025, 11999:
+		line = append(line, " code=oom"...)
+	case 15000, 16000:
 		line = append(line, ' ')
 		line = append(line, rare...)
 	}
@@ -214,7 +281,7 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 			start := func() *child {
 				t.Helper()
 				p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "",
-					"-query-work-budget=4194304")
+					"-query-work-budget="+strconv.Itoa(rawPruningWorkBudget))
 				healthCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 				defer cancel()
 				waitForCrashTestHealth(t, healthCtx, client, p, addr.Port)
@@ -239,6 +306,9 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 					payload := make([]byte, 0, (hi-i)*1024)
 					for j := i; j < hi; j++ {
 						row := fixture(j)
+						if strings.Contains(row.Line, unindexedAbsentLiteral) {
+							t.Fatalf("row %d contains the short negative control %q", j, unindexedAbsentLiteral)
+						}
 						payload = fmt.Appendf(payload, "{\"ts\":\"%s\",\"line\":\"%s\"}\n", row.TS.Format(checkpointJourneyMillis), row.Line)
 					}
 					if len(payload) != (hi-i)*1024 {
@@ -317,46 +387,80 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 				defer cancel()
 				params.Set("page", "1")
 				params.Set("limit", "1")
-				cursor, _ := query(walkCtx, true, 1535)
+				walks := []struct {
+					literal string
+					cursor  string
+				}{{literal: rare}, {literal: "OOM"}}
+				for i := range walks {
+					params.Set("contains", walks[i].literal)
+					walks[i].cursor, _ = query(walkCtx, true, 1535)
+				}
 				ingest(walkCtx, 19456, 19457, 2*time.Second)
 				params.Del("page")
-				params.Set("cursor", cursor)
-				_, terminal := query(walkCtx, false, 17920)
-				if _, replay := query(walkCtx, false, 17920); !bytes.Equal(replay, terminal) {
-					t.Fatal("terminal cursor replay changed body bytes")
+				// The checkpoint and tail matches share a timestamp. The
+				// earlier-ordinal checkpoint match was returned first.
+				for _, walk := range walks {
+					params.Set("contains", walk.literal)
+					params.Set("cursor", walk.cursor)
+					_, terminal := query(walkCtx, false, 17920)
+					if _, replay := query(walkCtx, false, 17920); !bytes.Equal(replay, terminal) {
+						t.Fatalf("terminal %q cursor replay changed body bytes", walk.literal)
+					}
 				}
 				params.Del("cursor")
 				params.Set("limit", "10")
-				query(walkCtx, false, 19456, 1535, 17920)
+				for _, walk := range walks {
+					params.Set("contains", walk.literal)
+					query(walkCtx, false, 19456, 1535, 17920)
+				}
 				assertCheckpoint(walkCtx, 16384)
 			} else {
 				assertCheckpoint(ctx, 0)
 				queryCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				defer cancel()
-				var timings [2][20]time.Duration
-				for i := range timings[0] {
-					params.Set("contains", rare)
-					began := time.Now()
-					query(queryCtx, false, tc.matches...)
-					timings[0][i] = time.Since(began)
-					params.Set("contains", absent)
-					began = time.Now()
-					query(queryCtx, false)
-					timings[1][i] = time.Since(began)
+				for _, search := range []struct {
+					literal string
+					ids     []int
+				}{
+					{rare, tc.matches}, {absent, nil}, {"OOM", []int{1024, 12000}}, {"EIO", nil},
+				} {
+					params.Set("contains", search.literal)
+					measureRawPruningLatency(t, search.literal, func() { query(queryCtx, false, search.ids...) })
 				}
-				for i, literal := range []string{rare, absent} {
-					slices.Sort(timings[i][:])
-					p95 := timings[i][18]
-					t.Logf("%q full-response p95: %s", literal, p95)
-					if p95 > time.Second {
-						t.Errorf("%q full-response p95 = %s, want <= 1s", literal, p95)
+				checkThreeByteQueries := func(ctx context.Context) {
+					t.Helper()
+					params.Set("contains", "OOM")
+					query(ctx, false, 1024, 12000)
+					params.Set("contains", "oom")
+					query(ctx, false, 1025, 11999)
+					params.Set("contains", "€")
+					query(ctx, false, 1024, 12000)
+					params.Set("contains", "EIO")
+					query(ctx, false)
+
+					params.Set("contains", "OOM")
+					params.Set("page", "1")
+					params.Set("limit", "1")
+					cursor, _ := query(ctx, true, 1024)
+					params.Del("page")
+					params.Set("cursor", cursor)
+					_, terminal := query(ctx, false, 12000)
+					if _, replay := query(ctx, false, 12000); !bytes.Equal(replay, terminal) {
+						t.Fatal("terminal OOM cursor replay changed body bytes")
 					}
+					params.Del("cursor")
+					params.Set("limit", "10")
 				}
-				params.Set("contains", "ZZZ")
-				h, body := client.expectResponseContext(t, queryCtx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusServiceUnavailable)
-				if string(body) != "query work budget exhausted\n" || len(h.Values("Bog-Next-Cursor")) != 0 {
-					t.Fatalf("short literal budget rejection returned body %q and cursor %q", body, h.Get("Bog-Next-Cursor"))
-				}
+				checkThreeByteQueries(queryCtx)
+				params.Set("contains", unindexedAbsentLiteral)
+				expectRawPruningWorkExhaustion(t, client, queryCtx, params)
+				params.Set("contains", "hop")
+				params.Set("limit", "1")
+				query(queryCtx, false, 0)
+				params.Set("page", "1")
+				expectRawPruningWorkExhaustion(t, client, queryCtx, params)
+				params.Del("page")
+				params.Set("limit", "10")
 				cancel()
 				checkCheckpointProcessMemory(t, p)
 				client.http.CloseIdleConnections()
@@ -371,6 +475,7 @@ func TestCommittedWALRawQueryWorkBudget(t *testing.T) {
 				query(ctx, false, tc.matches...)
 				params.Set("contains", absent)
 				query(ctx, false)
+				checkThreeByteQueries(ctx)
 				checkCheckpointProcessMemory(t, p)
 			}
 			client.http.CloseIdleConnections()
@@ -404,6 +509,19 @@ func committedWALFixtureLine(i int, mixed, rare bool) string {
 	}
 	if rare {
 		line = append(line, " fault=RESET/svc"...)
+		if mixed {
+			line = append(line, " code=OOM"...)
+		}
+	}
+	if !mixed {
+		switch i {
+		case 12:
+			line = append(line, " a2h c6t gyn"...)
+		case 1024, 12000:
+			line = append(line, " code=OOM cost=€"...)
+		case 1025, 11999:
+			line = append(line, " code=oom"...)
+		}
 	}
 	for j := 0; len(line) < 980; j++ {
 		p, q := (i+j)%31, 1+(i+7*j)%254
@@ -435,23 +553,27 @@ func TestCommittedWALNegativeProbeWork(t *testing.T) {
 	requireCheckpointOK(t, err)
 	t.Cleanup(func() { requireCheckpointOK(t, view.close()) })
 	req := httpapi.PageRequest{Limit: 1, Filter: httpapi.PageFilter{
-		Start: start, End: start.Add(time.Minute), Contains: "missing marker",
+		Start: start, End: start.Add(time.Minute),
 	}}
-	probes := uint64(store.ByteGramProbeCount(req.Filter.Contains))
-	budget := view.tail.SeekWork() + probes + 2*(1+probes)
-	for _, tc := range []struct {
-		name   string
-		ctx    context.Context
-		budget uint64
-		err    error
-	}{
-		{"exact budget", t.Context(), budget, nil},
-		{"one unit short", t.Context(), budget - 1, store.ErrQueryWorkExhausted},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			page, err := view.page(tc.ctx, req, nil, store.NewQueryWork(tc.ctx, tc.budget))
-			if !errors.Is(err, tc.err) || len(page.Rows) != 0 || page.More {
-				t.Fatalf("negative page = %+v, %v, want empty page, %v", page, err, tc.err)
+	for _, literal := range []string{"EIO", "missing marker"} {
+		t.Run(literal, func(t *testing.T) {
+			req.Filter.Contains = literal
+			probes := uint64(store.ByteGramProbeCount(literal))
+			budget := view.tail.SeekWork() + probes + 2*(1+probes)
+			for _, tc := range []struct {
+				name   string
+				budget uint64
+				err    error
+			}{
+				{"exact budget", budget, nil},
+				{"one unit short", budget - 1, store.ErrQueryWorkExhausted},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					page, err := view.page(t.Context(), req, nil, store.NewQueryWork(t.Context(), tc.budget))
+					if !errors.Is(err, tc.err) || len(page.Rows) != 0 || page.More {
+						t.Fatalf("negative page = %+v, %v, want empty page, %v", page, err, tc.err)
+					}
+				})
 			}
 		})
 	}

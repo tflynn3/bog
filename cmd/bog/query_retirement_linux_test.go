@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"bog/internal/store"
+)
+
+func TestQueryRetirementOnDefaultServer(t *testing.T) {
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	if err := os.Unsetenv("BOG_CAPACITY_CONTROL"); err != nil {
+		t.Fatal(err)
+	}
+
+	binary := filepath.Join(t.TempDir(), "bog")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build bog: %v\n%s", err, out)
+	}
+	start := func(t *testing.T, dir string, addr *net.TCPAddr, client serviceClient) *child {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "")
+		waitForCrashTestHealth(t, ctx, client, p, addr.Port)
+		return p
+	}
+	stop := func(t *testing.T, p *child) {
+		t.Helper()
+		if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+			t.Fatalf("SIGTERM: %v: %s", err, p.logs.String())
+		}
+	}
+	row := func(second int, line string) store.Row {
+		return store.Row{TS: time.Date(2026, 1, 2, 0, 0, second, 0, time.UTC), Line: line}
+	}
+	ingest := func(t *testing.T, client serviceClient, rows ...store.Row) {
+		t.Helper()
+		client.expect(t, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, rows)), http.StatusNoContent)
+	}
+
+	t.Run("isolated captures and restart", func(t *testing.T) {
+		dir := privateDataDir(t)
+		addr, client := startupTestAddress(t)
+		client.http.Timeout = 2 * time.Second
+		p := start(t, dir, addr, client)
+		a := row(3, "checkout completed id=A7 path=/orders/7")
+		b := row(1, "checkout queued id=A7")
+		c := row(2, "sshd failed user=ana ip=192.0.2.9")
+		d := row(3, "checkout timed out id=B9 path=/orders/9")
+		e := row(2, "checkout retry id=A7 path=/orders/7")
+		ingest(t, client, a, b, c, a, d)
+
+		const bounds = "/query?start=2026-01-02T00:00:00Z&end=2026-01-02T00:00:10Z"
+		const filter = bounds + "&contains=checkout"
+		const opening = filter + "&page=1&limit=1"
+		x := requireRetirementPage(t, client, opening, true, b)
+		y := requireRetirementPage(t, client, opening, true, b)
+		if x == y {
+			t.Fatal("independent walks returned the same cursor")
+		}
+		ingest(t, client, e)
+
+		for _, path := range []string{
+			"/query",
+			"/query?cursor=",
+			bounds,
+			"/query?start=2025-03-14T12%3A00%3A00.000000000Z&end=2025-03-14T12%3A00%3A00.000000005Z",
+			filter,
+			"/query?cursor=bad",
+			filter + "&cursor=bad",
+		} {
+			requireRetirementResponse(t, client, http.MethodDelete, path, http.StatusBadRequest, "invalid cursor\n")
+		}
+		for range 2 {
+			requireRetirementResponse(t, client, http.MethodDelete, "/query?cursor="+url.QueryEscape(x), http.StatusNoContent, "")
+		}
+		const resume = filter + "&limit=10&cursor="
+		requireRetirementResponse(t, client, http.MethodGet, resume+url.QueryEscape(x), http.StatusGone, "query capture expired\n")
+		requireRetirementPage(t, client, resume+url.QueryEscape(y), false, a, a, d)
+		header, body := client.expectResponse(t, http.MethodDelete, "/events?cursor="+url.QueryEscape(y), "", http.StatusMethodNotAllowed)
+		if header.Get("Allow") != http.MethodGet || len(body) != 0 {
+			t.Fatalf("DELETE /events: Allow = %q, body = %q", header.Get("Allow"), body)
+		}
+		stop(t, p)
+
+		p = start(t, dir, addr, client)
+		for _, path := range []string{"/query?cursor=", filter + "&cursor="} {
+			requireRetirementResponse(t, client, http.MethodDelete, path+url.QueryEscape(y), http.StatusBadRequest, "invalid cursor\n")
+		}
+		requireRetirementPage(t, client, filter+"&page=1&limit=10", false, b, e, a, a, d)
+		stop(t, p)
+	})
+
+	t.Run("retirement frees exactly one slot", func(t *testing.T) {
+		addr, client := startupTestAddress(t)
+		client.http.Timeout = 2 * time.Second
+		p := start(t, privateDataDir(t), addr, client)
+		a := row(1, "worker started pid=42")
+		b := row(2, "192.0.2.7 GET /orders/7 status=200")
+		c := row(3, "sshd failed user=ana ip=192.0.2.9")
+		ingest(t, client, a, b, c)
+
+		const bounds = "/query?start=2026-01-02T00:00:00Z&end=2026-01-02T00:00:04Z"
+		const opening = bounds + "&page=1&limit=1"
+		const resume = bounds + "&limit=2&cursor="
+		var original [64]string
+		issued := make(map[string]bool, len(original)+1)
+		open := func() string {
+			t.Helper()
+			cursor := requireRetirementPage(t, client, opening, true, a)
+			if issued[cursor] {
+				t.Fatal("opening returned a duplicate cursor")
+			}
+			issued[cursor] = true
+			return cursor
+		}
+		exhausted := func() {
+			t.Helper()
+			requireRetirementResponse(t, client, http.MethodGet, opening, http.StatusServiceUnavailable, "query capacity exhausted\n")
+		}
+		for i := range original {
+			original[i] = open()
+		}
+		exhausted()
+		for range 2 {
+			requireRetirementPage(t, client, resume+url.QueryEscape(original[0]), false, b, c)
+		}
+		exhausted()
+
+		retire := "/query?cursor=" + url.QueryEscape(original[0])
+		requireRetirementResponse(t, client, http.MethodDelete, retire, http.StatusNoContent, "")
+		replacement := open()
+		exhausted()
+		requireRetirementResponse(t, client, http.MethodDelete, retire, http.StatusNoContent, "")
+		exhausted()
+		requireRetirementResponse(t, client, http.MethodGet, resume+url.QueryEscape(original[0]), http.StatusGone, "query capture expired\n")
+		for _, cursor := range []string{original[1], replacement} {
+			requireRetirementPage(t, client, resume+url.QueryEscape(cursor), false, b, c)
+		}
+		stop(t, p)
+	})
+}
+
+func requireRetirementPage(t *testing.T, client serviceClient, path string, more bool, want ...store.Row) string {
+	t.Helper()
+	header, body := client.expectResponse(t, http.MethodGet, path, "", http.StatusOK)
+	requireRawEventRows(t, bytes.NewReader(body), want)
+	cursor := header.Get("Bog-Next-Cursor")
+	if (more && cursor == "") || (!more && len(header.Values("Bog-Next-Cursor")) != 0) {
+		t.Fatalf("GET %s: Bog-Next-Cursor = %q, want cursor present: %t", path, cursor, more)
+	}
+	return cursor
+}
+
+func requireRetirementResponse(t *testing.T, client serviceClient, method, path string, status int, want string) {
+	t.Helper()
+	header, body := client.expectResponse(t, method, path, "", status)
+	if string(body) != want || len(header.Values("Bog-Next-Cursor")) != 0 {
+		t.Fatalf("%s %s: body = %q, Bog-Next-Cursor = %q, want body %q and no cursor", method, path, body, header.Get("Bog-Next-Cursor"), want)
+	}
+}

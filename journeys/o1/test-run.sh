@@ -5,7 +5,8 @@ tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 cat > "$tmp/verifier" <<'RUNNER'
 #!/bin/sh
-[ "$SLIPWAY_PARAM_MODE" = journeys ] && [ "$SLIPWAY_PARAM_JOURNEYS" = bog/1.9/O1/J1,bog/1.9/O1/J2 ] || exit 99
+[ "$SLIPWAY_PARAM_MODE" = journeys ] &&
+  [ "$SLIPWAY_PARAM_JOURNEYS" = bog/1.10/O1/J1,bog/1.10/O1/J2 ] || exit 99
 [ "$SLIPWAY_PARAM_REPOSITORY" = repo ] && [ "$SLIPWAY_PARAM_BRANCH" = main ] &&
   [ "$SLIPWAY_PARAM_COMMIT" = 0123456789012345678901234567890123456789 ] || exit 98
 exit 37
@@ -29,5 +30,9 @@ for commit in '' abc "${sha}0" 012345678901234567890123456789012345678A; do
   expect_status 2 SLIPWAY_PARAM_REPOSITORY=repo SLIPWAY_PARAM_BRANCH=main SLIPWAY_PARAM_COMMIT="$commit"
 done
 status=0
-env -i PATH="$PATH" BOG_VERIFIER_ENTRYPOINT="$tmp/missing" ./run.sh >/dev/null 2>&1 || status=$?
+output=$(env -i PATH="$PATH" BOG_VERIFIER_ENTRYPOINT="$tmp/missing" ./run.sh 2>&1) || status=$?
 [ "$status" -eq 2 ] || exit 1
+case "$output" in
+  *BOG_VERIFIER_ENTRYPOINT*release-supplied*bog/1.10/O1/J1*bog/1.10/O1/J2*) ;;
+  *) printf 'unexpected launcher usage message: %s\n' "$output" >&2; exit 1 ;;
+esac

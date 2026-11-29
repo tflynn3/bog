@@ -37,6 +37,18 @@ func writeQueryError(w http.ResponseWriter, err error) {
 	}
 }
 
+func (a *API) retireQuery(w http.ResponseWriter, r *http.Request) {
+	err := a.RetireQueryCapture(r.URL.Query().Get("cursor"))
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, store.ErrInvalidQueryCursor):
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+	default:
+		http.Error(w, "release failed", http.StatusInternalServerError)
+	}
+}
+
 func (a *API) query(w http.ResponseWriter, r *http.Request) {
 	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
 	tokenSize := cursorTokenSize

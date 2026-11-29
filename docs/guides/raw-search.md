@@ -48,15 +48,15 @@ curl --get 'http://127.0.0.1:8080/query' \
   --data-urlencode 'limit=10'
 ```
 
-For literals of seven bytes or more, retained search also probes seven-byte
+For literals of eight bytes or more, retained search also probes eight-byte
 windows when the summary has that bitmap. These can prune checkpoint ranges
-and committed WAL frames even when the code's six-byte fragments are common.
+and committed WAL frames even when the code's seven-byte fragments are common.
 A successful empty response confirms a miss only for the selected snapshot
-and range; a budget refusal is not a miss. The v1.20.0 retained-search tests
-exercise hits and misses in checkpointed history and the committed WAL with
-common six-byte fragments at a 4,194,304-unit work budget, as well as a broad
-control that refuses within that budget. This is a tested fixture, not a
-guarantee for every dataset.
+and range; a budget refusal is not a miss. The v1.21.0 retained-search fixture
+checks hits and misses in checkpointed history and the committed WAL before
+and after restart at a 4,194,304-unit work budget. Its broad seven-byte control
+refuses within that budget on checkpointed history. This is a tested fixture,
+not a guarantee for every dataset.
 
 ## Search across checkpoints and recent writes
 
@@ -74,7 +74,7 @@ scans it exactly. Summary memory is bounded; reaching that bound does not
 make rows invisible. Results preserve timestamp and append order across both
 sources, including after restart.
 
-Filters operate on bytes, including the bytes of UTF-8 characters. One-byte literals use byte membership; two- through six-byte literals probe the complete byte sequence. For longer literals, retained search samples up to 32 windows each of six and seven bytes, including the first and last. If the seven-byte bitmap is unavailable, the remaining summary and exact scan still preserve correctness. Selective
+Filters operate on bytes, including the bytes of UTF-8 characters. One-byte literals use byte membership; two- through six-byte literals probe the complete byte sequence. For longer literals, retained search samples up to 32 windows of each applicable width: six, seven, and eight bytes, including the first and last. If a wider bitmap is unavailable, the remaining summary and exact scan still preserve correctness. Selective
 markers can reduce work for rare or absent terms, but performance depends on
 the data, range, checkpoint layout, available summaries, and suffix. The optimization does not guarantee a latency or work
 budget. Inspect

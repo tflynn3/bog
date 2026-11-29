@@ -55,7 +55,7 @@ fixed-budget release probe.
 
 | Status | Plain-text body | Meaning |
 | --- | --- | --- |
-| 400 | `invalid cursor` | The token is malformed, came from a different issuer, or the filter changed. |
+| 400 | `invalid cursor` | The token is malformed, came from a different issuer, is missing on retirement, or the continuation filter changed. |
 | 408 | `request cancelled` | The handler observed cancellation before committing the response. |
 | 410 | `query capture expired` | The authenticated capture expired, was retired, or became unavailable. Start a fresh walk. |
 | 422 | `query record exceeds response byte limit (cap … bytes, requires … bytes)` | The first match of this page cannot fit on its own. Before expiry or retirement, retrying the cursor returns the same error. |
@@ -69,12 +69,21 @@ pagination details.
 
 ## Capture lifecycle
 
+Send `DELETE /query?cursor=TOKEN` to release a paginated capture on the
+issuing process. Use any continuation issued for the capture, including
+the input cursor of a terminal page. Retirement uses only the cursor and
+works while GET admission is saturated. Success returns an empty 204,
+including on repeats after expiry or release. A missing, malformed, or
+foreign cursor returns 400 with `invalid cursor\n`, even with search bounds
+present. An idle source release that fails returns 500 with `query failed\n`.
+
+Retirement immediately bars new resumes. A continuation with the original
+bounds and filter returns 410 with `query capture expired\n` and no next
+cursor. Admitted requests hold the capture through delivery. A slot becomes
+reusable after the last user drains and the source release returns.
+
 The handlers returned by `NewWithQueryLimits` and `NewWithPageSource` both
-expose `RetireQueryCapture(token)` and `Close(ctx)`. Retirement authenticates
-any continuation issued for the capture and immediately bars new resumes.
-It is safe to repeat after expiry or release. Admitted requests hold the
-capture through delivery. A slot becomes reusable after the last user drains
-and the source release returns.
+expose `RetireQueryCapture(token)` and `Close(ctx)`.
 
 An opening releases its capture when no cursor is needed, preparation fails,
 or the writer confirms that headers were never sent. A transport failure

@@ -11,9 +11,17 @@ first pages and continuations. All three flags require positive values.
 
 A query acquires a slot immediately or returns 503. It holds that slot through
 body delivery, including time spent waiting on a slow reader. Ingest and health
-requests use independent paths. Both snapshot paging handlers allow up to
-64 captures, including openings preparing a plan and retired or expired
-captures whose users or source releases are still draining.
+requests use independent paths. The default server allows up to 64 capture
+slots shared by paginated raw walks and event searches, including openings
+preparing a plan and retired or expired captures whose users or source
+releases are still draining. Event searches hold a slot only for the request.
+
+An ordinary raw query (without `page` or `cursor`) does not reserve one of
+these slots. It can therefore run when paginated captures have filled the
+allowance, but it still needs query admission and scan and response resources,
+and must fit within the work budget. Its temporary view remains pinned through
+response delivery and is then released. It returns one page without a cursor;
+use a paginated walk when a complete result is needed.
 
 ## Work accounting
 
@@ -56,7 +64,7 @@ result set may require a higher budget even when each requested page is small.
 | 408 | `request cancelled` | The handler observed cancellation before committing the response. |
 | 410 | `query capture expired` | The authenticated capture expired, was retired, or became unavailable. Start a fresh walk. |
 | 422 | `query record exceeds response byte limit (cap … bytes, requires … bytes)` | The first match of this page cannot fit on its own. Before expiry or retirement, retrying the cursor returns the same error. |
-| 503 | `query capacity exhausted` | All query slots or capture slots are in use, or the handler has closed capture admission. |
+| 503 | `query capacity exhausted` | Query concurrency or aggregate scan or response resources are exhausted, a request needing a capture slot finds them full, or the handler is closing. |
 | 503 | `query work budget exhausted` | The request could not finish within its work or replay plan bounds. |
 
 These responses carry neither NDJSON rows nor a `Bog-Next-Cursor` header.

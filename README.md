@@ -8,6 +8,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
+- Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Authentication and HTTP Activity events derived from supported log lines.
 - Inspect database status, search history, and follow newly committed rows in the browser.
 - Check Linux storage prerequisites and diagnose startup failures before the listener opens.
@@ -75,6 +76,8 @@ Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain ex
 Use `DELETE /query?cursor=TOKEN` when you finish or abandon a walk. Supply any cursor from that walk, including the one used to request its final page. Retirement uses only the cursor and returns an empty 204, including on repeats. Missing, malformed, or foreign cursors return 400 with `invalid cursor\n`, even when the request includes search bounds. After retirement, new continuations with the original bounds and filter return 410 with `query capture expired\n` and no next cursor. Requests already using the capture can finish before its slot becomes available.
 
 For a step-by-step walk and retirement request, see [query captures](docs/guides/query-captures.md). Keep continuations on the issuing process; after a restart, begin a new walk.
+
+When all capture slots are occupied, new paginated walks and event searches can return 503 `query capacity exhausted`. An ordinary raw query without `page` or `cursor` does not consume a retained capture slot and can still run, subject to concurrent query, scan, response and work limits. Retire unused walks to free capacity; see [query admission](docs/query-admission.md).
 
 `/events` requires `start`, `end`, and `class_uid`; its optional `limit` has the same range. Filters are exact and case-sensitive, and all supplied filters must match.
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -43,7 +44,12 @@ func (c serviceClient) expect(t *testing.T, method, path, input string, code int
 
 func (c serviceClient) expectResponse(t *testing.T, method, path, input string, code int) (http.Header, []byte) {
 	t.Helper()
-	req, err := http.NewRequest(method, c.base+path, strings.NewReader(input))
+	return c.expectResponseContext(t, t.Context(), method, path, input, code)
+}
+
+func (c serviceClient) expectResponseContext(t *testing.T, ctx context.Context, method, path, input string, code int) (http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, strings.NewReader(input))
 	if err != nil {
 		t.Fatal(err)
 	}

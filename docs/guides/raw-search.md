@@ -52,11 +52,10 @@ For literals of eight bytes or more, retained search also probes eight-byte
 windows when the summary has that bitmap. These can prune checkpoint ranges
 and committed WAL frames even when the code's seven-byte fragments are common.
 A successful empty response confirms a miss only for the selected snapshot
-and range; a budget refusal is not a miss. The v1.21.0 retained-search fixture
-checks hits and misses in checkpointed history and the committed WAL before
-and after restart at a 4,194,304-unit work budget. Its broad seven-byte control
-refuses within that budget on checkpointed history. This is a tested fixture,
-not a guarantee for every dataset.
+and range; a budget refusal is not a miss. The retained-search tests exercise selective hits and misses across checkpointed
+history and the committed WAL, including after restart and under a fixed work
+budget. Selectivity depends on the actual data; even eight-byte fragments can
+be common, so pruning does not guarantee that a longer literal fits a budget.
 
 ## Search across checkpoints and recent writes
 

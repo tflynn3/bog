@@ -1,0 +1,37 @@
+# Monitor Bog
+
+Bog serves OpenMetrics on the normal HTTP listener. Scrape it from a trusted
+network or through an authenticated access layer; the listener has no built-in
+authentication.
+
+```sh
+curl -i http://127.0.0.1:8080/metrics
+```
+
+`GET /metrics` returns OpenMetrics text with `Cache-Control: no-store` and a
+final `# EOF`. Other methods return 405 with `Allow: GET`. Measurements are
+local to the running process; search histogram counters reset on restart.
+
+| Gauge | Meaning |
+| --- | --- |
+| `bog_write_ready` | 1 when the write readiness probe reports ready, otherwise 0. |
+| `bog_write_disk_full` | 1 when the probe reports disk full, otherwise 0. |
+| `bog_filesystem_available_bytes` | Available bytes on the active data filesystem. |
+| `bog_process_resident_memory_bytes` | Current process resident memory in bytes. |
+| `bog_memory_budget_bytes` | Configured service memory budget in bytes. |
+
+The filesystem and resident-memory gauges are omitted when their measurements
+are unavailable, so a missing series should not be interpreted as zero. Use
+`GET /ready` and `GET /statusz` for readiness and diagnostic details, and
+`GET /checkpointz` for checkpoint and WAL status. See [storage operations](storage-operations.md)
+for disk-full recovery and startup diagnostics.
+
+`bog_search_duration_seconds` is a cumulative histogram of completed search
+requests. Its `route` label is `query` or `events`; `result` is `match`,
+`empty`, `work_budget`, or `other`. The `other` category includes errors and
+failed delivery. Buckets have upper bounds 0.01, 0.1, 1, 5, and `+Inf`
+seconds, with `_count` and `_sum` series. The labels do not contain query text
+or user input. Compare rates and duration distributions over time, and use
+[query admission](../query-admission.md) and [raw search guidance](raw-search.md)
+to investigate work-budget refusals. A work-budget refusal does not establish
+that a search has no matches.

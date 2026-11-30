@@ -12,6 +12,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Authentication and HTTP Activity events derived from supported log lines.
 - Inspect database status, search history, and follow newly committed rows in the browser.
+- Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
 - Check Linux storage prerequisites and diagnose startup failures before the listener opens.
 
 ## Quickstart
@@ -68,6 +69,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `GET /ready` | Report write readiness and its reason |
 | `GET /statusz` | Report database, write, event-search, disk and memory status as JSON |
 | `GET /checkpointz` | Report checkpoint rows, storage sizes and WAL retirement as JSON |
+| `GET /metrics` | Expose OpenMetrics storage, memory, and search measurements |
 | `GET /` | Browser UI |
 
 Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain exactly one string `ts` and one string `line`; timestamps are RFC3339 with an explicit zone and at most nine fractional digits. The whole batch is validated before writing. Invalid or empty batches return 400, oversized batches 413, and capacity or confirmed disk-full failures 503. An uncertain commit terminates the process; a lost response can leave the outcome unknown, and retries can duplicate rows. See [ingest retries](docs/ingest-retries.md).
@@ -95,6 +97,8 @@ curl 'http://127.0.0.1:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:
 
 Event rows include the original line and mapped `event` object. URL-encode filter values; HTTP paths preserve percent escapes and omit the query string. Event search returns a single response without a cursor and shares query admission and work limits. All ingested lines remain available to raw search. If the first matching row cannot fit the response limit, search returns 422; exhausted query work returns 503.
 
+Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search duration histograms. See the [monitoring guide](docs/guides/monitoring.md) for metric names, labels, and missing measurements.
+
 ## Browser UI
 
 The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. During event-index recovery the status indicates that raw search remains available. The UI uses the same unauthenticated listener as the API.
@@ -107,7 +111,7 @@ For preflight, disk-full recovery, startup diagnostics, and restoring file acces
 
 ## Documentation Index
 
-- [Storage operations and recovery](docs/guides/storage-operations.md)
+- [Storage operations and recovery](docs/guides/storage-operations.md) and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)
 - [Searching raw logs for incident markers](docs/guides/raw-search.md)

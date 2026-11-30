@@ -30,6 +30,7 @@ func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File,
 	browser := httpapi.NewBrowserHandler(status)
 	mux.Handle("/{$}", browser)
 	mux.Handle("/statusz", browser)
+	mux.HandleFunc("/metrics", api.MetricsHandler(metricsGaugeProvider(handler.Snapshot, processRSS)))
 	mux.Handle("/tail", liveHandler(ctx, s.wal))
 	mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
 	if capacity {

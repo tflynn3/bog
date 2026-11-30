@@ -111,7 +111,25 @@ func (a *API) handler(concurrency int) http.Handler {
 	mux.HandleFunc("/ingest", a.ingest)
 	queryRoutes := http.NewServeMux()
 	queryRoutes.HandleFunc("/query", a.query)
+	queryRoutes.HandleFunc("/timeline", a.timeline)
 	admitted := queryAdmission(concurrency, queryRoutes)
+	mux.Handle("/timeline", queryGET(admitted))
+	mux.HandleFunc("/ui/timeline-watch.js", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		b, err := browserAssets.ReadFile("browser/timeline-watch.js")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		if _, err := w.Write(b); err != nil {
+			return
+		}
+	})
 	query := a.observeSearch(searchRouteQuery, admitted)
 	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

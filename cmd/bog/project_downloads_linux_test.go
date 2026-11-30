@@ -176,6 +176,7 @@ func testProjectReport(t *testing.T, base string, request projectDownloadClient)
 		foreign  = "app=api user=ana id=B1"
 		timeline = projectDownloadA + "/timeline?" + volumeBounds + "&key=user&value=ana"
 		report   = projectDownloadA + "/timeline/report"
+		owner    = `form="timeline-report-form"`
 	)
 	first := projectDownloadRow(1, match)
 	request("POST", projectDownloadA+"/ingest", "writer", volumePayload(t, first, projectDownloadRow(3, neighbor)), 204)
@@ -190,13 +191,13 @@ func testProjectReport(t *testing.T, base string, request projectDownloadClient)
 		!strings.Contains(view, neighbor) || strings.Contains(view, foreign) {
 		t.Fatalf("unexpected project timeline baseline: %v %s", h, view)
 	}
-	_, form, ok := strings.Cut(view, `<form id="timeline-report-form" method="post" action="`+report+`">`)
-	if !ok {
-		t.Fatalf("timeline did not advertise the project report form: %s", view)
-	}
-	form, _, ok = strings.Cut(form, "</form>")
-	if !ok || !strings.Contains(form, "Download incident report") {
-		t.Fatalf("timeline report form has no submit button: %s", form)
+	before, results, foundResults := strings.Cut(view, `<section id="timeline-results"`)
+	results, _, closedResults := strings.Cut(results, "</section>")
+	_, form, foundForm := strings.Cut(before, `<form id="timeline-report-form" method="post" action="`+report+`">`)
+	form, _, closedForm := strings.Cut(form, "</form>")
+	if !foundResults || !closedResults || !foundForm || !closedForm || strings.Contains(form, owner) ||
+		!strings.Contains(results, `<button type="submit" `+owner+`>Download incident report</button>`) {
+		t.Fatalf("timeline did not advertise a separate report form with a form-owned download button: %s", view)
 	}
 	hidden := regexp.MustCompile(`<input type="hidden" name="([a-z]+)" value="([^"]*)">`)
 	fields := url.Values{}
@@ -211,30 +212,34 @@ func testProjectReport(t *testing.T, base string, request projectDownloadClient)
 		t.Fatalf("advertised filters = %v, want %v", fields, wantFields)
 	}
 	articles := regexp.MustCompile(`(?s)<article data-row-id="[^"]+" class="timeline-match">(.*?)</article>`)
-	matches := articles.FindAllStringSubmatch(form, -1)
+	matches := articles.FindAllStringSubmatch(results, -1)
 	if len(matches) != 1 {
-		t.Fatalf("expected one result article: %s", form)
+		t.Fatalf("expected one result article: %s", results)
 	}
-	raw := regexp.MustCompile(`(?s)<pre>(.*?)</pre>`).FindAllStringSubmatch(matches[0][1], -1)
-	if len(raw) != 1 || html.UnescapeString(raw[0][1]) != match || strings.Contains(matches[0][1], neighbor) {
-		t.Fatalf("expected one unambiguous raw match in the result article, got %v: %s", raw, matches[0][1])
+	article := matches[0][1]
+	ts := first.TS.Format(time.RFC3339Nano)
+	stamp := `<time datetime="` + ts + `">` + ts + `</time>`
+	if strings.Count(article, "<pre>") != 1 || strings.Contains(article, neighbor) ||
+		!strings.Contains(article, `<tr><th scope="row">Match</th><td>`+stamp+`<pre>`+match+`</pre></td></tr>`) {
+		t.Fatalf("expected one Match row with its timestamp and exact raw line: %s", article)
 	}
-	checkboxes := regexp.MustCompile(`<input type="checkbox" name="row" value="([0-9a-f]{64})">`)
-	selection := checkboxes.FindAllStringSubmatch(matches[0][1], -1)
-	if len(selection) != 1 || len(checkboxes.FindAllStringSubmatch(form, -1)) != 1 {
-		t.Fatalf("expected one selection control in the matching article: %s", form)
+	checkboxes := regexp.MustCompile(`<input type="checkbox" name="row" value="([0-9a-f]{64})" ` + owner + `>`)
+	selection := checkboxes.FindAllStringSubmatch(article, -1)
+	if len(selection) != 1 || strings.Count(view, `name="row"`) != 1 {
+		t.Fatalf("expected one form-owned selection control in the matching article: %s", results)
 	}
 	fields.Set("row", selection[0][1])
 
-	h, denied := request("POST", report, "reader", fields.Encode(), 403)
-	if h.Get("Content-Disposition") != "" || denied != "forbidden\n" {
-		t.Fatalf("search-only report denial: %v %q", h, denied)
+	for _, account := range []string{"reader", "exporter"} {
+		h, denied := request("POST", report, account, fields.Encode(), 403)
+		if h.Get("Content-Disposition") != "" || denied != "forbidden\n" {
+			t.Fatalf("report denial as %s: %v %q", account, h, denied)
+		}
 	}
 	h, attachment := request("POST", report, "analyst", fields.Encode(), 200)
-	ts := first.TS.Format(time.RFC3339Nano)
 	if h.Get("Content-Disposition") != `attachment; filename="incident-report.html"` ||
 		h.Get("Content-Type") != "text/html; charset=utf-8" || strings.Count(attachment, "<article ") != 1 ||
-		strings.Count(attachment, match) != 1 || !strings.Contains(attachment, `<time datetime="`+ts+`">`+ts+"</time>") ||
+		strings.Count(attachment, match) != 1 || !strings.Contains(attachment, stamp) ||
 		!strings.Contains(attachment, `<th scope="row">Match</th><td><pre>`+match+`</pre>`) ||
 		!strings.Contains(attachment, `<th scope="row">Next</th><td><pre>`+neighbor+`</pre>`) ||
 		!strings.Contains(attachment, `<dt>class_uid</dt> <dd>3002</dd>`) ||
@@ -301,14 +306,26 @@ import json
 import os
 from pathlib import Path
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 chromium, timeline, match, neighbor, foreign = sys.argv[1:]
 repair = 'app=db context=backfill <script>throw "raw"</script> & result'
+new_match = 'app=worker user=ana id=A3'
 artifacts = Path(os.environ.get("BOG_UI_ARTIFACTS_DIR", "."))
 credentials = {"username": "analyst", "password": "fixture-analyst"}
+origin = urlsplit(timeline)
+filters = dict(parse_qsl(origin.query))
+auth = base64.b64encode(b"writer:fixture-writer").decode("ascii")
+
+def ingest(page, second, line):
+    response = page.request.post(f"{origin.scheme}://{origin.netloc}/projects/a/ingest",
+                                 headers={"Authorization": f"Basic {auth}"},
+                                 data=json.dumps({"ts": f"2026-01-02T00:00:0{second}Z", "line": line}) + "\n",
+                                 timeout=2000)
+    assert response.status == 204, response.status
+
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=chromium, args=["--no-sandbox"], timeout=10000)
     with browser.new_context(http_credentials=credentials, java_script_enabled=False) as context:
@@ -319,6 +336,7 @@ with sync_playwright() as playwright:
         expect(result.locator("pre")).to_have_text(match)
         expect(result.get_by_role("checkbox")).to_have_count(1)
         result.get_by_role("checkbox").check()
+        page.get_by_label("Value").fill("unsubmitted")
         with page.expect_download() as download:
             page.get_by_role("button", name="Download incident report").click()
         assert download.value.suggested_filename == "incident-report.html"
@@ -332,9 +350,13 @@ with sync_playwright() as playwright:
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
         assert page.goto(timeline).status == 200
-        result = page.locator("#timeline-results > article")
+        results = page.locator("#timeline-results")
+        result = results.locator("article").first
         checkbox = result.get_by_role("checkbox")
-        adjacent = page.locator("#timeline-results > .timeline-adjacent")
+        adjacent = results.locator(":scope > .timeline-adjacent").first
+        form = page.locator("#timeline-report-form")
+        submit = results.get_by_role("button", name="Download incident report")
+        expect(form.locator("#timeline-results, button, input[type=checkbox]")).to_have_count(0)
         expect(adjacent).to_be_hidden()
         result.locator("summary").click()
         expect(adjacent.locator("pre")).to_have_text(neighbor)
@@ -345,19 +367,14 @@ with sync_playwright() as playwright:
         page.get_by_role("button", name="Watch", exact=True).click()
         checkbox.focus()
 
-        origin = urlsplit(timeline)
-        auth = base64.b64encode(b"writer:fixture-writer").decode("ascii")
-        response = page.request.post(f"{origin.scheme}://{origin.netloc}/projects/a/ingest",
-                                     headers={"Authorization": f"Basic {auth}"},
-                                     data=json.dumps({"ts": "2026-01-02T00:00:02Z", "line": repair}) + "\n",
-                                     timeout=2000)
-        assert response.status == 204, response.status
+        ingest(page, 2, repair)
         expect(adjacent.locator("pre")).to_have_text(repair, timeout=8000)
         expect(result).to_have_attribute("data-row-id", row_id)
         expect(result.locator("pre")).to_have_text(match)
         expect(checkbox).to_be_checked()
         expect(checkbox).to_be_focused()
         expect(checkbox).to_have_value(token)
+        assert form.evaluate("form => Object.fromEntries(new FormData(form))") == {**filters, "row": token}
         expect(adjacent.locator("script")).to_have_count(0)
         page.get_by_role("button", name="Stop Watch").click()
         for width, height in ((1280, 800), (390, 844)):
@@ -365,6 +382,49 @@ with sync_playwright() as playwright:
             assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
             if os.environ.get("BOG_UI_ARTIFACTS_DIR") and artifacts.is_dir():
                 page.screenshot(path=artifacts / f"project-timeline-{width}.png")
+
+        # Exercise a changed selection token in a refreshed article with the same stable ID.
+        replacement = ("1" if token[0] == "0" else "0") + token[1:]
+
+        def replace_token(route):
+            response = route.fetch(timeout=5000)
+            if response.status == 200:
+                body = response.text()
+                field = f'name="row" value="{token}"'
+                assert body.count(field) == 1, field
+                route.fulfill(response=response, body=body.replace(field, f'name="row" value="{replacement}"'))
+            else:
+                route.fulfill(response=response)
+
+        watch_route = "**/projects/a/timeline/watch?*"
+        page.route(watch_route, replace_token)
+        page.get_by_role("button", name="Resume Watch").click()
+        ingest(page, 4, new_match)
+        expect(checkbox).to_have_value(replacement, timeout=8000)
+        page.get_by_role("button", name="Stop Watch").click()
+        page.unroute(watch_route, replace_token)
+        expect(results.locator("input:checked")).to_have_count(0)
+        prompt = form.locator("#timeline-report-selection")
+        expect(prompt).to_contain_text("Select entries again")
+        expect(submit).to_be_disabled()
+        assert form.evaluate("""form => {
+            let prevented = false;
+            form.addEventListener('submit', event => { prevented = event.defaultPrevented; }, {once: true});
+            form.requestSubmit();
+            return prevented;
+        }"""), "invalidated selection did not block submission"
+
+        new_result = results.locator("article").filter(has_text=new_match)
+        new_checkbox = new_result.get_by_role("checkbox")
+        new_checkbox.check()
+        expect(prompt).to_be_empty()
+        expect(submit).to_be_enabled()
+        assert form.evaluate("form => Object.fromEntries(new FormData(form))") == {**filters, "row": new_checkbox.input_value()}
+        with page.expect_download() as download:
+            submit.click()
+        assert download.value.suggested_filename == "incident-report.html"
+        report = download.value.path().read_text(encoding="utf-8")
+        assert report.count(new_match) == 1 and neighbor in report and match not in report and foreign not in report
         assert not errors, errors
     browser.close()
 `

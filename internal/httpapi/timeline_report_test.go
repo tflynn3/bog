@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -29,6 +30,14 @@ var (
 	reportTestHidden   = regexp.MustCompile(`<input type="hidden" name="([^"]+)" value="([^"]*)">`)
 )
 
+func reportTestFields(form string) url.Values {
+	fields := url.Values{}
+	for _, input := range reportTestHidden.FindAllStringSubmatch(form, -1) {
+		fields.Add(input[1], html.UnescapeString(input[2]))
+	}
+	return fields
+}
+
 func reportTestForm(rows ...string) url.Values {
 	return url.Values{"start": {reportTestStart}, "end": {""}, "key": {"user"}, "value": {"ana"}, "row": rows}
 }
@@ -48,11 +57,7 @@ func reportTestIDs(t *testing.T, a *API, filter url.Values, want int) []string {
 	if w.Code != http.StatusOK || !found || !closed || strings.Contains(form, "<noscript>") {
 		t.Fatalf("timeline status %d, expected an ordinary report form: %s", w.Code, w.Body.String())
 	}
-	fields := reportTestHidden.FindAllStringSubmatch(form, -1)
-	got := url.Values{}
-	for _, field := range fields {
-		got.Add(field[1], html.UnescapeString(field[2]))
-	}
+	got := reportTestFields(form)
 	hidden := url.Values{"start": {filter.Get("start")}, "end": {filter.Get("end")}, "key": {filter.Get("key")}, "value": {filter.Get("value")}}
 	if got.Encode() != hidden.Encode() {
 		t.Fatalf("hidden filter = %v, want %v", got, hidden)
@@ -163,7 +168,16 @@ func TestTimelineReportSnapshotOrderAndContext(t *testing.T) {
 
 func TestBoundedProjectTimelineSeparatesMatchesFromContext(t *testing.T) {
 	source := &watchTestSource{}
-	const first, second = "user=ana first", "user=ana second"
+	const (
+		first        = "user=ana first"
+		second       = "user=ana second"
+		timeline     = "/projects/a/timeline"
+		report       = timeline + "/report"
+		formStart    = `<form id="timeline-report-form" method="post" action="` + report + `">`
+		resultsStart = `<section id="timeline-results"`
+		owner        = `form="timeline-report-form"`
+		timestamp    = `<time datetime="2026-01-02T00:00:01Z">2026-01-02T00:00:01Z</time>`
+	)
 	source.append(0, "previous <script>")
 	source.append(1, first)
 	source.append(1, second)
@@ -171,52 +185,96 @@ func TestBoundedProjectTimelineSeparatesMatchesFromContext(t *testing.T) {
 	source.append(3, "excluded")
 	a := NewWithPageSource(source, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget)
 	closeRetirementTestAPI(t, a)
+	scope := ProjectScope("a")
+	policy := &streampolicy.Engine{}
+	if err := policy.Activate(streampolicy.Revision{
+		Number:  1,
+		Streams: []streampolicy.StreamPolicy{{Scope: scope}},
+		Grants: []streampolicy.Grant{
+			{Principal: "reader", Scope: scope, Query: true},
+			{Principal: "analyst", Scope: scope, Query: true, Export: true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	password := sha256.Sum256([]byte("fixture"))
+	handler := NewProjectHandler(policy, map[string][32]byte{"reader": password, "analyst": password},
+		map[string]ProjectHandlers{"a": {API: a}})
 
-	for _, canExport := range []bool{false, true} {
-		t.Run(fmt.Sprintf("export=%t", canExport), func(t *testing.T) {
-			ctx := context.WithValue(t.Context(), projectCursorScopeKey{}, projectCursorScope{account: "analyst", project: "a"})
-			if canExport {
-				ctx = context.WithValue(ctx, projectExportAccessKey{}, projectExportAccess{policy: &streampolicy.Engine{}})
-			}
+	for _, account := range []string{"reader", "analyst"} {
+		t.Run(account, func(t *testing.T) {
+			canExport := account == "analyst"
 			filter := reportTestForm()
 			filter.Set("end", watchTestStart.Add(3*time.Second).Format(time.RFC3339))
-			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/timeline?"+filter.Encode(), nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, timeline+"?"+filter.Encode(), nil)
+			req.SetBasicAuth(account, "fixture")
 			w := httptest.NewRecorder()
-			a.ServeHTTP(w, req)
+			handler.ServeHTTP(w, req)
 			body := w.Body.String()
-			results := strings.Split(body, "<article ")[1:]
-			if w.Code != http.StatusOK || len(results) != 2 || strings.Contains(body, "<script>") || strings.Contains(body, "excluded") {
+			before, results, found := strings.Cut(body, resultsStart)
+			results, _, closed := strings.Cut(results, "</section>")
+			articles := strings.Split(results, "<article ")[1:]
+			if w.Code != http.StatusOK || !found || !closed || len(articles) != 2 ||
+				strings.Contains(body, "<script>") || strings.Contains(body, "excluded") {
 				t.Fatalf("unexpected bounded timeline: %d %s", w.Code, body)
 			}
+			var fields url.Values
+			if canExport {
+				_, form, found := strings.Cut(before, formStart)
+				form, _, closed := strings.Cut(form, "</form>")
+				if !found || !closed || strings.Contains(form, owner) || strings.Count(body, `name="row"`) != len(articles) ||
+					!strings.Contains(results, `<button type="submit" `+owner+`>Download incident report</button>`) {
+					t.Fatalf("expected a separate report form and form-owned result controls: %s", body)
+				}
+				fields = reportTestFields(form)
+				if fields.Encode() != filter.Encode() {
+					t.Fatalf("advertised filters = %v, want %v", fields, filter)
+				}
+			} else if strings.Contains(body, formStart) || strings.Contains(body, `name="row"`) || strings.Contains(body, "Download incident report") {
+				t.Fatalf("search-only timeline advertises report controls: %s", body)
+			}
+			var selection string
 			for i, want := range []struct {
 				line, previous, next string
 			}{
 				{first, "previous &lt;script&gt;", second},
 				{second, first, "next &lt;script&gt;"},
 			} {
-				article, adjacent, found := strings.Cut(results[i], "</article>")
+				article, adjacent, found := strings.Cut(articles[i], "</article>")
 				if !found || strings.Count(article, "<pre>") != 1 ||
-					!strings.Contains(article, `<th scope="row">Match</th><td><pre>`+want.line+`</pre></td>`) {
+					!strings.Contains(article, `<th scope="row">Match</th><td>`+timestamp+`<pre>`+want.line+`</pre></td>`) {
 					t.Fatalf("article %d does not identify one exact match: %s", i, article)
 				}
 				pos := PagePosition("2026-01-02T00:00:01Z/" + strconv.Itoa(i+1))
 				if !strings.HasPrefix(article, `data-row-id="`+string(pos)+`"`) {
 					t.Fatalf("article %d has an unexpected stable ID: %s", i, article)
 				}
-				var ids, wantIDs []string
-				for _, input := range reportTestCheckbox.FindAllStringSubmatch(article, -1) {
-					ids = append(ids, input[1])
-				}
 				if canExport {
-					wantIDs = []string{timelineReportRowID(pos)}
-				}
-				if !slices.Equal(ids, wantIDs) {
-					t.Fatalf("article %d has unexpected selection IDs: %v", i, ids)
+					inputs := reportTestCheckbox.FindAllStringSubmatch(article, -1)
+					if len(inputs) != 1 || inputs[0][1] != timelineReportRowID(pos) ||
+						!strings.Contains(article, inputs[0][0]+` `+owner+`>`) {
+						t.Fatalf("article %d has incorrect report ownership or selection: %s", i, article)
+					}
+					selection = inputs[0][1]
 				}
 				previous := strings.Index(adjacent, `<th scope="row">Previous</th><td><pre>`+want.previous+`</pre>`)
 				next := strings.Index(adjacent, `<th scope="row">Next</th><td><pre>`+want.next+`</pre>`)
 				if previous < 0 || next <= previous {
 					t.Fatalf("article %d has incorrect adjacent context: %s", i, adjacent)
+				}
+			}
+			if canExport {
+				fields.Set("row", selection)
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, report, strings.NewReader(fields.Encode()))
+				req.SetBasicAuth(account, "fixture")
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				body := w.Body.String()
+				if w.Code != http.StatusOK || w.Header().Get("Content-Disposition") != `attachment; filename="incident-report.html"` ||
+					strings.Count(body, `<th scope="row">Match</th>`) != 1 ||
+					!strings.Contains(body, `<th scope="row">Match</th><td><pre>`+second+`</pre>`) {
+					t.Fatalf("unexpected report for the selected second match: %d %v %s", w.Code, w.Header(), body)
 				}
 			}
 		})

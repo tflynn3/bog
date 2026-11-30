@@ -10,7 +10,7 @@
   report?.addEventListener('submit', event => {
     if (selectionInvalidated) event.preventDefault();
   });
-  report?.addEventListener('change', event => {
+  results.addEventListener('change', event => {
     if (!selectionInvalidated || !event.target.matches(selectionInput) || !event.target.checked) return;
     selectionInvalidated = false;
     selectionStatus.textContent = '';
@@ -165,7 +165,8 @@
       const selection = child.querySelector(selectionInput);
       const oldSelection = old.querySelector(selectionInput);
       if (selection && oldSelection) selection.checked = oldSelection.checked;
-      return old.isEqualNode(child) || updateContext(old, child) ? old : child;
+      const sameSelection = selection ? selection.isEqualNode(oldSelection) : !oldSelection;
+      return old.isEqualNode(child) || (sameSelection && updateContext(old, child)) ? old : child;
     });
 
     const retained = new Set(children);

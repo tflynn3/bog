@@ -11,6 +11,7 @@
     form { align-items: end; margin-bottom: 1.25rem; }
     #timeline-results > h2 { margin-top: 0; }
     #timeline-report-form { display: block; }
+    #timeline-report-form:not(:has(#timeline-results)) { margin-bottom: 0; }
     #timeline-report-selection:not(:empty) { margin-bottom: .75rem; }
     .timeline-report-actions {
       display: flex;
@@ -98,12 +99,13 @@
     <input type="hidden" name="key" value="{{.Key}}">
     <input type="hidden" name="value" value="{{.Value}}">
     <div id="timeline-report-selection" aria-live="polite"></div>
+  {{if .Prefix}}</form>{{end}}
   {{end}}
   <section id="timeline-results" aria-label="Timeline results">
     {{if .Searched}}
     <header class="timeline-report-actions">
       <h2>Results</h2>
-      {{if .CanReport}}<button type="submit" {{if not .Rows}}disabled{{end}}>Download incident report</button>{{end}}
+      {{if .CanReport}}<button type="submit"{{if .Prefix}} form="timeline-report-form"{{end}}{{if not .Rows}} disabled{{end}}>Download incident report</button>{{end}}
     </header>
     {{else}}
     <h2>Results</h2>
@@ -117,11 +119,10 @@
       {{range .Rows}}
       {{$ts := .Row.TS.Format "2006-01-02T15:04:05.999999999Z07:00"}}
       <article data-row-id="{{.Position}}" class="timeline-match">
-        {{if $adjacentContext}}<time datetime="{{$ts}}">{{$ts}}</time>{{end}}
         <table class="timeline-raw" aria-label="Raw lines">
           <tbody>
             {{if and .HasPrevious (not $adjacentContext)}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
-            <tr><th scope="row">Match</th><td>{{if not $adjacentContext}}<time datetime="{{$ts}}">{{$ts}}</time>{{end}}{{template "rawLine" .Row.Line}}
+            <tr><th scope="row">Match</th><td><time datetime="{{$ts}}">{{$ts}}</time>{{template "rawLine" .Row.Line}}
         {{- if $adjacentContext}}</td></tr></tbody></table>{{end}}
         {{if and $showOCSF .Event.ClassUID}}
         <div class="timeline-ocsf">{{template "ocsfFields" .Event}}</div>
@@ -138,7 +139,7 @@
             </div>
           </div>
         </details>
-        {{if $.CanReport}}<label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"> Include in report</label>{{end}}
+        {{if $.CanReport}}<label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"{{if $.Prefix}} form="timeline-report-form"{{end}}> Include in report</label>{{end}}
         {{if not $adjacentContext}}
             </td></tr>
             {{if .HasNext}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}
@@ -159,7 +160,7 @@
       <p>Choose an identifier and time range to search.</p>
     {{end}}
   </section>
-  {{if and .Searched .CanReport}}</form>{{end}}
+  {{if and .Searched .CanReport (not .Prefix)}}</form>{{end}}
 </main>
 </body>
 </html>

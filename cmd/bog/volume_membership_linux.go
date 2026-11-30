@@ -328,7 +328,7 @@ func requireSingleVolume(root *os.Root) error {
 		return err
 	}
 	if m != nil {
-		return fmt.Errorf("registered data directories %q and %q must be supplied together as -data-dir and -additional-data-dir, respectively",
+		return fmt.Errorf("multi-volume registered data directories %q and %q must be supplied together as -data-dir and -additional-data-dir, respectively",
 			m.Original.Path, m.Additional.Path)
 	}
 	// A stage without a final record is an interrupted registration. Fence

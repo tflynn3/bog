@@ -188,12 +188,13 @@ func TestVolumeStartupRefusesIncompleteInputs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	assertRefusal := func(dir, affected, diagnostic string, args ...string) {
+	assertRefusal := func(dir, affected, diagnostic string, args ...string) string {
 		t.Helper()
 		msg := runFailingStartup(t, binary, dir, client, 1, args...)
 		if !strings.Contains(msg, affected) || !strings.Contains(msg, diagnostic) {
 			t.Fatalf("diagnostic %q, want %q and %q", msg, affected, diagnostic)
 		}
+		return msg
 	}
 	hidden := filepath.Join(filepath.Dir(b), "dirty-entry")
 	if err := os.WriteFile(filepath.Join(b, ".keep"), nil, 0600); err != nil {
@@ -215,8 +216,8 @@ func TestVolumeStartupRefusesIncompleteInputs(t *testing.T) {
 		name, dir, affected, diagnostic string
 		args                            []string
 	}{
-		{"lone A", a, b, "must be supplied together", nil},
-		{"lone B", b, a, "must be supplied together", nil},
+		{"lone A", a, b, "multi-volume", nil},
+		{"lone B", b, a, "multi-volume", nil},
 		{"roles swapped", b, a, "registered as additional", []string{"-additional-data-dir", a}},
 		{"export original", a, a, "multi-volume", []string{"-export-stopped"}},
 		{"export additional", b, b, "multi-volume", []string{"-export-stopped"}},
@@ -225,7 +226,14 @@ func TestVolumeStartupRefusesIncompleteInputs(t *testing.T) {
 		{"verify additional", b, b, "multi-volume", []string{"-verify-upgrade-from", "unused"}},
 		{"verify expanded", a, b, "multi-volume", []string{"-verify-upgrade-from", "unused", "-additional-data-dir", b}},
 	} {
-		t.Run(test.name, func(t *testing.T) { assertRefusal(test.dir, test.affected, test.diagnostic, test.args...) })
+		t.Run(test.name, func(t *testing.T) {
+			msg := assertRefusal(test.dir, test.affected, test.diagnostic, test.args...)
+			if test.name == "lone A" || test.name == "lone B" {
+				if !strings.Contains(msg, test.dir) || !strings.Contains(msg, "must be supplied together") {
+					t.Fatalf("diagnostic %q, want supplied path %q and flag guidance", msg, test.dir)
+				}
+			}
+		})
 	}
 	for _, path := range []string{a, b} {
 		t.Run("missing or replaced "+filepath.Base(filepath.Dir(path)), func(t *testing.T) {
@@ -234,6 +242,9 @@ func TestVolumeStartupRefusesIncompleteInputs(t *testing.T) {
 			assertRefusal(a, path, "no such file", "-additional-data-dir", b)
 			if err := os.Mkdir(path, 0700); err != nil {
 				t.Fatal(err)
+			}
+			if path == b {
+				assertRefusal(a, b, "identity changed", "-additional-data-dir", b)
 			}
 			// A copied marker alone cannot authorize a replacement inode.
 			data, err := os.ReadFile(filepath.Join(moved, volumeMembershipFile))

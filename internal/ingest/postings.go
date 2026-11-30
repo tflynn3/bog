@@ -14,7 +14,7 @@ import (
 // mapping rules. Increment the version when either changes.
 const (
 	PostingSize       = 40
-	EventIndexVersion = "BOGEVT01"
+	EventIndexVersion = "BOGEVT02"
 )
 
 // Posting locates a committed raw row. Offset, Aux and Check are

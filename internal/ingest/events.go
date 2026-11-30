@@ -3,7 +3,6 @@ package ingest
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -47,62 +46,73 @@ func (f EventFilter) Matches(e Event) bool {
 }
 
 var (
-	sshPassword = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) [^[:space:]]+ sshd\[[0-9]+\]: (Accepted|Failed) password for (invalid user )?([^[:space:]]+) from ([0-9.]+) port ([0-9]+) ssh2$`)
-	commonLog   = regexp.MustCompile(`^([0-9.]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "([!#$%&'*+.^_\x60|~0-9A-Za-z-]+) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
+	sshSignIn = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) [^[:space:]]+ sshd\[[0-9]+\]: ` +
+		`(Accepted|Failed) (password|publickey) for (invalid user )?([^[:space:]]+) from ([0-9A-Fa-f:.]+) port ([0-9]+) ssh2` +
+		`(: [^[:space:]]+ (?:SHA256|MD5):[^[:space:]]+)?$`)
+	commonLog = regexp.MustCompile(`^([0-9A-Fa-f:.]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "([!#$%&'*+.^_\x60|~0-9A-Za-z-]+) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
 )
 
-// MapEvent recognizes IPv4 OpenSSH password sign-ins in traditional syslog
-// and IPv4 requests in Common Log Format. The ingest timestamp is authoritative.
+// MapEvent recognizes OpenSSH password and public-key sign-ins in traditional
+// syslog and requests in Common Log Format. The ingest timestamp is authoritative.
 func MapEvent(line string) (Event, bool) {
 	if len(line) == 0 {
 		return Event{}, false
 	}
 	switch line[0] {
 	case 'J', 'F', 'M', 'A', 'S', 'O', 'N', 'D':
-		if !strings.Contains(line, " sshd[") {
-			return Event{}, false
-		}
-		m := sshPassword.FindStringSubmatch(line)
-		if m == nil || !ipv4(m[5]) {
-			return Event{}, false
-		}
-		if _, err := time.Parse(time.Stamp, m[1]); err != nil {
-			return Event{}, false
-		}
-		port, err := strconv.ParseUint(m[6], 10, 16)
-		if err != nil || port == 0 {
-			return Event{}, false
-		}
-		status := Failure
-		if m[2] == "Accepted" {
-			if m[3] != "" {
-				return Event{}, false
+		if strings.Contains(line, " sshd[") {
+			if event, ok := mapSSHSignIn(line); ok {
+				return event, true
 			}
-			status = Success
 		}
-		return Event{ClassUID: Authentication, SourceIP: m[5], User: m[4], Status: status}, true
-	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		m := commonLog.FindStringSubmatch(line)
-		if m == nil || !ipv4(m[1]) {
-			return Event{}, false
-		}
-		if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2]); err != nil {
-			return Event{}, false
-		}
-		code, err := strconv.Atoi(m[5])
-		if err != nil || code < 100 || code > 599 {
-			return Event{}, false
-		}
-		path, _, _ := strings.Cut(m[4], "?")
-		return Event{ClassUID: HTTPActivity, SourceIP: m[1], Method: m[3], Path: path, Code: code}, true
-	default:
-		return Event{}, false
 	}
+	return mapCommonLog(line)
 }
 
-func ipv4(s string) bool {
-	addr, err := netip.ParseAddr(s)
-	return err == nil && addr.Is4()
+func mapSSHSignIn(line string) (Event, bool) {
+	m := sshSignIn.FindStringSubmatch(line)
+	if m == nil || (m[3] == "password" && m[8] != "") {
+		return Event{}, false
+	}
+	ip := NormalizeIP(m[6])
+	if ip == "" {
+		return Event{}, false
+	}
+	if _, err := time.Parse(time.Stamp, m[1]); err != nil {
+		return Event{}, false
+	}
+	port, err := strconv.ParseUint(m[7], 10, 16)
+	if err != nil || port == 0 {
+		return Event{}, false
+	}
+	status := Failure
+	if m[2] == "Accepted" {
+		if m[4] != "" {
+			return Event{}, false
+		}
+		status = Success
+	}
+	return Event{ClassUID: Authentication, SourceIP: ip, User: m[5], Status: status}, true
+}
+
+func mapCommonLog(line string) (Event, bool) {
+	m := commonLog.FindStringSubmatch(line)
+	if m == nil {
+		return Event{}, false
+	}
+	ip := NormalizeIP(m[1])
+	if ip == "" {
+		return Event{}, false
+	}
+	if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2]); err != nil {
+		return Event{}, false
+	}
+	code, err := strconv.Atoi(m[5])
+	if err != nil || code < 100 || code > 599 {
+		return Event{}, false
+	}
+	path, _, _ := strings.Cut(m[4], "?")
+	return Event{ClassUID: HTTPActivity, SourceIP: ip, Method: m[3], Path: path, Code: code}, true
 }
 
 // IndexKey covers every permitted predicate combination with one lookup.

@@ -104,7 +104,7 @@ func writeLegacyEventSidecar(t *testing.T, path string) {
 	if len(data) < headerSize+sha256.Size || string(data[:len(version)]) != version {
 		t.Fatalf("invalid current sidecar header in %s", path)
 	}
-	body := append([]byte(ingest.EventIndexVersion), data[len(version):headerSize]...)
+	body := append([]byte("BOGEVT01"), data[len(version):headerSize]...)
 	postings := data[headerSize : len(data)-sha256.Size]
 	if len(postings)%ingest.PostingSize != 0 {
 		t.Fatalf("invalid posting payload in %s", path)

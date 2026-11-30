@@ -2,10 +2,14 @@ package backup
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 // RecoveryPoint identifies one pinned generation and exact committed suffix.
@@ -33,19 +37,40 @@ type segmentOpener interface {
 	OpenSegment(name string) (io.ReadCloser, error)
 }
 
+// Receipt identifies a published bundle by its total recovered row count and
+// the lowercase hexadecimal SHA-256 of the complete bog.backup metadata file.
+type Receipt struct {
+	Rows          uint64 `json:"rows"`
+	RecoveryPoint string `json:"recovery_point"`
+}
+
+// ValidDestinationName reports whether name is a single directory basename
+// outside the publisher's reserved staging namespace.
+func ValidDestinationName(name string) bool {
+	return name != "" && name != "." && name != ".." && filepath.IsLocal(name) &&
+		!strings.ContainsAny(name, "/\\\x00") && !strings.HasPrefix(strings.ToLower(name), stagingPrefix)
+}
+
 // ExportRecoveryView publishes a v2 bundle of the captured generation and
 // suffix. The limit is inclusive and checked before opening any view reader.
 // Destination publication uses the same protocol as Export and Restore.
 func ExportRecoveryView(ctx context.Context, view RecoveryView, destination string, maxSuffixBytes uint64) error {
+	_, err := ExportRecoveryViewWithReceipt(ctx, view, destination, maxSuffixBytes)
+	return err
+}
+
+// ExportRecoveryViewWithReceipt publishes a bundle using ExportRecoveryView's
+// protocol and returns its receipt only after successful publication.
+func ExportRecoveryViewWithReceipt(ctx context.Context, view RecoveryView, destination string, maxSuffixBytes uint64) (Receipt, error) {
 	return exportRecoveryView(ctx, view, destination, maxSuffixBytes, publish)
 }
 
-func exportRecoveryView(ctx context.Context, view RecoveryView, destination string, maxSuffixBytes uint64, publish publisher) error {
+func exportRecoveryView(ctx context.Context, view RecoveryView, destination string, maxSuffixBytes uint64, publish publisher) (Receipt, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return Receipt{}, err
 	}
 	if view == nil {
-		return errors.New("backup recovery view is required")
+		return Receipt{}, errors.New("backup recovery view is required")
 	}
 	point := view.Point()
 	m := metadata{
@@ -54,12 +79,13 @@ func exportRecoveryView(ctx context.Context, view RecoveryView, destination stri
 		tailSum: point.SuffixSHA256, v2: true, committedOrdinal: point.CommittedOrdinal,
 	}
 	if !validSuffixBounds(m.Point, m.committedOrdinal) {
-		return corrupt("invalid captured recovery point")
+		return Receipt{}, corrupt("invalid captured recovery point")
 	}
 	if uint64(m.tailSize()) > maxSuffixBytes {
-		return fmt.Errorf("backup suffix exceeds limit of %d bytes", maxSuffixBytes)
+		return Receipt{}, fmt.Errorf("backup suffix exceeds limit of %d bytes", maxSuffixBytes)
 	}
-	return publish(ctx, destination, func(stage *os.Root) error {
+	encoded := m.encode()
+	if err := publish(ctx, destination, func(stage *os.Root) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -81,8 +107,12 @@ func exportRecoveryView(ctx context.Context, view RecoveryView, destination stri
 		if err := exportSuffix(ctx, view, stage, m); err != nil {
 			return err
 		}
-		return writeBytes(stage, metadataName, m.encode())
-	})
+		return writeBytes(stage, metadataName, encoded)
+	}); err != nil {
+		return Receipt{}, err
+	}
+	sum := sha256.Sum256(encoded)
+	return Receipt{Rows: m.committedOrdinal, RecoveryPoint: hex.EncodeToString(sum[:])}, nil
 }
 
 type cancellableReadCloser struct {

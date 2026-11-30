@@ -305,6 +305,38 @@ func TestExportRecoveryViewRejectsInvalidSuffix(t *testing.T) {
 	}
 }
 
+func TestExportRecoveryViewReceipt(t *testing.T) {
+	f := newFixture(t)
+	suffix := f.wal[f.point.CoveredOffset:f.point.CommittedEnd]
+	view := memoryRecoveryView{fixture: f, tail: suffix, point: RecoveryPoint{
+		f.point.Generation, f.point.CoveredOffset, f.point.NextOrdinal,
+		f.point.CommittedEnd, uint64(len(f.rows)), sha256.Sum256(suffix),
+	}}
+	ctx := t.Context()
+	dest := filepath.Join(t.TempDir(), "published")
+	got, err := ExportRecoveryViewWithReceipt(ctx, view, dest, uint64(len(suffix)))
+	must(t, err)
+	raw, err := os.ReadFile(filepath.Join(dest, metadataName))
+	must(t, err)
+	sum := sha256.Sum256(raw)
+	if want := (Receipt{Rows: uint64(len(f.rows)), RecoveryPoint: hex.EncodeToString(sum[:])}); got != want {
+		t.Fatalf("receipt = %+v, want %+v", got, want)
+	}
+
+	// A failed durability confirmation can leave a valid destination, but
+	// only a publisher that confirmed success can issue a receipt.
+	syncErr := errors.New("injected post-rename sync failure")
+	uncertain := filepath.Join(t.TempDir(), "uncertain")
+	receipt, err := exportRecoveryView(ctx, view, uncertain, uint64(len(suffix)), func(ctx context.Context, dest string, fill func(*os.Root) error) error {
+		return publishWithOps(ctx, dest, fill, publicationOps{renameStage, func(*os.File) error { return syncErr }})
+	})
+	if receipt != (Receipt{}) || !errors.Is(err, ErrPublicationUncertain) || !errors.Is(err, syncErr) {
+		t.Fatalf("uncertain publication returned %+v, %v", receipt, err)
+	}
+	_, err = Verify(ctx, uncertain)
+	must(t, err)
+}
+
 func TestRecoveryViewEmptySuffixAndAdmission(t *testing.T) {
 	f := newFixture(t)
 	v := memoryRecoveryView{fixture: f, point: RecoveryPoint{

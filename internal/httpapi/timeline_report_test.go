@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -21,7 +23,10 @@ import (
 
 const reportTestStart = "2026-01-02T00:00:00Z"
 
-var reportTestCheckbox = regexp.MustCompile(`type="checkbox" name="row" value="([^"]+)"`)
+var (
+	reportTestCheckbox = regexp.MustCompile(`type="checkbox" name="row" value="([0-9a-f]{64})"`)
+	reportTestHidden   = regexp.MustCompile(`<input type="hidden" name="([^"]+)" value="([^"]*)">`)
+)
 
 func reportTestForm(rows ...string) url.Values {
 	return url.Values{"start": {reportTestStart}, "end": {""}, "key": {"user"}, "value": {"ana"}, "row": rows}
@@ -37,13 +42,32 @@ func reportTestIDs(t *testing.T, a *API, filter url.Values, want int) []string {
 	t.Helper()
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/timeline?"+filter.Encode(), nil))
-	inputs := reportTestCheckbox.FindAllStringSubmatch(w.Body.String(), -1)
-	if w.Code != http.StatusOK || len(inputs) != want {
-		t.Fatalf("timeline status %d with %d checkboxes, want %d: %s", w.Code, len(inputs), want, w.Body.String())
+	_, form, found := strings.Cut(w.Body.String(), `<form id="timeline-report-form" method="post" action="/timeline/report">`)
+	form, _, closed := strings.Cut(form, "</form>")
+	if w.Code != http.StatusOK || !found || !closed || strings.Contains(form, "<noscript>") {
+		t.Fatalf("timeline status %d, expected an ordinary report form: %s", w.Code, w.Body.String())
 	}
-	ids := make([]string, len(inputs))
-	for i, input := range inputs {
-		ids[i] = html.UnescapeString(input[1])
+	fields := reportTestHidden.FindAllStringSubmatch(form, -1)
+	got := url.Values{}
+	for _, field := range fields {
+		got.Add(field[1], html.UnescapeString(field[2]))
+	}
+	hidden := url.Values{"start": {filter.Get("start")}, "end": {filter.Get("end")}, "key": {filter.Get("key")}, "value": {filter.Get("value")}}
+	if got.Encode() != hidden.Encode() {
+		t.Fatalf("hidden filter = %v, want %v", got, hidden)
+	}
+	matches := strings.Split(form, `<tr><th scope="row">Match</th>`)[1:]
+	if len(matches) != want || strings.Count(form, `name="row"`) != want {
+		t.Fatalf("expected %d matches and %d checkboxes: %s", want, want, form)
+	}
+	ids := make([]string, want)
+	for i, match := range matches {
+		row, _, ok := strings.Cut(match, "</tr>")
+		input := reportTestCheckbox.FindAllStringSubmatch(row, -1)
+		if !ok || len(input) != 1 {
+			t.Fatalf("Match %d must have one opaque checkbox: %s", i, row)
+		}
+		ids[i] = input[0][1]
 	}
 	return ids
 }
@@ -172,6 +196,84 @@ func TestTimelineReportStaleWindow(t *testing.T) {
 		t.Fatalf("surviving row = %d: %s", w.Code, w.Body.String())
 	}
 	assertReportTestDrained(t, a)
+}
+
+func TestTimelineReportRawPayload(t *testing.T) {
+	// Start a UTF-8 rune at the end of the first payload chunk.
+	const prefix = "\nuser=ana "
+	const chunkBytes = timelineRawChunkBytes - timelineRawChunkBytes%3
+	match := prefix + strings.Repeat("x", chunkBytes-1-len(prefix)) + "界\x00</script>&\r\n🦉"
+	previous := "\ufeffprevious\x00<em>rétry</em>\r\n"
+	next := "\nnext\x00<a href='https://example.invalid/'>界</a>\r\n"
+	s := &store.Store{}
+	s.Publish([]store.Row{
+		{TS: watchTestStart, Line: previous},
+		{TS: watchTestStart, Line: match},
+		{TS: watchTestStart, Line: next},
+	})
+	a := NewWithQueryResources(s, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+	closeRetirementTestAPI(t, a)
+	ids := reportTestIDs(t, a, reportTestForm(), 1)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, reportTestRequest(t.Context(), reportTestForm(ids...)))
+	body := w.Body.String()
+	if w.Code != http.StatusOK || w.Header().Get("Content-Disposition") != `attachment; filename="incident-report.html"` {
+		t.Fatalf("report = %d %v: %s", w.Code, w.Header(), body)
+	}
+	for _, raw := range []struct{ label, line string }{{"Previous", previous}, {"Match", match}, {"Next", next}} {
+		prefix := raw.label + `</th><td><pre data-raw-line="`
+		_, payload, found := strings.Cut(body, prefix)
+		payload, _, closed := strings.Cut(payload, `"></pre>`)
+		decoded, err := base64.URLEncoding.DecodeString(payload)
+		if !found || !closed || err != nil || string(decoded) != raw.line {
+			t.Errorf("%s payload did not preserve %d raw bytes (decoded %d bytes, error %v)", raw.label, len(raw.line), len(decoded), err)
+		}
+	}
+	if strings.Count(body, "<script>") != 1 || strings.ContainsAny(body, "\x00\r") ||
+		strings.Contains(body, "example.invalid") || strings.Contains(body, "<em>") {
+		t.Fatal("expected one static restoration script and no raw payload markup")
+	}
+	assertReportTestDrained(t, a)
+}
+
+func TestTimelineReportPayloadAdmission(t *testing.T) {
+	line := "user=ana " + strings.Repeat("界\x00", 4<<10)
+	view := timelineView{Rows: []timelineRow{{Row: store.Row{TS: watchTestStart, Line: line}}}}
+	var rendered timelineWorkCounter
+	if err := timelineReportTemplate.Execute(&rendered, timelineReportView{view, true}); err != nil {
+		t.Fatal(err)
+	}
+	inputWork := 3*queryDeliveryWork(len(line)) + 1 + cursorBlockWork(0)
+	for _, tc := range []struct {
+		name         string
+		byteLimit    int
+		scratchLimit uint64
+		work         uint64
+		want         error
+	}{
+		{"payload scan and encoding", rendered.bytes, 1 << 20, inputWork - 1, store.ErrQueryWorkExhausted},
+		{"encoding scratch", rendered.bytes, 2048, DefaultQueryWorkBudget, ErrQueryResponseCapacityExhausted},
+		{"encoded output", 8 << 10, 1 << 20, DefaultQueryWorkBudget, ErrQueryResponseCapacityExhausted},
+		{"delivery", rendered.bytes, 1 << 20, inputWork + rendered.work + queryDeliveryWork(rendered.bytes) - 1, store.ErrQueryWorkExhausted},
+		{"admitted", rendered.bytes, 1 << 20, inputWork + rendered.work + queryDeliveryWork(rendered.bytes), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAPI(nil, nil, tc.byteLimit, tc.work)
+			budget := queryByteBudget{limit: tc.scratchLimit, err: ErrQueryResponseCapacityExhausted}
+			memory := queryReservation{budget: &budget}
+			body, err := a.prepareTimelineHTML(timelineReportTemplate, view, &memory, store.NewQueryWork(t.Context(), tc.work))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("render error = %v, want %v", err, tc.want)
+			}
+			if tc.want != nil && body != nil || tc.want == nil && len(body) != rendered.bytes {
+				t.Fatalf("render returned %d bytes with error %v", len(body), err)
+			}
+			memory.release()
+			if budget.used != 0 {
+				t.Fatalf("render retained %d reserved bytes", budget.used)
+			}
+		})
+	}
 }
 
 func TestTimelineReportFormValidation(t *testing.T) {

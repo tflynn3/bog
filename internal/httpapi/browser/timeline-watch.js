@@ -3,13 +3,6 @@
   const params = new URLSearchParams(location.search);
   if (!results || !params.get('start') || !params.get('key') || !params.get('value')) return;
 
-  // Bind the report to the displayed search even while the search inputs are edited.
-  document.getElementById('timeline-report-form')?.addEventListener('formdata', event => {
-    for (const name of ['start', 'end', 'key', 'value']) {
-      event.formData.set(name, params.get(name) ?? '');
-    }
-  });
-
   const url = location.pathname + location.search;
   const watchURL = '/timeline/watch' + location.search;
   const tokenHeader = 'Bog-Timeline-Watch';

@@ -55,7 +55,7 @@ func serveProjects(ctx context.Context, c config) error {
 		apis = append(apis, api)
 		projects[cfg.ids[i]] = httpapi.ProjectHandlers{API: api, Tail: liveHandler(live, owner.wal)}
 	}
-	handler := httpapi.NewProjectHandler(cfg.policy, cfg.credentials, projects)
+	handler := httpapi.NewProjectHandlerWithStatus(cfg.policy, cfg.accounts, projects, storage.statusProvider())
 	closeAll := func(ctx context.Context) error {
 		var err error
 		for _, api := range apis {

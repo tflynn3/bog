@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"bog/internal/httpapi"
 	"bog/internal/store"
 	"bog/internal/wal"
 )
@@ -64,6 +65,7 @@ func TestProjectServingRestart(t *testing.T) {
 			password := map[string]string{
 				"svc": "fixture-secret", "ops": "fixture-ops", "reader": "fixture-reader",
 				"other": "fixture-other", "exporter": "fixture-export", "bad": "wrong-password",
+				"monitor": "fixture-monitor",
 			}[account]
 			if account == "bad" {
 				account = "svc"
@@ -106,7 +108,8 @@ func TestProjectServingRestart(t *testing.T) {
 		{"exporter", "No projects available", `href="/projects/`},
 	} {
 		h, body := request("GET", "/", tc.account, "", 200)
-		if h.Get("Cache-Control") != "no-store" || !strings.Contains(body, tc.want) || tc.absent != "" && strings.Contains(body, tc.absent) {
+		if h.Get("Cache-Control") != "no-store" || strings.Contains(body, "Installation status") ||
+			!strings.Contains(body, tc.want) || tc.absent != "" && strings.Contains(body, tc.absent) {
 			t.Fatalf("project list for %s: %v %s", tc.account, h, body)
 		}
 		if tc.account == "reader" && strings.Index(body, `href="/projects/b/"`) <= strings.Index(body, tc.want) {
@@ -169,12 +172,32 @@ func TestProjectServingRestart(t *testing.T) {
 	request("GET", projectA+"/export", "exporter", "", 400)
 	request("GET", projectA+"/events", "reader", "", 400)
 	for _, path := range []string{
-		"/query", "/events", "/tail", "/timeline", "/timeline/watch", "/export", "/statusz", "/ready", "/checkpointz", "/metrics",
+		"/query", "/events", "/tail", "/timeline", "/timeline/watch", "/export", "/ready", "/checkpointz", "/metrics", "/statusz/",
 		projectA + "/query/", projectA + "//query", "/projects/%61/query", "/projects/a%2Fb/query", "/projects/a/../a/query",
 		projectA, projectA + "//", "/projects/%61/", projectA + "/ui/search.js", "/ui/%73earch.js", "/ui/search.js/",
 	} {
 		request("GET", path, "reader", "", 404)
 	}
+	for _, account := range []string{"", "bad"} {
+		h, _ := request("GET", "/statusz", account, "", 401)
+		if h.Get("WWW-Authenticate") != `Basic realm="Bog", charset="UTF-8"` {
+			t.Fatalf("status challenge = %v", h)
+		}
+	}
+	request("GET", "/statusz", "reader", "", 403)
+	request("GET", "/statusz", "svc", "", 403)
+	request("GET", projectB+"/query?"+volumeBounds, "monitor", "", 403)
+	statusHeaders, _ := request("POST", "/statusz", "monitor", "", 405)
+	if statusHeaders.Get("Allow") != "GET" {
+		t.Fatalf("status allowed methods = %v", statusHeaders)
+	}
+	headers, snapshot := request("GET", "/statusz", "monitor", "", 200)
+	requireInstallationStatus(t, headers, []byte(snapshot), httpapi.WriteReady, httpapi.EventSearchReady)
+	headers, page := request("GET", "/", "monitor", "", 200)
+	if !strings.Contains(page, "No projects available.") || strings.Contains(page, `href="/projects/`) {
+		t.Fatalf("monitor project list: %s", page)
+	}
+	requireInstallationPage(t, headers, []byte(page), "Ready", "Ready")
 	for _, path := range []string{"/ingest", "/timeline/report", "/backups"} {
 		request("POST", path, "svc", first, 404)
 	}

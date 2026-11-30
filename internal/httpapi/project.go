@@ -1,13 +1,10 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
-	"html/template"
-	"log"
 	"maps"
 	"net/http"
 	"slices"
@@ -50,11 +47,19 @@ func ProjectScope(id string) streampolicy.Scope {
 }
 
 type projectHandler struct {
-	policy      *streampolicy.Engine
-	credentials map[string][sha256.Size]byte
-	projects    map[string]ProjectHandlers
-	ids         []string
-	browser     http.Handler
+	policy   *streampolicy.Engine
+	accounts map[string]ProjectAccount
+	projects map[string]ProjectHandlers
+	ids      []string
+	browser  http.Handler
+	status   InstallationStatusProvider
+}
+
+// ProjectAccount holds the startup credential and installation-wide permission.
+// Project grants are checked independently by the policy engine.
+type ProjectAccount struct {
+	PasswordDigest [sha256.Size]byte
+	Monitor        bool
 }
 
 // ProjectHandlers serves one retained project's API and live subscriptions.
@@ -66,9 +71,18 @@ type ProjectHandlers struct {
 // NewProjectHandler exposes the exact shared-mode routes. The engine's
 // startup policy must explicitly use identity redaction and no masking.
 func NewProjectHandler(policy *streampolicy.Engine, credentials map[string][sha256.Size]byte, projects map[string]ProjectHandlers) http.Handler {
+	accounts := make(map[string]ProjectAccount, len(credentials))
+	for name, digest := range credentials {
+		accounts[name] = ProjectAccount{PasswordDigest: digest}
+	}
+	return NewProjectHandlerWithStatus(policy, accounts, projects, nil)
+}
+
+// NewProjectHandlerWithStatus also exposes installation status to monitors.
+func NewProjectHandlerWithStatus(policy *streampolicy.Engine, accounts map[string]ProjectAccount, projects map[string]ProjectHandlers, status InstallationStatusProvider) http.Handler {
 	return &projectHandler{
-		policy: policy, credentials: maps.Clone(credentials), projects: maps.Clone(projects),
-		ids: slices.Sorted(maps.Keys(projects)), browser: NewBrowserHandler(nil),
+		policy: policy, accounts: maps.Clone(accounts), projects: maps.Clone(projects),
+		ids: slices.Sorted(maps.Keys(projects)), browser: NewBrowserHandler(nil), status: status,
 	}
 }
 
@@ -101,9 +115,9 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, password, basic := r.BasicAuth()
-	expected, known := h.credentials[name]
+	account, known := h.accounts[name]
 	supplied := sha256.Sum256([]byte(password))
-	matches := subtle.ConstantTimeCompare(supplied[:], expected[:]) == 1
+	matches := subtle.ConstantTimeCompare(supplied[:], account.PasswordDigest[:]) == 1
 	if !basic || !known || !matches {
 		w.Header().Set("WWW-Authenticate", `Basic realm="Bog", charset="UTF-8"`)
 		projectError(w, r, "unauthorized", http.StatusUnauthorized)
@@ -118,7 +132,10 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		health(w, r)
 		return
 	case "/":
-		h.listProjects(w, r, name)
+		h.listProjects(w, r, name, account.Monitor)
+		return
+	case "/statusz":
+		h.serveInstallationStatus(w, r, account.Monitor)
 		return
 	case "/ui/search.js", "/ui/events.js", "/ui/style.css", "/ui/live.js", "/ui/timeline-watch.js":
 		h.browser.ServeHTTP(w, r)
@@ -183,52 +200,6 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		project.Tail.ServeHTTP(w, r)
 	default:
 		project.API.ServeHTTP(w, r)
-	}
-}
-
-var projectListPage = template.Must(template.New("projects").Parse(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Projects | Bog</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/ui/style.css">
-</head>
-<body>
-  <main>
-    <h1>Projects</h1>
-    {{if .}}<ul>{{range .}}
-      <li><a href="/projects/{{.}}/">{{.}}</a></li>{{end}}
-    </ul>{{else}}<p>No projects available.</p>{{end}}
-  </main>
-</body>
-</html>
-`))
-
-func (h *projectHandler) listProjects(w http.ResponseWriter, r *http.Request, name string) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	var ids []string
-	for _, id := range h.ids {
-		if _, err := h.policy.AdmitQuery(name, ProjectScope(id)); err == nil && h.projects[id].API != nil {
-			ids = append(ids, id)
-		}
-	}
-	var body bytes.Buffer
-	if err := projectListPage.Execute(&body, ids); err != nil {
-		log.Printf("render project list: %v", err)
-		http.Error(w, "project list unavailable", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if _, err := w.Write(body.Bytes()); err != nil {
-		log.Printf("serve project list: %v", err)
 	}
 }
 

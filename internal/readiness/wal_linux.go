@@ -64,9 +64,16 @@ type Snapshot struct {
 // A durable commit cannot override this probe's headroom, and this probe does
 // not replace the periodic evidence used by /ready.
 func (h *DirectoryHandler) Snapshot() (Snapshot, error) {
+	filesystem, err := observeFilesystem(h.statfs)
+	recovering := h.eventIndexRecovering()
+	current := h.snapshot(&filesystem.sample, recovering)
+	return filesystem.snapshot(current, recovering), err
+}
+
+func observeFilesystem(statfs func(*syscall.Statfs_t) error) (FilesystemObservation, error) {
 	at := time.Now()
 	var fs syscall.Statfs_t
-	err := h.statfs(&fs)
+	err := statfs(&fs)
 	var available *uint64
 	if err == nil {
 		var bytes uint64
@@ -75,14 +82,19 @@ func (h *DirectoryHandler) Snapshot() (Snapshot, error) {
 			available = new(bytes)
 		}
 	}
-	recovering := h.eventIndexRecovering()
-	current := h.snapshot(&sample{at: at, headroom: hasHeadroom(fs), failed: err != nil}, recovering)
+	return FilesystemObservation{
+		sample:         sample{at: at, headroom: hasHeadroom(fs), failed: err != nil},
+		availableBytes: available,
+	}, err
+}
+
+func (fs FilesystemObservation) snapshot(current status, recovering bool) Snapshot {
 	return Snapshot{
 		Ready:                current.Ready,
-		DiskFull:             available != nil && *available == 0 || current.Reason == "wal_rollback" && current.Category == "enospc",
+		DiskFull:             fs.availableBytes != nil && *fs.availableBytes == 0 || current.Reason == "wal_rollback" && current.Category == "enospc",
 		EventIndexRecovering: recovering,
-		AvailableBytes:       available,
-	}, err
+		AvailableBytes:       fs.availableBytes,
+	}
 }
 
 func availableBytes(fs syscall.Statfs_t) (uint64, error) {

@@ -1,0 +1,67 @@
+package main
+
+import (
+	"context"
+	"log"
+
+	"bog/internal/httpapi"
+	"bog/internal/readiness"
+	"bog/internal/wal"
+)
+
+func (s *projectStorage) statusProvider() httpapi.InstallationStatusProvider {
+	_, dir := s.parent.Directory()
+	return newInstallationStatusProvider(s.owners, func() (readiness.FilesystemObservation, error) {
+		return readiness.ObserveFilesystem(dir)
+	}, processRSS)
+}
+
+func newInstallationStatusProvider(owners []*retained, filesystem func() (readiness.FilesystemObservation, error), rss func() (uint64, error)) httpapi.InstallationStatusProvider {
+	return func(ctx context.Context) (httpapi.InstallationStatus, error) {
+		if err := ctx.Err(); err != nil {
+			return httpapi.InstallationStatus{}, err
+		}
+		fs, err := filesystem()
+		if err != nil {
+			log.Printf("measure shared filesystem availability: %v", err)
+		}
+		status := httpapi.InstallationStatus{
+			WriteStatus: httpapi.WriteReady, RawSearchStatus: httpapi.RawSearchReady,
+			EventSearchStatus: httpapi.EventSearchRecovering, FilesystemAvailableBytes: fs.AvailableBytes(),
+			ResidentMemoryBudgetBytes: residentMemoryBudget,
+		}
+		var eventReady int
+		for _, owner := range owners {
+			commit := owner.LastCommitOutcome()
+			current := fs.ProjectSnapshot(commit, owner.EventIndexReady())
+			switch {
+			case current.DiskFull:
+				status.WriteStatus = httpapi.WriteDiskFull
+			case !current.Ready && status.WriteStatus == httpapi.WriteReady:
+				status.WriteStatus = httpapi.WriteNotReady
+			}
+			// Each owner has recovered its raw history before serving begins.
+			// An uncertain WAL outcome fences new captures on that owner.
+			if commit.State == wal.CommitUncertain {
+				status.RawSearchStatus = httpapi.RawSearchNotReady
+			} else if !current.EventIndexRecovering {
+				eventReady++
+			}
+		}
+		switch {
+		case eventReady == len(owners):
+			status.EventSearchStatus = httpapi.EventSearchReady
+		case eventReady > 0:
+			status.EventSearchStatus = httpapi.EventSearchPartial
+		}
+		if n, err := rss(); err != nil {
+			log.Printf("measure resident memory: %v", err)
+		} else {
+			status.ResidentMemoryBytes = new(n)
+		}
+		if err := ctx.Err(); err != nil {
+			return httpapi.InstallationStatus{}, err
+		}
+		return status, nil
+	}
+}

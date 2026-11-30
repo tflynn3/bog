@@ -85,15 +85,8 @@ func renderBrowserStatus(snapshot *BrowserStatus) browserStatusView {
 	if db.Health == "online" {
 		view.Health = "Online"
 	}
-	switch db.WriteStatus {
-	case WriteDiskFull:
-		view.Write = "Disk full. Free space to resume writes."
-		view.DiskFull = true
-	case WriteReady:
-		view.Write = "Ready"
-	case WriteNotReady:
-		view.Write = "Not ready"
-	}
+	view.Write = browserWriteStatus(db.WriteStatus)
+	view.DiskFull = db.WriteStatus == WriteDiskFull
 	switch db.EventSearchStatus {
 	case EventSearchReady:
 		view.EventSearch = "Ready"
@@ -113,6 +106,19 @@ func renderBrowserStatus(snapshot *BrowserStatus) browserStatusView {
 		view.Compression = fmt.Sprintf("%.2f", float64(decoded)/float64(stored))
 	}
 	return view
+}
+
+func browserWriteStatus(status WriteStatus) string {
+	switch status {
+	case WriteDiskFull:
+		return "Disk full. Free space to resume writes."
+	case WriteReady:
+		return "Ready"
+	case WriteNotReady:
+		return "Not ready"
+	default:
+		return unavailable
+	}
 }
 
 func browserByteCount(n *uint64) string {

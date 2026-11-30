@@ -14,6 +14,7 @@ import (
 const validProjectFixture = `{"projects":["a","b"],"accounts":{
 	"svc":{"password":"fixture-secret","grants":{"a":["send"]}},
 	"ops":{"password":"fixture-ops","grants":{"b":["send"]}},
+	"monitor":{"password":"fixture-monitor","monitor":true,"grants":{}},
 	"reader":{"password":"fixture-reader","grants":{"a":["search"],"b":["search"]}},
 	"other":{"password":"fixture-other","grants":{"a":["search"]}},
 	"exporter":{"password":"fixture-export","grants":{"a":["export"]}}
@@ -31,8 +32,13 @@ func writeProjectFixture(t *testing.T, data string, mode os.FileMode) string {
 func TestProjectConfigValidation(t *testing.T) {
 	for _, mode := range []os.FileMode{0600, 0400} {
 		cfg, err := loadProjectConfig(writeProjectFixture(t, validProjectFixture, mode))
-		if err != nil || len(cfg.ids) != 2 || len(cfg.credentials) != 5 || cfg.policy.CurrentRevision() != 1 {
+		if err != nil || len(cfg.ids) != 2 || len(cfg.accounts) != 6 || cfg.policy.CurrentRevision() != 1 {
 			t.Fatalf("load private config with mode %o: %v", mode, err)
+		}
+		for name, account := range cfg.accounts {
+			if account.Monitor != (name == "monitor") {
+				t.Errorf("unexpected monitor setting for %s", name)
+			}
 		}
 	}
 	for _, test := range []struct {
@@ -52,6 +58,13 @@ func TestProjectConfigValidation(t *testing.T) {
 		{"invalid password", `"fixture-secret"`, `"fixture-secret\n"`},
 		{"null account", `{"password":"fixture-secret","grants":{"a":["send"]}}`, `null`},
 		{"missing grants", `,"grants":{"a":["send"]}`, ``},
+		{"monitor missing grants", `"monitor":true,"grants":{}`, `"monitor":true`},
+		{"monitor null grants", `"monitor":true,"grants":{}`, `"monitor":true,"grants":null`},
+		{"monitor wrong type", `"monitor":true`, `"monitor":"true"`},
+		{"monitor null", `"monitor":true`, `"monitor":null`},
+		{"monitor wrong case", `"monitor":true`, `"Monitor":true`},
+		{"duplicate decoded monitor", `"monitor":true`, `"monitor":false,"monit\u006fr":true`},
+		{"monitor is not a project grant", `["send"]`, `["monitor"]`},
 		{"unknown project grant", `"a":["send"]`, `"missing":["send"]`},
 		{"duplicate decoded grant", `"a":["send"]`, `"a":["send"],"\u0061":["search"]`},
 		{"duplicate permission", `["send"]`, `["send","send"]`},
@@ -93,6 +106,14 @@ func TestProjectConfigValidation(t *testing.T) {
 		if _, err := loadProjectConfig(path); err == nil {
 			t.Errorf("accepted nonregular project config %s", filepath.Base(path))
 		}
+	}
+}
+
+func TestProjectConfigExplicitFalseMonitor(t *testing.T) {
+	data := strings.Replace(validProjectFixture, `"monitor":true`, `"monitor":false`, 1)
+	cfg, err := loadProjectConfig(writeProjectFixture(t, data, 0600))
+	if err != nil || cfg.accounts["monitor"].Monitor {
+		t.Fatalf("load explicit false monitor: %v", err)
 	}
 }
 

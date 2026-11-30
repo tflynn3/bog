@@ -32,12 +32,27 @@ type projectConfigFile struct {
 type projectAccount struct {
 	Password string              `json:"password"`
 	Grants   map[string][]string `json:"grants"`
+	Monitor  projectMonitor      `json:"monitor"`
+}
+
+type projectMonitor bool
+
+func (m *projectMonitor) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "true":
+		*m = true
+	case "false":
+		*m = false
+	default:
+		return errors.New("monitor must be a boolean")
+	}
+	return nil
 }
 
 type projectConfig struct {
-	ids         []string
-	credentials map[string][sha256.Size]byte
-	policy      *streampolicy.Engine
+	ids      []string
+	accounts map[string]httpapi.ProjectAccount
+	policy   *streampolicy.Engine
 }
 
 func validateProjectFlags(fs *flag.FlagSet, path string, addr string) error {
@@ -131,12 +146,15 @@ func compileProjectConfig(file projectConfigFile) (projectConfig, error) {
 		})
 	}
 
-	credentials := make(map[string][sha256.Size]byte, len(file.Accounts))
+	accounts := make(map[string]httpapi.ProjectAccount, len(file.Accounts))
 	for name, account := range file.Accounts {
 		if !validProjectAccount(name, account) {
 			return projectConfig{}, errors.New("invalid account in project configuration")
 		}
-		credentials[name] = sha256.Sum256([]byte(account.Password))
+		accounts[name] = httpapi.ProjectAccount{
+			PasswordDigest: sha256.Sum256([]byte(account.Password)),
+			Monitor:        bool(account.Monitor),
+		}
 		for id, permissions := range account.Grants {
 			scope, exists := scopes[id]
 			if !exists {
@@ -153,7 +171,7 @@ func compileProjectConfig(file projectConfigFile) (projectConfig, error) {
 	if err := policy.Activate(revision); err != nil {
 		return projectConfig{}, err
 	}
-	return projectConfig{ids: file.Projects, credentials: credentials, policy: policy}, nil
+	return projectConfig{ids: file.Projects, accounts: accounts, policy: policy}, nil
 }
 
 func compileProjectGrant(name string, scope streampolicy.Scope, permissions []string) (streampolicy.Grant, error) {

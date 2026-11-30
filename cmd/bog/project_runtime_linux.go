@@ -46,12 +46,14 @@ func serveProjects(ctx context.Context, c config) error {
 		storage.fatal <- errors.New("project WAL commit outcome uncertain")
 	})
 	shared := httpapi.NewProjectQueryResources(limits, min(c.queryConcurrency, maxProjectConnections), signalUncertain)
+	live, stopLive := context.WithCancel(context.Background())
+	defer stopLive()
 	apis := make([]*httpapi.API, 0, len(storage.owners))
-	projects := make(map[string]*httpapi.API, len(storage.owners))
+	projects := make(map[string]httpapi.ProjectHandlers, len(storage.owners))
 	for i, owner := range storage.owners {
 		api := httpapi.NewWithPageSourceAndQueryResources(owner, owner, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget, limits, shared)
 		apis = append(apis, api)
-		projects[cfg.ids[i]] = api
+		projects[cfg.ids[i]] = httpapi.ProjectHandlers{API: api, Tail: liveHandler(live, owner.wal)}
 	}
 	handler := httpapi.NewProjectHandler(cfg.policy, cfg.credentials, projects)
 	closeAll := func(ctx context.Context) error {
@@ -77,6 +79,7 @@ func serveProjects(ctx context.Context, c config) error {
 	return serveHTTP(ctx, limitHTTPConnections(listener, maxProjectConnections), server, httpLifecycle{
 		fatal: storage.fatal,
 		stop: func() {
+			stopLive()
 			for _, owner := range storage.owners {
 				owner.stopMaintenance()
 			}

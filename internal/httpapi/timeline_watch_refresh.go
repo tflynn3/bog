@@ -16,7 +16,7 @@ func (a *API) refreshTimelineWatch(w http.ResponseWriter, r *http.Request, sourc
 		}
 		if pending.window == nil {
 			session.next, session.pending = pending.through, nil
-			setWatchHeaders(w, session)
+			setWatchHeaders(w, session.id, session.revision)
 			w.WriteHeader(http.StatusNoContent)
 			return nil
 		}
@@ -24,7 +24,7 @@ func (a *API) refreshTimelineWatch(w http.ResponseWriter, r *http.Request, sourc
 			old := session.window
 			session.window, session.next, session.pending = pending.window, pending.through, nil
 			session.revision++
-			setWatchHeaders(w, session)
+			setWatchHeaders(w, session.id, session.revision)
 			if old != nil {
 				old.close()
 			}
@@ -41,7 +41,7 @@ func (a *API) refreshTimelineWatch(w http.ResponseWriter, r *http.Request, sourc
 			if err := work.Charge(); err != nil {
 				return err
 			}
-			setWatchHeaders(w, session)
+			setWatchHeaders(w, session.id, session.revision)
 			w.WriteHeader(http.StatusNoContent)
 			return nil
 		}
@@ -64,7 +64,7 @@ func (a *API) refreshTimelineWatch(w http.ResponseWriter, r *http.Request, sourc
 		if err := work.Charge(); err != nil {
 			return err
 		}
-		setWatchHeaders(w, session)
+		setWatchHeaders(w, session.id, session.revision)
 		w.WriteHeader(http.StatusAccepted)
 		return nil
 	})

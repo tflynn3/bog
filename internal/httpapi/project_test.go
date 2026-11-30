@@ -24,20 +24,41 @@ func newProjectTestHandler(t *testing.T, resources *ProjectResources, a, b PageS
 	if err := policy.Activate(revision); err != nil {
 		t.Fatal(err)
 	}
-	apis := make(map[string]*API)
+	projects := make(map[string]ProjectHandlers)
 	for id, source := range map[string]PageSource{"a": a, "b": b} {
-		api := NewWithPageSourceAndQueryResources(source, writer, 512, 1, 32768, QueryResourceLimits{}, resources)
+		api := NewWithPageSourceAndQueryResources(source, writer, DefaultQueryMaxResponseBytes, 1, 32768, QueryResourceLimits{}, resources)
 		closeRetirementTestAPI(t, api)
-		apis[id] = api
+		projects[id] = ProjectHandlers{API: api}
 	}
 	credentials := map[string][32]byte{"reader": sha256.Sum256([]byte("fixture"))}
-	return NewProjectHandler(policy, credentials, apis), apis["a"]
+	return NewProjectHandler(policy, credentials, projects), projects["a"].API
 }
 
 func projectQueryRequest(ctx context.Context, id, suffix string) *http.Request {
 	req := httptest.NewRequest(http.MethodGet, "/projects/"+id+queryBounds+suffix, nil).WithContext(ctx)
 	req.SetBasicAuth("reader", "fixture")
 	return req
+}
+
+func TestProjectWorkspacePassesScopeToBrowser(t *testing.T) {
+	resources := NewProjectQueryResources(QueryResourceLimits{}, 1, func() { t.Error("unexpected uncertain append") })
+	handler, _ := newProjectTestHandler(t, resources, nil, nil, nil, nil)
+	handler.(*projectHandler).browser = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := projectCursorScopeFor(r.Context()); got != (projectCursorScope{account: "reader", project: "a"}) {
+			t.Errorf("browser scope = %+v", got)
+		}
+		if r.URL.Path != "/" || r.URL.RawQuery != "view=history" {
+			t.Errorf("browser URL = %s", r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	r := httptest.NewRequest(http.MethodGet, "/projects/a/?view=history", nil).WithContext(t.Context())
+	r.SetBasicAuth("reader", "fixture")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent || r.URL.Path != "/projects/a/" {
+		t.Fatalf("workspace dispatch = %d, original path = %q", w.Code, r.URL.Path)
+	}
 }
 
 func TestProjectQueryAdmissionIsShared(t *testing.T) {
@@ -116,6 +137,62 @@ func TestProjectCaptureAdmissionReturnsAfterClose(t *testing.T) {
 	handler.ServeHTTP(out, projectQueryRequest(t.Context(), "b", "&page=1&limit=1"))
 	if out.Code != http.StatusOK || a.pinned() != 0 || b.pinned() != 1 {
 		t.Fatalf("project b could not take released admission: %d %q", out.Code, out.Body)
+	}
+}
+
+type projectTestInvestigationSource struct {
+	*testEventSource
+	watch *watchTestSource
+}
+
+func (s projectTestInvestigationSource) OpenTimelineWatch(ctx context.Context, work *store.QueryWork) (TimelineWatchCapture, error) {
+	return s.watch.OpenTimelineWatch(ctx, work)
+}
+
+func TestProjectInvestigationSharesCaptureAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		success    int
+	}{
+		{"events", testAuthenticationURL, http.StatusOK},
+		{"timeline", "/timeline" + watchTestQuery, http.StatusOK},
+		{"Watch", timelineWatchPath + watchTestQuery, http.StatusAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := QueryResourceLimits{ResponseBytes: 64 << 10, ScanBytes: 2048, Captures: 1}
+			resources := NewProjectQueryResources(limits, 2, func() { t.Error("unexpected uncertain append") })
+			a := newResourcePageSource()
+			b := projectTestInvestigationSource{
+				testEventSource: &testEventSource{scan: func(*store.QueryWork, func(EventRow) error) error { return nil }},
+				watch:           &watchTestSource{},
+			}
+			handler, _ := newProjectTestHandler(t, resources, a, b, nil, nil)
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, projectQueryRequest(t.Context(), "a", "&page=1&limit=1"))
+			token := out.Header().Get("Bog-Next-Cursor")
+			if out.Code != http.StatusOK || token == "" {
+				t.Fatalf("opening query: %d %q", out.Code, out.Body)
+			}
+			request := func(method, path string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(method, path, nil).WithContext(t.Context())
+				r.SetBasicAuth("reader", "fixture")
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				return w
+			}
+			assertQueryRejection(t, request(http.MethodGet, "/projects/b"+tc.path), 503, ErrQueryCaptureCapacityExhausted.Error())
+			if b.opened != 0 || b.watch.pinned() != 0 {
+				t.Fatal("capture refusal reached the selected project source")
+			}
+			out = request(http.MethodDelete, "/projects/a/query?cursor="+token)
+			if out.Code != http.StatusNoContent || a.pinned() != 0 {
+				t.Fatalf("retiring raw capture: %d %q", out.Code, out.Body)
+			}
+			out = request(http.MethodGet, "/projects/b"+tc.path)
+			if out.Code != tc.success {
+				t.Fatalf("project b could not acquire the released capture: %d %q", out.Code, out.Body)
+			}
+		})
 	}
 }
 

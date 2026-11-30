@@ -63,7 +63,7 @@ type PageSourceScanBound interface {
 // issuer. The source must implement PageSourceScanBound for Page calls to
 // be admitted. NewWithPageSource also uses the bound when implemented.
 // A shared project pool supplies admission for every project issuer. In that
-// mode the API's query route requires the authenticated project context.
+// mode all API routes require the authenticated project context.
 func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes, concurrency int, workBudget uint64, limits QueryResourceLimits, shared ...*ProjectResources) *API {
 	a := newAPIForSource(source, w, maxBytes, workBudget)
 	if len(shared) > 0 {
@@ -72,14 +72,14 @@ func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes,
 		a.slots = project.ingestSlots
 		a.ingestBytes = &project.ingestBytes
 		a.fatal = project.uncertainAppend
-		next := queryAdmissionWithSlots(project.querySlots, http.HandlerFunc(a.query))
-		query := a.queryMethods(a.observeSearch(searchRouteQuery, next))
+		mux, queries := http.NewServeMux(), http.NewServeMux()
+		a.registerInvestigationRoutes(mux, queries, queryAdmissionWithSlots(project.querySlots, queries))
 		a.routes = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if projectCursorScopeFor(r.Context()).project == "" {
 				http.NotFound(w, r)
 				return
 			}
-			query.ServeHTTP(w, r)
+			mux.ServeHTTP(w, r)
 		})
 		return a
 	}

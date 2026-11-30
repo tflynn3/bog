@@ -1,7 +1,7 @@
 # ADR 0050 — Stream-policy decision boundary
 
-**Status** — Accepted for staged registration in Cycle 199 and for
-startup-only identity-policy activation in bog/4.0/O1.
+**Status** — Accepted for staged registration in Cycle 199, startup-only
+identity-policy activation in bog/4.0/O1, and investigation in bog/4.0/O2.
 
 ## Context
 
@@ -123,14 +123,22 @@ uses a literal loopback address.
 - Send admits ingest to the project's retained owner. HTTP verifies the
   whole batch against the identity policy before passing its validated
   bytes and rows to the WAL. The WAL remains the durability authority.
-- Search admits raw query and its capture retirement. Raw cursors
-  authenticate the account and project together with the issuing API's
-  restart-local key. O2 uses the same scope and admission order for its
-  event, tail, timeline, and Watch operations.
+- The authenticated project list includes only projects admitted for search.
+  Exact workspace, query, event, tail, timeline, and Watch routes check
+  search before method selection, filter parsing, or token handling. The
+  router attaches the authenticated account and canonical project as
+  trusted request context after admission. The browser uses that scope for
+  project URLs. Investigation handlers use the selected retained owner
+  and share admission and query resource limits across projects.
+- Raw cursors and Watch tokens authenticate the account and project with
+  the issuing API's restart-local key. Watch uses a separate token domain
+  and authenticates the token before session lookup or retirement. The
+  session checks its bound filters and tracks its result revision.
 - Export admission is separate. O3 uses that grant for export and
   timeline report and binds any continuation or artifact to the
-  admitted scope. The final publication and retrieval checks apply
-  when those operations are implemented.
+  admitted scope. The project report must check both search and export
+  before reading any selected rows. The final publication and retrieval
+  checks apply when those operations are implemented.
 
 The O1 activation evidence covers independent and uniform grant decisions,
 cross-project and cross-account raw cursor rejection, startup refusal,

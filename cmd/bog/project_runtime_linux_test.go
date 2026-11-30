@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"bog/internal/store"
 	"bog/internal/wal"
 )
 
@@ -51,7 +54,7 @@ func TestProjectServingRestart(t *testing.T) {
 		}
 	}
 
-	request := func(method, path, account, body string, status int) (http.Header, string) {
+	newRequest := func(method, path, account, body string) *http.Request {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, client.base+path, strings.NewReader(body))
 		if err != nil {
@@ -67,15 +70,23 @@ func TestProjectServingRestart(t *testing.T) {
 			}
 			req.SetBasicAuth(account, password)
 		}
+		return req
+	}
+	readResponse := func(req *http.Request, status int) (http.Header, string) {
+		t.Helper()
 		resp, err := client.http.Do(req)
 		if err != nil {
-			t.Fatalf("%s %s: %v", method, path, err)
+			t.Fatalf("%s %s: %v", req.Method, req.URL.Path, err)
 		}
 		got := string(serviceResponse(t, resp))
 		if resp.StatusCode != status {
-			t.Fatalf("%s %s = %d %q, want %d", method, path, resp.StatusCode, got, status)
+			t.Fatalf("%s %s = %d %q, want %d", req.Method, req.URL.Path, resp.StatusCode, got, status)
 		}
 		return resp.Header, got
+	}
+	request := func(method, path, account, body string, status int) (http.Header, string) {
+		t.Helper()
+		return readResponse(newRequest(method, path, account, body), status)
 	}
 	p := start()
 	assertProjectLocks(t, dir, true)
@@ -88,6 +99,31 @@ func TestProjectServingRestart(t *testing.T) {
 	request("POST", projectA+"/ingest", "svc", first+escaped, 204)
 	request("POST", projectB+"/ingest", "ops", other, 204)
 	request("GET", "/", "", "", 401)
+	for _, tc := range []struct{ account, want, absent string }{
+		{"reader", `href="/projects/a/"`, ""},
+		{"other", `href="/projects/a/"`, `href="/projects/b/"`},
+		{"svc", "No projects available", `href="/projects/`},
+		{"exporter", "No projects available", `href="/projects/`},
+	} {
+		h, body := request("GET", "/", tc.account, "", 200)
+		if h.Get("Cache-Control") != "no-store" || !strings.Contains(body, tc.want) || tc.absent != "" && strings.Contains(body, tc.absent) {
+			t.Fatalf("project list for %s: %v %s", tc.account, h, body)
+		}
+		if tc.account == "reader" && strings.Index(body, `href="/projects/b/"`) <= strings.Index(body, tc.want) {
+			t.Fatalf("project list is missing b after a: %s", body)
+		}
+	}
+	_, workspace := request("GET", projectA+"/", "reader", "", 200)
+	if !strings.Contains(workspace, "Search history") || !strings.Contains(workspace, "Incident timeline") {
+		t.Fatalf("workspace did not serve the browser page: %s", workspace)
+	}
+	for _, path := range []string{"/ui/search.js", "/ui/events.js", "/ui/style.css", "/ui/live.js", "/ui/timeline-watch.js"} {
+		request("GET", path, "", "", 401)
+		_, body := request("GET", path, "reader", "", 200)
+		if body == "" {
+			t.Fatalf("empty embedded asset at %s", path)
+		}
+	}
 	options, err := http.NewRequestWithContext(t.Context(), http.MethodOptions, client.base, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +149,11 @@ func TestProjectServingRestart(t *testing.T) {
 		{"GET", projectA + "/query", "svc", ""},
 		{"DELETE", projectA + "/query?cursor=bad", "svc", ""},
 		{"POST", projectA + "/query", "svc", ""},
+		{"GET", projectB + "/", "other", ""},
+		{"POST", projectB + "/", "other", "malformed"},
+		{"POST", "/projects/unknown/", "reader", ""},
 		{"GET", projectA + "/events", "svc", ""},
+		{"POST", projectB + "/events?%zz", "other", ""},
 		{"GET", projectA + "/tail", "svc", ""},
 		{"GET", projectA + "/timeline", "svc", ""},
 		{"GET", projectA + "/timeline/watch", "svc", ""},
@@ -127,19 +167,30 @@ func TestProjectServingRestart(t *testing.T) {
 		}
 	}
 	request("GET", projectA+"/export", "exporter", "", 404)
-	request("GET", projectA+"/events", "reader", "", 404)
+	request("GET", projectA+"/events", "reader", "", 400)
 	for _, path := range []string{
-		"/", "/query", "/events", "/tail", "/timeline", "/timeline/watch", "/statusz", "/ready", "/checkpointz", "/metrics",
+		"/query", "/events", "/tail", "/timeline", "/timeline/watch", "/statusz", "/ready", "/checkpointz", "/metrics",
 		projectA + "/query/", projectA + "//query", "/projects/%61/query", "/projects/a%2Fb/query", "/projects/a/../a/query",
+		projectA, projectA + "//", "/projects/%61/", projectA + "/ui/search.js", "/ui/%73earch.js", "/ui/search.js/",
 	} {
 		request("GET", path, "reader", "", 404)
 	}
 	for _, path := range []string{"/ingest", "/timeline/report", "/backups"} {
 		request("POST", path, "svc", first, 404)
 	}
-	h, _ := request("POST", projectA+"/query", "reader", "", 405)
-	if h.Get("Allow") != "GET, DELETE" {
-		t.Fatalf("query allowed methods: %q", h.Get("Allow"))
+	for _, tc := range []struct{ path, allow string }{
+		{"/", "GET"},
+		{projectA + "/", "GET, HEAD"},
+		{projectA + "/query", "GET, DELETE"},
+		{projectA + "/events", "GET"},
+		{projectA + "/tail", "GET"},
+		{projectA + "/timeline", "GET"},
+		{projectA + "/timeline/watch", "GET, DELETE"},
+	} {
+		headers, _ := request("POST", tc.path, "reader", "", 405)
+		if headers.Get("Allow") != tc.allow {
+			t.Fatalf("allowed methods for %s = %q, want %q", tc.path, headers.Get("Allow"), tc.allow)
+		}
 	}
 	_, got := request("DELETE", projectA+"/query", "reader", "", 400)
 	if got != "invalid cursor\n" {
@@ -166,7 +217,7 @@ func TestProjectServingRestart(t *testing.T) {
 		}
 	}
 	resume := projectA + query + "&limit=1&cursor=" + token
-	h, got = request("GET", resume, "reader", "", 200)
+	h, got := request("GET", resume, "reader", "", 200)
 	if got != second || h.Get("Bog-Next-Cursor") != "" {
 		t.Fatalf("terminal page = %q %v", got, h)
 	}
@@ -185,7 +236,148 @@ func TestProjectServingRestart(t *testing.T) {
 		}
 	}
 	request("GET", projectA+query+"&limit=1&cursor="+token, "reader", "", 400)
+
+	const sshA = "Jan 2 00:00:01 edge-a sshd[41]: Accepted password for ana from 192.0.2.7 port 4022 ssh2"
+	const sshB = "Jan 2 00:00:01 edge-b sshd[41]: Accepted password for ana from 192.0.2.8 port 4022 ssh2"
+	const contextA = "app=db context=A2"
+	const updateA = "app=worker user=ana id=A3"
+	appendLine := func(project, account, ts, line string) {
+		t.Helper()
+		when, err := time.Parse(time.RFC3339, ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request("POST", project+"/ingest", account, volumePayload(t, store.Row{TS: when, Line: line}), 204)
+	}
+	appendLine(projectA, "svc", "2026-01-02T00:00:03Z", sshA)
+	appendLine(projectA, "svc", "2026-01-02T00:00:04Z", contextA)
+	appendLine(projectB, "ops", "2026-01-02T00:00:03Z", sshB)
+	_, events := request("GET", projectA+"/events?"+volumeBounds+"&class_uid=3002&user.name=ana", "reader", "", 200)
+	var event struct {
+		Line  string
+		Event struct {
+			ClassUID int `json:"class_uid"`
+		}
+	}
+	if err := json.Unmarshal([]byte(events), &event); err != nil || event.Line != sshA || event.Event.ClassUID != 3002 {
+		t.Fatalf("project event search: %q, %v", events, err)
+	}
+
+	const watchToken = "Bog-Timeline-Watch"
+	const watchRevision = "Bog-Timeline-Revision"
+	const filter = "?start=2026-01-02T00:00:00Z&key=user&value=ana"
+	watchPath := projectA + "/timeline/watch"
+	h, baseline := request("GET", projectA+"/timeline"+filter, "reader", "", 200)
+	watchID := h.Get(watchToken)
+	if watchID == "" || h.Get(watchRevision) != "0" ||
+		h.Get("Server-Timing") != `bog-timeline-watch;desc="`+watchID+`"` ||
+		strings.Count(baseline, `class="timeline-match"`) != 1 || !strings.Contains(baseline, sshA) ||
+		!strings.Contains(baseline, contextA) || strings.Contains(baseline, sshB) {
+		t.Fatalf("project timeline: %v %s", h, baseline)
+	}
+
+	watchRequest := func(method, path, account, id, rev string) *http.Request {
+		t.Helper()
+		r := newRequest(method, path, account, "")
+		r.Header.Set(watchToken, id)
+		r.Header.Set(watchRevision, rev)
+		return r
+	}
+	appendLine(projectA, "svc", "2026-01-02T00:00:05Z", updateA)
+	revision, refreshed := "0", ""
+	for i := 0; i < 12; i++ {
+		res, err := client.http.Do(watchRequest("GET", watchPath+filter, "reader", watchID, revision))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := string(serviceResponse(t, res))
+		if res.Header.Get(watchToken) != watchID || res.Header.Get(watchRevision) == "" {
+			t.Fatalf("Watch did not preserve its token: %d %v %s", res.StatusCode, res.Header, body)
+		}
+		revision = res.Header.Get(watchRevision)
+		if res.StatusCode == http.StatusOK {
+			refreshed = body
+			break
+		}
+		if res.StatusCode != http.StatusAccepted || revision != "0" || body != "" {
+			t.Fatalf("invalid Watch stage: %d %v %s", res.StatusCode, res.Header, body)
+		}
+	}
+	if revision != "1" || strings.Count(refreshed, `class="timeline-match"`) != 2 ||
+		!strings.Contains(refreshed, sshA) || !strings.Contains(refreshed, contextA) || strings.Contains(refreshed, sshB) ||
+		strings.Index(refreshed, updateA) <= strings.Index(refreshed, sshA) {
+		t.Fatalf("unexpected Watch revision %q: %s", revision, refreshed)
+	}
+	for _, method := range []string{"GET", "DELETE"} {
+		for _, tc := range []struct {
+			path, account, id, body string
+			status                  int
+		}{
+			{watchPath + filter, "other", watchID, "invalid cursor\n", 400},
+			{projectB + "/timeline/watch" + filter, "reader", watchID, "invalid cursor\n", 400},
+			{watchPath + filter, "reader", token, "invalid cursor\n", 400},
+			{watchPath + strings.ReplaceAll(filter, "ana", "else"), "reader", watchID, "invalid cursor\n", 400},
+			{watchPath + "?%zz", "exporter", watchID, "forbidden\n", 403},
+			{"/projects/unknown/timeline/watch?%zz", "reader", watchID, "forbidden\n", 403},
+		} {
+			headers, body := readResponse(watchRequest(method, tc.path, tc.account, tc.id, revision), tc.status)
+			if body != tc.body || headers.Get(watchToken) != "" || headers.Get(watchRevision) != "" || headers.Get("Server-Timing") != "" {
+				t.Fatalf("%s %s as %s: %v %q", method, tc.path, tc.account, headers, body)
+			}
+		}
+	}
+	h, replay := readResponse(watchRequest("GET", watchPath+filter, "reader", watchID, "0"), 200)
+	if replay != refreshed || h.Get(watchToken) != watchID || h.Get(watchRevision) != revision {
+		t.Fatalf("Watch did not replay its committed revision: %v %s", h, replay)
+	}
+	readResponse(watchRequest("DELETE", watchPath+filter, "reader", watchID, ""), 204)
+	readResponse(watchRequest("GET", watchPath+filter, "reader", watchID, revision), 410)
+	h, _ = request("GET", watchPath+filter, "reader", "", 202)
+	rebuilt := h.Get(watchToken)
+	if rebuilt == "" || rebuilt == watchID || h.Get(watchRevision) != "0" {
+		t.Fatalf("Watch rebuild did not issue a fresh token: %v", h)
+	}
+	readResponse(watchRequest("GET", watchPath+filter, "other", rebuilt, "0"), 400)
+	readResponse(watchRequest("DELETE", watchPath+filter, "reader", rebuilt, ""), 204)
+
+	// Keep the stream open through SIGTERM. With no cancellation of the
+	// subscription, the listener would wait for this client to disconnect.
+	tailClient := *client.http
+	tailClient.Timeout = 10 * time.Second
+	tail, err := tailClient.Do(newRequest("GET", projectA+"/tail", "reader", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := tail.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if tail.StatusCode != http.StatusOK || tail.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("live response = %d %v", tail.StatusCode, tail.Header)
+	}
+	stream := bufio.NewReader(tail.Body)
+	for _, want := range []string{"event: ready\n", "data: {}\n", "\n"} {
+		if got, err := stream.ReadString('\n'); err != nil || got != want {
+			t.Fatalf("live handshake: got %q, want %q (%v)", got, want, err)
+		}
+	}
+	const liveTime = "2026-01-02T00:00:06Z"
+	appendLine(projectB, "ops", liveTime, "live-b")
+	appendLine(projectA, "svc", liveTime, "live-a")
+	data, err := stream.ReadString('\n')
+	if err != nil || !strings.HasPrefix(data, "data: ") {
+		t.Fatalf("live event frame: %q (%v)", data, err)
+	}
+	var row store.Row
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(data, "data: ")), &row); err != nil ||
+		row.Line != "live-a" || row.TS.Format(time.RFC3339) != liveTime {
+		t.Fatalf("unexpected live row: %q (%v)", data, err)
+	}
 	stop(p)
+	if rest, err := io.ReadAll(stream); err != nil || string(rest) != "\n" {
+		t.Fatalf("live stream did not end cleanly after SIGTERM: %q (%v)", rest, err)
+	}
 	assertProjectLocks(t, dir, false)
 }
 

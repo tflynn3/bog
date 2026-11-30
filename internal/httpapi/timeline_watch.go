@@ -2,6 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"log"
@@ -17,6 +21,7 @@ const (
 	timelineWatchRevision = "Bog-Timeline-Revision"
 	timelineWatchChunk    = 2048
 	timelineWatchRepairs  = 8
+	timelineWatchIDBytes  = 16
 )
 
 var errTimelineWatchToken = store.ErrInvalidQueryCursor
@@ -41,6 +46,12 @@ func (a *API) timelineWithWatch(w http.ResponseWriter, r *http.Request, source T
 }
 
 func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source TimelineWatchSource) {
+	scope := projectCursorScopeFor(r.Context())
+	token := r.Header.Get(timelineWatchToken)
+	if scope.project != "" && token != "" && !a.validWatchToken(token, scope) {
+		writeQueryError(w, errTimelineWatchToken)
+		return
+	}
 	view, filter, err := parseTimelineQuery(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -50,14 +61,9 @@ func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source 
 		http.Error(w, "invalid filter", http.StatusBadRequest)
 		return
 	}
-	id := r.Header.Get(timelineWatchToken)
-	if id != "" {
-		var raw [16]byte
-		n, err := hex.Decode(raw[:], []byte(id[:min(len(id), 32)]))
-		if err != nil || n != len(raw) || len(id) != 32 {
-			writeQueryError(w, errTimelineWatchToken)
-			return
-		}
+	if scope.project == "" && token != "" && !a.validWatchToken(token, scope) {
+		writeQueryError(w, errTimelineWatchToken)
+		return
 	}
 	if !a.captures.startQuery() {
 		writeQueryError(w, ErrQueryCapacityExhausted)
@@ -65,9 +71,9 @@ func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source 
 	}
 	defer a.captures.finishQuery()
 	if r.Method == http.MethodDelete {
-		if id == "" {
+		if token == "" {
 			writeQueryError(w, errTimelineWatchToken)
-		} else if err := a.watch.retire(id, a.timelineWatchDigest(filter, view)); err != nil {
+		} else if err := a.watch.retire(token, a.timelineWatchDigest(filter, view)); err != nil {
 			writeQueryError(w, err)
 		} else {
 			w.WriteHeader(http.StatusNoContent)
@@ -75,7 +81,7 @@ func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source 
 		return
 	}
 	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
-	if id == "" {
+	if token == "" {
 		if err := a.rebuildTimelineWatch(w, r, source, view, filter, work); err != nil {
 			writeQueryError(w, err)
 		}
@@ -86,7 +92,7 @@ func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source 
 		writeQueryError(w, errTimelineWatchToken)
 		return
 	}
-	session, err := a.watch.acquire(id, a.timelineWatchDigest(filter, view))
+	session, err := a.watch.acquire(token, a.timelineWatchDigest(filter, view))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -99,7 +105,7 @@ func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source 
 	case revision < session.revision:
 		// The client might have stopped or lost delivery after a commit.
 		a.renderTimelineWatch(w, r, view, session.window, work, func() error {
-			setWatchHeaders(w, session)
+			setWatchHeaders(w, session.id, session.revision)
 			return nil
 		})
 	default:
@@ -107,6 +113,49 @@ func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source 
 			writeQueryError(w, err)
 		}
 	}
+}
+
+func (a *API) watchTokenMAC(id []byte, scope projectCursorScope) []byte {
+	mac := hmac.New(sha256.New, a.cursorKey[:])
+	mac.Write([]byte("bog-project-timeline-watch-v1\x00"))
+	// Account and project IDs cannot contain NUL.
+	mac.Write([]byte(scope.account))
+	mac.Write([]byte{0})
+	mac.Write([]byte(scope.project))
+	mac.Write([]byte{0})
+	mac.Write(id)
+	return mac.Sum(nil)
+}
+
+func (a *API) newWatchToken(scope projectCursorScope) (string, error) {
+	var raw [timelineWatchIDBytes + sha256.Size]byte
+	id := raw[:timelineWatchIDBytes]
+	if _, err := rand.Read(id); err != nil {
+		return "", err
+	}
+	if scope.project == "" {
+		return hex.EncodeToString(id), nil
+	}
+	copy(raw[timelineWatchIDBytes:], a.watchTokenMAC(id, scope))
+	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
+}
+
+func (a *API) validWatchToken(token string, scope projectCursorScope) bool {
+	if scope.project == "" {
+		var id [timelineWatchIDBytes]byte
+		if len(token) != hex.EncodedLen(len(id)) {
+			return false
+		}
+		_, err := hex.Decode(id[:], []byte(token))
+		return err == nil
+	}
+	var raw [timelineWatchIDBytes + sha256.Size]byte
+	if len(token) != base64.RawURLEncoding.EncodedLen(len(raw)) {
+		return false
+	}
+	n, err := base64.RawURLEncoding.Strict().Decode(raw[:], []byte(token))
+	return err == nil && n == len(raw) &&
+		hmac.Equal(raw[timelineWatchIDBytes:], a.watchTokenMAC(raw[:timelineWatchIDBytes], scope))
 }
 
 func (a *API) timelineWatchDigest(filter PageFilter, view timelineView) [32]byte {
@@ -130,13 +179,13 @@ func (a *API) openTimelineWatch(w http.ResponseWriter, r *http.Request, source T
 	err := a.withTimelineWatchBaseline(r.Context(), source, view, filter, window, work, func(next uint64) error {
 		session.next = next
 		a.renderTimelineWatch(w, r, view, window, work, func() error {
-			if err := a.parkTimelineWatch(session); err != nil {
+			if err := a.parkTimelineWatch(session, projectCursorScopeFor(r.Context())); err != nil {
 				// Static results can still be delivered if the Watch cache is
 				// saturated. The browser can open a session on demand.
 				return nil
 			}
 			parked = true
-			setWatchHeaders(w, session)
+			setWatchHeaders(w, session.id, 0)
 			w.Header().Set("Server-Timing", `bog-timeline-watch;desc="`+session.id+`"`)
 			return nil
 		})
@@ -181,19 +230,24 @@ func (a *API) rebuildTimelineWatch(w http.ResponseWriter, r *http.Request, sourc
 			window: &timelineWatchWindow{memory: queryReservation{budget: budget}},
 		},
 	}
-	if err := a.parkTimelineWatch(session); err != nil {
+	if err := a.parkTimelineWatch(session, projectCursorScopeFor(r.Context())); err != nil {
 		session.close()
 		return err
 	}
-	setWatchHeaders(w, session)
+	setWatchHeaders(w, session.id, 0)
 	w.WriteHeader(http.StatusAccepted)
 	return nil
 }
 
-func (a *API) parkTimelineWatch(session *timelineWatchSession) error {
+func (a *API) parkTimelineWatch(session *timelineWatchSession, scope projectCursorScope) error {
 	if err := session.memory.grow(2048); err != nil { // Session, timer, and pending descriptor.
 		return err
 	}
+	token, err := a.newWatchToken(scope)
+	if err != nil {
+		return err
+	}
+	session.id = token
 	return a.watch.put(session)
 }
 
@@ -218,10 +272,10 @@ func (a *API) withTimelineWatchCapture(ctx context.Context, source TimelineWatch
 	return use(capture)
 }
 
-func setWatchHeaders(w http.ResponseWriter, session *timelineWatchSession) {
+func setWatchHeaders(w http.ResponseWriter, token string, revision uint64) {
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set(timelineWatchToken, session.id)
-	w.Header().Set(timelineWatchRevision, strconv.FormatUint(session.revision, 10))
+	w.Header().Set(timelineWatchToken, token)
+	w.Header().Set(timelineWatchRevision, strconv.FormatUint(revision, 10))
 }
 
 func (a *API) renderTimelineWatch(w http.ResponseWriter, r *http.Request, v timelineView, window *timelineWatchWindow, work *store.QueryWork, commit func() error) {

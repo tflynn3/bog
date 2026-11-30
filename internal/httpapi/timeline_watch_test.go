@@ -149,6 +149,43 @@ func watchTestSession(a *API, id string) *timelineWatchSession {
 	return a.watch.live[id]
 }
 
+func TestTimelineWatchAuthenticatesProjectScope(t *testing.T) {
+	issuer := newAPIForSource(nil, nil, DefaultQueryMaxResponseBytes, DefaultQueryWorkBudget)
+	otherIssuer := newAPIForSource(nil, nil, DefaultQueryMaxResponseBytes, DefaultQueryWorkBudget)
+	scope := projectCursorScope{account: "reader", project: "a"}
+	token, err := issuer.newWatchToken(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !issuer.validWatchToken(token, scope) {
+		t.Fatal("issuer rejected its own token")
+	}
+	if otherIssuer.validWatchToken(token, scope) {
+		t.Fatal("token survived an issuer change")
+	}
+	for _, tc := range []struct {
+		name  string
+		scope projectCursorScope
+	}{
+		{"other account", projectCursorScope{account: "other", project: scope.project}},
+		{"other project", projectCursorScope{account: scope.account, project: "b"}},
+		{"standalone", projectCursorScope{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if issuer.validWatchToken(token, tc.scope) {
+				t.Fatal("token authenticated outside its issuing scope")
+			}
+		})
+	}
+	replacement := "A"
+	if strings.HasPrefix(token, replacement) {
+		replacement = "B"
+	}
+	if issuer.validWatchToken(replacement+token[1:], scope) {
+		t.Fatal("tampered token authenticated")
+	}
+}
+
 func TestTimelineWatchStagesAndReplaysPublication(t *testing.T) {
 	source := &watchTestSource{maxDelta: 2}
 	source.append(1, "request_id=r-7 phase=queued")

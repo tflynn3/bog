@@ -112,9 +112,24 @@ func (a *API) handler(concurrency int) http.Handler {
 	mux.HandleFunc("/healthz", health)
 	mux.HandleFunc("/ingest", a.ingest)
 	queryRoutes := http.NewServeMux()
-	queryRoutes.HandleFunc("/query", a.query)
-	queryRoutes.HandleFunc("/timeline/report", a.timelineReport)
 	admitted := queryAdmission(concurrency, queryRoutes)
+	a.registerInvestigationRoutes(mux, queryRoutes, admitted)
+	queryRoutes.HandleFunc("/timeline/report", a.timelineReport)
+	mux.HandleFunc("/timeline/report", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		admitted.ServeHTTP(w, r)
+	})
+	return mux
+}
+
+// The outer mux selects methods before admission. The inner mux uses the
+// same admission gate for every investigation route on this issuer.
+func (a *API) registerInvestigationRoutes(mux, queryRoutes *http.ServeMux, admitted http.Handler) {
+	queryRoutes.HandleFunc("/query", a.query)
 	if source, ok := a.captures.source.(TimelineWatchSource); ok && timelineWatchEnabled {
 		queryRoutes.HandleFunc("/timeline", func(w http.ResponseWriter, r *http.Request) {
 			a.timelineWithWatch(w, r, source)
@@ -135,14 +150,6 @@ func (a *API) handler(concurrency int) http.Handler {
 		queryRoutes.HandleFunc("/timeline", a.timeline)
 	}
 	mux.Handle("/timeline", queryGET(admitted))
-	mux.HandleFunc("/timeline/report", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		admitted.ServeHTTP(w, r)
-	})
 	mux.HandleFunc("/query", a.queryMethods(a.observeSearch(searchRouteQuery, admitted)))
 	if source, ok := a.captures.source.(EventSource); ok {
 		queryRoutes.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +157,6 @@ func (a *API) handler(concurrency int) http.Handler {
 		})
 		mux.Handle("/events", queryGET(a.observeSearch(searchRouteEvents, admitted)))
 	}
-	return mux
 }
 func (a *API) queryMethods(query http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

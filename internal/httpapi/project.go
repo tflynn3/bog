@@ -1,12 +1,16 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"html/template"
+	"log"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"bog/internal/store"
@@ -48,13 +52,24 @@ func ProjectScope(id string) streampolicy.Scope {
 type projectHandler struct {
 	policy      *streampolicy.Engine
 	credentials map[string][sha256.Size]byte
-	projects    map[string]*API
+	projects    map[string]ProjectHandlers
+	ids         []string
+	browser     http.Handler
+}
+
+// ProjectHandlers serves one retained project's API and live subscriptions.
+type ProjectHandlers struct {
+	API  *API
+	Tail http.Handler
 }
 
 // NewProjectHandler exposes the exact shared-mode routes. The engine's
 // startup policy must explicitly use identity redaction and no masking.
-func NewProjectHandler(policy *streampolicy.Engine, credentials map[string][sha256.Size]byte, projects map[string]*API) http.Handler {
-	return &projectHandler{policy: policy, credentials: maps.Clone(credentials), projects: maps.Clone(projects)}
+func NewProjectHandler(policy *streampolicy.Engine, credentials map[string][sha256.Size]byte, projects map[string]ProjectHandlers) http.Handler {
+	return &projectHandler{
+		policy: policy, credentials: maps.Clone(credentials), projects: maps.Clone(projects),
+		ids: slices.Sorted(maps.Keys(projects)), browser: NewBrowserHandler(nil),
+	}
 }
 
 type projectPermission uint8
@@ -66,6 +81,7 @@ const (
 )
 
 var projectRoutes = map[string]projectPermission{
+	"/":                projectSearch,
 	"/ingest":          projectSend,
 	"/query":           projectSearch,
 	"/events":          projectSearch,
@@ -92,20 +108,31 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		projectError(w, r, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if canonical && path == "/healthz" {
+	if !canonical {
+		http.NotFound(w, r)
+		return
+	}
+	switch path {
+	case "/healthz":
 		health(w, r)
+		return
+	case "/":
+		h.listProjects(w, r, name)
+		return
+	case "/ui/search.js", "/ui/events.js", "/ui/style.css", "/ui/live.js", "/ui/timeline-watch.js":
+		h.browser.ServeHTTP(w, r)
 		return
 	}
 	projectPath, prefixed := strings.CutPrefix(path, "/projects/")
 	id, suffix, hasRoute := strings.Cut(projectPath, "/")
 	route := "/" + suffix
 	permission, recognized := projectRoutes[route]
-	if !canonical || !prefixed || !hasRoute || id == "" || !recognized {
+	if !prefixed || !hasRoute || id == "" || !recognized {
 		http.NotFound(w, r)
 		return
 	}
 
-	api := h.projects[id]
+	project := h.projects[id]
 	scope := ProjectScope(id)
 	var admission streampolicy.IngestAdmission
 	var err error
@@ -117,21 +144,81 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case projectExport:
 		_, err = h.policy.AdmitExport(name, scope)
 	}
-	if err != nil || api == nil {
+	if err != nil || project.API == nil {
 		projectError(w, r, "forbidden", http.StatusForbidden)
 		return
 	}
+
+	ctx := context.WithValue(r.Context(), projectCursorScopeKey{}, projectCursorScope{account: name, project: id})
+	r = r.WithContext(ctx)
+	localURL := *r.URL
+	localURL.Path, localURL.RawPath = route, ""
+	r.URL = &localURL
+	r.RequestURI = localURL.RequestURI()
+
 	switch route {
+	case "/":
+		h.browser.ServeHTTP(w, r)
 	case "/ingest":
-		api.ingestBatch(w, r, func(ctx context.Context, rows []store.Row) error {
+		project.API.ingestBatch(w, r, func(ctx context.Context, rows []store.Row) error {
 			return checkIdentityIngest(ctx, admission, rows)
 		})
-	case "/query":
-		ctx := context.WithValue(r.Context(), projectCursorScopeKey{}, projectCursorScope{account: name, project: id})
-		api.ServeHTTP(w, r.WithContext(ctx))
-	default:
+	case "/tail":
+		if project.Tail == nil {
+			http.NotFound(w, r)
+			return
+		}
+		project.Tail.ServeHTTP(w, r)
+	case "/export", "/timeline/report":
 		// Reserved project operations already enforce their grant at admission.
 		http.NotFound(w, r)
+	default:
+		project.API.ServeHTTP(w, r)
+	}
+}
+
+var projectListPage = template.Must(template.New("projects").Parse(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Projects | Bog</title>
+  <link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+  <main>
+    <h1>Projects</h1>
+    {{if .}}<ul>{{range .}}
+      <li><a href="/projects/{{.}}/">{{.}}</a></li>{{end}}
+    </ul>{{else}}<p>No projects available.</p>{{end}}
+  </main>
+</body>
+</html>
+`))
+
+func (h *projectHandler) listProjects(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var ids []string
+	for _, id := range h.ids {
+		if _, err := h.policy.AdmitQuery(name, ProjectScope(id)); err == nil && h.projects[id].API != nil {
+			ids = append(ids, id)
+		}
+	}
+	var body bytes.Buffer
+	if err := projectListPage.Execute(&body, ids); err != nil {
+		log.Printf("render project list: %v", err)
+		http.Error(w, "project list unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if _, err := w.Write(body.Bytes()); err != nil {
+		log.Printf("serve project list: %v", err)
 	}
 }
 

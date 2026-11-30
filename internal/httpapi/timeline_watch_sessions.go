@@ -1,8 +1,6 @@
 package httpapi
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"sync"
 	"time"
 )
@@ -15,7 +13,7 @@ type timelineWatchPending struct {
 }
 
 type timelineWatchSession struct {
-	id             string
+	id             string // Wire token and registry key, fixed before publication.
 	filter         [32]byte
 	window         *timelineWatchWindow
 	pending        *timelineWatchPending
@@ -48,14 +46,9 @@ type timelineWatchSessions struct {
 }
 
 func (s *timelineWatchSessions) put(session *timelineWatchSession) error {
-	var token [16]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		return err
-	}
-	session.id = hex.EncodeToString(token[:])
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.live[session.id] != nil {
 		return ErrQueryCapacityExhausted
 	}
 	if len(s.live) == maxQueryCaptures {

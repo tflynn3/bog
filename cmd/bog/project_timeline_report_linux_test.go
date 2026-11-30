@@ -124,6 +124,7 @@ func TestSharedProjectTimelineReportBrowser(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("shared report browser (%s): %v (context %v)\n%s", stage, err, ctx.Err(), out)
 		}
+		t.Logf("Chromium completed the shared report %s stage", stage)
 	}
 	run("download")
 	stopTimelineTestServer(t, p)
@@ -192,11 +193,13 @@ def download(browser):
         a_check, b_check = a.locator(inputs), b.locator(inputs)
         b_check.check()
         a_check.check()
+        context = a.locator("details .timeline-neighbors")
+        lines = context.locator(".timeline-context-line")
+        expect(lines.first).to_be_hidden()
         a.locator("summary").click()
-        context = results.locator(f'[data-context-for="{a_id}"]')
-        expect(a.locator("summary")).to_have_attribute("aria-controls", context.get_attribute("id"))
-        expect(context).to_be_visible()
-        assert context.locator("pre").all_text_contents() == ["a before <b>&", "a after\x00 café"]
+        expect(lines.first).to_be_visible()
+        expect(context.locator("th")).to_have_text(["Previous", "Next"])
+        assert lines.all_text_contents() == ["a before <b>&", "a after\x00 café"]
         for width in [1280, 390]:
             page.set_viewport_size({"width": width, "height": 844 if width == 390 else 800})
             screenshot(page, "shared-report-selection", width)
@@ -214,14 +217,36 @@ def download(browser):
         page.get_by_role("button", name="Watch", exact=True).click()
         b_check.focus()
         expect(b_check).to_be_focused()
-        ingest("a", 2, ["a watch <neighbor>"])
-        expect(context.locator("pre")).to_have_text(["a before <b>&", "a watch <neighbor>"])
-        expect(context).to_be_visible()
+        changed = "a watch <neighbor>&\x00 café"
+        ingest("a", 2, [changed])
+        expect(lines.last).to_have_text(changed)
+        assert lines.all_text_contents() == ["a before <b>&", changed]
+        expect(lines.last).to_be_visible()
         expect(a_check).to_be_checked()
         expect(a_check).to_have_value(a_token)
         expect(b_check).to_be_checked()
         expect(b_check).to_have_value(b_token)
         expect(b_check).to_be_focused()
+        assert form.evaluate("form => new FormData(form).getAll('row')") == [a_token, b_token]
+
+        status = page.locator("#timeline-report-selection")
+        altered = a_token[:-1] + ("1" if a_token.endswith("0") else "0")
+        def change_token(route):
+            response = route.fetch(timeout=5000)
+            content = response.text().replace(f'value="{a_token}"', f'value="{altered}"', 1)
+            route.fulfill(response=response, body=content)
+        page.route(page.url, change_token)
+        expect(a_check).to_have_value(altered)
+        expect(results.locator(inputs + ":checked")).to_have_count(0)
+        expect(b_check).to_be_focused()
+        expect(status).to_contain_text("Select entries again")
+        expect(button).to_be_disabled()
+        page.unroute(page.url, change_token)
+        expect(a_check).to_have_value(a_token)
+        a_check.check()
+        b_check.check()
+        b_check.focus()
+        expect(status).to_be_empty()
         ingest("c", 5, [f"c user=ana new={i}" for i in range(97)])
         expect(rows).to_have_count(100)
         expect(a).to_have_count(0)

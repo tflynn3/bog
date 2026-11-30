@@ -77,8 +77,7 @@
     #timeline-watch-status { margin-inline-start: .75rem; }
     [data-shared-timeline] .timeline-raw th { width: 5.25rem; }
     [data-shared-timeline] .timeline-raw-block { grid-template-columns: 5.25rem minmax(0, 1fr); }
-    [data-context-for] { padding-inline: .25rem; overflow-wrap: anywhere; }
-    [data-context-for]:not(:has(.timeline-raw)) { display: none; }
+    .timeline-context-line { font: .875rem monospace; white-space: pre-wrap; }
     @media (max-width: 40rem) {
       [data-shared-timeline] .timeline-raw-block { grid-template-columns: minmax(0, 1fr); }
     }
@@ -131,7 +130,7 @@
     {{end}}
     {{if .Searched}}
       {{if .Omitted}}<p>Older matches omitted. Showing the newest 100 results.</p>{{end}}
-      {{if not .Rows}}<p>No matches</p>{{end}}
+      {{if not .Rows}}<p{{if .Shared}} class="timeline-empty"{{end}}>No matches</p>{{end}}
       {{$showOCSF := and .Watch (not .End)}}
       {{/* Shared and bounded project results expose one raw match per article. */}}
       {{$adjacentContext := or .Shared (and .Prefix .End)}}
@@ -148,8 +147,9 @@
         <div class="timeline-ocsf">{{template "ocsfFields" .Event}}</div>
         {{end}}
         <details>
-          <summary{{if $.Shared}} aria-controls="timeline-context-{{.Position}}"{{end}}>Details</summary>
+          <summary>Details</summary>
           <div class="timeline-detail">
+            {{if $.Shared}}<div class="timeline-neighbors">{{template "sharedTimelineContext" .}}</div>{{end}}
             {{if and (not $showOCSF) .Event.ClassUID}}{{template "ocsfFields" .Event}}{{end}}
             <h3>Pivots</h3>
             <div class="timeline-pivots">
@@ -167,16 +167,14 @@
         </table>
         {{end}}
       </article>
-      {{if $.Shared}}<div class="timeline-adjacent" id="timeline-context-{{.Position}}" data-context-for="{{.Position}}">{{end}}
-      {{if and $adjacentContext (or .HasPrevious .HasNext)}}
-      <table class="timeline-raw{{if not $.Shared}} timeline-adjacent{{end}}" aria-label="Adjacent raw lines">
+      {{if and (not $.Shared) $adjacentContext (or .HasPrevious .HasNext)}}
+      <table class="timeline-raw timeline-adjacent" aria-label="Adjacent raw lines">
         <tbody>
-          {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Previous</th><td>{{if $.Shared}}{{template "sharedRawLine" .Previous}}{{else}}{{template "rawLine" .Previous}}{{end}}</td></tr>{{end}}
-          {{if .HasNext}}<tr class="timeline-context"><th scope="row">Next</th><td>{{if $.Shared}}{{template "sharedRawLine" .Next}}{{else}}{{template "rawLine" .Next}}{{end}}</td></tr>{{end}}
+          {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Previous</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
+          {{if .HasNext}}<tr class="timeline-context"><th scope="row">Next</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}
         </tbody>
       </table>
       {{end}}
-      {{if $.Shared}}</div>{{end}}
       {{end}}
     {{else}}
       <p>Choose an identifier and time range to search.</p>
@@ -191,5 +189,22 @@
     <pre data-raw-line="{{range rawPayloadChunks .}}{{.}}{{end}}"></pre>
   {{- else -}}
     {{template "rawLine" .}}
+  {{- end}}
+{{- end}}
+{{define "sharedTimelineContext" -}}
+  {{if or .HasPrevious .HasNext}}
+  <table class="timeline-raw" aria-label="Adjacent raw lines">
+    <tbody>
+      {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Previous</th><td>{{template "sharedContextLine" .Previous}}</td></tr>{{end}}
+      {{if .HasNext}}<tr class="timeline-context"><th scope="row">Next</th><td>{{template "sharedContextLine" .Next}}</td></tr>{{end}}
+    </tbody>
+  </table>
+  {{end}}
+{{- end}}
+{{define "sharedContextLine" -}}
+  {{if rawContainsNUL . -}}
+    <div class="timeline-context-line" data-raw-line="{{range rawPayloadChunks .}}{{.}}{{end}}"></div>
+  {{- else -}}
+    <div class="timeline-context-line">{{range rawTextChunks .}}{{.}}{{end}}</div>
   {{- end}}
 {{- end}}

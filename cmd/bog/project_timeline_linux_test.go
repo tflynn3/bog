@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
 	"os"
@@ -27,6 +28,8 @@ const sharedTimelineFixture = `{"projects":["a","b","c"],"accounts":{
 
 const sharedTimelineURL = "/projects/timeline"
 const sharedTimelineStart = "2026-01-02T00:00:00Z"
+
+var sharedTimelineArticles = regexp.MustCompile(`(?s)<article data-row-id="([^"]+)" class="timeline-match" data-project="([^"]+)">(.*?)</article>`)
 
 func startSharedTimelineTestServer(t *testing.T) serviceClient {
 	t.Helper()
@@ -106,8 +109,7 @@ func TestSharedProjectTimelineListener(t *testing.T) {
 		strings.Contains(body, `data-project="c"`) {
 		t.Fatal("expected omission notice and no rows from project c")
 	}
-	articles := regexp.MustCompile(`(?s)<article data-row-id="([^"]+)" class="timeline-match" data-project="([^"]+)">(.*?)</article>`)
-	rows := articles.FindAllStringSubmatch(body, -1)
+	rows := sharedTimelineArticles.FindAllStringSubmatch(body, -1)
 	if len(rows) != 100 {
 		t.Fatalf("visible matches = %d, want 100", len(rows))
 	}
@@ -130,7 +132,7 @@ func TestSharedProjectTimelineListener(t *testing.T) {
 	// window and the surviving entries keep their IDs.
 	ingestSharedTimelineRows(t, client, "b", projectDownloadRow(40, "user=ana b-entry-60"))
 	refresh := sharedTimelineResponse(t, client, http.MethodGet, path, "reader", "", 200)
-	refreshed := articles.FindAllStringSubmatch(refresh, -1)
+	refreshed := sharedTimelineArticles.FindAllStringSubmatch(refresh, -1)
 	if len(refreshed) != 100 {
 		t.Fatalf("refreshed matches = %d, want 100", len(refreshed))
 	}
@@ -140,6 +142,80 @@ func TestSharedProjectTimelineListener(t *testing.T) {
 		}
 	}
 	checkRow(refreshed[99], "b", 60, projectDownloadRow(40, "").TS)
+}
+
+func TestSharedProjectTimelineContextListener(t *testing.T) {
+	client := startSharedTimelineTestServer(t)
+	const access = `192.0.2.8 - - [02/Jan/2026:00:00:03 +0000] "GET /jobs?request_id=r-7 HTTP/1.1" 503 91`
+	const app = "app request_id=r-7 job=sync"
+	const retry = "edge request_id=r-7 retry=2"
+	ingestSharedTimelineRows(t, client, "a",
+		projectDownloadRow(1, "db queue warm"), projectDownloadRow(4, app), projectDownloadRow(7, "db sync done"))
+	ingestSharedTimelineRows(t, client, "b",
+		projectDownloadRow(2, "edge upstream ready"), projectDownloadRow(3, access), projectDownloadRow(6, "edge upstream retry"))
+	ingestSharedTimelineRows(t, client, "c", projectDownloadRow(5, "secret request_id=r-7"))
+
+	type result struct {
+		project, line, previous, next string
+		second                        int
+	}
+	want := []result{
+		{"b", access, "edge upstream ready", "edge upstream retry", 3},
+		{"a", app, "db queue warm", "db sync done", 4},
+	}
+	check := func(path string, want []result) {
+		t.Helper()
+		body := sharedTimelineResponse(t, client, http.MethodGet, path, "reader", "", 200)
+		if strings.Contains(body, `data-project="c"`) || strings.Contains(body, "secret request_id") {
+			t.Fatal("unauthorized project c in timeline")
+		}
+		if !strings.Contains(body, `id="timeline-watch-toggle"`) {
+			t.Fatal("shared timeline has no Watch control")
+		}
+		rows := sharedTimelineArticles.FindAllStringSubmatch(body, -1)
+		if len(rows) != len(want) {
+			t.Fatalf("got %d matches, want %d", len(rows), len(want))
+		}
+		for i, expected := range want {
+			article := rows[i][3]
+			ts := projectDownloadRow(expected.second, "").TS.Format(time.RFC3339)
+			match := `<th scope="row">Match</th><td><time datetime="` + ts + `">` + ts + `</time><pre>` + html.EscapeString(expected.line) + `</pre>`
+			if rows[i][2] != expected.project || !strings.Contains(article, "<strong>"+expected.project+"</strong>") ||
+				strings.Count(article, "<pre>") != 1 || !strings.Contains(article, match) {
+				t.Fatalf("result %d: want %s with exact Match %q, got %s", i, expected.project, expected.line, article)
+			}
+			_, details, open := strings.Cut(article, "<details>")
+			details, _, close := strings.Cut(details, "</details>")
+			if !open || !close || strings.Count(details, `class="timeline-context-line"`) != strings.Count(article, `class="timeline-context-line"`) {
+				t.Fatalf("result %d: missing Details or context outside Details: %s", i, article)
+			}
+			for _, neighbor := range []struct{ label, line string }{{"Previous", expected.previous}, {"Next", expected.next}} {
+				label := `<th scope="row">` + neighbor.label + `</th>`
+				if neighbor.line == "" {
+					if strings.Contains(article, label) {
+						t.Fatalf("result %d: unexpected %s neighbor: %s", i, neighbor.label, article)
+					}
+					continue
+				}
+				line := html.EscapeString(neighbor.line)
+				if strings.Count(article, line) != 1 || !strings.Contains(details, label+`<td><div class="timeline-context-line">`+line+`</div></td>`) {
+					t.Fatalf("result %d: want one %s neighbor %q in Details: %s", i, neighbor.label, neighbor.line, article)
+				}
+			}
+			if expected.line == access && (!strings.Contains(article, "<dt>class_uid</dt> <dd>4002</dd>") ||
+				!strings.Contains(article, "<dt>http_response.code</dt> <dd>503</dd>")) {
+				t.Fatalf("Common Log Format projection missing: %s", article)
+			}
+		}
+	}
+	path := sharedTimelineURL + "?start=" + sharedTimelineStart + "&key=request&value=r-7"
+	check(path, want)
+	ingestSharedTimelineRows(t, client, "b", projectDownloadRow(8, retry))
+	check(path, append(want, result{"b", retry, "edge upstream retry", "", 8}))
+	// The lower bound includes b03 but excludes its preceding line. The upper
+	// bound excludes b06 and all later lines from both matches and context.
+	check(sharedTimelineURL+"?start=2026-01-02T00:00:03Z&end=2026-01-02T00:00:06Z&key=request&value=r-7",
+		[]result{{"b", access, "", "", 3}, {"a", app, "", "", 4}})
 }
 
 func TestSharedProjectTimelineContendsWithProjectQuery(t *testing.T) {
@@ -224,7 +300,7 @@ func TestSharedProjectTimelineBrowser(t *testing.T) {
 	}
 	client := startSharedTimelineTestServer(t)
 	ingestSharedTimelineRows(t, client, "a",
-		projectDownloadRow(1, "db queue <b>& café"),
+		projectDownloadRow(1, "\n  db queue <b>& café\r\t "),
 		projectDownloadRow(4, "app request_id=r-7 job=sync"),
 		projectDownloadRow(7, "db sync \x00done"))
 	ingestSharedTimelineRows(t, client, "b",
@@ -260,17 +336,34 @@ path = "/projects/timeline"
 a = "app request_id=r-7 job=sync"
 b = '192.0.2.8 - - [02/Jan/2026:00:00:03 +0000] "GET /jobs?request_id=r-7 HTTP/1.1" 503 91'
 new = "edge request_id=r-7 retry=2"
+a_previous = "\n  db queue <b>& café\r\t "
+a_next = "db sync \x00done"
+changed_next = " \t<next>&\x00 café\r\n "
+changed_previous = "\n <previous>&\r\t "
 artifact_dir = Path(os.environ.get("BOG_UI_ARTIFACTS_DIR", "."))
 save_artifacts = "BOG_UI_ARTIFACTS_DIR" in os.environ and artifact_dir.is_dir()
 observations = {}
 
-def ingest():
+def ingest(project, second, line):
     auth = "Basic " + base64.b64encode(b"writer:writer").decode()
-    batch = json.dumps({"ts": "2026-01-02T00:00:08Z", "line": new}) + "\n"
-    request = Request(origin + "/projects/b/ingest", data=batch.encode(),
+    batch = json.dumps({"ts": f"2026-01-02T00:00:{second:02d}Z", "line": line}) + "\n"
+    request = Request(origin + f"/projects/{project}/ingest", data=batch.encode(),
                       headers={"Authorization": auth, "Content-Type": "application/x-ndjson"})
     with urlopen(request, timeout=5) as response:
         assert response.status == 204 and response.read() == b""
+
+def check_context(row, expected, opened):
+    context = row.locator("details .timeline-neighbors")
+    expect(row.locator("pre")).to_have_count(1)
+    expect(context.locator("th")).to_have_text(list(expected))
+    lines = context.locator(".timeline-context-line")
+    assert lines.all_text_contents() == list(expected.values())
+    expect(lines.locator("*")).to_have_count(0)
+    for line in lines.all():
+        if opened:
+            expect(line).to_be_visible()
+        else:
+            expect(line).to_be_hidden()
 
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=chromium, args=["--no-sandbox"], timeout=10000)
@@ -304,41 +397,53 @@ with sync_playwright() as pw:
             expect(rows.nth(1).locator("time")).to_have_text("2026-01-02T00:00:04Z")
             expect(rows.nth(0).locator("dd")).to_have_text(["4002", "192.0.2.8", "GET", "/jobs", "503"])
             details = rows.nth(1).locator("details")
-            details.locator("summary").click()
-            for index, expected in enumerate([["edge upstream ready", "edge upstream retry"],
-                                              ["db queue <b>& café", "db sync \x00done"]]):
-                summary = rows.nth(index).locator("summary")
-                context = page.locator(f'[id="{summary.get_attribute("aria-controls")}"]')
-                expect(context).to_have_attribute("data-context-for", ids[index])
-                assert context.locator("pre").all_text_contents() == expected
-                if index == 0:
-                    expect(context).to_be_hidden()
-                else:
-                    expect(context).to_be_visible()
-            expect(results.locator("b")).to_have_count(0)
-            assert "private request_id" not in results.inner_text()
+            summary = details.locator("summary")
+            check_context(rows.nth(0), {"Previous": "edge upstream ready", "Next": "edge upstream retry"}, False)
+            expected_a = {"Previous": a_previous, "Next": a_next if label == "desktop" else changed_next}
+            check_context(rows.nth(1), expected_a, False)
+            summary.click()
+            check_context(rows.nth(1), expected_a, True)
 
-            if label == "desktop":
-                original_url = page.url
-                refreshed = []
-                def first_refresh(route):
-                    refreshed.append(route.request.url)
+            original_url = page.url
+            refreshed = []
+            def first_refresh(route):
+                refreshed.append(route.request.url)
+                if label == "desktop":
                     route.fulfill(status=503, content_type="text/plain", body="query capacity exhausted\n")
-                page.route(original_url, first_refresh, times=1)
-                page.get_by_role("button", name="Watch", exact=True).click()
-                expect(page.get_by_role("status")).to_contain_text("refresh failed")
-                assert refreshed == [original_url]
-                assert rows.evaluate_all("(rows) => rows.map(row => row.dataset.rowId)") == ids
-                expect(raw_matches).to_have_text([b, a])
-                ingest()
-                expect(raw_matches).to_have_text([b, a, new])
-                assert rows.evaluate_all("(rows) => rows.map(row => row.dataset.rowId)")[:2] == ids
-                assert details.evaluate("(node) => node.open")
-                expect(page.get_by_role("status")).to_have_text("Watching")
-                page.get_by_role("button", name="Stop Watch").click()
-                expect(page.get_by_role("status")).to_have_text("Stopped")
+                else:
+                    response = route.fetch(timeout=5000)
+                    content = response.text().replace('class="timeline-neighbors"', 'class="incomplete"', 1)
+                    route.fulfill(response=response, body=content)
+            page.route(original_url, first_refresh, times=1)
+            page.get_by_role("button", name="Watch", exact=True).click()
+            expect(page.get_by_role("status")).to_contain_text("refresh failed")
+            assert refreshed == [original_url]
+            assert rows.evaluate_all("(rows) => rows.map(row => row.dataset.rowId)") == ids
+            check_context(rows.nth(1), expected_a, True)
+            summary.focus()
+            if label == "desktop":
+                ingest("b", 8, new)
+                ingest("a", 4, changed_next)
+                expected_a["Next"] = changed_next
                 expected_error = "Failed to load resource: the server responded with a status of 503"
                 console_errors[:] = [msg for msg in console_errors if not msg.startswith(expected_error)]
+            else:
+                ingest("a", 3, changed_previous)
+                expected_a["Previous"] = changed_previous
+            expect(raw_matches).to_have_text([b, a, new])
+            page.wait_for_function("""expected => JSON.stringify(Array.from(document.querySelectorAll(
+                'article[data-project="a"] details .timeline-context-line'), line => line.textContent
+            )) === JSON.stringify(expected)""", arg=list(expected_a.values()))
+            check_context(rows.nth(1), expected_a, True)
+            check_context(rows.last, {"Previous": "edge upstream retry"}, False)
+            assert details.evaluate("node => node.open")
+            expect(summary).to_be_focused()
+            assert rows.evaluate_all("(rows) => rows.map(row => row.dataset.rowId)")[:len(ids)] == ids
+            expect(results.locator('[data-project="c"]')).to_have_count(0)
+            assert "private request_id" not in results.text_content()
+            expect(page.get_by_role("status")).to_have_text("Watching")
+            page.get_by_role("button", name="Stop Watch").click()
+            expect(page.get_by_role("status")).to_have_text("Stopped")
 
             # Check the open-ended layout and native bounded form submission.
             viewport = page.evaluate("() => [window.innerWidth, document.documentElement.scrollWidth]")

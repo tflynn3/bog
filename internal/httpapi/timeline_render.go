@@ -23,6 +23,7 @@ func parseTimelineTemplate(name string) *template.Template {
 		Funcs(template.FuncMap{
 			"pivot":            timelinePivot,
 			"rawChunks":        timelineRawChunks,
+			"rawTextChunks":    timelineRawTextChunks,
 			"rawContainsNUL":   timelineRawContainsNUL,
 			"rawPayloadChunks": timelineRawPayloadChunks,
 		}).
@@ -86,11 +87,16 @@ var timelineRawEscaper = strings.NewReplacer(
 
 func timelineRawChunks(line string) iter.Seq[template.HTML] {
 	return func(yield func(template.HTML) bool) {
-		// The parser discards an initial LF in pre and normalizes literal CRs.
-		// The extra LF and escaped CRs preserve the original text in the DOM.
+		// The parser discards an initial LF in pre.
 		if strings.HasPrefix(line, "\n") && !yield("\n") {
 			return
 		}
+		timelineRawTextChunks(line)(yield)
+	}
+}
+
+func timelineRawTextChunks(line string) iter.Seq[template.HTML] {
+	return func(yield func(template.HTML) bool) {
 		for len(line) > 0 {
 			n := min(len(line), timelineRawChunkBytes)
 			// HTML text writes are consecutive bytes, including when a UTF-8
@@ -110,7 +116,7 @@ func timelineRawContainsNUL(line string) bool {
 func timelineRawPayloadChunks(line string) iter.Seq[string] {
 	return func(yield func(string) bool) {
 		// HTML parsing drops or replaces NUL. Encode the original UTF-8 bytes
-		// in an attribute and let the offline report restore them as text.
+		// in an attribute for restoration as text by the browser.
 		// Multiples of three keep Base64 padding at the end of the attribute.
 		const chunkBytes = timelineRawChunkBytes - timelineRawChunkBytes%3
 		for len(line) > 0 {

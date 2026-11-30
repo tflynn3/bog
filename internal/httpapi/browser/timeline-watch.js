@@ -9,6 +9,7 @@
   const selectionStatus = document.getElementById('timeline-report-selection');
   const selectionInput = 'input[type="checkbox"][name="row"]';
   const downloadButton = '.timeline-report-actions button[type="submit"]';
+  const sharedContext = ':scope > details > .timeline-detail > .timeline-neighbors';
   let selectionInvalidated = false;
   document.addEventListener('submit', event => {
     if (selectionInvalidated && event.target === report) event.preventDefault();
@@ -84,7 +85,7 @@
   }
 
   function formatRawPreview(snapshot) {
-    for (const table of snapshot.querySelectorAll('article > table.timeline-raw, [data-context-for] > table.timeline-raw')) {
+    for (const table of snapshot.querySelectorAll('article > table.timeline-raw')) {
       const preview = table.ownerDocument.createElement('div');
       preview.className = 'timeline-raw';
       preview.setAttribute('role', 'group');
@@ -108,7 +109,7 @@
 
   function restoreRawLines(snapshot) {
     const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
-    for (const line of snapshot.querySelectorAll('pre[data-raw-line]')) {
+    for (const line of snapshot.querySelectorAll('pre[data-raw-line], .timeline-context-line[data-raw-line]')) {
       const decoded = atob(line.dataset.rawLine.replaceAll('-', '+').replaceAll('_', '/'));
       const bytes = new Uint8Array(decoded.length);
       for (let i = 0; i < bytes.length; i++) bytes[i] = decoded.charCodeAt(i);
@@ -140,24 +141,75 @@
     return true;
   }
 
+  function validateSharedRow(row) {
+    const contexts = row.querySelectorAll(sharedContext);
+    const selections = row.querySelectorAll(selectionInput);
+    if (!row.dataset.project || !row.querySelector(':scope > details > summary') ||
+        !row.querySelector(':scope > .timeline-raw pre') || row.querySelectorAll('pre').length !== 1 ||
+        contexts.length !== 1 || selections.length > 1 ||
+        (selections.length === 1 && !row.querySelector(`:scope > label.timeline-select > ${selectionInput}[form="${reportID}"][value]`))) {
+      throw new Error('Invalid shared timeline row');
+    }
+
+    const context = contexts[0];
+    if (!context.children.length) return;
+    const table = context.querySelector(':scope > table.timeline-raw');
+    if (!table || context.children.length !== 1 || !table.rows.length || table.rows.length > 2) {
+      throw new Error('Invalid shared timeline context');
+    }
+    let previousLabel;
+    for (const line of table.rows) {
+      const label = line.cells[0]?.textContent;
+      if (line.cells.length !== 2 || !line.matches('.timeline-context') ||
+          !line.cells[1].querySelector(':scope > .timeline-context-line') ||
+          (label !== 'Previous' && label !== 'Next') ||
+          (previousLabel && (previousLabel !== 'Previous' || label !== 'Next'))) {
+        throw new Error('Invalid shared timeline context row');
+      }
+      previousLabel = label;
+    }
+  }
+
+  function updateSharedRow(old, incoming) {
+    // IDs bind immutable matches. Keep their controls mounted while updating
+    // neighbors and any selection eligibility from the new snapshot.
+    const context = old.querySelector(sharedContext);
+    const nextContext = incoming.querySelector(sharedContext);
+    if (!context.isEqualNode(nextContext)) context.replaceWith(nextContext);
+
+    const selection = old.querySelector(selectionInput);
+    const nextSelection = incoming.querySelector(selectionInput);
+    if (selection && nextSelection) {
+      if (selection.value !== nextSelection.value) selection.value = nextSelection.value;
+    } else if (selection) {
+      selection.closest('label').remove();
+    } else if (nextSelection) {
+      old.append(nextSelection.closest('label'));
+    }
+  }
+
   function reconcile(snapshot, refreshedReport) {
     if (shared) restoreRawLines(snapshot);
     if (useRawGrid) formatRawPreview(snapshot);
     const previous = Array.from(results.children);
     const rows = new Map();
-    const contexts = new Map();
     const metadata = [];
     for (const child of previous) {
       if (child.localName === 'article') rows.set(child.dataset.rowId, child);
-      else if (child.dataset.contextFor) contexts.set(child.dataset.contextFor, child);
       else metadata.push(child);
     }
 
+    const incomingRows = snapshot.querySelectorAll(':scope > article');
+    if (shared && (!snapshot.querySelector(':scope > header.timeline-report-actions') ||
+        Array.from(snapshot.children).some(child => !child.matches('header, p, article')) ||
+        Boolean(snapshot.querySelector(':scope > .timeline-empty')) !== (incomingRows.length === 0))) {
+      throw new Error('Invalid shared timeline results');
+    }
     const tokens = new Map();
-    for (const row of snapshot.querySelectorAll(':scope > article')) {
+    for (const row of incomingRows) {
       const id = row.dataset.rowId;
-      if (!id || tokens.has(id) || !row.querySelector('details') ||
-          (shared && row.nextElementSibling?.dataset.contextFor !== id)) throw new Error('Invalid timeline row');
+      if (!id || tokens.has(id) || !row.querySelector('details')) throw new Error('Invalid timeline row');
+      if (shared) validateSharedRow(row);
       tokens.set(id, row.querySelector(selectionInput)?.value);
     }
 
@@ -177,20 +229,21 @@
 
     const children = Array.from(snapshot.children, child => {
       if (child.localName !== 'article') {
-        const old = child.dataset.contextFor ? contexts.get(child.dataset.contextFor) : metadata.shift();
+        const old = metadata.shift();
         return old?.isEqualNode(child) ? old : child;
       }
       const old = rows.get(child.dataset.rowId);
       if (!old) return child;
+      if (shared) {
+        updateSharedRow(old, child);
+        return old;
+      }
       const selection = child.querySelector(selectionInput);
       const oldSelection = old.querySelector(selectionInput);
-      // Shared matches are immutable. Their adjacent panels are reconciled
-      // separately, so a retained selection can stay mounted and focused.
-      if (shared && selection?.value === oldSelection?.value) return old;
       child.querySelector('details').open = old.querySelector('details').open;
       if (selection && oldSelection) selection.checked = oldSelection.checked;
       const sameSelection = selection ? selection.isEqualNode(oldSelection) : !oldSelection;
-      return old.isEqualNode(child) || (!shared && sameSelection && updateContext(old, child)) ? old : child;
+      return old.isEqualNode(child) || (sameSelection && updateContext(old, child)) ? old : child;
     });
 
     if (shared && !report?.isEqualNode(refreshedReport)) {

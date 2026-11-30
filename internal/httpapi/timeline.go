@@ -15,7 +15,9 @@ func parseTimelineQuery(r *http.Request) (timelineView, PageFilter, error) {
 	if err != nil {
 		return timelineView{}, PageFilter{}, errors.New("invalid query")
 	}
-	return parseTimelineFilter(values)
+	v, filter, err := parseTimelineFilter(values)
+	v.Prefix = browserProjectPrefix(r.Context())
+	return v, filter, err
 }
 
 func parseTimelineFilter(values url.Values) (timelineView, PageFilter, error) {

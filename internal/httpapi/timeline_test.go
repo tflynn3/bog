@@ -370,3 +370,27 @@ func TestTimelineReservesDeliveryBeforeHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectTimelineRendering(t *testing.T) {
+	s := &store.Store{}
+	s.Publish([]store.Row{{TS: time.Date(2026, 1, 2, 0, 0, 1, 0, time.UTC), Line: "user=ana request=r1 <raw>"}})
+	a := New(s, nil)
+	ctx := context.WithValue(t.Context(), projectCursorScopeKey{}, projectCursorScope{account: "reader", project: "a"})
+	for _, query := range []string{"", "?start=2026-01-02T00:00:00Z&key=user&value=ana"} {
+		req := httptest.NewRequest(http.MethodGet, "/timeline"+query, nil).WithContext(ctx)
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, req)
+		body := w.Body.String()
+		for _, want := range []string{`data-project-prefix="/projects/a"`, `href="/projects/a/"`, `action="/projects/a/timeline"`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s missing %q", query, want)
+			}
+		}
+		if w.Code != http.StatusOK || strings.Contains(body, `id="timeline-report-form"`) || strings.Contains(body, "Include in report") {
+			t.Fatalf("unexpected page: %d %s", w.Code, body)
+		}
+		if query != "" && (!strings.Contains(body, "/projects/a/timeline?") || !strings.Contains(body, "&lt;raw&gt;")) {
+			t.Errorf("missing project pivot or escaped raw text: %s", body)
+		}
+	}
+}

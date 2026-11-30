@@ -29,9 +29,11 @@
   }
 
   const url = location.pathname + location.search;
-  const watchURL = '/timeline/watch' + location.search;
+  const prefix = document.body.dataset.projectPrefix || '';
+  const watchURL = prefix + '/timeline/watch' + location.search;
   const tokenHeader = 'Bog-Timeline-Watch';
   const revisionHeader = 'Bog-Timeline-Revision';
+  const tokenPattern = prefix ? /^[A-Za-z0-9_-]{64}$/ : /^[0-9a-f]{32}$/;
   const navigation = performance.getEntriesByType('navigation')[0];
   let token = navigation?.serverTiming?.find(entry => entry.name === 'bog-timeline-watch')?.description ?? '';
   let revision = '0';
@@ -198,7 +200,7 @@
       }
       const incomingToken = response.headers.get(tokenHeader);
       const incomingRevision = response.headers.get(revisionHeader);
-      const validToken = /^[0-9a-f]{32}$/.test(incomingToken);
+      const validToken = tokenPattern.test(incomingToken);
       if (!legacy && (response.status === 202 || response.status === 204)) {
         const expectedToken = token ? incomingToken === token : response.status === 202 && validToken;
         if (!expectedToken || incomingRevision !== revision) throw new Error('Invalid Watch progress');

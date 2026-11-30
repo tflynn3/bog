@@ -34,6 +34,7 @@ var timelineWatchEnabled = func() bool { _, err := browserAssets.ReadFile("brows
 
 type timelineView struct {
 	Start, End, Key, Value   string
+	Prefix                   string
 	Rows                     []timelineRow
 	Omitted, Searched, Watch bool
 }
@@ -43,9 +44,9 @@ type timelineReportView struct {
 	RestoreRawLines bool
 }
 
-func timelinePivot(start, end, key, value string) string {
+func timelinePivot(prefix, start, end, key, value string) string {
 	q := url.Values{"start": {start}, "end": {end}, "key": {key}, "value": {value}}
-	return "/timeline?" + q.Encode()
+	return prefix + "/timeline?" + q.Encode()
 }
 
 const timelineRawChunkBytes = 4 << 10

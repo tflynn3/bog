@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,14 +13,25 @@ import (
 
 func TestTimelineWatchBrowser(t *testing.T) {
 	chromium := browserChromium(t)
+	t.Run("standalone", func(t *testing.T) {
+		testTimelineWatchBrowser(t, chromium, "", "123456789012345678901234567890ab")
+	})
+	t.Run("project", func(t *testing.T) {
+		testTimelineWatchBrowser(t, chromium, "/projects/a", strings.Repeat("aZ09_-qx", 8))
+	})
+}
+
+func testTimelineWatchBrowser(t *testing.T, chromium, prefix, token string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	mux := http.NewServeMux()
 	mux.Handle("/", NewBrowserHandler(nil))
-	mux.HandleFunc("GET /timeline", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+prefix+"/timeline", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, err := io.WriteString(w, `<!doctype html><script defer src="/ui/timeline-watch.js"></script><script defer src="/driver.js"></script>
-<section id="timeline-results"><h2>Results</h2><article data-row-id="1"><details><summary>1</summary><pre>&lt;safe&gt;</pre></details></article></section>`)
+		_, err := fmt.Fprintf(w, `<!doctype html><script defer src="/ui/timeline-watch.js"></script><script defer src="/driver.js"></script>
+<body data-project-prefix=%q data-test-token=%q>
+<section id="timeline-results"><h2>Results</h2><article data-row-id="1"><details><summary>1</summary><pre>&lt;safe&gt;</pre></details></article></section>`, prefix, token)
 		if err != nil {
 			t.Error(err)
 		}
@@ -45,7 +57,7 @@ func TestTimelineWatchBrowser(t *testing.T) {
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	runBrowserScenario(t, ctx, chromium, server.URL+"/timeline?start=2026-01-02T00%3A00%3A00Z&end=2026-01-03T00%3A00%3A00Z&key=request&value=r-7")
+	runBrowserScenario(t, ctx, chromium, server.URL+prefix+"/timeline?start=2026-01-02T00%3A00%3A00Z&end=2026-01-03T00%3A00%3A00Z&key=request&value=r-7")
 }
 
 func TestTimelineWatchAsset(t *testing.T) {
@@ -96,7 +108,7 @@ document.body.append(frame);
 const originalFetch = window.fetch;
 const requests = [];
 window.fetch = (url, options) => new Promise(resolve => requests.push({url, options, resolve}));
-const token = '123456789012345678901234567890ab';
+const token = document.body.dataset.testToken;
 const protocolHeaders = revision => ({
   'Content-Type': 'text/html; charset=utf-8',
   'Bog-Timeline-Watch': token,
@@ -178,10 +190,11 @@ async function run() {
   await wait(() => requests.length === 8, 'resumed session did not poll again');
   assert(ids() === '2,3,4' && status.textContent === 'Watching', 'stale body changed resumed results or status');
   assert(row('3') === lastRow && !results.querySelector(':scope > p'), 'stale notice or replaced row');
-  assert(requests.every(request => request.url === '/timeline/watch' + location.search), 'filter changed');
   window.dispatchEvent(new Event('pagehide'));
   assert(requests[7].options.signal.aborted, 'pagehide did not abort');
   assert(requests[8].options.method === 'DELETE' && requests[8].options.keepalive, 'pagehide did not retire the session');
+  assert(requests.every(request => request.url === location.pathname + '/watch' + location.search), 'Watch URL changed');
+  assert(requests[8].options.headers['Bog-Timeline-Watch'] === token, 'retirement lost session token');
 }
 run().then(() => {
   document.documentElement.dataset.browserTest = 'passed';

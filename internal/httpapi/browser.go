@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"html/template"
 	"log"
 	"net/http"
+	"net/url"
 )
 
 //go:embed browser/*
@@ -27,9 +29,21 @@ func NewBrowserHandler(status BrowserStatusProvider) http.Handler {
 	return browserHandler{status: status}
 }
 
+func browserProjectPrefix(ctx context.Context) string {
+	project := projectCursorScopeFor(ctx).project
+	if project == "" {
+		return ""
+	}
+	return "/projects/" + url.PathEscape(project)
+}
+
 func (h browserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := ""
-	switch r.URL.Path {
+	path := r.URL.Path
+	if prefix := browserProjectPrefix(r.Context()); prefix != "" && path == prefix+"/" {
+		path = "/"
+	}
+	switch path {
 	case "/":
 		w.Header().Set("Cache-Control", "no-store")
 	case "/statusz":
@@ -63,7 +77,7 @@ func (h browserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if r.URL.Path == "/" {
+	if path == "/" {
 		h.servePage(w, r)
 		return
 	}
@@ -94,7 +108,8 @@ func (h browserHandler) servePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var status *BrowserStatus
-	if h.status != nil {
+	prefix := browserProjectPrefix(r.Context())
+	if h.status != nil && prefix == "" {
 		snapshot, err := h.status(r.Context())
 		if err != nil {
 			http.Error(w, "status unavailable", http.StatusServiceUnavailable)
@@ -105,7 +120,8 @@ func (h browserHandler) servePage(w http.ResponseWriter, r *http.Request) {
 	page := struct {
 		Live   bool
 		Status browserStatusView
-	}{browserLiveEnabled, renderBrowserStatus(status)}
+		Prefix string
+	}{browserLiveEnabled, renderBrowserStatus(status), prefix}
 	var body bytes.Buffer
 	if err := browserPage.Execute(&body, page); err != nil {
 		log.Printf("render browser page: %v", err)

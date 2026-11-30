@@ -38,7 +38,7 @@
     rows.replaceChildren();
     status.textContent = 'Connecting…';
     button.textContent = 'Stop live tail';
-    const connection = new EventSource('/tail');
+    const connection = new EventSource((document.body.dataset.projectPrefix || '') + '/tail');
     source = connection;
     connection.addEventListener('ready', () => {
       if (source === connection) status.textContent = 'Live';

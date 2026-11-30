@@ -78,13 +78,15 @@ func (c *eventCapture) Close() error {
 }
 
 func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(httpapi.EventRow) error) error {
-	if err := work.Charge(1, uint64(len(req.Filter.User)+len(req.Filter.Path))); err != nil {
+	filter := req.Filter
+	if err := work.Charge(1, uint64(len(filter.User)+len(filter.Path)+len(filter.SourceIP)+
+		len(filter.ActorUID)+len(filter.UserUID)+len(filter.CommandLine))); err != nil {
 		return err
 	}
 	if !req.Start.Before(req.End) {
 		return nil
 	}
-	key := req.Filter.IndexKey()
+	key := filter.IndexKey()
 	end := req.End
 	view := c.view
 	var runs eventHeap
@@ -119,8 +121,8 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		if err := work.Charge(uint64(len(row.Line))); err != nil {
 			return err
 		}
-		event, ok := ingest.MapEvent(row.Line)
-		if ok && req.Filter.Matches(event) {
+		event, ok := ingest.ProjectEvent(row.Line)
+		if ok && filter.Matches(event) {
 			if err := visit(httpapi.EventRow{Raw: row, Event: event}); err != nil {
 				return err
 			}

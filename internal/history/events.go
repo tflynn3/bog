@@ -20,7 +20,8 @@ import (
 const (
 	eventIndexSuffix = ".events"
 	eventStageSuffix = ".events.tmp"
-	eventHeaderSize  = len(ingest.EventIndexVersion) + sha256.Size
+	eventVersion     = ingest.EventIndexVersion + ingest.AuditProjectionVersion
+	eventHeaderSize  = len(eventVersion) + sha256.Size
 )
 
 // The version, segment digest, ordered fixed-width postings and final SHA-256
@@ -33,8 +34,8 @@ type segmentEvents struct {
 
 func (s *segment) eventHeader() [eventHeaderSize]byte {
 	var b [eventHeaderSize]byte
-	copy(b[:], ingest.EventIndexVersion)
-	copy(b[len(ingest.EventIndexVersion):], s.digest[:])
+	copy(b[:], eventVersion)
+	copy(b[len(eventVersion):], s.digest[:])
 	return b
 }
 

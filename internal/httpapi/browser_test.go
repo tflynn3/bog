@@ -65,6 +65,8 @@ func TestBrowserRoutes(t *testing.T) {
 const browserAuthLine = `Jan 2 00:00:01 host sshd[42]: Accepted password for ana from 192.0.2.10 port 4242 ssh2`
 const browserHTTPLine = `192.0.2.20 - - [02/Jan/2026:00:00:03 +0000] "GET /health HTTP/1.1" 200 12`
 const browserLiteralLine = " \t<img src=x> café & \"raw\"\nsecond line\r\n "
+const browserProcessLine = `type=USER_CMD msg=audit(1:4): auid=1000 msg='cmd="echo <b> + &" addr=2001:db8::7 res=success'`
+const browserAccountLine = `type=DEL_USER msg=audit(1:5): auid=1000 msg='acct="Bob" id=1005 addr=2001:db8::7 res=failed'`
 
 // The fixture supplies only the /events wire contract. The page and all UI
 // assets are served by the production browser handler.
@@ -84,6 +86,8 @@ func TestBrowserEventSearch(t *testing.T) {
 	authRow := browserEventRow(t, "01", browserAuthLine, `{"class_uid":3002,"user":{"name":"ana"},"src_endpoint":{"ip":"192.0.2.10"},"status_id":1}`)
 	literalRow := browserEventRow(t, "02", browserLiteralLine, `{"class_uid":3002,"user":{"name":"literal + & <b>"},"src_endpoint":{"ip":"192.0.2.10"},"status_id":2}`)
 	httpRow := browserEventRow(t, "03", browserHTTPLine, `{"class_uid":4002,"src_endpoint":{"ip":"192.0.2.20"},"http_request":{"http_method":"GET","url":{"path":"/health"}},"http_response":{"code":200}}`)
+	processRow := browserEventRow(t, "04", browserProcessLine, `{"class_uid":1007,"activity_id":1,"actor":{"user":{"uid":"1000"}},"process":{"cmd_line":"echo <b> + &"},"src_endpoint":{"ip":"2001:db8::7"},"status_id":1}`)
+	accountRow := browserEventRow(t, "05", browserAccountLine, `{"class_uid":3001,"activity_id":6,"actor":{"user":{"uid":"1000"}},"user":{"uid":"1005","name":"Bob"},"src_endpoint":{"ip":"2001:db8::7"},"status_id":2}`)
 	type response struct {
 		filters url.Values
 		body    string
@@ -113,7 +117,7 @@ func TestBrowserEventSearch(t *testing.T) {
 	})
 	mux.HandleFunc("/test/drive.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		lines, err := json.Marshal([]string{browserAuthLine, browserHTTPLine, browserLiteralLine})
+		lines, err := json.Marshal([]string{browserAuthLine, browserHTTPLine, browserLiteralLine, browserProcessLine, browserAccountLine})
 		if err != nil {
 			t.Error(err)
 			http.Error(w, "fixture encoding failed", http.StatusInternalServerError)
@@ -154,6 +158,22 @@ func TestBrowserEventSearch(t *testing.T) {
 			fixture, ok = authResponses[q.Get("user.name")]
 		case "4002":
 			fixture, ok = httpResponses[q.Get("http_request.url.path")]
+		case "1007":
+			fixture, ok = response{
+				filters: url.Values{
+					"actor.user.uid": {"1000"}, "process.cmd_line": {"echo <b> + &"},
+					"src_endpoint.ip": {"2001:0DB8::7"}, "status_id": {"1"},
+				},
+				body: processRow,
+			}, true
+		case "3001":
+			fixture, ok = response{
+				filters: url.Values{
+					"activity_id": {"6"}, "actor.user.uid": {"1000"}, "user.uid": {"1005"},
+					"user.name": {"Bob"}, "src_endpoint.ip": {"2001:0DB8::7"}, "status_id": {"2"},
+				},
+				body: accountRow,
+			}, true
 		}
 		if !ok {
 			t.Errorf("unexpected event request: %v", q)
@@ -286,7 +306,7 @@ async function run() {
 
   assert(visible(get('search-form')) && visible(get('live-tail').querySelector('button')), 'missing history or live tail');
   assert(visible(get('event-user')) && !visible(get('event-path')), 'initial class filters');
-  assert(!form.elements.namedItem('src_endpoint.ip') && !form.elements.namedItem('http_request.http_method'), 'unsupported filter present');
+  assert(visible(get('event-source-ip')) && !form.elements.namedItem('http_request.http_method'), 'shared IP or HTTP controls are incorrect');
   get('event-start').value = '2026-01-02T00:00:00Z';
   get('event-end').value = '2026-01-02T00:01:00Z';
   search();
@@ -332,6 +352,29 @@ async function run() {
     await waitFor(() => visible(status) && status.textContent.includes('Event search failed: ' + error), 'missing request error');
     assert(results.rows.length === 0 && !visible(detail), 'request error left a result');
   }
+
+  changeClass('1007');
+  assert(visible(get('event-source-ip')) && visible(get('event-command')) && visible(get('event-actor-uid')), 'missing process controls');
+  assert(!visible(get('event-path')) && !visible(get('event-account-uid')) && !visible(get('event-user')), 'foreign process controls');
+  get('event-source-ip').value = '2001:0DB8::7';
+  get('event-command').value = 'echo <b> + &';
+  get('event-actor-uid').value = '1000';
+  get('event-auth-status').value = '1';
+  search();
+  await inspect('04', lines[3], ['1007', 'Launch (1)', '1000', 'echo <b> + &', '2001:db8::7', 'Success (1)']);
+  assert(results.rows[0].cells[1].textContent === 'Process Activity', 'missing Process Activity label');
+
+  changeClass('3001');
+  assert(!visible(get('event-command')) && visible(get('event-user')) && visible(get('event-account-uid')), 'incorrect account controls');
+  assert(get('event-user-label').textContent === 'Target account' && get('event-user').value === '', 'incorrect target account field');
+  assert(get('event-source-ip').value === '2001:0DB8::7', 'class switch lost shared IP');
+  get('event-account-activity').value = '6';
+  get('event-account-uid').value = '1005';
+  get('event-user').value = 'Bob';
+  get('event-auth-status').value = '2';
+  search();
+  await inspect('05', lines[4], ['3001', 'Delete (6)', '1000', '1005', 'Bob', '2001:db8::7', 'Failure (2)']);
+  assert(results.rows[0].cells[1].textContent === 'Account Change', 'missing Account Change label');
 }
 
 run().then(() => {

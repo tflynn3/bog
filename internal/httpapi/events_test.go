@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,8 +46,107 @@ func TestParseEvents(t *testing.T) {
 				if err == nil {
 					t.Fatal("accepted invalid event query")
 				}
-			} else if err != nil || req.Filter != tt.want || req.Limit != tt.limit || !req.Start.Equal(req.End) {
+			} else if err != nil || req.Filter.EventFilter != tt.want || req.Limit != tt.limit || !req.Start.Equal(req.End) {
 				t.Fatalf("parseEvents = %+v, %v, want %+v and limit %d", req, err, tt.want, tt.limit)
+			}
+		})
+	}
+}
+
+func TestParseOCSFPredicates(t *testing.T) {
+	const base = "/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z"
+	for _, tt := range []struct {
+		name, query string
+		want        ingest.OCSFFilter
+	}{
+		{"process", "&class_uid=1007&activity_id=1&actor.user.uid=1000&process.cmd_line=echo+%2B%26&status_id=2&src_endpoint.ip=2001:0DB8:0:0::1",
+			ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity, Status: 2}, ActivityID: 1, ActorUID: "1000", CommandLine: "echo +&", SourceIP: "2001:db8::1"}},
+		{"account", "&class_uid=3001&activity_id=6&actor.user.uid=0&user.uid=1002&user.name=Bob&status_id=1&src_endpoint.ip=192.0.2.10",
+			ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.AccountChange, User: "Bob", Status: 1}, ActivityID: 6, ActorUID: "0", UserUID: "1002", SourceIP: "192.0.2.10"}},
+		{"legacy auth", "&class_uid=3002&user.name=Ana&src_endpoint.ip=192.0.2.10",
+			ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "Ana"}, SourceIP: "192.0.2.10"}},
+		{"legacy HTTP", "&class_uid=4002&src_endpoint.ip=192.0.2.10",
+			ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.HTTPActivity}, SourceIP: "192.0.2.10"}},
+		{"empty IP", "&class_uid=1007&src_endpoint.ip=", ingest.OCSFFilter{}},
+		{"malformed IP", "&class_uid=1007&src_endpoint.ip=192.0.2.300", ingest.OCSFFilter{}},
+		{"whitespace IP", "&class_uid=1007&src_endpoint.ip=+192.0.2.10", ingest.OCSFFilter{}},
+		{"IPv6 with port", "&class_uid=1007&src_endpoint.ip=[2001:db8::1]:22", ingest.OCSFFilter{}},
+		{"CIDR", "&class_uid=3001&src_endpoint.ip=192.0.2.0/24", ingest.OCSFFilter{}},
+		{"zone", "&class_uid=3002&src_endpoint.ip=fe80::1%25eth0", ingest.OCSFFilter{}},
+		{"repeated IP", "&class_uid=4002&src_endpoint.ip=192.0.2.10&src_endpoint.ip=192.0.2.10", ingest.OCSFFilter{}},
+		{"repeated actor", "&class_uid=1007&actor.user.uid=1&actor.user.uid=2", ingest.OCSFFilter{}},
+		{"process action mismatch", "&class_uid=1007&activity_id=6", ingest.OCSFFilter{}},
+		{"unknown account action", "&class_uid=3001&activity_id=9", ingest.OCSFFilter{}},
+		{"account command", "&class_uid=3001&process.cmd_line=whoami", ingest.OCSFFilter{}},
+		{"process target", "&class_uid=1007&user.uid=1000", ingest.OCSFFilter{}},
+		{"legacy actor", "&class_uid=3002&actor.user.uid=0", ingest.OCSFFilter{}},
+		{"empty command", "&class_uid=1007&process.cmd_line=", ingest.OCSFFilter{}},
+		{"invalid target encoding", "&class_uid=3001&user.name=%FF", ingest.OCSFFilter{}},
+		{"HTTP activity filter", "&class_uid=4002&activity_id=1", ingest.OCSFFilter{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req, err := parseEvents(httptest.NewRequest(http.MethodGet, base+tt.query, nil))
+			if tt.want.ClassUID == 0 {
+				if err == nil {
+					t.Fatal("accepted invalid event query")
+				}
+			} else if err != nil || req.Filter != tt.want {
+				t.Fatalf("filter = %+v, %v, want %+v", req.Filter, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestAuditEventResponse(t *testing.T) {
+	for _, tt := range []struct {
+		line, event string
+	}{
+		{"type=USER_CMD auid=1000 cmd=\"echo <b>&\" res=failed addr=2001:0DB8::2",
+			"{\"class_uid\":1007,\"activity_id\":1,\"status_id\":2,\"actor\":{\"user\":{\"uid\":\"1000\"}},\"src_endpoint\":{\"ip\":\"2001:db8::2\"},\"process\":{\"cmd_line\":\"echo <b>&\"}}"},
+		{"type=ADD_USER uid=0 auid=1000 id=1234 acct=\"Ana\" res=success addr=?",
+			"{\"class_uid\":3001,\"activity_id\":1,\"status_id\":1,\"actor\":{\"user\":{\"uid\":\"1000\"}},\"user\":{\"uid\":\"1234\",\"name\":\"Ana\"}}"},
+		{"type=DEL_USER uid=0 auid=4294967295 acct=ana addr=?",
+			"{\"class_uid\":3001,\"activity_id\":6,\"user\":{\"name\":\"ana\"}}"},
+		{"type=USER_CMD cmd=6563686f20636166c3a9",
+			"{\"class_uid\":1007,\"activity_id\":1,\"process\":{\"cmd_line\":\"echo café\"}}"},
+	} {
+		t.Run(tt.line, func(t *testing.T) {
+			e, ok := ingest.ProjectEvent(tt.line)
+			if !ok {
+				t.Fatal("event did not project")
+			}
+			raw := store.Row{TS: time.Date(2026, 1, 2, 0, 0, 0, 987, time.UTC), Line: tt.line}
+			source := &testEventSource{legacyPageSource: &legacyPageSource{store: &store.Store{}}}
+			source.scan = func(_ *store.QueryWork, visit func(EventRow) error) error {
+				return visit(EventRow{Raw: raw, Event: e})
+			}
+			a := NewWithPageSourceAndQueryResources(source, nil, 1024, 1, 4096, DefaultQueryResourceLimits())
+			defer func() {
+				if err := a.Close(t.Context()); err != nil {
+					t.Error(err)
+				}
+			}()
+			out := httptest.NewRecorder()
+			path := strings.Replace(testAuthenticationURL, "class_uid=3002", "class_uid="+strconv.Itoa(e.ClassUID), 1)
+			a.ServeHTTP(out, httptest.NewRequest(http.MethodGet, path, nil))
+			if out.Code != http.StatusOK || out.Header().Get("Content-Length") != strconv.Itoa(out.Body.Len()) ||
+				!strings.HasSuffix(out.Body.String(), "\n") {
+				t.Fatalf("events = %d %v %q", out.Code, out.Header(), out.Body)
+			}
+			var got struct {
+				store.Row
+				Event map[string]any
+			}
+			var want map[string]any
+			if err := json.Unmarshal(out.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(tt.event), &want); err != nil {
+				t.Fatal(err)
+			}
+			if got.Row != raw || !reflect.DeepEqual(got.Event, want) {
+				t.Fatalf("row = %+v, want %+v with %s", got, raw, tt.event)
 			}
 		})
 	}
@@ -130,7 +231,7 @@ func TestEventIndexUnavailableResponse(t *testing.T) {
 
 func TestEventResponseIsPreparedBeforeHeaders(t *testing.T) {
 	line := `Jan 2 00:00:00 host sshd[42]: Accepted password for a&" from 192.0.2.10 port 4242 ssh2`
-	e, ok := ingest.MapEvent(line)
+	e, ok := ingest.ProjectEvent(line)
 	if !ok {
 		t.Fatal("test row did not map")
 	}

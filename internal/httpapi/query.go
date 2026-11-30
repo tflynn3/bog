@@ -50,7 +50,7 @@ func (a *API) ServeQueryRetirement(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid cursor", http.StatusBadRequest)
 		return
 	}
-	switch a.RetireQueryCapture(tokens[0]) {
+	switch a.retireQueryCapture(tokens[0], projectCursorScopeFor(r.Context())) {
 	case nil:
 		w.WriteHeader(http.StatusNoContent)
 	case store.ErrInvalidQueryCursor:
@@ -96,6 +96,12 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params queryParams, work *store.QueryWork) {
+	resources := a.initResources()
+	if err := resources.reserveSharedCapture(); err != nil {
+		writeQueryError(w, err)
+		return
+	}
+	defer resources.releaseSharedCapture()
 	req := PageRequest{Filter: params.filter, Limit: params.limit}
 	defer func() {
 		if req.Capture != "" {

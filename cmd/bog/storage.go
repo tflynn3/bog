@@ -99,11 +99,28 @@ func openRetainedChecked(ctx context.Context, path string, verify func(*retained
 }
 
 func openRetainedWithProjector(ctx context.Context, path string, verify func(*retained) error, projector *ingest.EventProjector) (_ *retained, err error) {
-	return recoverRetained(ctx, retainedBudget(false), verify, projector, false, nil, nil, func(recover func(*wal.Log) error) error {
-		_, err := wal.OpenRuntimeWithProjector(path, projector, func(w *wal.Log) error {
+	owner, err := wal.LockDirectory(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, owner.Close()) }()
+	var check func(*os.Root) error
+	if verify != nil {
+		check = func(root *os.Root) error {
+			return fenceVolumeOperation(root, path, "", "upgrade verification")
+		}
+	}
+	return recoverRetainedOwner(ctx, owner, retainedBudget(false), check, verify, projector)
+}
+
+func recoverRetainedOwner(ctx context.Context, owner *wal.DirectoryOwner, budget *checkpoint.Budget,
+	check func(*os.Root) error, verify func(*retained) error, projector *ingest.EventProjector,
+) (*retained, error) {
+	return recoverRetained(ctx, budget, verify, projector, false, nil, nil, func(recover func(*wal.Log) error) error {
+		_, err := owner.Recover(projector, func(w *wal.Log) error {
 			root, _ := w.Directory()
-			if verify != nil {
-				if err := fenceVolumeOperation(root, path, "", "upgrade verification"); err != nil {
+			if check != nil {
+				if err := check(root); err != nil {
 					return err
 				}
 			}

@@ -1,0 +1,123 @@
+//go:build linux
+
+package main
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+const validProjectFixture = `{"projects":["a","b"],"accounts":{
+	"svc":{"password":"fixture-secret","grants":{"a":["send"]}},
+	"ops":{"password":"fixture-ops","grants":{"b":["send"]}},
+	"reader":{"password":"fixture-reader","grants":{"a":["search"],"b":["search"]}},
+	"other":{"password":"fixture-other","grants":{"a":["search"]}},
+	"exporter":{"password":"fixture-export","grants":{"a":["export"]}}
+}}`
+
+func writeProjectFixture(t *testing.T, data string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "projects.json")
+	if err := os.WriteFile(path, []byte(data), mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestProjectConfigValidation(t *testing.T) {
+	for _, mode := range []os.FileMode{0600, 0400} {
+		cfg, err := loadProjectConfig(writeProjectFixture(t, validProjectFixture, mode))
+		if err != nil || len(cfg.ids) != 2 || len(cfg.credentials) != 5 || cfg.policy.CurrentRevision() != 1 {
+			t.Fatalf("load private config with mode %o: %v", mode, err)
+		}
+	}
+	for _, test := range []struct {
+		name, before, after string
+	}{
+		{"duplicate project", `"a","b"`, `"a","a"`},
+		{"dot project", `"a","b"`, `"a",".."`},
+		{"path project", `"a","b"`, `"a","a/b"`},
+		{"escaped project", `"a","b"`, `"a","%62"`},
+		{"mixed-case project", `"a","b"`, `"a","A"`},
+		{"leading separator", `"a","b"`, `"a","-b"`},
+		{"duplicate decoded field", `"projects":`, `"projects":[],"projec\u0074s":`},
+		{"unknown field", `"projects":`, `"fixture-secret":1,"projects":`},
+		{"duplicate decoded account", `"svc":`, `"s\u0076c":{},"svc":`},
+		{"invalid account", `"svc":`, `"svc:user":`},
+		{"empty password", `"fixture-secret"`, `""`},
+		{"invalid password", `"fixture-secret"`, `"fixture-secret\n"`},
+		{"null account", `{"password":"fixture-secret","grants":{"a":["send"]}}`, `null`},
+		{"missing grants", `,"grants":{"a":["send"]}`, ``},
+		{"unknown project grant", `"a":["send"]`, `"missing":["send"]`},
+		{"duplicate decoded grant", `"a":["send"]`, `"a":["send"],"\u0061":["search"]`},
+		{"duplicate permission", `["send"]`, `["send","send"]`},
+		{"unknown permission", `["send"]`, `["fixture-secret"]`},
+		{"empty permission list", `["send"]`, `[]`},
+		{"null permission list", `["send"]`, `null`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := strings.Replace(validProjectFixture, test.before, test.after, 1)
+			_, err := loadProjectConfig(writeProjectFixture(t, data, 0600))
+			if err == nil || strings.Contains(err.Error(), "fixture-secret") {
+				t.Fatalf("expected redacted config refusal, got %v", err)
+			}
+		})
+	}
+	for _, mode := range []os.FileMode{0640, 0644, 0700} {
+		if _, err := loadProjectConfig(writeProjectFixture(t, validProjectFixture, mode)); err == nil {
+			t.Errorf("accepted config with mode %o", mode)
+		}
+	}
+	for _, data := range []string{
+		strings.Repeat(" ", maxProjectConfigBytes+1), validProjectFixture + " {}",
+		`{"projects":["a","b","c","d","e","f","g","h","i"],"accounts":{"svc":{"password":"p","grants":{}}}}`,
+	} {
+		if _, err := loadProjectConfig(writeProjectFixture(t, data, 0600)); err == nil {
+			t.Fatal("accepted oversized or malformed project config")
+		}
+	}
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(writeProjectFixture(t, validProjectFixture, 0600), link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, fifo, link} {
+		if _, err := loadProjectConfig(path); err == nil {
+			t.Errorf("accepted nonregular project config %s", filepath.Base(path))
+		}
+	}
+}
+
+func TestProjectFlags(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:0", "127.8.0.1:8080", "[::1]:8080"} {
+		if _, err := parseFlags([]string{"-project-config=private.json", "-addr=" + address}, io.Discard); err != nil {
+			t.Errorf("loopback %q: %v", address, err)
+		}
+	}
+	for _, address := range []string{"", ":8080", "localhost:8080", "0.0.0.0:8080", "[::]:8080", "192.0.2.1:8080", "127.0.0.1:http"} {
+		if _, err := parseFlags([]string{"-project-config=private.json", "-addr=" + address}, io.Discard); err == nil {
+			t.Errorf("accepted address %q", address)
+		}
+	}
+	for _, arg := range []string{
+		"-additional-data-dir=b", "-check-storage", "-storage-check-format=json", "-export-stopped",
+		"-verify-upgrade-from=reference", "-backup-dir=backup", "-follow-file=app.log",
+		"-follow-journal", "-journal-file=journal", "-ocsf-mappings=mappings",
+	} {
+		_, err := parseFlags([]string{"-project-config=private.json", arg}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "is incompatible with -project-config") {
+			t.Errorf("%q: %v", arg, err)
+		}
+	}
+	if _, err := parseFlags([]string{"-project-config="}, io.Discard); err == nil {
+		t.Error("accepted empty project-config flag")
+	}
+}

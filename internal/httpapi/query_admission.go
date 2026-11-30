@@ -8,7 +8,10 @@ func queryAdmission(limit int, next http.Handler) http.Handler {
 	if limit <= 0 {
 		panic("query admission limit must be positive")
 	}
-	slots := make(chan struct{}, limit)
+	return queryAdmissionWithSlots(make(chan struct{}, limit), next)
+}
+
+func queryAdmissionWithSlots(slots chan struct{}, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			http.Error(w, "request cancelled", http.StatusRequestTimeout)

@@ -78,6 +78,9 @@ func (s *queryCaptures) reserve(maxCaptures uint64) (*queryCapture, error) {
 	if uint64(len(s.live)) >= maxCaptures {
 		return nil, ErrQueryCaptureCapacityExhausted
 	}
+	if err := s.resources.reserveSharedCapture(); err != nil {
+		return nil, err
+	}
 	s.next++
 	c := &queryCapture{id: s.next, deadline: time.Now().Add(queryCaptureLifetime), users: 1}
 	s.live[c.id] = c
@@ -182,6 +185,7 @@ func (s *queryCaptures) release(c *queryCapture) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.live, c.id)
+	s.resources.releaseSharedCapture()
 	if s.closed {
 		s.err = errors.Join(s.err, err)
 		s.checkDrainedLocked()

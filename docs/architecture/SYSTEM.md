@@ -2,21 +2,29 @@
 
 ## Deployment and consistency unit
 
-One Linux process, one HTTP listener, one WAL owner, and one pinned local
-data directory form Bog's deployment and consistency unit. `cmd/bog` opens
-the listener after the owner acquires the exclusive directory lock and
-recovers committed state. The owner holds the lock through HTTP, capture, and storage drain. A drain
-failure leaves the WAL open and locked until process exit.
+Bog serves from one Linux process and one HTTP listener. Standalone mode
+uses one WAL owner and a pinned local data directory, with a second
+immutable owner for expanded databases. Standalone HTTP relies on a
+trusted network or an authenticated access layer.
 
-The WAL owner orders appends and decides when a complete batch becomes
+Shared mode begins with a private account file passed to `-project-config`,
+a separate service-owned data directory, and a literal loopback address.
+The command activates one startup policy, locks the shared directory,
+and opens one retained WAL owner per project under `bog.projects`. It
+recovers every configured project before binding. Basic authentication and
+the route's independent send, search, or export grant govern every project
+operation. A 204 from ingest confirms the addressed owner's durable commit.
+[Stream-policy decision boundary](../adr/0050-stream-policy-decision-boundary.md)
+
+Each WAL owner orders appends and decides when a complete batch becomes
 durable and query-visible. The service requires a trusted, service-owned
 local filesystem with advisory locking, atomic rename, file and directory
-sync, and powersafe overwrite. The ingest and query listener has no built-in
-authentication. Deploy it on a trusted network or behind an authenticated
-access layer. [Single-writer decision](../adr/0001-single-writer-retained-history.md)
+sync, and powersafe overwrite. Locks cover HTTP, capture, and storage
+drain. A drain failure leaves the WAL open and locked until process exit.
+[Single-writer decision](../adr/0001-single-writer-retained-history.md)
 
 The Linux amd64 and arm64 production inventories agree on 22 root-module
-production packages and 35 direct imports with indexed event search enabled.
+production packages and 37 direct imports with indexed event search enabled.
 The server reaches checkpoint, history, backup, HTTP, ingest, readiness, store,
 and WAL. It validates and selects
 writable authority before listening, reads checkpoint rows and the committed
@@ -54,6 +62,7 @@ flowchart TD
         Checkpoint["internal/checkpoint"]
         History["internal/history"]
         Backup["internal/backup"]
+        StreamPolicyEngine["internal/streampolicy"]
         Cmd --> Ingest
         HTTP --> Ingest
         WAL --> Ingest
@@ -66,6 +75,8 @@ flowchart TD
         Checkpoint --> Store
         History --> Store
         Backup --> Store
+        Cmd --> StreamPolicyEngine
+        HTTP --> StreamPolicyEngine
         Cmd --> HTTP
         Cmd --> Ready
         Cmd --> WAL
@@ -80,7 +91,6 @@ flowchart TD
     Export["cmd/bog-export"]
     subgraph Staged["Libraries awaiting server activation"]
         Idempotency["internal/idempotency (staged keyed ingest)"]
-        StreamPolicyEngine["internal/streampolicy"]
     end
     Client["internal/client (standalone)"]
     Operator --> Backup
@@ -171,6 +181,17 @@ cutoffs and pin observations on an IPv4 loopback listener.
 [Resource admission](../adr/0010-retained-resource-admission.md),
 [Retained query resource construction](../adr/0055-retained-query-resource-construction.md)
 
+Shared mode admits up to eight project owners and 64 accepted connections
+across its listener. Each owner retains the WAL hard limits for suffix bytes,
+frames, and retired generations. The project count bounds their combined
+cost. All owners draw from one checkpoint budget for staging, replay,
+generation pins, and readers. That budget includes a baseline generation
+and one maintenance reader per owner. HTTP shares 32 MiB of encoded
+responses, 72 MiB of scans, 64 raw captures, and the configured query
+concurrency across projects. Four concurrent ingest handlers share 36 MiB
+of reservations charged at eight times the bounded input size to cover
+the body, decoded rows, policy checks, and append validation.
+
 ## Package registry
 
 Wired libraries are reachable from `cmd/bog` in the measured Linux
@@ -195,7 +216,7 @@ production files. [Command root boundaries](../adr/0012-command-root-boundaries.
 | `internal/history` | Wired | Generation validation, ordered scans, pins, and reclamation |
 | `internal/backup` | Wired | Pinned export, verification, restore, offline reads, and staging recovery. `cmd/bog-verify` keeps its direct offline dependency through promotion. |
 | `internal/idempotency` | Staged | Keyed-ingest coordination and durable backend contract |
-| `internal/streampolicy` | Staged | Atomic policy activation, scoped grant decisions, query masking, and whole-batch ingest redaction |
+| `internal/streampolicy` | Wired | Startup policy activation, scoped grant decisions, and whole-batch identity redaction in shared mode |
 | `cmd/bog-verify` | Operator command | Read-only image verification and complete HTTP query parity |
 | `cmd/bog-export` | Operator command | Stream ordered NDJSON from the server's HTTP query API |
 | `internal/client` | Standalone | Production HTTP client for `cmd/bog-verify`, `cmd/bog-export`, and `verify/release`, including complete-page framing, opaque cursors, and ingest outcomes |
@@ -221,11 +242,9 @@ bodies, and retries after an ambiguous response and process restart.
 [Staging declarations](../../internal/archtest/staged_packages_test.go),
 [Ingest retry contract](../ingest-retries.md)
 
-Core Engineering owns the staged stream-policy engine. It has zero direct
-root-module production imports and is outside the measured server closure
-on both Linux targets. Activation requires measured server reachability
-and the independent serving evidence specified by ADR 0050 on native
-Linux amd64 and arm64.
+Core Engineering owns the stream-policy engine. It has zero direct
+root-module production imports. The command activates the startup revision,
+and HTTP uses its decisions before inspecting the request body or cursor.
 [Stream-policy decision boundary](../adr/0050-stream-policy-decision-boundary.md)
 
 ## Ranked quality attributes

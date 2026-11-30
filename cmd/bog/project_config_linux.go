@@ -1,0 +1,207 @@
+//go:build linux
+
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/json/v2"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"syscall"
+	"unicode"
+
+	"bog/internal/httpapi"
+	"bog/internal/streampolicy"
+)
+
+const (
+	maxProjects           = 8
+	maxProjectAccounts    = 256
+	maxProjectConfigBytes = 256 << 10
+)
+
+type projectConfigFile struct {
+	Projects []string                  `json:"projects"`
+	Accounts map[string]projectAccount `json:"accounts"`
+}
+
+type projectAccount struct {
+	Password string              `json:"password"`
+	Grants   map[string][]string `json:"grants"`
+}
+
+type projectConfig struct {
+	ids         []string
+	credentials map[string][sha256.Size]byte
+	policy      *streampolicy.Engine
+}
+
+func validateProjectFlags(fs *flag.FlagSet, path string, addr string) error {
+	var enabled bool
+	var incompatible string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "project-config":
+			enabled = true
+		case "additional-data-dir", "check-storage", "storage-check-format", "export-stopped",
+			"verify-upgrade-from", "backup-dir", "follow-file", "follow-journal", "journal-file", "ocsf-mappings":
+			incompatible = f.Name
+		}
+	})
+	if !enabled {
+		return nil
+	}
+	if path == "" {
+		return errors.New("project-config requires a private JSON file")
+	}
+	if incompatible != "" {
+		return fmt.Errorf("-%s is incompatible with -project-config", incompatible)
+	}
+	return validateProjectAddress(addr)
+}
+
+func loadProjectConfig(path string) (_ projectConfig, err error) {
+	// NONBLOCK prevents an unexpected FIFO from hanging startup. Stat the open
+	// descriptor so a pathname replacement cannot change the file we validate.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return projectConfig{}, errors.New("open project configuration file")
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, errors.New("close project configuration file"))
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return projectConfig{}, errors.New("stat project configuration file")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Geteuid()) || !privateFile(info.Mode()) {
+		return projectConfig{}, errors.New("project configuration must be a service-owned regular file with mode 0600 or 0400")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxProjectConfigBytes+1))
+	if err != nil {
+		return projectConfig{}, errors.New("read project configuration file")
+	}
+	if len(data) > maxProjectConfigBytes {
+		return projectConfig{}, errors.New("project configuration file exceeds size limit")
+	}
+	var file projectConfigFile
+	// JSON v2 rejects duplicate decoded names and invalid UTF-8 by default.
+	// Diagnostics deliberately omit decoder errors and configuration values.
+	if err := json.Unmarshal(data, &file, json.RejectUnknownMembers(true)); err != nil {
+		return projectConfig{}, errors.New("invalid project configuration JSON")
+	}
+	return compileProjectConfig(file)
+}
+
+func privateFile(mode os.FileMode) bool {
+	return mode == 0600 || mode == 0400
+}
+
+func compileProjectConfig(file projectConfigFile) (projectConfig, error) {
+	if len(file.Projects) == 0 || len(file.Projects) > maxProjects {
+		return projectConfig{}, fmt.Errorf("project configuration requires 1 to %d projects", maxProjects)
+	}
+	if len(file.Accounts) == 0 || len(file.Accounts) > maxProjectAccounts {
+		return projectConfig{}, fmt.Errorf("project configuration requires 1 to %d accounts", maxProjectAccounts)
+	}
+	redactor, err := streampolicy.NewLiteralRedactor(nil)
+	if err != nil {
+		return projectConfig{}, err
+	}
+	revision := streampolicy.Revision{Number: 1}
+	scopes := make(map[string]streampolicy.Scope, len(file.Projects))
+	for _, id := range file.Projects {
+		if !validProjectID(id) {
+			return projectConfig{}, errors.New("invalid project ID in project configuration")
+		}
+		if _, exists := scopes[id]; exists {
+			return projectConfig{}, errors.New("duplicate project ID in project configuration")
+		}
+		scope := httpapi.ProjectScope(id)
+		scopes[id] = scope
+		revision.Streams = append(revision.Streams, streampolicy.StreamPolicy{
+			Scope: scope, RedactionVersion: "identity", Redactor: redactor,
+		})
+	}
+
+	credentials := make(map[string][sha256.Size]byte, len(file.Accounts))
+	for name, account := range file.Accounts {
+		if !validProjectAccount(name, account) {
+			return projectConfig{}, errors.New("invalid account in project configuration")
+		}
+		credentials[name] = sha256.Sum256([]byte(account.Password))
+		for id, permissions := range account.Grants {
+			scope, exists := scopes[id]
+			if !exists {
+				return projectConfig{}, errors.New("grant references undeclared project")
+			}
+			grant, err := compileProjectGrant(name, scope, permissions)
+			if err != nil {
+				return projectConfig{}, err
+			}
+			revision.Grants = append(revision.Grants, grant)
+		}
+	}
+	policy := &streampolicy.Engine{}
+	if err := policy.Activate(revision); err != nil {
+		return projectConfig{}, err
+	}
+	return projectConfig{ids: file.Projects, credentials: credentials, policy: policy}, nil
+}
+
+func compileProjectGrant(name string, scope streampolicy.Scope, permissions []string) (streampolicy.Grant, error) {
+	grant := streampolicy.Grant{Principal: name, Scope: scope}
+	if len(permissions) == 0 {
+		return grant, errors.New("empty project grant")
+	}
+	for _, permission := range permissions {
+		var enabled *bool
+		switch permission {
+		case "send":
+			enabled = &grant.Ingest
+		case "search":
+			enabled = &grant.Query
+		case "export":
+			enabled = &grant.Export
+		default:
+			return grant, errors.New("unknown project permission")
+		}
+		if *enabled {
+			return grant, errors.New("duplicate project permission")
+		}
+		*enabled = true
+	}
+	return grant, nil
+}
+
+func validProjectID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i, c := range id {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && (c == '-' || c == '_')) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validProjectAccount(name string, account projectAccount) bool {
+	if len(name) == 0 || len(name) > 64 || len(account.Password) == 0 || len(account.Password) > 1024 || account.Grants == nil {
+		return false
+	}
+	for _, c := range name {
+		if c < '!' || c > '~' || c == ':' {
+			return false
+		}
+	}
+	return strings.IndexFunc(account.Password, unicode.IsControl) < 0
+}

@@ -109,7 +109,7 @@ func newAPIForSource(source PageSource, w appender, maxBytes int, workBudget uin
 func (a *API) handler(concurrency int) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", browserHandler{})
-	mux.HandleFunc("/healthz", a.health)
+	mux.HandleFunc("/healthz", health)
 	mux.HandleFunc("/ingest", a.ingest)
 	queryRoutes := http.NewServeMux()
 	queryRoutes.HandleFunc("/query", a.query)
@@ -143,8 +143,17 @@ func (a *API) handler(concurrency int) http.Handler {
 		}
 		admitted.ServeHTTP(w, r)
 	})
-	query := a.observeSearch(searchRouteQuery, admitted)
-	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/query", a.queryMethods(a.observeSearch(searchRouteQuery, admitted)))
+	if source, ok := a.captures.source.(EventSource); ok {
+		queryRoutes.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+			a.events(w, r, source)
+		})
+		mux.Handle("/events", queryGET(a.observeSearch(searchRouteEvents, admitted)))
+	}
+	return mux
+}
+func (a *API) queryMethods(query http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			query.ServeHTTP(w, r)
@@ -154,16 +163,10 @@ func (a *API) handler(concurrency int) http.Handler {
 			w.Header().Set("Allow", "GET, DELETE")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
-	})
-	if source, ok := a.captures.source.(EventSource); ok {
-		queryRoutes.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
-			a.events(w, r, source)
-		})
-		mux.Handle("/events", queryGET(a.observeSearch(searchRouteEvents, admitted)))
 	}
-	return mux
 }
-func (a *API) health(w http.ResponseWriter, r *http.Request) {
+
+func health(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -173,6 +176,10 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
+	a.ingestBatch(w, r, nil)
+}
+
+func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, validatePolicy func(context.Context, []store.Row) error) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -194,7 +201,13 @@ func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
 		limit = min(limit, r.ContentLength+1)
 	}
 	reserved := queryReservation{budget: a.ingestBytes}
-	if err := reserved.grow(uint64(limit)); err != nil {
+	charge := uint64(limit)
+	if validatePolicy != nil {
+		// Account for request backing, decoded rows and policy line slices,
+		// and the WAL's validation pass while the request is still live.
+		charge *= 8
+	}
+	if err := reserved.grow(charge); err != nil {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
@@ -212,6 +225,12 @@ func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if validatePolicy != nil {
+		if err := validatePolicy(r.Context(), rows); err != nil {
+			http.Error(w, "ingest policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if w, ok := a.wal.(contextualAppender); ok {
 		err = w.AppendContext(r.Context(), b, rows)

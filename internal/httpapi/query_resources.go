@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net/http"
 	"sync"
 
 	"bog/internal/store"
@@ -61,8 +62,27 @@ type PageSourceScanBound interface {
 // NewWithPageSourceAndQueryResources configures aggregate resources for one
 // issuer. The source must implement PageSourceScanBound for Page calls to
 // be admitted. NewWithPageSource also uses the bound when implemented.
-func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes, concurrency int, workBudget uint64, limits QueryResourceLimits) *API {
+// A shared project pool supplies admission for every project issuer. In that
+// mode the API's query route requires the authenticated project context.
+func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes, concurrency int, workBudget uint64, limits QueryResourceLimits, shared ...*ProjectResources) *API {
 	a := newAPIForSource(source, w, maxBytes, workBudget)
+	if len(shared) > 0 {
+		project := shared[0]
+		a.captures.resources = project.queries
+		a.slots = project.ingestSlots
+		a.ingestBytes = &project.ingestBytes
+		a.fatal = project.uncertainAppend
+		next := queryAdmissionWithSlots(project.querySlots, http.HandlerFunc(a.query))
+		query := a.queryMethods(a.observeSearch(searchRouteQuery, next))
+		a.routes = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if projectCursorScopeFor(r.Context()).project == "" {
+				http.NotFound(w, r)
+				return
+			}
+			query.ServeHTTP(w, r)
+		})
+		return a
+	}
 	a.captures.resources = newQueryResources(limits)
 	a.captures.resources.requireScanBound = true
 	a.ingestBytes = &queryByteBudget{limit: 12 << 20, err: errors.New("ingest capacity exhausted")}
@@ -146,6 +166,7 @@ type queryResources struct {
 	response         queryByteBudget
 	scan             queryByteBudget
 	captures         uint64
+	sharedCaptures   chan struct{}
 	requireScanBound bool
 }
 
@@ -154,6 +175,23 @@ func newQueryResources(limits QueryResourceLimits) *queryResources {
 		response: queryByteBudget{limit: limits.ResponseBytes, err: ErrQueryResponseCapacityExhausted},
 		scan:     queryByteBudget{limit: limits.ScanBytes, err: ErrQueryScanCapacityExhausted},
 		captures: limits.Captures,
+	}
+}
+
+func (r *queryResources) reserveSharedCapture() error {
+	if r.sharedCaptures != nil {
+		select {
+		case r.sharedCaptures <- struct{}{}:
+		default:
+			return ErrQueryCaptureCapacityExhausted
+		}
+	}
+	return nil
+}
+
+func (r *queryResources) releaseSharedCapture() {
+	if r.sharedCaptures != nil {
+		<-r.sharedCaptures
 	}
 }
 

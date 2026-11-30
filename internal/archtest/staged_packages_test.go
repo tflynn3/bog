@@ -19,10 +19,6 @@ var stagedPackages = map[string]stagingDeclaration{
 		owner:      "bog-storage",
 		activation: "The production WAL atomically commits and recovers retry records with their batches. HTTP ingest verifies concurrent same-key submissions, conflicting bodies, and retry after an ambiguous response and restart.",
 	},
-	streamPolicyEngine: {
-		owner:      "Core Engineering",
-		activation: "ADR 0050 requires measured cmd/bog reachability on Linux amd64 and arm64 and independent serving evidence on both native targets for admission and paging, durable redaction and replay, keyed retries where enabled, and scoped export and writable restore.",
-	},
 }
 
 func TestStagedPackageDeclarations(t *testing.T) {
@@ -262,7 +258,9 @@ func TestRetainedCutoverStaging(t *testing.T) {
 				}
 			}
 			if !tt.dropStreamPolicy {
-				declarations[streamPolicyEngine] = stagedPackages[streamPolicyEngine]
+				declarations[streamPolicyEngine] = stagingDeclaration{
+					owner: "Core Engineering", activation: "Prove independent grant enforcement and durable replay through the server.",
+				}
 			}
 			for _, path := range tt.keepDeclarations {
 				declarations[path] = stagingDeclaration{

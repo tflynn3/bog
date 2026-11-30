@@ -127,7 +127,7 @@ func (a *API) prepareRetainedOpening(ctx context.Context, capture *queryCapture,
 		return "", err
 	}
 	cursor := capture.cursor(a.filterDigest(filter), 0, 0, req.After)
-	return a.encodeCursor(cursor), nil
+	return a.encodeScopedCursor(cursor, projectCursorScopeFor(ctx)), nil
 }
 
 // Each replay visits a subset of the certified scans, at most once per
@@ -193,7 +193,7 @@ func (a *API) resumeQuery(w http.ResponseWriter, ctx context.Context, filter Pag
 		writeQueryError(w, err)
 		return
 	}
-	cursor, err := a.decodeCursor(raw)
+	cursor, err := a.decodeScopedCursor(raw, projectCursorScopeFor(ctx))
 	if err != nil || cursor.Filter != a.filterDigest(filter) {
 		writeQueryError(w, store.ErrInvalidQueryCursor)
 		return
@@ -283,7 +283,7 @@ func (a *API) replayQuery(ctx context.Context, capture *queryCapture, cursor cur
 				if err := response.reserveDelivery(work); err != nil {
 					return err
 				}
-				token = a.encodeCursor(capture.cursor(cursor.Filter, scan, offset, last))
+				token = a.encodeScopedCursor(capture.cursor(cursor.Filter, scan, offset, last), projectCursorScopeFor(ctx))
 			}
 			return nil
 		})

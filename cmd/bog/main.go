@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -21,6 +19,7 @@ import (
 
 type config struct {
 	dir, additionalDir, addr           string
+	projectConfig                      string
 	maxResponseBytes, queryConcurrency int
 	queryWorkBudget                    uint64
 	checkStorage                       bool
@@ -42,6 +41,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	var c config
 	fs := flag.NewFlagSet("bog", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	fs.StringVar(&c.projectConfig, "project-config", "", "private JSON account and project configuration")
 	fs.StringVar(&c.dir, "data-dir", ".", "existing data directory")
 	fs.StringVar(&c.additionalDir, "additional-data-dir", "", "additional local data directory for new writes (empty on first registration)")
 	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
@@ -61,6 +61,9 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 			fs.SetOutput(output)
 			fs.Usage()
 		}
+		return c, err
+	}
+	if err := validateProjectFlags(fs, c.projectConfig, c.addr); err != nil {
 		return c, err
 	}
 	if c.journalFile != "" && !c.followJournal {
@@ -113,6 +116,9 @@ func run(c config) (result error) {
 	}
 	process, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	if c.projectConfig != "" {
+		return serveProjects(process, c)
+	}
 	if c.upgrade.exportStopped {
 		return exportStoppedWithVolumes(process, c.dir, c.additionalDir, os.Stdout)
 	}
@@ -161,10 +167,6 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 	}
 	defer func() { result = errors.Join(result, followers.workerError(), followers.close()) }()
 
-	addr := c.addr
-	if addr == "" {
-		addr = ":http"
-	}
 	if err := process.Err(); err != nil {
 		return closeStartup(errors.Join(err, probe.Close()))
 	}
@@ -173,9 +175,9 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 			return closeStartup(errors.Join(err, probe.Close()))
 		}
 	}
-	listener, err := net.Listen("tcp", addr)
+	listener, err := listenHTTP(c.addr)
 	if err != nil {
-		return closeStartup(errors.Join(fmt.Errorf("listen on %q: %w", addr, err), probe.Close()))
+		return closeStartup(errors.Join(err, probe.Close()))
 	}
 	capacity := capacityEnabled(listener)
 	background, stopBackground := context.WithCancel(context.Background())
@@ -183,66 +185,29 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 	handler, api := newStorageHandler(background, c, storage, probe, capacity)
 	storage.startMaintenance(capacity)
 	followers.start()
-	server := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
-	served := make(chan error, 1)
-	go func() { served <- server.Serve(listener) }()
-	var serveErr, storageErr error
 	var originalFatal <-chan error
 	if storage.original != nil {
 		originalFatal = storage.original.fatal
 	}
-	select {
-	case <-process.Done():
-	case serveErr = <-served:
-	case storageErr = <-storage.active.fatal:
-	case storageErr = <-originalFatal:
-	case <-followers.failed:
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	followers.stop()
-	storage.stopMaintenance()
-	// Stop long-lived tails and readiness probes before draining HTTP.
-	stopBackground()
-	drain := func() error {
-		if err := followers.wait(ctx); err != nil {
-			return errors.Join(storageErr, fmt.Errorf("join source followers (WAL remains open until exit): %w", err), probe.Close())
-		}
-		if err := server.Shutdown(ctx); err != nil {
-			return errors.Join(storageErr, fmt.Errorf("shutdown HTTP server (WAL remains open until exit): %w", err), probe.Close())
-		}
-		if serveErr == nil {
-			serveErr = <-served
-		}
-		if errors.Is(serveErr, http.ErrServerClosed) {
-			serveErr = nil
-		}
-		if serveErr != nil {
-			serveErr = fmt.Errorf("serve HTTP: %w", serveErr)
-		}
-		apiErr := api.Close(ctx)
-		probeErr := probe.Close()
-		if apiErr != nil || ctx.Err() != nil {
-			return errors.Join(serveErr, storageErr, apiErr, probeErr, ctx.Err())
-		}
-		return errors.Join(serveErr, storageErr, probeErr, storage.close(ctx))
-	}
-	// Bound the wait even if filesystem cleanup blocks in a syscall.
-	finished := make(chan error, 1)
-	go func() { finished <- drain() }()
-	select {
-	case err := <-finished:
-		return err
-	case <-ctx.Done():
-		return errors.Join(storageErr, fmt.Errorf("shutdown (WAL remains open until exit): %w", ctx.Err()))
-	}
+	return serveHTTP(process, listener, newHTTPServer(handler), httpLifecycle{
+		fatal: storage.active.fatal, secondFatal: originalFatal, workerFailed: followers.failed,
+		stop: func() {
+			followers.stop()
+			storage.stopMaintenance()
+			// Stop long-lived tails and readiness probes before draining HTTP.
+			stopBackground()
+		},
+		wait: followers.wait,
+		close: func(ctx context.Context) error {
+			apiErr := api.Close(ctx)
+			probeErr := probe.Close()
+			if apiErr != nil || ctx.Err() != nil {
+				return errors.Join(apiErr, probeErr, ctx.Err())
+			}
+			return errors.Join(probeErr, storage.close(ctx))
+		},
+		drainFailed: probe.Close,
+	})
 }
 
 func main() {

@@ -1,7 +1,7 @@
-# ADR 0050 — Staged stream-policy decision boundary
+# ADR 0050 — Stream-policy decision boundary
 
-**Status** — Accepted for staged registration in Cycle 199. Production
-activation awaits serving integration and evidence.
+**Status** — Accepted for staged registration in Cycle 199 and for
+startup-only identity-policy activation in bog/4.0/O1.
 
 ## Context
 
@@ -106,11 +106,44 @@ to verify both Linux graphs, staging declarations, and diagram parity.
 [Package role parity](0019-package-role-governance.md),
 [Fitness and registry ownership](../architecture/SYSTEM.md#fitness-and-registry-ownership)
 
-## Production activation evidence
+## Startup-only activation in bog/4.0
 
-Move the engine to wired in the serving integration PR when the measured
-`cmd/bog` closure reaches it on both Linux architectures and the
-following evidence is available for that revision.
+O1 composes `internal/streampolicy` from a service-owned 0600 or 0400
+JSON file before listening. The command declares one stream per canonical
+project ID in the installation's local tenant and activates one immutable
+revision with an explicit identity redactor and empty masking rules. The
+operator restarts Bog to change grants or accounts. Only the SHA-256
+password digests are retained by the HTTP authenticator. The listener
+uses a literal loopback address.
+
+- HTTP accepts unauthenticated GET `/healthz`. All other routes require
+  Basic authentication. Each exact project operation checks its grant
+  before method dispatch, payload decoding, or cursor authentication.
+  Missing projects and forbidden grants share the same 403 response.
+- Send admits ingest to the project's retained owner. HTTP verifies the
+  whole batch against the identity policy before passing its validated
+  bytes and rows to the WAL. The WAL remains the durability authority.
+- Search admits raw query and its capture retirement. Raw cursors
+  authenticate the account and project together with the issuing API's
+  restart-local key. O2 uses the same scope and admission order for its
+  event, tail, timeline, and Watch operations.
+- Export admission is separate. O3 uses that grant for export and
+  timeline report and binds any continuation or artifact to the
+  admitted scope. The final publication and retrieval checks apply
+  when those operations are implemented.
+
+The O1 activation evidence covers independent and uniform grant decisions,
+cross-project and cross-account raw cursor rejection, startup refusal,
+and exact durable ingest and replay after restart. The engine is wired
+from the serving command and HTTP on Linux amd64 and arm64. Standalone
+HTTP keeps its existing admission and cursor behavior.
+
+## Evidence for dynamic policy and additional operations
+
+The evidence below applies when the server adds live revisions, effective
+redaction or masking changes, keyed ingest, or the corresponding export
+and restore operations. The startup identity policy has no live
+activation or transformation rules.
 
 | Boundary | Evidence from the serving candidate |
 | --- | --- |
@@ -148,9 +181,7 @@ on native Linux amd64 and arm64. Each runner uses its own SHA-256-pinned
 binary. Record the revision, both binary digests, the observed results,
 and cleanup. Synthetic fixtures
 qualify the verifier; missing observations leave activation evidence
-incomplete. Update the registry, staging declaration, SYSTEM.md diagram,
-and role table with the measured serving wiring. Review storage format
-and any explicit legacy migration under the shared-deployment contract
-before enabling shared mode.
+incomplete. Review storage format and any explicit legacy migration
+under the shared-deployment contract before enabling migration.
 [Candidate and revision scenarios](../../verify/stream-policy/README.md),
 [Retry production acceptance](../ingest-retries.md#production-acceptance)

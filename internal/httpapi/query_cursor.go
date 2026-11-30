@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -59,14 +60,42 @@ func (a *API) filterDigest(filter PageFilter) [sha256.Size]byte {
 	return digest
 }
 
+type projectCursorScopeKey struct{}
+
+type projectCursorScope struct {
+	account, project string
+}
+
+func projectCursorScopeFor(ctx context.Context) projectCursorScope {
+	scope, _ := ctx.Value(projectCursorScopeKey{}).(projectCursorScope)
+	return scope
+}
+
 func (a *API) cursorMAC(payload []byte) []byte {
+	return a.scopedCursorMAC(payload, projectCursorScope{})
+}
+
+func (a *API) scopedCursorMAC(payload []byte, scope projectCursorScope) []byte {
 	mac := hmac.New(sha256.New, a.cursorKey[:])
-	mac.Write([]byte("bog-cursor-v1\x00"))
+	if scope.project == "" {
+		mac.Write([]byte("bog-cursor-v1\x00"))
+	} else {
+		mac.Write([]byte("bog-project-cursor-v1\x00"))
+		// Config validation excludes embedded NUL in both identifiers.
+		mac.Write([]byte(scope.account))
+		mac.Write([]byte{0})
+		mac.Write([]byte(scope.project))
+		mac.Write([]byte{0})
+	}
 	mac.Write(payload)
 	return mac.Sum(nil)
 }
 
 func (a *API) encodeCursor(c cursorData) string {
+	return a.encodeScopedCursor(c, projectCursorScope{})
+}
+
+func (a *API) encodeScopedCursor(c cursorData, scope projectCursorScope) string {
 	var b [cursorSize]byte
 	b[0] = cursorVersion
 	binary.BigEndian.PutUint64(b[1:9], c.Capture)
@@ -74,11 +103,15 @@ func (a *API) encodeCursor(c cursorData) string {
 	binary.BigEndian.PutUint16(b[41:43], c.Scan)
 	binary.BigEndian.PutUint16(b[43:45], c.Offset)
 	copy(b[45:cursorPayloadSize], c.After[:])
-	copy(b[cursorPayloadSize:], a.cursorMAC(b[:cursorPayloadSize]))
+	copy(b[cursorPayloadSize:], a.scopedCursorMAC(b[:cursorPayloadSize], scope))
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
 func (a *API) decodeCursor(token string) (cursorData, error) {
+	return a.decodeScopedCursor(token, projectCursorScope{})
+}
+
+func (a *API) decodeScopedCursor(token string, scope projectCursorScope) (cursorData, error) {
 	var c cursorData
 	if len(token) != cursorTokenSize {
 		return c, store.ErrInvalidQueryCursor
@@ -86,7 +119,7 @@ func (a *API) decodeCursor(token string) (cursorData, error) {
 	var b [cursorSize]byte
 	n, err := base64.RawURLEncoding.Strict().Decode(b[:], []byte(token))
 	if err != nil || n != len(b) || b[0] != cursorVersion ||
-		!hmac.Equal(b[cursorPayloadSize:], a.cursorMAC(b[:cursorPayloadSize])) {
+		!hmac.Equal(b[cursorPayloadSize:], a.scopedCursorMAC(b[:cursorPayloadSize], scope)) {
 		return c, store.ErrInvalidQueryCursor
 	}
 	c.Capture = binary.BigEndian.Uint64(b[1:9])
@@ -135,7 +168,11 @@ func (a *API) decodeLegacyCursor(token string) (legacyCursor, error) {
 // An authenticated token for an already retired capture succeeds. If the
 // capture is idle, RetireQueryCapture returns the result of releasing it.
 func (a *API) RetireQueryCapture(token string) error {
-	id, err := a.queryCaptureID(token)
+	return a.retireQueryCapture(token, projectCursorScope{})
+}
+
+func (a *API) retireQueryCapture(token string, scope projectCursorScope) error {
+	id, err := a.queryCaptureID(token, scope)
 	if err != nil {
 		return err
 	}
@@ -146,11 +183,11 @@ func (a *API) RetireQueryCapture(token string) error {
 	return nil
 }
 
-func (a *API) queryCaptureID(token string) (uint64, error) {
+func (a *API) queryCaptureID(token string, scope projectCursorScope) (uint64, error) {
 	if a.legacy != nil {
 		cursor, err := a.decodeLegacyCursor(token)
 		return cursor.capture, err
 	}
-	cursor, err := a.decodeCursor(token)
+	cursor, err := a.decodeScopedCursor(token, scope)
 	return cursor.Capture, err
 }

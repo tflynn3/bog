@@ -27,6 +27,14 @@ const (
 type projectConfigFile struct {
 	Projects []string                  `json:"projects"`
 	Accounts map[string]projectAccount `json:"accounts"`
+	Options  map[string]projectOptions `json:"project_options"`
+}
+
+type projectOptions struct {
+	FollowFiles    []string       `json:"follow_files"`
+	FollowJournals []string       `json:"follow_journals"`
+	FollowJournal  projectMonitor `json:"follow_journal"`
+	OCSFMappings   string         `json:"ocsf_mappings"`
 }
 
 type projectAccount struct {
@@ -53,6 +61,7 @@ type projectConfig struct {
 	ids      []string
 	accounts map[string]httpapi.ProjectAccount
 	policy   *streampolicy.Engine
+	options  map[string]projectOptions
 }
 
 func validateProjectFlags(fs *flag.FlagSet, path string, addr string) error {
@@ -146,6 +155,12 @@ func compileProjectConfig(file projectConfigFile) (projectConfig, error) {
 		})
 	}
 
+	for id := range file.Options {
+		if _, ok := scopes[id]; !ok {
+			return projectConfig{}, errors.New("project options reference undeclared project")
+		}
+	}
+
 	accounts := make(map[string]httpapi.ProjectAccount, len(file.Accounts))
 	for name, account := range file.Accounts {
 		if !validProjectAccount(name, account) {
@@ -171,7 +186,7 @@ func compileProjectConfig(file projectConfigFile) (projectConfig, error) {
 	if err := policy.Activate(revision); err != nil {
 		return projectConfig{}, err
 	}
-	return projectConfig{ids: file.Projects, accounts: accounts, policy: policy}, nil
+	return projectConfig{ids: file.Projects, accounts: accounts, policy: policy, options: file.Options}, nil
 }
 
 func compileProjectGrant(name string, scope streampolicy.Scope, permissions []string) (streampolicy.Grant, error) {

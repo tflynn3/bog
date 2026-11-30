@@ -14,6 +14,7 @@ import (
 
 	"bog/internal/checkpoint"
 	"bog/internal/httpapi"
+	"bog/internal/ingest"
 	"bog/internal/wal"
 )
 
@@ -30,17 +31,51 @@ type projectStorage struct {
 }
 
 func serveProjects(ctx context.Context, c config) error {
+	return serveProjectsWithProjectors(ctx, c, nil)
+}
+
+func serveProjectsWithProjectors(ctx context.Context, c config, load func(projectConfig) (map[string]*ingest.EventProjector, error)) (result error) {
 	cfg, err := loadProjectConfig(c.projectConfig)
 	if err != nil {
 		return err
 	}
-	storage, err := openProjectStorage(ctx, c.dir, cfg.ids)
+	var projectors map[string]*ingest.EventProjector
+	if load != nil {
+		projectors, err = load(cfg)
+		if err != nil {
+			return err
+		}
+	} else {
+		for _, options := range cfg.options {
+			if options.OCSFMappings != "" {
+				return errors.New("project OCSF mappings require a projector loader")
+			}
+		}
+	}
+	storage, err := openProjectStorageWithProjectors(ctx, c.dir, cfg.ids, projectors)
 	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, boundedShutdown(storage.close))
 	}
+	follow, err := prepareProjectFollowers(cfg, storage)
+	if err != nil {
+		return errors.Join(err, boundedShutdown(storage.close))
+	}
+	startedFollowers := false
+	var closeFollowersOnce sync.Once
+	var closeFollowersErr error
+	closeFollowers := func() error {
+		closeFollowersOnce.Do(func() { closeFollowersErr = follow.close() })
+		return closeFollowersErr
+	}
+	defer func() {
+		result = errors.Join(result, follow.workerError())
+		if !startedFollowers {
+			result = errors.Join(result, closeFollowers())
+		}
+	}()
 	limits := httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: projectQueryCaptures}
 	signalUncertain := sync.OnceFunc(func() {
 		storage.fatal <- errors.New("project WAL commit outcome uncertain")
@@ -65,7 +100,7 @@ func serveProjects(ctx context.Context, c config) error {
 		if err != nil {
 			return err
 		}
-		return storage.close(ctx)
+		return errors.Join(closeFollowers(), storage.close(ctx))
 	}
 	listener, err := listenHTTP(c.addr)
 	if err != nil {
@@ -74,12 +109,17 @@ func serveProjects(ctx context.Context, c config) error {
 	for _, owner := range storage.owners {
 		owner.startMaintenance(false)
 	}
+	startedFollowers = true
+	follow.start()
 	server := newHTTPServer(handler)
 	server.MaxHeaderBytes = 16 << 10
 	server.DisableGeneralOptionsHandler = true
 	return serveHTTP(ctx, limitHTTPConnections(listener, maxProjectConnections), server, httpLifecycle{
-		fatal: storage.fatal,
+		fatal: storage.fatal, workerFailed: follow.failed,
+		wait:        follow.wait,
+		drainFailed: func() error { return nil },
 		stop: func() {
+			follow.stop()
 			stopLive()
 			for _, owner := range storage.owners {
 				owner.stopMaintenance()
@@ -98,6 +138,10 @@ func validateProjectAddress(addr string) error {
 }
 
 func openProjectStorage(ctx context.Context, path string, ids []string) (_ *projectStorage, err error) {
+	return openProjectStorageWithProjectors(ctx, path, ids, nil)
+}
+
+func openProjectStorageWithProjectors(ctx context.Context, path string, ids []string, projectors map[string]*ingest.EventProjector) (_ *projectStorage, err error) {
 	parent, err := wal.LockDirectory(path)
 	if err != nil {
 		return nil, fmt.Errorf("lock shared data directory: %w", err)
@@ -142,7 +186,7 @@ func openProjectStorage(ctx context.Context, path string, ids []string) (_ *proj
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		owner, err := openProjectOwner(ctx, namespace, id, budget)
+		owner, err := openProjectOwner(ctx, namespace, id, budget, projectors[id])
 		if err != nil {
 			return nil, fmt.Errorf("recover project %q: %w", id, err)
 		}
@@ -152,7 +196,7 @@ func openProjectStorage(ctx context.Context, path string, ids []string) (_ *proj
 	return storage, nil
 }
 
-func openProjectOwner(ctx context.Context, namespace *os.File, id string, budget *checkpoint.Budget) (_ *retained, err error) {
+func openProjectOwner(ctx context.Context, namespace *os.File, id string, budget *checkpoint.Budget, projector *ingest.EventProjector) (_ *retained, err error) {
 	dir, err := openPrivateProjectDirectory(namespace, id)
 	if err != nil {
 		return nil, err
@@ -168,7 +212,7 @@ func openProjectOwner(ctx context.Context, namespace *os.File, id string, budget
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	return recoverRetainedOwner(ctx, owner, budget, nil, nil, nil)
+	return recoverRetainedOwner(ctx, owner, budget, nil, nil, projector)
 }
 
 func openPrivateProjectDirectory(parent *os.File, name string) (_ *os.File, err error) {

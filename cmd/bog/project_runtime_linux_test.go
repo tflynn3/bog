@@ -597,3 +597,84 @@ func TestProjectListenerConnectionLimit(t *testing.T) {
 		t.Fatalf("closed listener returned %v", result.err)
 	}
 }
+
+func TestProjectFollowerRecoveryAndIsolation(t *testing.T) {
+	binary := buildVolumeTestBinary(t)
+	dir := privateDataDir(t)
+	sourceDir := t.TempDir()
+	paths := []string{filepath.Join(sourceDir, "a.log"), filepath.Join(sourceDir, "b.log")}
+	for i, path := range paths {
+		if err := os.WriteFile(path, []byte("2026-01-02T00:00:01Z "+string(rune('a'+i))+" first\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts, err := json.Marshal(map[string]any{"a": map[string]any{"follow_files": []string{paths[0]}}, "b": map[string]any{"follow_files": []string{paths[1]}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := writeProjectFixture(t, strings.Replace(validProjectFixture, `"projects":`, `"project_options":`+string(opts)+`,"projects":`, 1), 0600)
+	address, client := startupTestAddress(t)
+	start := func() *child {
+		p := startChild(t, binary, dir, address.String(), "", "-project-config", configPath)
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			select {
+			case err := <-p.done:
+				p.reaped = true
+				t.Fatalf("startup: %v %s", err, p.logs.String())
+			default:
+			}
+			resp, err := client.http.Get(client.base + "/healthz")
+			if err == nil {
+				serviceResponse(t, resp)
+				if resp.StatusCode == 200 {
+					return p
+				}
+			}
+		}
+		t.Fatal("health timeout")
+		return nil
+	}
+	check := func(project, want, absent string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(30 * time.Millisecond) {
+			req, err := http.NewRequestWithContext(t.Context(), "GET", client.base+"/projects/"+project+"/query?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z&limit=10", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.SetBasicAuth("reader", "fixture-reader")
+			resp, err := client.http.Do(req)
+			if err != nil {
+				continue
+			}
+			body := string(serviceResponse(t, resp))
+			if resp.StatusCode == 200 && strings.Contains(body, want) && !strings.Contains(body, absent) {
+				return
+			}
+		}
+		t.Fatalf("project %s did not contain %q exclusively", project, want)
+	}
+	stop := func(p *child) {
+		t.Helper()
+		if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+			t.Fatalf("stop: %v %s", err, p.logs.String())
+		}
+	}
+	p := start()
+	check("a", "a first", "b first")
+	check("b", "b first", "a first")
+	stop(p)
+	for i, path := range paths {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, writeErr := f.WriteString("2026-01-02T00:00:02Z " + string(rune('a'+i)) + " second\n")
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p = start()
+	check("a", "a second", "b second")
+	check("b", "b second", "a second")
+	stop(p)
+}

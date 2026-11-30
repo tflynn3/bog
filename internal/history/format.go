@@ -39,8 +39,9 @@ type segment struct {
 	block  checkpoint.BlockReader
 	events segmentEvents
 
-	// Used only while verifying that the manifest covers each ordinal once.
+	// Verified ordinal bounds also prune disjoint Watch delta scans.
 	first, last  uint64 // Inclusive ordinal bounds.
+	watch        []watchOrdinalRange
 	maxLineBytes int
 	dense        bool
 }
@@ -194,10 +195,18 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 		g.segments[i] = segment{name: s.Name, digest: sum}
 		maxSize = max(maxSize, int(s.Size))
 	}
-	if err := g.validate(ctx, m, make([]byte, maxSize), options); err != nil {
+	data := make([]byte, maxSize)
+	if err := g.validate(ctx, m, data, options); err != nil {
 		return nil, nil, err
 	}
-	for _, segment := range g.segments {
+	var watchScratch checkpoint.BlockScratch
+	for i := range g.segments {
+		segment := &g.segments[i]
+		if options.search && segment.block.Info.Rows > 1 {
+			if err := segment.indexWatchOrdinals(ctx, dir, data[:segment.stat.Size()], &watchScratch); err != nil {
+				return nil, nil, err
+			}
+		}
 		if segment.events.count != 0 {
 			g.info.EventSegments++
 		}

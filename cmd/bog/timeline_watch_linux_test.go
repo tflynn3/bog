@@ -48,8 +48,9 @@ func TestShippedTimelineWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Setenv("BOG_CAPACITY_CONTROL", "1")
 	addr, client := startupTestAddress(t)
-	p := startChildWithReapTimeout(t, 2*time.Second, binary, privateDataDir(t), addr.String(), "", "-follow-file", app)
+	p := startChildWithReapTimeout(t, 2*time.Second, binary, privateDataDir(t), addr.String(), "", "-follow-file", app, "-query-work-budget", "80000")
 	client.waitReady(t, p)
 	client.expect(t, http.MethodGet, "/healthz", "", http.StatusOK)
 	query := "/query?" + timelineTestBounds(start, start.Add(7*time.Second)).Encode()
@@ -77,6 +78,7 @@ func TestShippedTimelineWatch(t *testing.T) {
 const shippedTimelineWatchDriver = `
 import json
 import sys
+import time
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -89,8 +91,11 @@ raw01 = ts(1) + " INFO service=orders request_id=r-7 phase=queued"
 raw02 = ts(2) + " WARN service=api request_id=r-70 phase=rejected"
 raw03 = ts(3) + " INFO service=orders request_id=r-7 phase=retry"
 raw06 = ts(6) + " INFO service=api request_id=r-7 phase=done"
+raw07 = ts(7) + " INFO service=api request_id=r-7 phase=acknowledged"
 fields05 = {"class_uid": "4002", "http_response.code": "503"}
 rows_selector = "#timeline-results > article[data-row-id]"
+origin = timeline.split("/timeline?", 1)[0]
+watch = timeline.replace("/timeline?", "/timeline/watch?", 1)
 inspect_snapshot = """root => Array.from(root.querySelectorAll(
     '#timeline-results > article[data-row-id]'), row => {
     return {
@@ -98,8 +103,8 @@ inspect_snapshot = """root => Array.from(root.querySelectorAll(
         timestamp: row.querySelector('time').dateTime,
         times: row.querySelectorAll('time').length,
         rawCount: row.querySelectorAll('pre').length,
-        rawRows: Array.from(row.querySelectorAll('.timeline-raw tr'), raw =>
-            [raw.querySelector('th').textContent, raw.querySelector('pre').textContent]),
+        rawRows: Array.from(row.querySelectorAll('.timeline-raw tr, .timeline-raw-block'), raw =>
+            [raw.querySelector('th, .timeline-raw-label').textContent, raw.querySelector('pre').textContent]),
         fields: Object.fromEntries(Array.from(row.querySelectorAll('dt'),
             field => [field.textContent, field.nextElementSibling.textContent]))
     };
@@ -131,8 +136,7 @@ with sync_playwright() as playwright:
             return page.locator(rows_selector).filter(has=page.locator(f'time[datetime="{ts(second)}"]'))
 
         def match_at(second):
-            return row_at(second).get_by_role("row").filter(
-                has=page.get_by_role("rowheader", name="Match", exact=True))
+            return row_at(second).locator(".timeline-raw-block:not(.timeline-context)")
 
         def live_snapshot():
             return page.evaluate("() => (" + inspect_snapshot + ")(document)")
@@ -160,15 +164,17 @@ with sync_playwright() as playwright:
         expect_order(1)
         original = live_snapshot()
         assert_matches(original, (1, raw01))
+        expect(page.locator("#timeline-results article, #timeline-results tr")).to_have_count(1)
         expect(match_at(1).locator("pre")).to_be_visible()
 
         def is_refresh(response):
-            return response.request.resource_type == "fetch" and response.url == timeline
+            return response.request.method == "GET" and response.request.resource_type == "fetch" and response.url == watch
 
         with page.expect_response(is_refresh) as initial:
             page.get_by_role("button", name="Watch", exact=True).click()
             expect(page.get_by_role("status")).to_have_text("Watching")
-        assert initial.value.status == 200, initial.value.status
+        assert initial.value.status == 204, initial.value.status
+        assert initial.value.request.headers["bog-timeline-watch"] == navigation.headers["bog-timeline-watch"]
         expect_order(1)
         assert live_snapshot() == original
 
@@ -176,13 +182,13 @@ with sync_playwright() as playwright:
         committed_requests = None
         with page.expect_response(
             lambda response: committed_requests is not None
-            and is_refresh(response) and response.request in refreshes[committed_requests:],
+            and is_refresh(response) and response.status == 200 and response.request in refreshes[committed_requests:],
             timeout=8000,
         ) as pending:
             ingest((5, raw05), (2, raw02))
             committed_requests = len(refreshes)
         response = pending.value
-        assert response.url == timeline and response.status == 200, (response.url, response.status)
+        assert response.url == watch and response.status == 200, (response.url, response.status)
         assert response.headers["content-type"] == "text/html; charset=utf-8", response.headers
         wire = page.evaluate("(html) => (" + inspect_snapshot +
                              ")(new DOMParser().parseFromString(html, 'text/html'))", response.text())
@@ -222,21 +228,44 @@ with sync_playwright() as playwright:
         expect(match_at(3).locator("pre")).to_be_visible()
         assert [before_stop[0]["id"], before_stop[2]["id"]] == [row["id"] for row in wire], before_stop
         expect(access.locator("details")).to_have_js_property("open", True)
-        previous = match.locator("xpath=preceding-sibling::tr[1]")
-        expect(previous.get_by_role("rowheader")).to_have_text("Context")
+        assert match.evaluate("row => row === window.accessMatch"), "context repair replaced the Match"
+        previous = match.locator("xpath=preceding-sibling::*[1]")
+        expect(previous.locator(".timeline-raw-label")).to_have_text("Context")
         expect(previous.locator("pre")).to_have_text(raw03)
         row_at(3).evaluate("row => { window.lateRow = row; }")
         page.get_by_role("button", name="Stop Watch", exact=True).click()
         expect(page.get_by_role("status")).to_have_text("Stopped")
         stopped_at = len(refreshes)
+        paused_at = time.monotonic()
         ingest((6, raw06))
-        page.wait_for_timeout(5000)
+        # More relevant bytes than a fresh search can scan under the configured
+        # budget. Publish the entire paused burst into history before resuming.
+        for first in range(0, 3000, 600):
+            ingest(*((0, f"request_id=r-70 pad={'x' * 240} seq={i}") for i in range(first, first + 600)))
+        state = origin + "/_capacity/compaction?cutoff=3005&action="
+        started = page.request.post(state + "start", timeout=5000)
+        assert started.ok, (started.status, started.text())
+        deadline = time.monotonic() + 8
+        while True:
+            status = page.request.get(state + "status", timeout=5000)
+            assert status.ok, (status.status, status.text())
+            if status.json()["state"] == "complete":
+                break
+            assert time.monotonic() < deadline, status.text()
+            page.wait_for_timeout(20)
+        remaining = max(0, 5000 - int((time.monotonic() - paused_at) * 1000))
+        page.wait_for_timeout(remaining)
         assert len(refreshes) == stopped_at, [request.url for request in refreshes]
         assert live_snapshot() == before_stop
         active_filter()
 
+        assert page.request.get(timeline, timeout=5000).status == 503
+        partial = []
+        page.on("response", lambda response: partial.append(response) if is_refresh(response)
+                and response.status == 202 else None)
         page.get_by_role("button", name="Resume Watch", exact=True).click()
         expect_order(1, 3, 5, 6)
+        assert len(partial) > 3, "burst did not use bounded continuations"
         resumed = live_snapshot()
         assert_matches(resumed, (1, raw01), (3, raw03), (5, raw05), (6, raw06))
         assert [row["id"] for row in resumed[:3]] == [row["id"] for row in before_stop], resumed
@@ -245,7 +274,10 @@ with sync_playwright() as playwright:
         expect(match_at(6).locator("pre")).to_be_visible()
         expect(page.get_by_role("status")).to_have_text("Watching")
         active_filter()
-        assert all(request.url == timeline for request in refreshes), [request.url for request in refreshes]
+        ingest((7, raw07))
+        expect_order(1, 3, 5, 6, 7)
+        assert_matches(live_snapshot(), (1, raw01), (3, raw03), (5, raw05), (6, raw06), (7, raw07))
+        assert all(request.url == watch for request in refreshes), [request.url for request in refreshes]
         assert not page_errors, page_errors
         page.close()
     finally:

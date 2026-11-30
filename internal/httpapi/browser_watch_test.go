@@ -96,12 +96,18 @@ document.body.append(frame);
 const originalFetch = window.fetch;
 const requests = [];
 window.fetch = (url, options) => new Promise(resolve => requests.push({url, options, resolve}));
-const htmlHeaders = {'Content-Type': 'text/html; charset=utf-8'};
+const token = '123456789012345678901234567890ab';
+const protocolHeaders = revision => ({
+  'Content-Type': 'text/html; charset=utf-8',
+  'Bog-Timeline-Watch': token,
+  'Bog-Timeline-Revision': String(revision),
+});
 const snapshot = (ids, context = '', notice = '') =>
   '<section id="timeline-results"><h2>Results</h2>' + notice + ids.map(id =>
     '<article data-row-id="' + id + '"><details><summary>' + id + '</summary><pre>&lt;safe&gt;</pre>' +
     (id === '1' ? context : '') + '</details></article>').join('') + '</section>';
-const answer = (i, html, status = 200) => requests[i].resolve(new Response(html, {status, headers: htmlHeaders}));
+const answer = (i, html, revision, status = 200) =>
+  requests[i].resolve(new Response(html, {status, headers: protocolHeaders(revision)}));
 const assert = (value, message) => { if (!value) throw Error(message); };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const wait = async (condition, message) => {
@@ -125,7 +131,7 @@ async function run() {
   assert(status.textContent === 'Watching', 'watch status');
   await sleep(1100);
   assert(requests.length === 1, 'overlapping poll');
-  answer(0, snapshot(['1', '3']));
+  answer(0, snapshot(['1', '3']), 0);
   await wait(() => ids() === '1,3', 'first refresh did not apply');
   assert(row('1') === firstRow, 'unchanged first row was replaced');
 
@@ -134,7 +140,11 @@ async function run() {
   const lastSummary = lastRow.querySelector('summary');
   lastSummary.focus();
   await wait(() => requests.length === 2, 'second poll missing');
-  answer(1, snapshot(['1', '2', '3'], '<p>new context</p>', '<p>Older matches omitted</p>'));
+  assert(requests[1].options.headers['Bog-Timeline-Watch'] === token, 'missing session token');
+  answer(1, null, 0, 202);
+  await wait(() => requests.length === 3, 'no continuation after partial scan');
+  assert(ids() === '1,3' && requests[2].options.headers['Bog-Timeline-Revision'] === '0', 'partial scan changed the view');
+  answer(2, snapshot(['1', '2', '3'], '<p>new context</p>', '<p>Older matches omitted</p>'), 1);
   await wait(() => ids() === '1,2,3', 'late row did not insert in order');
   assert(row('1').querySelector('p').textContent === 'new context', 'changed context stayed stale');
   assert(row('1').querySelector('details').open, 'changed row lost its open detail');
@@ -142,34 +152,36 @@ async function run() {
   assert(row('2').querySelector('pre').textContent === '<safe>' && !row('2').querySelector('pre').children.length, 'unsafe content');
   assert(results.querySelector(':scope > p').textContent === 'Older matches omitted', 'notice missing');
 
-  await wait(() => requests.length === 3, 'third poll missing');
-  answer(2, snapshot([]), 503);
+  await wait(() => requests.length === 4, 'third poll missing');
+  answer(3, snapshot([]), 1, 503);
   await wait(() => status.textContent.includes('failed'), 'no refusal status');
   assert(ids() === '1,2,3', 'refusal replaced results');
-  await wait(() => requests.length === 4, 'no retry after refusal');
-  answer(3, snapshot(['2', '2']));
-  await wait(() => requests.length === 5, 'no retry after duplicate IDs');
+  await wait(() => requests.length === 5, 'no retry after refusal');
+  answer(4, snapshot(['2', '2']), 2);
+  await wait(() => requests.length === 6, 'no retry after duplicate IDs');
   assert(ids() === '1,2,3', 'duplicate snapshot changed results');
 
   let finishBody;
-  requests[4].resolve({
-    status: 200, headers: new Headers(htmlHeaders),
+  requests[5].resolve({
+    status: 200, headers: new Headers(protocolHeaders(2)),
     text: () => new Promise(resolve => { finishBody = resolve; })
   });
   await wait(() => finishBody, 'pending response body missing');
   button.click();
-  assert(requests[4].options.signal.aborted && status.textContent === 'Stopped', 'stop did not abort');
+  assert(requests[5].options.signal.aborted && status.textContent === 'Stopped', 'stop did not abort');
   button.click();
-  await wait(() => requests.length === 6, 'resume poll missing');
-  answer(5, snapshot(['2', '3', '4']));
+  await wait(() => requests.length === 7, 'resume poll missing');
+  assert(requests[6].options.headers['Bog-Timeline-Revision'] === '1', 'canceled request advanced revision');
+  answer(6, snapshot(['2', '3', '4']), 2);
   await wait(() => ids() === '2,3,4', 'resumed response did not apply');
   finishBody(snapshot(['stale']));
-  await wait(() => requests.length === 7, 'resumed session did not poll again');
+  await wait(() => requests.length === 8, 'resumed session did not poll again');
   assert(ids() === '2,3,4' && status.textContent === 'Watching', 'stale body changed resumed results or status');
   assert(row('3') === lastRow && !results.querySelector(':scope > p'), 'stale notice or replaced row');
-  assert(requests.every(request => request.url === location.pathname + location.search), 'filter changed');
+  assert(requests.every(request => request.url === '/timeline/watch' + location.search), 'filter changed');
   window.dispatchEvent(new Event('pagehide'));
-  assert(requests[6].options.signal.aborted, 'pagehide did not abort');
+  assert(requests[7].options.signal.aborted, 'pagehide did not abort');
+  assert(requests[8].options.method === 'DELETE' && requests[8].options.keepalive, 'pagehide did not retire the session');
 }
 run().then(() => {
   document.documentElement.dataset.browserTest = 'passed';

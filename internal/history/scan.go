@@ -52,7 +52,25 @@ func (r *Reader) Scan(ctx context.Context, q Query, visit func(checkpoint.BlockR
 // each range considered or skipped, and the bit tests. Nonmatches and
 // lookahead also consume work. A nil meter allows unlimited work. On error,
 // the caller decides whether to discard rows already visited.
-func (r *Reader) ScanWithWork(ctx context.Context, q Query, visit func(checkpoint.BlockRow) error, work *store.QueryWork) (err error) {
+func (r *Reader) ScanWithWork(ctx context.Context, q Query, visit func(checkpoint.BlockRow) error, work *store.QueryWork) error {
+	return r.withScanGeneration(func(g *generation) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := work.Charge(); err != nil {
+			return err
+		}
+		if !q.Start.Before(q.End) || len(q.Contains) > checkpoint.MaxLineSize {
+			return nil
+		}
+		if visit == nil {
+			return errors.New("nil history visitor")
+		}
+		return g.scan(ctx, q, visit, work)
+	})
+}
+
+func (r *Reader) withScanGeneration(scan func(*generation) error) (err error) {
 	r.mu.Lock()
 	if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
 		r.mu.Unlock()
@@ -77,19 +95,7 @@ func (r *Reader) ScanWithWork(ctx context.Context, q Query, visit func(checkpoin
 			err = errors.Join(err, closeErr)
 		}
 	}()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := work.Charge(); err != nil {
-		return err
-	}
-	if !q.Start.Before(q.End) || len(q.Contains) > checkpoint.MaxLineSize {
-		return nil
-	}
-	if visit == nil {
-		return errors.New("nil history visitor")
-	}
-	return g.scan(ctx, q, visit, work)
+	return scan(g)
 }
 
 func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.BlockRow) error, work *store.QueryWork) error {
@@ -252,6 +258,7 @@ func (c *cursor) advance(ctx context.Context, end time.Time, probes store.Retain
 type segmentSource struct {
 	seg        *segment
 	dir        *os.File
+	pinned     *os.File
 	pageOffset int64
 	page       []byte
 }
@@ -265,7 +272,7 @@ func (c *segmentSource) ReadAt(b []byte, offset int64) (int, error) {
 		return copy(b, c.page[offset-c.pageOffset:]), nil
 	}
 	if len(b) > readPageSize {
-		if err := c.seg.readAt(c.dir, b, offset); err != nil {
+		if err := c.readAt(b, offset); err != nil {
 			return 0, err
 		}
 		return len(b), nil
@@ -274,11 +281,18 @@ func (c *segmentSource) ReadAt(b []byte, offset int64) (int, error) {
 		c.page = make([]byte, readPageSize)
 	}
 	c.page = c.page[:min(readPageSize, size-offset)]
-	if err := c.seg.readAt(c.dir, c.page, offset); err != nil {
+	if err := c.readAt(c.page, offset); err != nil {
 		return 0, err
 	}
 	c.pageOffset = offset
 	return copy(b, c.page), nil
+}
+
+func (c *segmentSource) readAt(b []byte, offset int64) error {
+	if c.pinned != nil {
+		return readExactAt(c.pinned, b, offset)
+	}
+	return c.seg.readAt(c.dir, b, offset)
 }
 
 func (s *segment) readAt(dir *os.File, b []byte, offset int64) (err error) {

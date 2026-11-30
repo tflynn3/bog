@@ -26,19 +26,20 @@ func TestReadVmRSS(t *testing.T) {
 	for _, tc := range []struct {
 		name, input string
 		want        uint64
+		wantErr     bool
 	}{
-		{"kilobytes", "VmHWM: 9000 kB\nVmRSS:\t  1234 kB\n", 1234 * 1024},
-		{"missing", "VmHWM: 9000 kB\n", 0},
-		{"wrong unit", "VmRSS: 42 bytes\n", 0},
-		{"negative", "VmRSS: -1 kB\n", 0},
-		{"zero", "VmRSS: 0 kB\n", 0},
-		{"overflow", "VmRSS: 18014398509481984 kB\n", 0},
-		{"trailing fields", "VmRSS: 42 kB extra\n", 0},
+		{"kilobytes", "VmHWM: 9000 kB\nVmRSS:\t  1234 kB\n", 1234 * 1024, false},
+		{"missing", "VmHWM: 9000 kB\n", 0, true},
+		{"wrong unit", "VmRSS: 42 bytes\n", 0, true},
+		{"negative", "VmRSS: -1 kB\n", 0, true},
+		{"zero", "VmRSS: 0 kB\n", 0, false},
+		{"overflow", "VmRSS: 18014398509481984 kB\n", 0, true},
+		{"trailing fields", "VmRSS: 42 kB extra\n", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := readVmRSS(strings.NewReader(tc.input))
-			if got != tc.want || (err != nil) != (tc.want == 0) {
-				t.Fatalf("VmRSS = %d, %v, want %d", got, err, tc.want)
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("VmRSS = %d, %v, want %d with error=%t", got, err, tc.want, tc.wantErr)
 			}
 		})
 	}

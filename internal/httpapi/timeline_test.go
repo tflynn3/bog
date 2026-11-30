@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bog/internal/store"
@@ -32,6 +34,76 @@ func TestTimelineWindowAndContext(t *testing.T) {
 	if strings.Count(body, "data-row-id=") != 100 || !strings.Contains(body, "Older matches omitted") || !strings.Contains(body, "neighbor") || !strings.Contains(body, "&lt;match&gt;") {
 		t.Fatalf("unexpected timeline: %s", body)
 	}
+}
+
+func TestTimelineAuditProjection(t *testing.T) {
+	ts := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	s := &store.Store{}
+	s.Publish([]store.Row{
+		{TS: ts, Line: `type=USER_CMD msg=audit(1:2): user=ana auid=1000 cmd=6563686f203c773e`},
+		{TS: ts, Line: `type=DEL_USER msg=audit(1:3): user=ana auid=1000 msg='acct="Bob" id=1005 addr=2001:db8::7 res=failed'`},
+	})
+	a := New(s, nil)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/timeline?start=2026-01-02T00:00:00Z&key=user&value=ana", nil))
+	body := w.Body.String()
+	rows := strings.Split(body, "data-row-id=")[1:]
+	if w.Code != http.StatusOK || len(rows) != 2 {
+		t.Fatalf("expected two audit matches, status %d: %s", w.Code, body)
+	}
+	for i, fields := range [][]string{
+		{"class_uid</dt> <dd>1007", "activity_id</dt> <dd>1", "actor.user.uid</dt> <dd>1000", "process.cmd_line</dt> <dd>echo &lt;w&gt;"},
+		{"class_uid</dt> <dd>3001", "activity_id</dt> <dd>6", "actor.user.uid</dt> <dd>1000", "user.uid</dt> <dd>1005",
+			"user.name</dt> <dd>Bob", "src_endpoint.ip</dt> <dd>2001:db8::7", "status_id</dt> <dd>2"},
+	} {
+		for _, field := range fields {
+			if !strings.Contains(rows[i], "<dt>"+field+"</dd>") {
+				t.Errorf("audit row %d missing %s", i, field)
+			}
+		}
+	}
+	if strings.Contains(rows[0], "<dt>src_endpoint.ip</dt>") {
+		t.Error("audit row with no source IP exposes an empty field")
+	}
+}
+
+func TestTimelineCaptureHeldThroughDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := newResourcePageSource()
+		source.rows[0].Row.Line = "user=ana"
+		limits := DefaultQueryResourceLimits()
+		limits.Captures = 1
+		a := NewWithPageSourceAndQueryResources(source, nil, DefaultQueryMaxResponseBytes, 2, DefaultQueryWorkBudget, limits)
+		closeRetirementTestAPI(t, a)
+		const path = "/timeline?start=2025-01-01T00:00:00Z&key=user&value=ana"
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		gate := newResourceTestGate(t)
+		writer := &resourceBodyWriter{ResponseRecorder: httptest.NewRecorder(), ctx: ctx, gate: gate}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx))
+		}()
+		<-gate.entered
+		if source.pinned() != 1 || source.releases.Load() != 0 || writer.Header().Get("Content-Length") == "" {
+			t.Error("capture was released before the timeline body write")
+		}
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		assertQueryRejection(t, w, http.StatusServiceUnavailable, ErrQueryCaptureCapacityExhausted.Error())
+		cancel()
+		<-done
+		resources := a.initResources()
+		if source.pinned() != 0 || source.releases.Load() != 1 || resources.response.used != 0 || resources.scan.used != 0 {
+			t.Fatal("cancelled timeline delivery retained its capture or byte reservations")
+		}
+		w = httptest.NewRecorder()
+		a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "data-row-id=") {
+			t.Fatalf("retry status %d: %s", w.Code, w.Body.String())
+		}
+	})
 }
 
 func TestTimelineLargeRollingWindow(t *testing.T) {

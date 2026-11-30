@@ -1,18 +1,25 @@
 package httpapi
 
 import (
-	"bog/internal/store"
-	"bytes"
+	"context"
 	"errors"
+	"html"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
+
+	"bog/internal/store"
 )
 
-var timelineTemplate = template.Must(template.New("timeline.html").Funcs(template.FuncMap{"pivot": timelinePivot}).ParseFS(browserAssets, "browser/timeline.html"))
+var timelineTemplate = template.Must(template.New("timeline.html").
+	Funcs(template.FuncMap{"pivot": timelinePivot, "raw": timelineRaw}).
+	ParseFS(browserAssets, "browser/timeline.html"))
 var timelineWatchEnabled = func() bool { _, err := browserAssets.ReadFile("browser/timeline-watch.js"); return err == nil }()
 
 type timelineView struct {
@@ -24,6 +31,16 @@ type timelineView struct {
 func timelinePivot(start, end, key, value string) string {
 	q := url.Values{"start": {start}, "end": {end}, "key": {key}, "value": {value}}
 	return "/timeline?" + q.Encode()
+}
+
+func timelineRaw(line string) template.HTML {
+	// The HTML parser normalizes literal CRs and discards the first LF in a
+	// pre element. Escape user text before preserving those characters.
+	escaped := strings.ReplaceAll(html.EscapeString(line), "\r", "&#13;")
+	if strings.HasPrefix(escaped, "\n") {
+		escaped = "\n" + escaped
+	}
+	return template.HTML(escaped)
 }
 
 func (a *API) timeline(w http.ResponseWriter, r *http.Request) {
@@ -88,10 +105,35 @@ func (a *API) timeline(w http.ResponseWriter, r *http.Request) {
 	a.renderTimeline(w, v, &memory, store.NewQueryWork(r.Context(), a.queryWorkBudget))
 }
 func (a *API) renderTimeline(w http.ResponseWriter, v timelineView, memory *queryReservation, work *store.QueryWork) {
-	// Cap the template output before committing headers.
-	body := timelineBuffer{limit: a.maxResponseBytes, memory: memory}
+	// Template expressions may temporarily hold escaped text, a percent-
+	// encoded pivot, and formatter copies before they reach the writer.
+	largestText := timelineEscapedTextBytes(v.Value)
+	var largestID uint64
+	for _, row := range v.Rows {
+		if err := work.Charge(queryDeliveryWork(len(row.Row.Line) + len(row.Previous) + len(row.Next))); err != nil {
+			writeQueryError(w, err)
+			return
+		}
+		largestText = max(largestText, timelineEscapedTextBytes(row.Row.Line),
+			timelineEscapedTextBytes(row.Previous), timelineEscapedTextBytes(row.Next),
+			timelineEscapedTextBytes(string(row.Position)), timelineEscapedTextBytes(row.Event.CommandLine))
+		for _, ids := range row.IDs {
+			for _, id := range ids {
+				largestID = max(largestID, uint64(len(id)))
+			}
+		}
+	}
+	scratch := queryReservation{budget: memory.budget}
+	defer scratch.release()
+	pivotBytes := 32 * (largestID + uint64(len(v.Start)+len(v.End)))
+	if err := scratch.grow(2048 + max(8*largestText, pivotBytes)); err != nil {
+		writeQueryError(w, err)
+		return
+	}
+	body := timelineBuffer{limit: a.maxResponseBytes, memory: memory, work: work}
 	if err := timelineTemplate.Execute(&body, v); err != nil {
-		if errors.Is(err, ErrQueryResponseCapacityExhausted) {
+		if errors.Is(err, ErrQueryResponseCapacityExhausted) || errors.Is(err, store.ErrQueryWorkExhausted) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			writeQueryError(w, err)
 			return
 		}
@@ -99,31 +141,66 @@ func (a *API) renderTimeline(w http.ResponseWriter, v timelineView, memory *quer
 		http.Error(w, "timeline unavailable", 500)
 		return
 	}
-	if err := work.Charge(uint64(body.Len()/16 + 1)); err != nil {
+	scratch.release()
+	if err := work.Charge(queryDeliveryWork(len(body.data))); err != nil {
 		writeQueryError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if _, err := w.Write(body.Bytes()); err != nil {
+	w.Header().Set("Content-Length", strconv.Itoa(len(body.data)))
+	n, err := w.Write(body.data)
+	if err == nil && n != len(body.data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
 		log.Printf("serve timeline: %v", err)
 	}
 }
 
+// Use the larger escaping expansion of html/template and timelineRaw.
+func timelineEscapedTextBytes(s string) uint64 {
+	n := uint64(len(s))
+	for i := range len(s) {
+		switch s[i] {
+		case '&', '"', '\'', '+', '\r':
+			n += 4
+		case '<', '>':
+			n += 3
+		case 0:
+			n += 2
+		}
+	}
+	return n + 1 // A leading LF may need a second LF in a pre element.
+}
+
 // timelineBuffer admits output before allocating and refuses oversized HTML.
 type timelineBuffer struct {
-	bytes.Buffer
+	data   []byte
 	limit  int
 	memory *queryReservation
+	work   *store.QueryWork
 }
 
 func (b *timelineBuffer) Write(p []byte) (int, error) {
-	if len(p) > b.limit-b.Len() {
+	if len(p) > b.limit-len(b.data) {
 		return 0, ErrQueryResponseCapacityExhausted
 	}
-	if err := b.memory.grow(uint64(len(p)) * 2); err != nil {
+	if err := b.work.Charge(queryDeliveryWork(len(p))); err != nil {
 		return 0, err
 	}
-	return b.Buffer.Write(p)
+	size := len(b.data) + len(p)
+	if oldCap := cap(b.data); size > oldCap {
+		newCap := max(size, oldCap+min(oldCap, b.limit-oldCap))
+		if err := b.memory.grow(uint64(newCap)); err != nil {
+			return 0, err
+		}
+		data := make([]byte, len(b.data), newCap)
+		copy(data, b.data)
+		b.data = data
+		b.memory.ReleaseQueryBytes(uint64(oldCap))
+	}
+	b.data = append(b.data, p...)
+	return len(p), nil
 }

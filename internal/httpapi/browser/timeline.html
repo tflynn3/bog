@@ -1,11 +1,127 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Incident timeline</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui/style.css">{{if .Watch}}<script defer src="/ui/timeline-watch.js"></script>{{end}}<style>pre { white-space: pre-wrap; overflow-wrap: anywhere; } summary { overflow-wrap: anywhere; }</style></head><body><main>
-<nav><a href="/">Bog home</a></nav><h1>Incident timeline</h1>
-<form method="get" action="/timeline"><div class="event-filters">
-<label>Start (UTC) <input name="start" value="{{.Start}}" placeholder="2026-01-02T00:00:00Z" required></label>
-<label>End (UTC) <input name="end" value="{{.End}}" placeholder="Optional"></label>
-<label>Identifier <select name="key"><option value="user" {{if eq .Key "user"}}selected{{end}}>User</option><option value="host" {{if eq .Key "host"}}selected{{end}}>Host</option><option value="request" {{if eq .Key "request"}}selected{{end}}>Request ID</option></select></label>
-<label>Value <input name="value" value="{{.Value}}" required></label></div><button type="submit">Search timeline</button></form>
-<section id="timeline-results" aria-label="Timeline results"><h2>Results</h2>{{if .Searched}}{{if .Omitted}}<p>Older matches omitted; showing the newest 100 results.</p>{{end}}{{if not .Rows}}<p>No matching events.</p>{{end}}
-{{range .Rows}}<article data-row-id="{{.Position}}"><details><summary>{{.Row.TS.Format "2006-01-02T15:04:05.999999999Z07:00"}} — {{.Row.Line}}</summary>
-{{if .Mapped}}<h3>OCSF fields</h3><dl><dt>class_uid</dt><dd>{{.Event.ClassUID}}</dd><dt>src_endpoint.ip</dt><dd>{{.Event.SourceIP}}</dd>{{if .Event.User}}<dt>user.name</dt><dd>{{.Event.User}}</dd>{{end}}{{if .Event.Status}}<dt>status_id</dt><dd>{{.Event.Status}}</dd>{{end}}{{if .Event.Method}}<dt>http_request.http_method</dt><dd>{{.Event.Method}}</dd><dt>http_request.url.path</dt><dd>{{.Event.Path}}</dd><dt>http_response.code</dt><dd>{{.Event.Code}}</dd>{{end}}</dl>{{end}}
-<h3>Raw line</h3><pre>{{.Row.Line}}</pre><h3>Previous raw line</h3><pre>{{.Previous}}</pre><h3>Next raw line</h3><pre>{{.Next}}</pre><h3>Pivots</h3>{{range $key,$values := .IDs}}{{range $values}}<a href="{{pivot $.Start $.End $key .}}">{{$key}}: {{.}}</a> {{end}}{{end}}</details></article>{{end}}{{else}}<p>Choose an identifier and time range to search.</p>{{end}}</section></main></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Incident timeline</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+  {{if .Watch}}<script defer src="/ui/timeline-watch.js"></script>{{end}}
+  <style>
+    form { align-items: end; margin-bottom: 1.25rem; }
+    #timeline-results > h2 { margin-top: 0; }
+    .timeline-match { border-top: 1px solid #d6dee3; }
+    .timeline-match summary {
+      cursor: pointer;
+      padding: .75rem .25rem;
+      overflow-wrap: anywhere;
+    }
+    .timeline-match time { font-weight: 600; }
+    .timeline-preview { color: #465866; }
+    .timeline-detail {
+      padding: .75rem 1rem;
+      margin: 0 0 1rem;
+      border-radius: .35rem;
+      background: #f5f7f8;
+      overflow-wrap: anywhere;
+    }
+    .timeline-detail h3 { margin: .5rem 0; font-size: 1rem; }
+    .timeline-detail h4 { margin: .75rem 0 .25rem; font-size: .875rem; }
+    .timeline-detail pre { white-space: pre-wrap; margin: 0 0 1rem; font-size: .875rem; }
+    .timeline-detail dl {
+      display: grid;
+      grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+      margin: .5rem 0 1rem;
+      gap: .25rem 1rem;
+    }
+    .timeline-detail dt, .timeline-detail dd { font-family: monospace; }
+    .timeline-detail dd { margin: 0; white-space: pre-wrap; }
+    .timeline-pivots { display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
+    @media (max-width: 40rem) {
+      #timeline-results { padding: 1rem; }
+      .timeline-match time { display: inline-block; }
+      .timeline-preview { display: block; padding-left: 1.05rem; }
+      .timeline-detail dl { grid-template-columns: minmax(0, 1fr); }
+      .timeline-detail dd { margin-bottom: .5rem; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <nav><a href="/">Bog home</a></nav>
+  <h1>Incident timeline</h1>
+  <form method="get" action="/timeline">
+    <div class="event-filters">
+      <label>Start (UTC) <input name="start" value="{{.Start}}" placeholder="2026-01-02T00:00:00Z" required></label>
+      <label>End (UTC) <input name="end" value="{{.End}}" placeholder="Optional"></label>
+      <label>Identifier
+        <select name="key">
+          <option value="user" {{if eq .Key "user"}}selected{{end}}>User</option>
+          <option value="host" {{if eq .Key "host"}}selected{{end}}>Host</option>
+          <option value="request" {{if eq .Key "request"}}selected{{end}}>Request ID</option>
+        </select>
+      </label>
+      <label>Value <input name="value" value="{{.Value}}" required></label>
+    </div>
+    <button type="submit">Search timeline</button>
+  </form>
+  <section id="timeline-results" aria-label="Timeline results">
+    <h2>Results</h2>
+    {{if .Searched}}
+      {{if .Omitted}}<p>Older matches omitted. Showing the newest 100 results.</p>{{end}}
+      {{if not .Rows}}<p>No matches</p>{{end}}
+      {{range .Rows}}
+      <article data-row-id="{{.Position}}" class="timeline-match">
+        <details>
+          <summary>
+            {{$ts := .Row.TS.Format "2006-01-02T15:04:05.999999999Z07:00"}}
+            <time datetime="{{$ts}}">{{$ts}}</time>
+            <span class="timeline-preview">{{.Row.Line}}</span>
+          </summary>
+          <div class="timeline-detail">
+            {{if .Event.ClassUID}}
+            <h3>OCSF fields</h3>
+            <dl>
+              <dt>class_uid</dt> <dd>{{.Event.ClassUID}}</dd>
+              {{with .Event.ActivityID}}<dt>activity_id</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.ActorUID}}<dt>actor.user.uid</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.User}}<dt>user.name</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.UserUID}}<dt>user.uid</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.SourceIP}}<dt>src_endpoint.ip</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.Status}}<dt>status_id</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.CommandLine}}<dt>process.cmd_line</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.Method}}<dt>http_request.http_method</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.Path}}<dt>http_request.url.path</dt> <dd>{{.}}</dd>{{end}}
+              {{with .Event.Code}}<dt>http_response.code</dt> <dd>{{.}}</dd>{{end}}
+            </dl>
+            {{end}}
+            <h3>Raw line</h3>
+            <pre>{{raw .Row.Line}}</pre>
+            {{if or .HasPrevious .HasNext}}
+            <h3>Raw context</h3>
+            {{if .HasPrevious}}
+            <h4>Previous raw line</h4>
+            <pre>{{raw .Previous}}</pre>
+            {{end}}
+            {{if .HasNext}}
+            <h4>Next raw line</h4>
+            <pre>{{raw .Next}}</pre>
+            {{end}}
+            {{end}}
+            <h3>Pivots</h3>
+            <div class="timeline-pivots">
+              {{range $key, $values := .IDs}}{{range $values}}
+              <a href="{{pivot $.Start $.End $key .}}">{{$key}}: {{.}}</a>
+              {{end}}{{end}}
+            </div>
+          </div>
+        </details>
+      </article>
+      {{end}}
+    {{else}}
+      <p>Choose an identifier and time range to search.</p>
+    {{end}}
+  </section>
+</main>
+</body>
+</html>

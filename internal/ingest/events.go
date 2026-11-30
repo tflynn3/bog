@@ -46,7 +46,7 @@ func (f EventFilter) Matches(e Event) bool {
 }
 
 var (
-	sshSignIn = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) [^[:space:]]+ sshd\[[0-9]+\]: ` +
+	sshSignIn = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) ([^[:space:]]+) sshd\[[0-9]+\]: ` +
 		`(Accepted|Failed) (password|publickey) for (invalid user )?([^[:space:]]+) from ([0-9A-Fa-f:.]+) port ([0-9]+) ssh2` +
 		`(: [^[:space:]]+ (?:SHA256|MD5):[^[:space:]]+)?$`)
 	commonLog = regexp.MustCompile(`^([0-9A-Fa-f:.]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "([!#$%&'*+.^_\x60|~0-9A-Za-z-]+) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
@@ -55,8 +55,21 @@ var (
 // MapEvent recognizes OpenSSH password and public-key sign-ins in traditional
 // syslog and requests in Common Log Format. The ingest timestamp is authoritative.
 func MapEvent(line string) (Event, bool) {
+	mapped, ok := extractEvent(line)
+	return mapped.event, ok
+}
+
+// Keep the timeline identifiers alongside the fields extracted by the shared
+// validators. Host and query content do not affect the event posting keys.
+type eventFields struct {
+	event     Event
+	sshHost   string
+	httpQuery string
+}
+
+func extractEvent(line string) (eventFields, bool) {
 	if len(line) == 0 {
-		return Event{}, false
+		return eventFields{}, false
 	}
 	switch line[0] {
 	case 'J', 'F', 'M', 'A', 'S', 'O', 'N', 'D':
@@ -69,50 +82,58 @@ func MapEvent(line string) (Event, bool) {
 	return mapCommonLog(line)
 }
 
-func mapSSHSignIn(line string) (Event, bool) {
+func mapSSHSignIn(line string) (eventFields, bool) {
 	m := sshSignIn.FindStringSubmatch(line)
-	if m == nil || (m[3] == "password" && m[8] != "") {
-		return Event{}, false
+	if m == nil {
+		return eventFields{}, false
 	}
-	ip := NormalizeIP(m[6])
-	if ip == "" {
-		return Event{}, false
+	stamp, host, outcome, method := m[1], m[2], m[3], m[4]
+	invalidUser, user, address, portText, fingerprint := m[5], m[6], m[7], m[8], m[9]
+	ip := NormalizeIP(address)
+	if ip == "" || method == "password" && fingerprint != "" {
+		return eventFields{}, false
 	}
-	if _, err := time.Parse(time.Stamp, m[1]); err != nil {
-		return Event{}, false
+	if _, err := time.Parse(time.Stamp, stamp); err != nil {
+		return eventFields{}, false
 	}
-	port, err := strconv.ParseUint(m[7], 10, 16)
+	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil || port == 0 {
-		return Event{}, false
+		return eventFields{}, false
 	}
 	status := Failure
-	if m[2] == "Accepted" {
-		if m[4] != "" {
-			return Event{}, false
+	if outcome == "Accepted" {
+		if invalidUser != "" {
+			return eventFields{}, false
 		}
 		status = Success
 	}
-	return Event{ClassUID: Authentication, SourceIP: ip, User: m[5], Status: status}, true
+	return eventFields{
+		event:   Event{ClassUID: Authentication, SourceIP: ip, User: user, Status: status},
+		sshHost: host,
+	}, true
 }
 
-func mapCommonLog(line string) (Event, bool) {
+func mapCommonLog(line string) (eventFields, bool) {
 	m := commonLog.FindStringSubmatch(line)
 	if m == nil {
-		return Event{}, false
+		return eventFields{}, false
 	}
 	ip := NormalizeIP(m[1])
 	if ip == "" {
-		return Event{}, false
+		return eventFields{}, false
 	}
 	if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2]); err != nil {
-		return Event{}, false
+		return eventFields{}, false
 	}
 	code, err := strconv.Atoi(m[5])
 	if err != nil || code < 100 || code > 599 {
-		return Event{}, false
+		return eventFields{}, false
 	}
-	path, _, _ := strings.Cut(m[4], "?")
-	return Event{ClassUID: HTTPActivity, SourceIP: ip, Method: m[3], Path: path, Code: code}, true
+	path, query, _ := strings.Cut(m[4], "?")
+	return eventFields{
+		event:     Event{ClassUID: HTTPActivity, SourceIP: ip, Method: m[3], Path: path, Code: code},
+		httpQuery: query,
+	}, true
 }
 
 // IndexKey covers every permitted predicate combination with one lookup.

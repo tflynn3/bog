@@ -13,6 +13,8 @@ Bog projects supported raw lines into indexed OCSF events at ingest and during i
 
 Audit `auid` supplies `actor.user.uid`; `id` and `acct` supply the target user. Audit `res=success` maps to `status_id=1`, and `res=failed` or `res=failure` to `2`. A `USER_CMD` requires a nonempty quoted command or hexadecimal command decoded as UTF-8. Optional missing fields are omitted. SSH and HTTP lines must have a valid source address. HTTP paths omit the query string and preserve percent escapes.
 
+For other formats, configure [local OCSF mappings](ocsf-mappings.md). Built-in projections take precedence over local rules.
+
 ## Query and filter
 
 `GET /events` requires RFC3339 `start`, `end`, and one `class_uid`. The interval is half-open, and `limit` defaults to 500 and accepts 1–1000. All supplied predicates must match exactly; text comparisons are case-sensitive. Use URL encoding for values:

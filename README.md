@@ -11,7 +11,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
 - Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, longer incident codes, and newly acknowledged logs. Eight-byte probes can distinguish longer codes even when their seven-byte fragments are common.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
-- Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins.
+- Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats without rebuilding Bog.
 - Reconstruct an incident across local sources in a browser timeline, inspect neighboring raw lines and mapped fields, and download selected entries as an offline HTML report.
 - Inspect database status, search history, and follow newly committed rows in the browser.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
@@ -56,6 +56,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-follow-file` | none | Follow a timestamped application log file; repeat for multiple files |
 | `-follow-journal` | `false` | Import and follow the local Linux journal using `journalctl` |
 | `-journal-file` | empty | Follow an explicit journal file; requires `-follow-journal` |
+| `-ocsf-mappings` | empty | Load local OCSF projection rules from a JSON file at startup |
 | `-export-stopped` | `false` | Export committed history from a stopped database as NDJSON and exit |
 | `-verify-upgrade-from` | empty | Compare recovered history with an NDJSON reference before listening |
 | `-storage-check-format` | `text` | Preflight output: `text` or `json` |
@@ -112,7 +113,7 @@ When all capture slots are occupied, new paginated walks and event searches can 
 curl 'http://127.0.0.1:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z&class_uid=3002&user.name=ana&status_id=2&limit=10'
 ```
 
-All classes also accept `src_endpoint.ip`, a single bare IPv4 or IPv6 address compared in canonical form. `status_id` is 1 for success and 2 for failure. Event rows include the original line and mapped `event` object. URL-encode filter values; HTTP paths preserve percent escapes and omit the query string. Event search returns a single response without a cursor and shares query admission and work limits. All ingested lines remain available to raw search, including lines that do not map to an event. See the [OCSF event guide](docs/guides/ocsf-events.md) for supported formats and examples. If the first matching row cannot fit the response limit, search returns 422; exhausted query work returns 503.
+All classes also accept `src_endpoint.ip`, a single bare IPv4 or IPv6 address compared in canonical form. `status_id` is 1 for success and 2 for failure. Event rows include the original line and mapped `event` object. URL-encode filter values; HTTP paths preserve percent escapes and omit the query string. Event search returns a single response without a cursor and shares query admission and work limits. All ingested lines remain available to raw search, including lines that do not map to an event. Use `-ocsf-mappings` to project local formats into these same classes; rules also apply to retained history after restart. See the [OCSF event guide](docs/guides/ocsf-events.md) and [local mapping guide](docs/guides/ocsf-mappings.md) for formats and examples. If the first matching row cannot fit the response limit, search returns 422; exhausted query work returns 503.
 
 Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search duration histograms. See the [monitoring guide](docs/guides/monitoring.md) for metric names, labels, and missing measurements.
 
@@ -130,7 +131,7 @@ For live backup, verification, and restore on another host, follow the [backup a
 
 - [Incident timeline](docs/guides/incident-timeline.md) for browser investigation and matching rules
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
-- [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters
+- [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters; [local mappings](docs/guides/ocsf-mappings.md) for custom formats
 - [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)

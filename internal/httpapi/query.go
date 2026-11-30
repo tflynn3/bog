@@ -13,6 +13,9 @@ import (
 func writeQueryError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrQueryWorkExhausted):
+		if observed, ok := w.(*searchResponseWriter); ok {
+			observed.workBudgetExhausted = true
+		}
 		http.Error(w, "query work budget exhausted", http.StatusServiceUnavailable)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		http.Error(w, "request cancelled", http.StatusRequestTimeout)

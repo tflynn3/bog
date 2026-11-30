@@ -21,6 +21,7 @@ type contextualAppender interface {
 }
 type API struct {
 	captures         queryCaptures
+	watch            timelineWatchSessions
 	legacy           *legacyPageSource
 	routes           http.Handler
 	wal              appender
@@ -81,6 +82,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // releases. The context limits the wait. The caller separately stops
 // admission and drains the HTTP server before closing the source owner.
 func (a *API) Close(ctx context.Context) error {
+	a.watch.close()
 	return a.captures.close(ctx)
 }
 
@@ -111,8 +113,26 @@ func (a *API) handler(concurrency int) http.Handler {
 	mux.HandleFunc("/ingest", a.ingest)
 	queryRoutes := http.NewServeMux()
 	queryRoutes.HandleFunc("/query", a.query)
-	queryRoutes.HandleFunc("/timeline", a.timeline)
 	admitted := queryAdmission(concurrency, queryRoutes)
+	if source, ok := a.captures.source.(TimelineWatchSource); ok && timelineWatchEnabled {
+		queryRoutes.HandleFunc("/timeline", func(w http.ResponseWriter, r *http.Request) {
+			a.timelineWithWatch(w, r, source)
+		})
+		queryRoutes.HandleFunc(timelineWatchPath, func(w http.ResponseWriter, r *http.Request) {
+			a.serveTimelineWatch(w, r, source)
+		})
+		mux.HandleFunc(timelineWatchPath, func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet, http.MethodDelete:
+				admitted.ServeHTTP(w, r)
+			default:
+				w.Header().Set("Allow", "GET, DELETE")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		})
+	} else {
+		queryRoutes.HandleFunc("/timeline", a.timeline)
+	}
 	mux.Handle("/timeline", queryGET(admitted))
 	query := a.observeSearch(searchRouteQuery, admitted)
 	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {

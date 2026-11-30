@@ -174,7 +174,15 @@ func (c *Capture) framesInRange(start, end time.Time, work *store.QueryWork) ([]
 }
 
 // Scan visits the captured frames selected by allow, in append order.
-func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), visit func(uint64, store.Row) error) (err error) {
+func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), visit func(uint64, store.Row) error) error {
+	frames, err := c.framesInRange(start, end, nil)
+	if err != nil {
+		return err
+	}
+	return c.scanFrames(frames, allow, visit)
+}
+
+func (c *Capture) withCaptureFile(scan func(io.ReaderAt) error) (err error) {
 	f := c.lease.file
 	f.mu.Lock()
 	if c.lease.released {
@@ -189,33 +197,35 @@ func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), vi
 		}
 	}()
 	input := logicalReader{f.f, f.base}
-	frames, err := c.framesInRange(start, end, nil)
-	if err != nil {
-		return err
-	}
-	var header [frameHeader]byte
-	var payload []byte
-	for _, frame := range frames {
-		selected, err := allow(frame)
-		if err != nil {
-			return err
+	return scan(input)
+}
+
+func (c *Capture) scanFrames(frames []Frame, allow func(Frame) (bool, error), visit func(uint64, store.Row) error) error {
+	return c.withCaptureFile(func(input io.ReaderAt) error {
+		var header [frameHeader]byte
+		var payload []byte
+		for _, frame := range frames {
+			selected, err := allow(frame)
+			if err != nil {
+				return err
+			}
+			if !selected {
+				continue
+			}
+			if err := readFrame(io.NewSectionReader(input, frame.Start, frame.End-frame.Start), frame.Start, frame.End, &header, &payload); err != nil {
+				return err
+			}
+			next := frame.FirstOrdinal
+			if err := store.VisitDecoded(payload, func(row store.Row) error {
+				err := visit(next, row)
+				next++
+				return err
+			}); err != nil {
+				return err
+			}
 		}
-		if !selected {
-			continue
-		}
-		if err := readFrame(io.NewSectionReader(input, frame.Start, frame.End-frame.Start), frame.Start, frame.End, &header, &payload); err != nil {
-			return err
-		}
-		next := frame.FirstOrdinal
-		if err := store.VisitDecoded(payload, func(row store.Row) error {
-			err := visit(next, row)
-			next++
-			return err
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // Identity returns the identity of the pinned file.

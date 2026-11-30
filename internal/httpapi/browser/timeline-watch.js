@@ -4,6 +4,27 @@
   if (!results || !params.get('start') || !params.get('key') || !params.get('value')) return;
 
   const url = location.pathname + location.search;
+  const watchURL = '/timeline/watch' + location.search;
+  const tokenHeader = 'Bog-Timeline-Watch';
+  const revisionHeader = 'Bog-Timeline-Revision';
+  const navigation = performance.getEntriesByType('navigation')[0];
+  let token = navigation?.serverTiming?.find(entry => entry.name === 'bog-timeline-watch')?.description ?? '';
+  let revision = '0';
+  let legacy = false;
+
+  // A following timeline uses one result article per match. Its raw preview
+  // and context are ordinary content of that result, with no nested table rows.
+  const following = !params.get('end');
+  if (following) {
+    const style = document.createElement('style');
+    style.textContent = [
+      '.timeline-raw-block { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); align-items: start; gap: .25rem; padding: .35rem .25rem; }',
+      '.timeline-raw-label { font-weight: 600; }',
+    ].join('\n');
+    document.head.append(style);
+    formatRawPreview(results);
+  }
+
   const controls = document.createElement('div');
   const button = document.createElement('button');
   const status = document.createElement('span');
@@ -30,7 +51,52 @@
     status.textContent = 'Stopped';
   }
 
+  function formatRawPreview(snapshot) {
+    for (const table of snapshot.querySelectorAll('article > table.timeline-raw')) {
+      const preview = table.ownerDocument.createElement('div');
+      preview.className = 'timeline-raw';
+      preview.setAttribute('role', 'group');
+      preview.setAttribute('aria-label', 'Raw lines');
+      for (const row of table.rows) {
+        const block = table.ownerDocument.createElement('div');
+        const label = table.ownerDocument.createElement('span');
+        block.className = 'timeline-raw-block';
+        block.classList.toggle('timeline-context', row.classList.contains('timeline-context'));
+        label.className = 'timeline-raw-label';
+        label.textContent = row.cells[0].textContent;
+        block.append(label, row.querySelector('pre'));
+        preview.append(block);
+      }
+      table.replaceWith(preview);
+    }
+  }
+
+  // A stable ID binds both the projected details and the exact Match text.
+  // Keep those elements mounted when just the adjacent context has changed.
+  function updateContext(old, incoming) {
+    const previous = old.querySelector('.timeline-raw > tbody, div.timeline-raw');
+    const next = incoming.querySelector('.timeline-raw > tbody, div.timeline-raw');
+    if (!previous || !next) return false;
+    const match = previous.querySelector(':scope > :not(.timeline-context)');
+    const newMatch = next.querySelector(':scope > :not(.timeline-context)');
+    if (!match || !newMatch || !match.isEqualNode(newMatch) ||
+        !old.querySelector('details').isEqualNode(incoming.querySelector('details'))) return false;
+    for (const direction of ['previousElementSibling', 'nextElementSibling']) {
+      const existing = match[direction];
+      const updated = newMatch[direction];
+      if (existing?.isEqualNode(updated)) continue;
+      if (existing && updated) existing.replaceWith(updated);
+      else if (existing) existing.remove();
+      else if (updated) {
+        if (direction === 'previousElementSibling') match.before(updated);
+        else match.after(updated);
+      }
+    }
+    return true;
+  }
+
   function reconcile(snapshot) {
+    if (following) formatRawPreview(snapshot);
     const previous = Array.from(results.children);
     const rows = new Map();
     const metadata = [];
@@ -39,22 +105,21 @@
       else metadata.push(child);
     }
 
-    // Validate the incoming order before touching the live results.
     const seen = new Set();
+    for (const row of snapshot.querySelectorAll(':scope > article')) {
+      const id = row.dataset.rowId;
+      if (!id || seen.has(id) || !row.querySelector('details')) throw new Error('Invalid timeline row');
+      seen.add(id);
+    }
     const children = Array.from(snapshot.children, child => {
       if (child.localName !== 'article') {
         const old = metadata.shift();
         return old?.isEqualNode(child) ? old : child;
       }
-      const id = child.dataset.rowId;
-      const details = child.querySelector('details');
-      if (!id || seen.has(id) || !details) throw new Error('Invalid timeline row');
-      seen.add(id);
-
-      const old = rows.get(id);
+      const old = rows.get(child.dataset.rowId);
       if (!old) return child;
-      details.open = old.querySelector('details')?.open ?? false;
-      return old.isEqualNode(child) ? old : child;
+      child.querySelector('details').open = old.querySelector('details').open;
+      return old.isEqualNode(child) || updateContext(old, child) ? old : child;
     });
 
     const retained = new Set(children);
@@ -70,21 +135,48 @@
 
   async function refresh(signal) {
     if (signal.aborted) return;
+    let delay = 1000;
     try {
-      const response = await fetch(url, {signal, cache: 'no-store', redirect: 'error'});
+      const headers = token ? {[tokenHeader]: token, [revisionHeader]: revision} : {};
+      const response = await fetch(legacy ? url : watchURL, {signal, headers, cache: 'no-store', redirect: 'error'});
       if (signal.aborted) return;
+      if (!legacy && response.status === 404 && !token) {
+        legacy = true;
+        delay = 0;
+        return;
+      }
+      if (response.status === 410 && token) {
+        token = '';
+        revision = '0';
+        delay = 0;
+        return;
+      }
+      const incomingToken = response.headers.get(tokenHeader);
+      const incomingRevision = response.headers.get(revisionHeader);
+      if (!legacy && (response.status === 202 || response.status === 204)) {
+        if (!token || incomingToken !== token || incomingRevision !== revision) throw new Error('Invalid Watch progress');
+        status.textContent = 'Watching';
+        if (response.status === 202) delay = 25;
+        return;
+      }
       const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
       if (response.status !== 200 || type !== 'text/html') throw new Error('Invalid timeline response');
+      if (!legacy && (!/^[0-9a-f]{32}$/.test(incomingToken) || !/^(0|[1-9]\d*)$/.test(incomingRevision) ||
+          (token && (incomingToken !== token || BigInt(incomingRevision) <= BigInt(revision))))) throw new Error('Invalid Watch session');
       const html = await response.text();
       if (signal.aborted) return;
       const snapshots = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('#timeline-results');
       if (snapshots.length !== 1) throw new Error('Invalid timeline snapshot');
       reconcile(snapshots[0]);
-      if (status.textContent !== 'Watching') status.textContent = 'Watching';
+      if (!legacy) {
+        token = incomingToken;
+        revision = incomingRevision;
+      }
+      status.textContent = 'Watching';
     } catch {
       if (!signal.aborted) status.textContent = 'Watching · refresh failed; retrying';
     } finally {
-      if (!signal.aborted) timer = setTimeout(() => refresh(signal), 1000);
+      if (!signal.aborted) timer = setTimeout(() => refresh(signal), delay);
     }
   }
 
@@ -99,5 +191,10 @@
       refresh(session.signal);
     }
   });
-  window.addEventListener('pagehide', stop);
+  window.addEventListener('pagehide', event => {
+    stop();
+    if (token && !event.persisted) {
+      fetch(watchURL, {method: 'DELETE', headers: {[tokenHeader]: token}, keepalive: true}).catch(() => {});
+    }
+  });
 })();

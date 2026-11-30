@@ -62,15 +62,19 @@ func newSharedTimelineTestHandler(t *testing.T, limits QueryResourceLimits, maxB
 	resources := NewProjectQueryResources(limits, 1, func() { t.Error("unexpected uncertain append") })
 	policy := &streampolicy.Engine{}
 	revision := streampolicy.Revision{Number: 1}
-	accounts := map[string]ProjectAccount{
-		"reader": {PasswordDigest: sha256.Sum256([]byte("fixture"))},
-		"writer": {PasswordDigest: sha256.Sum256([]byte("fixture"))},
+	accounts := make(map[string]ProjectAccount)
+	for _, name := range []string{"reader", "writer", "lead", "mixed", "analyst"} {
+		accounts[name] = ProjectAccount{PasswordDigest: sha256.Sum256([]byte("fixture"))}
 	}
 	projects := make(map[string]ProjectHandlers)
 	for id, source := range map[string]PageSource{"a": a, "b": b, "c": c} {
 		scope := ProjectScope(id)
 		revision.Streams = append(revision.Streams, streampolicy.StreamPolicy{Scope: scope, RedactionVersion: "fixture"})
-		revision.Grants = append(revision.Grants, streampolicy.Grant{Principal: "writer", Scope: scope, Ingest: true})
+		revision.Grants = append(revision.Grants,
+			streampolicy.Grant{Principal: "writer", Scope: scope, Ingest: true},
+			streampolicy.Grant{Principal: "lead", Scope: scope, Query: true, Export: true},
+			streampolicy.Grant{Principal: "mixed", Scope: scope, Query: id != "c", Export: id != "b"},
+			streampolicy.Grant{Principal: "analyst", Scope: scope, Query: true, Export: id != "c"})
 		if id != "c" {
 			revision.Grants = append(revision.Grants, streampolicy.Grant{Principal: "reader", Scope: scope, Query: true})
 		}

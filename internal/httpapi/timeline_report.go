@@ -30,7 +30,7 @@ func timelineReportRowID(position PagePosition) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func parseTimelineReport(w http.ResponseWriter, r *http.Request) (timelineView, PageFilter, map[string]struct{}, bool) {
+func parseTimelineReport(w http.ResponseWriter, r *http.Request, maxIDBytes int) (timelineView, PageFilter, map[string]struct{}, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, timelineReportMaxBody))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -82,7 +82,7 @@ func parseTimelineReport(w http.ResponseWriter, r *http.Request) (timelineView, 
 	}
 	selected := make(map[string]struct{}, len(rows))
 	for _, id := range rows {
-		if id == "" || len(id) > timelineReportMaxID || !utf8.ValidString(id) {
+		if id == "" || len(id) > maxIDBytes || !utf8.ValidString(id) {
 			http.Error(w, "invalid selected row", http.StatusBadRequest)
 			return timelineView{}, PageFilter{}, nil, false
 		}
@@ -91,8 +91,39 @@ func parseTimelineReport(w http.ResponseWriter, r *http.Request) (timelineView, 
 	return view, filter, selected, true
 }
 
+func selectTimelineReportRows(snapshot timelineView, selected map[string]struct{}, work *store.QueryWork) ([]timelineRow, error) {
+	rows := snapshot.Rows[:0]
+	for _, row := range snapshot.Rows {
+		if err := work.Charge(1 + cursorBlockWork(len(row.Position))); err != nil {
+			return nil, err
+		}
+		id := snapshot.ReportRowID(row)
+		if _, ok := selected[id]; ok {
+			rows = append(rows, row)
+			delete(selected, id)
+		}
+	}
+	if len(selected) != 0 {
+		return nil, errTimelineReportStale
+	}
+	return rows, nil
+}
+
+func writeTimelineReport(w http.ResponseWriter, body []byte) {
+	w.Header().Set("Content-Disposition", `attachment; filename="incident-report.html"`)
+	writeTimelineHTML(w, body)
+}
+
+func writeTimelineReportError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errTimelineReportStale) {
+		http.Error(w, err.Error(), http.StatusConflict)
+	} else if err != nil {
+		writeQueryError(w, err)
+	}
+}
+
 func (a *API) timelineReport(w http.ResponseWriter, r *http.Request) {
-	view, filter, selected, ok := parseTimelineReport(w, r)
+	view, filter, selected, ok := parseTimelineReport(w, r, timelineReportMaxID)
 	if !ok {
 		return
 	}
@@ -107,19 +138,9 @@ func (a *API) timelineReport(w http.ResponseWriter, r *http.Request) {
 	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
 
 	deliver := func(snapshot timelineView) error {
-		rows := snapshot.Rows[:0]
-		for _, row := range snapshot.Rows {
-			if err := work.Charge(1 + cursorBlockWork(len(row.Position))); err != nil {
-				return err
-			}
-			id := timelineReportRowID(row.Position)
-			if _, ok := selected[id]; ok {
-				rows = append(rows, row)
-				delete(selected, id)
-			}
-		}
-		if len(selected) != 0 {
-			return errTimelineReportStale
+		rows, err := selectTimelineReportRows(snapshot, selected, work)
+		if err != nil {
+			return err
 		}
 		body, err := a.prepareTimelineHTML(timelineReportTemplate, timelineView{Rows: rows}, &memory, work)
 		if err != nil {
@@ -132,8 +153,7 @@ func (a *API) timelineReport(w http.ResponseWriter, r *http.Request) {
 		if projectCursorScopeFor(r.Context()).project != "" && !authorizeExportPublication(w, r) {
 			return nil
 		}
-		w.Header().Set("Content-Disposition", `attachment; filename="incident-report.html"`)
-		writeTimelineHTML(w, body)
+		writeTimelineReport(w, body)
 		return nil
 	}
 
@@ -147,9 +167,5 @@ func (a *API) timelineReport(w http.ResponseWriter, r *http.Request) {
 	} else {
 		err = a.withTimelinePages(r.Context(), view, filter, work, &memory, deliver)
 	}
-	if errors.Is(err, errTimelineReportStale) {
-		http.Error(w, err.Error(), http.StatusConflict)
-	} else if err != nil {
-		writeQueryError(w, err)
-	}
+	writeTimelineReportError(w, err)
 }

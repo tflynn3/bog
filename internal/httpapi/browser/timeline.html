@@ -77,6 +77,8 @@
     #timeline-watch-status { margin-inline-start: .75rem; }
     [data-shared-timeline] .timeline-raw th { width: 5.25rem; }
     [data-shared-timeline] .timeline-raw-block { grid-template-columns: 5.25rem minmax(0, 1fr); }
+    [data-context-for] { padding-inline: .25rem; overflow-wrap: anywhere; }
+    [data-context-for]:not(:has(.timeline-raw)) { display: none; }
     @media (max-width: 40rem) {
       [data-shared-timeline] .timeline-raw-block { grid-template-columns: minmax(0, 1fr); }
     }
@@ -114,14 +116,15 @@
     <input type="hidden" name="end" value="{{.End}}">
     <input type="hidden" name="key" value="{{.Key}}">
     <input type="hidden" name="value" value="{{.Value}}">
-    <div id="timeline-report-selection" aria-live="polite"></div>
+    {{if not .Shared}}<div id="timeline-report-selection" aria-live="polite"></div>{{end}}
   {{if .Prefix}}</form>{{end}}
   {{end}}
+  {{if and .Shared .Searched}}<div id="timeline-report-selection" aria-live="polite"></div>{{end}}
   <section id="timeline-results" aria-label="Timeline results">
     {{if .Searched}}
     <header class="timeline-report-actions">
       <h2>Results</h2>
-      {{if .CanReport}}<button type="submit"{{if .Prefix}} form="timeline-report-form"{{end}}{{if not .Rows}} disabled{{end}}>Download incident report</button>{{end}}
+      {{if .CanReport}}<button type="submit"{{if .Prefix}} form="timeline-report-form"{{end}}{{if not .HasReportRows}} disabled{{end}}>Download incident report</button>{{end}}
     </header>
     {{else}}
     <h2>Results</h2>
@@ -130,22 +133,22 @@
       {{if .Omitted}}<p>Older matches omitted. Showing the newest 100 results.</p>{{end}}
       {{if not .Rows}}<p>No matches</p>{{end}}
       {{$showOCSF := and .Watch (not .End)}}
-      {{/* Bounded project results expose one selectable raw match per article. */}}
-      {{$adjacentContext := and .Prefix .End (not .Shared)}}
+      {{/* Shared and bounded project results expose one raw match per article. */}}
+      {{$adjacentContext := or .Shared (and .Prefix .End)}}
       {{range .Rows}}
       {{$ts := .Row.TS.Format "2006-01-02T15:04:05.999999999Z07:00"}}
       <article data-row-id="{{.Position}}" class="timeline-match"{{if $.Shared}} data-project="{{.ProjectID}}"{{end}}>
         {{if $.Shared}}<p class="timeline-project">Project <strong>{{.ProjectID}}</strong></p>{{end}}
         <table class="timeline-raw" aria-label="Raw lines">
           <tbody>
-            {{if and .HasPrevious (not $adjacentContext)}}<tr class="timeline-context"><th scope="row">{{if $.Shared}}Previous{{else}}Context{{end}}</th><td>{{if $.Shared}}{{template "sharedRawLine" .Previous}}{{else}}{{template "rawLine" .Previous}}{{end}}</td></tr>{{end}}
+            {{if and .HasPrevious (not $adjacentContext)}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
             <tr><th scope="row">Match</th><td><time datetime="{{$ts}}">{{$ts}}</time>{{if $.Shared}}{{template "sharedRawLine" .Row.Line}}{{else}}{{template "rawLine" .Row.Line}}{{end}}
         {{- if $adjacentContext}}</td></tr></tbody></table>{{end}}
         {{if and $showOCSF .Event.ClassUID}}
         <div class="timeline-ocsf">{{template "ocsfFields" .Event}}</div>
         {{end}}
         <details>
-          <summary>Details</summary>
+          <summary{{if $.Shared}} aria-controls="timeline-context-{{.Position}}"{{end}}>Details</summary>
           <div class="timeline-detail">
             {{if and (not $showOCSF) .Event.ClassUID}}{{template "ocsfFields" .Event}}{{end}}
             <h3>Pivots</h3>
@@ -156,22 +159,24 @@
             </div>
           </div>
         </details>
-        {{if $.CanReport}}<label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"{{if $.Prefix}} form="timeline-report-form"{{end}}> Include in report</label>{{end}}
+        {{if $.CanSelect .}}<label class="timeline-select"><input type="checkbox" name="row" value="{{$.ReportRowID .}}"{{if $.Prefix}} form="timeline-report-form"{{end}}> Include in report</label>{{end}}
         {{if not $adjacentContext}}
             </td></tr>
-            {{if .HasNext}}<tr class="timeline-context"><th scope="row">{{if $.Shared}}Next{{else}}Context{{end}}</th><td>{{if $.Shared}}{{template "sharedRawLine" .Next}}{{else}}{{template "rawLine" .Next}}{{end}}</td></tr>{{end}}
+            {{if .HasNext}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}
           </tbody>
         </table>
         {{end}}
       </article>
+      {{if $.Shared}}<div class="timeline-adjacent" id="timeline-context-{{.Position}}" data-context-for="{{.Position}}">{{end}}
       {{if and $adjacentContext (or .HasPrevious .HasNext)}}
-      <table class="timeline-raw timeline-adjacent" aria-label="Adjacent raw lines">
+      <table class="timeline-raw{{if not $.Shared}} timeline-adjacent{{end}}" aria-label="Adjacent raw lines">
         <tbody>
-          {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Previous</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
-          {{if .HasNext}}<tr class="timeline-context"><th scope="row">Next</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}
+          {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Previous</th><td>{{if $.Shared}}{{template "sharedRawLine" .Previous}}{{else}}{{template "rawLine" .Previous}}{{end}}</td></tr>{{end}}
+          {{if .HasNext}}<tr class="timeline-context"><th scope="row">Next</th><td>{{if $.Shared}}{{template "sharedRawLine" .Next}}{{else}}{{template "rawLine" .Next}}{{end}}</td></tr>{{end}}
         </tbody>
       </table>
       {{end}}
+      {{if $.Shared}}</div>{{end}}
       {{end}}
     {{else}}
       <p>Choose an identifier and time range to search.</p>

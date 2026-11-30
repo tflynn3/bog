@@ -30,18 +30,24 @@ const sharedTimelineStart = "2026-01-02T00:00:00Z"
 
 func startSharedTimelineTestServer(t *testing.T) serviceClient {
 	t.Helper()
+	client, p := startSharedTimelineFixtureServer(t, sharedTimelineFixture)
+	t.Cleanup(func() { stopTimelineTestServer(t, p) })
+	return client
+}
+
+func startSharedTimelineFixtureServer(t *testing.T, fixture string) (serviceClient, *child) {
+	t.Helper()
 	binary := buildVolumeTestBinary(t)
 	addr, client := startupTestAddress(t)
 	client.http.Timeout = 5 * time.Second
 	t.Cleanup(client.http.CloseIdleConnections)
-	config := writeProjectFixture(t, sharedTimelineFixture, 0600)
+	config := writeProjectFixture(t, fixture, 0600)
 	p := startChildWithReapTimeout(t, 2*time.Second, binary, privateDataDir(t), addr.String(), "",
 		"-project-config", config, "-query-concurrency=1")
 	startup, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	waitForCrashTestHealth(t, startup, client, p, addr.Port)
-	t.Cleanup(func() { stopTimelineTestServer(t, p) })
-	return client
+	return client, p
 }
 
 func sharedTimelineRequest(t *testing.T, client serviceClient, method, path, account, data string) *http.Response {
@@ -109,7 +115,7 @@ func TestSharedProjectTimelineListener(t *testing.T) {
 		t.Helper()
 		wantID := fmt.Sprintf("%s/%s/%d", id, ts.Format(time.RFC3339Nano), ordinal)
 		wantRaw := fmt.Sprintf("<pre>user=ana %s-entry-%02d</pre>", id, ordinal)
-		if row[1] != wantID || row[2] != id || !strings.Contains(row[3], wantRaw) ||
+		if row[1] != wantID || row[2] != id || strings.Count(row[3], "<pre>") != 1 || !strings.Contains(row[3], wantRaw) ||
 			!strings.Contains(row[3], "<strong>"+id+"</strong>") {
 			t.Fatalf("want %s and %s, got %q", wantID, wantRaw, row)
 		}
@@ -299,8 +305,16 @@ with sync_playwright() as pw:
             expect(rows.nth(0).locator("dd")).to_have_text(["4002", "192.0.2.8", "GET", "/jobs", "503"])
             details = rows.nth(1).locator("details")
             details.locator("summary").click()
-            assert rows.nth(0).locator(".timeline-context pre").all_text_contents() == ["edge upstream ready", "edge upstream retry"]
-            assert rows.nth(1).locator(".timeline-context pre").all_text_contents() == ["db queue <b>& café", "db sync \x00done"]
+            for index, expected in enumerate([["edge upstream ready", "edge upstream retry"],
+                                              ["db queue <b>& café", "db sync \x00done"]]):
+                summary = rows.nth(index).locator("summary")
+                context = page.locator(f'[id="{summary.get_attribute("aria-controls")}"]')
+                expect(context).to_have_attribute("data-context-for", ids[index])
+                assert context.locator("pre").all_text_contents() == expected
+                if index == 0:
+                    expect(context).to_be_hidden()
+                else:
+                    expect(context).to_be_visible()
             expect(results.locator("b")).to_have_count(0)
             assert "private request_id" not in results.inner_text()
 

@@ -4,18 +4,20 @@
   if (!results || !params.get('start') || !params.get('key') || !params.get('value')) return;
   const shared = document.body.hasAttribute('data-shared-timeline');
 
-  const report = document.getElementById('timeline-report-form');
+  const reportID = 'timeline-report-form';
+  let report = document.getElementById(reportID);
   const selectionStatus = document.getElementById('timeline-report-selection');
   const selectionInput = 'input[type="checkbox"][name="row"]';
+  const downloadButton = '.timeline-report-actions button[type="submit"]';
   let selectionInvalidated = false;
-  report?.addEventListener('submit', event => {
-    if (selectionInvalidated) event.preventDefault();
-  });
+  document.addEventListener('submit', event => {
+    if (selectionInvalidated && event.target === report) event.preventDefault();
+  }, true);
   results.addEventListener('change', event => {
     if (!selectionInvalidated || !event.target.matches(selectionInput) || !event.target.checked) return;
     selectionInvalidated = false;
     selectionStatus.textContent = '';
-    results.querySelector('button[type="submit"]').disabled = false;
+    results.querySelector(downloadButton).disabled = false;
   });
 
   const search = document.getElementById('timeline-search-form');
@@ -40,8 +42,7 @@
   let revision = '0';
   let refreshPage = shared;
 
-  // Shared and open-ended timelines keep the raw preview and context in a
-  // simple grid within each match.
+  // Format the raw preview and context as a simple grid.
   const useRawGrid = shared || !params.get('end');
   if (shared) restoreRawLines(results);
   if (useRawGrid) {
@@ -83,11 +84,11 @@
   }
 
   function formatRawPreview(snapshot) {
-    for (const table of snapshot.querySelectorAll('article > table.timeline-raw')) {
+    for (const table of snapshot.querySelectorAll('article > table.timeline-raw, [data-context-for] > table.timeline-raw')) {
       const preview = table.ownerDocument.createElement('div');
       preview.className = 'timeline-raw';
       preview.setAttribute('role', 'group');
-      preview.setAttribute('aria-label', 'Raw lines');
+      preview.setAttribute('aria-label', table.getAttribute('aria-label'));
       for (const row of table.rows) {
         const block = table.ownerDocument.createElement('div');
         const label = table.ownerDocument.createElement('span');
@@ -139,26 +140,31 @@
     return true;
   }
 
-  function reconcile(snapshot) {
+  function reconcile(snapshot, refreshedReport) {
     if (shared) restoreRawLines(snapshot);
     if (useRawGrid) formatRawPreview(snapshot);
     const previous = Array.from(results.children);
     const rows = new Map();
+    const contexts = new Map();
     const metadata = [];
     for (const child of previous) {
       if (child.localName === 'article') rows.set(child.dataset.rowId, child);
+      else if (child.dataset.contextFor) contexts.set(child.dataset.contextFor, child);
       else metadata.push(child);
     }
 
     const tokens = new Map();
     for (const row of snapshot.querySelectorAll(':scope > article')) {
       const id = row.dataset.rowId;
-      if (!id || tokens.has(id) || !row.querySelector('details')) throw new Error('Invalid timeline row');
+      if (!id || tokens.has(id) || !row.querySelector('details') ||
+          (shared && row.nextElementSibling?.dataset.contextFor !== id)) throw new Error('Invalid timeline row');
       tokens.set(id, row.querySelector(selectionInput)?.value);
     }
 
-    const download = snapshot.querySelector('button[type="submit"]');
-    if (report && !download) throw new Error('Invalid report controls');
+    const download = snapshot.querySelector(downloadButton);
+    if (shared ? Boolean(refreshedReport) !== Boolean(download) : report && !download) {
+      throw new Error('Invalid report controls');
+    }
     const focused = document.activeElement;
     const restoreFocus = results.contains(focused);
     const checked = Array.from(results.querySelectorAll(`${selectionInput}:checked`));
@@ -167,23 +173,32 @@
       for (const input of checked) input.checked = false;
       selectionStatus.textContent = 'Timeline results changed. Select entries again to download an incident report.';
     }
-    if (selectionInvalidated) download.disabled = true;
+    if (selectionInvalidated && download) download.disabled = true;
 
     const children = Array.from(snapshot.children, child => {
       if (child.localName !== 'article') {
-        const old = metadata.shift();
+        const old = child.dataset.contextFor ? contexts.get(child.dataset.contextFor) : metadata.shift();
         return old?.isEqualNode(child) ? old : child;
       }
       const old = rows.get(child.dataset.rowId);
       if (!old) return child;
-      child.querySelector('details').open = old.querySelector('details').open;
       const selection = child.querySelector(selectionInput);
       const oldSelection = old.querySelector(selectionInput);
+      // Shared matches are immutable. Their adjacent panels are reconciled
+      // separately, so a retained selection can stay mounted and focused.
+      if (shared && selection?.value === oldSelection?.value) return old;
+      child.querySelector('details').open = old.querySelector('details').open;
       if (selection && oldSelection) selection.checked = oldSelection.checked;
       const sameSelection = selection ? selection.isEqualNode(oldSelection) : !oldSelection;
-      return old.isEqualNode(child) || (sameSelection && updateContext(old, child)) ? old : child;
+      return old.isEqualNode(child) || (!shared && sameSelection && updateContext(old, child)) ? old : child;
     });
 
+    if (shared && !report?.isEqualNode(refreshedReport)) {
+      if (report && refreshedReport) report.replaceWith(refreshedReport);
+      else if (report) report.remove();
+      else if (refreshedReport) selectionStatus.before(refreshedReport);
+      report = refreshedReport;
+    }
     const retained = new Set(children);
     for (const child of previous) {
       if (!retained.has(child)) child.remove();
@@ -236,7 +251,7 @@
       if (snapshots.length !== 1 || (shared && !page.body.hasAttribute('data-shared-timeline'))) {
         throw new Error('Invalid timeline snapshot');
       }
-      reconcile(snapshots[0]);
+      reconcile(snapshots[0], page.getElementById(reportID));
       if (!refreshPage) {
         token = incomingToken;
         revision = incomingRevision;

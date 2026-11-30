@@ -23,7 +23,6 @@ func parseTimelineTemplate(name string) *template.Template {
 		Funcs(template.FuncMap{
 			"pivot":            timelinePivot,
 			"rawChunks":        timelineRawChunks,
-			"reportRowID":      timelineReportRowID,
 			"rawContainsNUL":   timelineRawContainsNUL,
 			"rawPayloadChunks": timelineRawPayloadChunks,
 		}).
@@ -38,6 +37,30 @@ type timelineView struct {
 	Rows                                []timelineRow
 	Omitted, Searched, Watch, CanReport bool
 	Shared                              bool
+	ReportProjects                      map[string]bool
+}
+
+func (v timelineView) CanSelect(row timelineRow) bool {
+	if v.Shared {
+		return v.ReportProjects[row.ProjectID()]
+	}
+	return v.CanReport
+}
+
+func (v timelineView) HasReportRows() bool {
+	for _, row := range v.Rows {
+		if v.CanSelect(row) {
+			return true
+		}
+	}
+	return false
+}
+
+func (v timelineView) ReportRowID(row timelineRow) string {
+	if v.Shared {
+		return projectTimelineReportRowID(row)
+	}
+	return timelineReportRowID(row.Position)
 }
 
 type timelineReportView struct {

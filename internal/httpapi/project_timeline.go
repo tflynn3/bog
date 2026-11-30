@@ -46,6 +46,15 @@ func (h *projectHandler) serveProjectTimeline(w http.ResponseWriter, r *http.Req
 		return
 	}
 	view.Shared, view.Prefix, view.CanReport = true, "/projects", false
+	if view.Searched {
+		view.ReportProjects = make(map[string]bool, len(projects))
+		for _, id := range projects {
+			if _, err := h.policy.AdmitExport(account, ProjectScope(id)); err == nil {
+				view.ReportProjects[id] = true
+			}
+		}
+		view.CanReport = len(view.ReportProjects) != 0
+	}
 	render := func(view timelineView, memory *queryReservation, work *store.QueryWork) error {
 		body, err := prepareTimelineHTML(timelineTemplate, view, memory, work, h.timeline.maxResponseBytes)
 		if err != nil {

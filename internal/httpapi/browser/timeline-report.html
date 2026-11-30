@@ -23,6 +23,7 @@
       overflow-wrap: anywhere;
     }
     h2 { margin: 0 0 1rem; font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+    .timeline-project { margin: 0 0 .35rem; font-size: .875rem; }
     h3 { margin: 1.25rem 0 .5rem; font-size: 1rem; }
     table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; }
     th, td { padding: .65rem .5rem; border-bottom: 1px solid #d6dee3; vertical-align: top; }
@@ -46,8 +47,9 @@
   <main>
     <h1>Incident report</h1>
     {{range .Rows}}
-    <article data-row-id="{{reportRowID .Position}}">
+    <article data-row-id="{{$.ReportRowID .}}"{{if $.Shared}} data-project="{{.ProjectID}}"{{end}}>
       {{$ts := .Row.TS.Format "2006-01-02T15:04:05.999999999Z07:00"}}
+      {{if $.Shared}}<p class="timeline-project">Project <strong>{{.ProjectID}}</strong></p>{{end}}
       <h2><time datetime="{{$ts}}">{{$ts}}</time></h2>
       <table aria-label="Raw lines">
         <tbody>

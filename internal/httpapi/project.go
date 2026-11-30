@@ -157,6 +157,11 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.serveProjectTimeline(w, r, name)
 			return
 		}
+	case projectTimelineReportPath:
+		if h.timeline != nil {
+			h.serveProjectTimelineReport(w, r, name)
+			return
+		}
 	case "/ui/search.js", "/ui/events.js", "/ui/style.css", "/ui/live.js", "/ui/timeline-watch.js":
 		h.browser.ServeHTTP(w, r)
 		return

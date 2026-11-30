@@ -6,6 +6,7 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,12 +77,15 @@ func TestTimelineUnfilteredContextAcrossPages(t *testing.T) {
 }
 
 func TestTimelineMatchRenderedOnce(t *testing.T) {
+	const prefix = "user=ana "
+	chunkBoundary := prefix + strings.Repeat("a", timelineRawChunkBytes-len(prefix)-1)
 	for _, tc := range []struct {
 		name, line, escaped string
 	}{
 		{"literal HTML", "user=ana <script>\"a&b\"</script>", "user=ana &lt;script&gt;&#34;a&amp;b&#34;&lt;/script&gt;"},
 		{"leading newline and carriage return", "\nuser=ana \r\n", "\n\nuser=ana &#13;\n"},
 		{"surrounding whitespace", "  user=ana  \t", "  user=ana  \t"},
+		{"UTF-8 and markup across chunks", chunkBoundary + "界<&\r", chunkBoundary + "界&lt;&amp;&#13;"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := time.Date(2026, 1, 2, 0, 0, 1, 0, time.UTC)
@@ -95,7 +99,8 @@ func TestTimelineMatchRenderedOnce(t *testing.T) {
 				"/timeline?start=2026-01-02T00:00:00Z&key=user&value=ana", nil))
 			body := w.Body.String()
 			const previous = `<tr class="timeline-context"><th scope="row">Context</th><td><pre>user=anabel</pre></td></tr>`
-			match := `<tr><th scope="row">Match</th><td><pre>` + tc.escaped + `</pre></td></tr>`
+			match := `<tr><th scope="row">Match</th><td><time datetime="2026-01-02T00:00:01Z">2026-01-02T00:00:01Z</time><pre>` +
+				tc.escaped + "</pre>"
 			if w.Code != http.StatusOK || strings.Count(body, "data-row-id=") != 1 ||
 				strings.Count(body, "<time ") != 1 || strings.Count(body, "<pre>") != 2 ||
 				strings.Count(body, `<th scope="row">Match</th>`) != 1 || strings.Count(body, match) != 1 ||
@@ -103,6 +108,29 @@ func TestTimelineMatchRenderedOnce(t *testing.T) {
 				t.Fatalf("expected one timestamp and exact escaped match after the context row, status %d: %s", w.Code, body)
 			}
 		})
+	}
+}
+
+func TestTimelineEncodedPivot(t *testing.T) {
+	const start, end = "2026-01-02T01:00:00+01:00", "2026-01-02T01:00:02+01:00"
+	const requestID = `r+&/%?#"界`
+	s := &store.Store{}
+	s.Publish([]store.Row{{TS: time.Date(2026, 1, 2, 0, 0, 1, 0, time.UTC), Line: "user=ana request_id=" + requestID}})
+	a := NewWithQueryResources(s, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+	closeRetirementTestAPI(t, a)
+	input := url.Values{"start": {start}, "end": {end}, "key": {"user"}, "value": {"ana"}}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/timeline?"+input.Encode(), nil))
+	body := w.Body.String()
+	want := url.Values{"start": {start}, "end": {end}, "key": {"request"}, "value": {requestID}}
+	pivot := "/timeline?" + want.Encode()
+	if w.Code != http.StatusOK || !strings.Contains(html.UnescapeString(body), `href="`+pivot+`"`) {
+		t.Fatalf("missing encoded pivot %s: status %d: %s", pivot, w.Code, body)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, pivot, nil))
+	if w.Code != http.StatusOK || strings.Count(w.Body.String(), `<th scope="row">Match</th>`) != 1 {
+		t.Fatalf("pivot status %d: %s", w.Code, w.Body.String())
 	}
 }
 
@@ -236,6 +264,108 @@ func TestTimelineProjectionCapacityCleanup(t *testing.T) {
 			a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/timeline?start=2026-01-02T00:00:01Z&key=user&value=alice", nil))
 			if w.Code != http.StatusOK || strings.Count(w.Body.String(), "data-row-id=") != 1 {
 				t.Fatalf("retry status %d: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestTimelineEncodedCapacityCleanup(t *testing.T) {
+	ts := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	s := &store.Store{}
+	s.Publish([]store.Row{{TS: ts, Line: "user=ana " + strings.Repeat("&", 32<<10)}})
+	limits := DefaultQueryResourceLimits()
+	limits.Captures = 1
+	for _, tc := range []struct {
+		name          string
+		bodyLimit     int
+		responseBytes uint64
+	}{
+		{"encoded output cap", 128 << 10, limits.ResponseBytes},
+		{"aggregate response capacity", DefaultQueryMaxResponseBytes, 256 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := limits
+			limits.ResponseBytes = tc.responseBytes
+			a := NewWithQueryResources(s, nil, tc.bodyLimit, 1, DefaultQueryWorkBudget, limits)
+			closeRetirementTestAPI(t, a)
+			const path = "/timeline?start=2026-01-02T00:00:00Z&key=user&value="
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path+"ana", nil))
+			assertQueryRejection(t, w, http.StatusServiceUnavailable, ErrQueryResponseCapacityExhausted.Error())
+			resources := a.initResources()
+			if resources.response.used != 0 || resources.scan.used != 0 || len(a.captures.live) != 0 || len(a.legacy.views) != 0 {
+				t.Fatal("render refusal left a reservation or capture live")
+			}
+			w = httptest.NewRecorder()
+			a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path+"lee", nil))
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "No matches") {
+				t.Fatalf("retry status %d: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestTimelineBufferChargesBothAllocationsOnGrowth(t *testing.T) {
+	budget := queryByteBudget{limit: 11, err: ErrQueryResponseCapacityExhausted}
+	memory := queryReservation{budget: &budget}
+	defer memory.release()
+	buf := timelineBuffer{limit: 16, memory: &memory}
+	if n, err := buf.Write([]byte("1234")); n != 4 || err != nil {
+		t.Fatalf("initial write = %d, %v", n, err)
+	}
+	if n, err := buf.Write([]byte("56")); n != 0 || err != ErrQueryResponseCapacityExhausted {
+		t.Fatalf("growth under an 11-byte limit = %d, %v", n, err)
+	}
+	if got := string(buf.data); got != "1234" || budget.used != 4 {
+		t.Fatalf("failed growth left data %q with %d reserved bytes", got, budget.used)
+	}
+	budget.limit = 12
+	if n, err := buf.Write([]byte("56")); n != 2 || err != nil {
+		t.Fatalf("growth under a 12-byte limit = %d, %v", n, err)
+	}
+	if got := string(buf.data); got != "123456" || budget.used != 8 {
+		t.Fatalf("successful growth left data %q with %d reserved bytes", got, budget.used)
+	}
+}
+
+type timelineWorkCounter struct {
+	bytes int
+	work  uint64
+}
+
+func (w *timelineWorkCounter) Write(p []byte) (int, error) {
+	w.bytes += len(p)
+	w.work += queryDeliveryWork(len(p))
+	return len(p), nil
+}
+
+func TestTimelineReservesDeliveryBeforeHeaders(t *testing.T) {
+	v := timelineView{}
+	var encoded timelineWorkCounter
+	if err := timelineTemplate.Execute(&encoded, v); err != nil {
+		t.Fatal(err)
+	}
+	a := newAPI(nil, nil, DefaultQueryMaxResponseBytes, DefaultQueryWorkBudget)
+	for _, tc := range []struct {
+		name   string
+		budget uint64
+		fits   bool
+	}{
+		{"preparation only", encoded.work, false},
+		{"including delivery", encoded.work + queryDeliveryWork(encoded.bytes), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := queryReservation{budget: &a.initResources().response}
+			defer memory.release()
+			w := httptest.NewRecorder()
+			a.renderTimeline(w, v, &memory, store.NewQueryWork(t.Context(), tc.budget))
+			if !tc.fits {
+				assertQueryRejection(t, w, http.StatusServiceUnavailable, store.ErrQueryWorkExhausted.Error())
+				return
+			}
+			if w.Code != http.StatusOK || w.Header().Get("Content-Length") != strconv.Itoa(encoded.bytes) ||
+				w.Body.Len() != encoded.bytes {
+				t.Fatalf("unexpected response: status %d, headers %v, size %d", w.Code, w.Header(), w.Body.Len())
 			}
 		})
 	}

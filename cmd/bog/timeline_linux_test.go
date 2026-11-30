@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -148,6 +149,35 @@ func TestRetainedIncidentTimeline(t *testing.T) {
 		}
 		stopTimelineTestServer(t, p)
 	})
+
+	t.Run("one MiB ampersand-heavy match", func(t *testing.T) {
+		client, p := startTimelineTestServer(t, binary)
+		const prefix, suffix = "INFO user=ana payload=", `<worker> "&"'` + "\r\n"
+		line := prefix + strings.Repeat("&", (1<<20)-len(prefix)-len(suffix)) + suffix
+		ingestTimelineTestRows(t, client, store.Row{TS: ts(1), Line: line})
+
+		path := timelineTestPath(timelineTestBounds(ts(1), ts(2)), "user", "ana")
+		headers, body := client.expectResponse(t, http.MethodGet, path, "", http.StatusOK)
+		if got := headers.Get("Content-Length"); got != strconv.Itoa(len(body)) {
+			t.Fatalf("Content-Length = %q, received %d bytes", got, len(body))
+		}
+		page := string(body)
+		_, match, found := strings.Cut(page, `<th scope="row">Match</th>`)
+		match, _, closed := strings.Cut(match, "</tr>")
+		_, raw, hasRaw := strings.Cut(match, "<pre>")
+		raw, _, closedRaw := strings.Cut(raw, "</pre>")
+		if !found || !closed || !hasRaw || !closedRaw || strings.Count(page, "<pre>") != 1 ||
+			strings.Count(page, "data-row-id=") != 1 || !strings.Contains(match, `<time datetime="2026-01-02T00:00:01Z">`) {
+			t.Fatal("expected one timestamped Match row with one raw line")
+		}
+		if strings.Contains(raw, "<") {
+			t.Fatal("unescaped markup in the raw line")
+		}
+		if decoded := html.UnescapeString(raw); decoded != line {
+			t.Fatalf("decoded %d bytes, want the exact %d-byte ingested line", len(decoded), len(line))
+		}
+		stopTimelineTestServer(t, p)
+	})
 }
 
 func startTimelineTestServer(t *testing.T, binary string, fileRows ...store.Row) (serviceClient, *child) {
@@ -196,6 +226,7 @@ func ingestTimelineTestRows(t *testing.T, client serviceClient, rows ...store.Ro
 	t.Helper()
 	var body strings.Builder
 	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
 	for _, row := range rows {
 		if err := enc.Encode(row); err != nil {
 			t.Fatal(err)
@@ -242,10 +273,9 @@ func assertTimelineMatches(t *testing.T, client serviceClient, bounds url.Values
 	}
 	for i, row := range want {
 		articles[i], _, _ = strings.Cut(articles[i], "</article>")
-		raw := timelineTestRawBlock{"Match", row.Line}.markup()
-		timestamp := row.TS.Format(time.RFC3339)
+		raw := timelineTestRawBlock{"Match", row.Line}.markupPrefix(row.TS.Format(time.RFC3339Nano))
 		if strings.Count(articles[i], `<th scope="row">Match</th>`) != 1 || strings.Count(articles[i], raw) != 1 ||
-			strings.Count(articles[i], "<time ") != 1 || !strings.Contains(articles[i], `<time datetime="`+timestamp+`">`) ||
+			strings.Count(articles[i], "<time ") != 1 ||
 			strings.Count(articles[i], "<pre>") != 1+strings.Count(articles[i], `<th scope="row">Context</th>`) {
 			t.Fatalf("timeline result %d must have one timestamp and one exact match %q: %s", i, row.Line, articles[i])
 		}
@@ -257,12 +287,15 @@ type timelineTestRawBlock struct {
 	Label, Line string
 }
 
-func (b timelineTestRawBlock) markup() string {
+func (b timelineTestRawBlock) markupPrefix(timestamp string) string {
 	row := "<tr>"
+	var clock string
 	if b.Label == "Context" {
 		row = `<tr class="timeline-context">`
+	} else {
+		clock = `<time datetime="` + timestamp + `">` + timestamp + "</time>"
 	}
-	return row + `<th scope="row">` + b.Label + "</th><td><pre>" + html.EscapeString(b.Line) + "</pre></td></tr>"
+	return row + `<th scope="row">` + b.Label + "</th><td>" + clock + "<pre>" + html.EscapeString(b.Line) + "</pre>"
 }
 
 func assertTimelineRawBlocks(t *testing.T, article string, want ...timelineTestRawBlock) {
@@ -273,10 +306,20 @@ func assertTimelineRawBlocks(t *testing.T, article string, want ...timelineTestR
 	if !hasStart || !hasEnd || len(rows) != len(want) {
 		t.Fatalf("want %d raw rows in the result: %s", len(want), article)
 	}
+	// The stable article ID starts with the timestamp followed by its ordinal.
+	timestamp, _, _ := strings.Cut(article, "/")
 	for i, block := range want {
 		row, _, _ := strings.Cut(rows[i], "</tr>")
-		if got := "<tr" + row + "</tr>"; got != block.markup() {
-			t.Fatalf("raw row %d: got %s, want %s", i+1, got, block.markup())
+		suffix, ok := strings.CutPrefix("<tr"+row, block.markupPrefix(timestamp))
+		if !ok {
+			t.Fatalf("raw row %d does not start with the expected label, timestamp, and raw text: %s", i+1, row)
+		}
+		if block.Label == "Match" {
+			if !strings.HasPrefix(strings.TrimSpace(suffix), "<details>") {
+				t.Fatalf("no details in Match row: %s", row)
+			}
+		} else if suffix != "</td>" {
+			t.Fatalf("unexpected extra context content: %s", suffix)
 		}
 	}
 }
@@ -341,18 +384,19 @@ function check(frame) {
     const assert = (ok, message) => { if (!ok) throw new Error(message); };
     const matches = frame.contentDocument.querySelectorAll('#timeline-results article[data-row-id]');
     assert(matches.length === 2, 'expected two timeline matches');
-    matches[0].querySelector('summary').click();
+    matches[0].querySelector('tr:not(.timeline-context) summary').click();
     const match = matches[1];
     const rows = Array.from(match.querySelectorAll('table.timeline-raw tbody tr'));
     const rawLines = match.querySelectorAll('pre');
     assert(rows.length === want.length && rawLines.length === rows.length, 'wrong number of raw rows');
-    assert(match.querySelectorAll('time').length === 1, 'expected one timestamp');
+    assert(match.querySelectorAll('time').length === 1, 'expected one timestamp per article');
+    assert(rows[1].querySelector('time')?.dateTime === '2026-01-02T00:00:03Z', 'timestamp must be in the Match row');
     const visibleRows = () => rows.filter(row => row.getClientRects().length > 0);
     const [closedRow, ...extraRows] = visibleRows();
     assert(closedRow === rows[1] && extraRows.length === 0, 'only Match should be visible when closed');
     const rawMatch = closedRow.querySelector('pre');
     assert(rawMatch.textContent === want[1].Line, 'wrong collapsed match text');
-    match.querySelector('summary').click();
+    closedRow.querySelector('summary').click();
     assert(match.querySelector('details').open, 'second match did not open');
     assert(visibleRows().length === rows.length, 'all raw rows should be visible when open');
     assert(rawMatch.getClientRects().length > 0, 'the original match must stay visible');

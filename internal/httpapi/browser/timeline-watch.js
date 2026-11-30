@@ -3,12 +3,30 @@
   const params = new URLSearchParams(location.search);
   if (!results || !params.get('start') || !params.get('key') || !params.get('value')) return;
 
-  // Bind the report to the displayed search even while the search inputs are edited.
-  document.getElementById('timeline-report-form')?.addEventListener('formdata', event => {
-    for (const name of ['start', 'end', 'key', 'value']) {
-      event.formData.set(name, params.get(name) ?? '');
-    }
+  const report = document.getElementById('timeline-report-form');
+  const selectionStatus = document.getElementById('timeline-report-selection');
+  const selectionInput = 'input[type="checkbox"][name="row"]';
+  let selectionInvalidated = false;
+  report?.addEventListener('submit', event => {
+    if (selectionInvalidated) event.preventDefault();
   });
+  report?.addEventListener('change', event => {
+    if (!selectionInvalidated || !event.target.matches(selectionInput) || !event.target.checked) return;
+    selectionInvalidated = false;
+    selectionStatus.textContent = '';
+    results.querySelector('button[type="submit"]').disabled = false;
+  });
+
+  const search = document.getElementById('timeline-search-form');
+  if (search) {
+    // Keep the displayed filter in the report controls. Serialize live edits
+    // only as part of the separate GET form's native submission.
+    const fields = ['start', 'end', 'key', 'value'].map(name => [name, search.elements.namedItem(name)]);
+    search.addEventListener('formdata', event => {
+      for (const [name, field] of fields) event.formData.append(name, field.value);
+    });
+    for (const [, field] of fields) field.removeAttribute('name');
+  }
 
   const url = location.pathname + location.search;
   const watchURL = '/timeline/watch' + location.search;
@@ -115,12 +133,25 @@
       else metadata.push(child);
     }
 
-    const seen = new Set();
+    const tokens = new Map();
     for (const row of snapshot.querySelectorAll(':scope > article')) {
       const id = row.dataset.rowId;
-      if (!id || seen.has(id) || !row.querySelector('details')) throw new Error('Invalid timeline row');
-      seen.add(id);
+      if (!id || tokens.has(id) || !row.querySelector('details')) throw new Error('Invalid timeline row');
+      tokens.set(id, row.querySelector(selectionInput)?.value);
     }
+
+    const download = snapshot.querySelector('button[type="submit"]');
+    if (report && !download) throw new Error('Invalid report controls');
+    const focused = document.activeElement;
+    const restoreFocus = results.contains(focused);
+    const checked = Array.from(results.querySelectorAll(`${selectionInput}:checked`));
+    if (checked.some(input => tokens.get(input.closest('article').dataset.rowId) !== input.value)) {
+      selectionInvalidated = true;
+      for (const input of checked) input.checked = false;
+      selectionStatus.textContent = 'Timeline results changed. Select entries again to download an incident report.';
+    }
+    if (selectionInvalidated) download.disabled = true;
+
     const children = Array.from(snapshot.children, child => {
       if (child.localName !== 'article') {
         const old = metadata.shift();
@@ -129,8 +160,8 @@
       const old = rows.get(child.dataset.rowId);
       if (!old) return child;
       child.querySelector('details').open = old.querySelector('details').open;
-      const selection = child.querySelector('input[name="row"]');
-      const oldSelection = old.querySelector('input[name="row"]');
+      const selection = child.querySelector(selectionInput);
+      const oldSelection = old.querySelector(selectionInput);
       if (selection && oldSelection) selection.checked = oldSelection.checked;
       return old.isEqualNode(child) || updateContext(old, child) ? old : child;
     });
@@ -144,6 +175,7 @@
       if (child === current) current = current.nextElementSibling;
       else results.insertBefore(child, current);
     }
+    if (restoreFocus && focused.isConnected && document.activeElement !== focused) focused.focus({preventScroll: true});
   }
 
   async function refresh(signal) {

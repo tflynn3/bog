@@ -11,6 +11,7 @@
     form { align-items: end; margin-bottom: 1.25rem; }
     #timeline-results > h2 { margin-top: 0; }
     #timeline-report-form { display: block; }
+    #timeline-report-selection:not(:empty) { margin-bottom: .75rem; }
     .timeline-report-actions {
       display: flex;
       flex-wrap: wrap;
@@ -25,7 +26,7 @@
       width: fit-content;
       align-items: center;
       gap: .45rem;
-      margin-bottom: .4rem;
+      margin-top: .5rem;
       font-size: .875rem;
       cursor: pointer;
     }
@@ -73,7 +74,7 @@
 <main>
   <nav><a href="/">Bog home</a></nav>
   <h1>Incident timeline</h1>
-  <form method="get" action="/timeline">
+  <form id="timeline-search-form" method="get" action="/timeline">
     <div class="event-filters">
       <label>Start (UTC) <input name="start" value="{{.Start}}" placeholder="2026-01-02T00:00:00Z" required></label>
       <label>End (UTC) <input name="end" value="{{.End}}" placeholder="Optional"></label>
@@ -90,12 +91,11 @@
   </form>
   {{if .Searched}}
   <form id="timeline-report-form" method="post" action="/timeline/report">
-    {{if .Watch}}<noscript>{{end}}
-      <input type="hidden" name="start" value="{{.Start}}">
-      <input type="hidden" name="end" value="{{.End}}">
-      <input type="hidden" name="key" value="{{.Key}}">
-      <input type="hidden" name="value" value="{{.Value}}">
-    {{if .Watch}}</noscript>{{end}}
+    <input type="hidden" name="start" value="{{.Start}}">
+    <input type="hidden" name="end" value="{{.End}}">
+    <input type="hidden" name="key" value="{{.Key}}">
+    <input type="hidden" name="value" value="{{.Value}}">
+    <div id="timeline-report-selection" aria-live="polite"></div>
   {{end}}
   <section id="timeline-results" aria-label="Timeline results">
     {{if .Searched}}
@@ -112,8 +112,6 @@
       {{$showOCSF := and .Watch (not .End)}}
       {{range .Rows}}
       <article data-row-id="{{.Position}}" class="timeline-match">
-        {{/* Keep the checkbox outside the raw preview so context repair can reuse both. */}}
-        <label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"> Include in report</label>
         <table class="timeline-raw" aria-label="Raw lines">
           <tbody>
             {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
@@ -134,6 +132,7 @@
                     </div>
                   </div>
                 </details>
+                <label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"> Include in report</label>
               </td>
             </tr>
             {{if .HasNext}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}

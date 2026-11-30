@@ -1,0 +1,5 @@
+# ADR 0057 — Source following
+
+The command owns source descriptors and cancellable workers. Workers are started after recovery and verification, and joined before retained storage closes. Offline modes do not open sources. A source submits bounded NDJSON batches and matching rows through the retained append callback; once admitted, the append and checkpoint publication finish even if shutdown is requested.
+
+File cursors are LF byte offsets tied to device and inode and a configured absolute path. Duplicate identities, replacement, and truncation below the committed offset are errors. Partial lines are never committed. The versioned cursor is durably published with a pending end offset before append and replaced with the completed offset after success, using file sync, rename and directory sync. A proven refusal restores the old position. An uncertain append, failed checkpoint publication, or pending checkpoint on restart fences the source and requires operator reconciliation; automatic replay could duplicate data. Capacity refusals back off before retrying.

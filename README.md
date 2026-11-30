@@ -13,7 +13,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 - Search indexed OCSF Authentication and HTTP Activity events derived from supported log lines.
 - Inspect database status, search history, and follow newly committed rows in the browser.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
-- Check Linux storage prerequisites and diagnose startup failures before the listener opens.
+- Check Linux storage prerequisites, diagnose startup failures, and verify a stopped database copy during a v1.23.0 to v2.0.0 upgrade.
 
 ## Quickstart
 
@@ -50,6 +50,8 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-data-dir` | `.` | Existing data directory |
 | `-addr` | `127.0.0.1:8080` | HTTP listen address |
 | `-check-storage` | `false` | Check Linux storage prerequisites and exit without serving |
+| `-export-stopped` | `false` | Export committed history from a stopped database as NDJSON and exit |
+| `-verify-upgrade-from` | empty | Compare recovered history with an NDJSON reference before listening |
 | `-storage-check-format` | `text` | Preflight output: `text` or `json` |
 | `-startup-error-format` | `text` | Covered startup storage errors: `text` or `json` |
 | `-query-max-response-bytes` | `33554432` | Maximum encoded NDJSON bytes per response |
@@ -107,11 +109,11 @@ The root page shows health, write and event-search status, checkpoint compressio
 
 Use a trusted, service-owned local filesystem and parent directory supporting advisory locking, atomic rename, file and directory sync, and powersafe overwrite. Keep the entire data directory together. Bog acquires an exclusive lock and validates durable authority before listening; it selects a retained generation and committed WAL suffix, advances checkpoints during ingest, and pins captures through query delivery. On restart it validates committed data before discarding incomplete trailing bytes. A drain failure keeps the lock until process exit.
 
-For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
+For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
 
 ## Documentation Index
 
-- [Storage operations and recovery](docs/guides/storage-operations.md) and [monitoring](docs/guides/monitoring.md)
+- [Storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)
 - [Searching raw logs for incident markers](docs/guides/raw-search.md)

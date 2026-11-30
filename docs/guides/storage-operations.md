@@ -49,6 +49,10 @@ A confirmed disk-full append rolls back and returns 503 `disk full`; health and 
 
 An uncertain commit or rollback fences the owner and terminates the process; the affected request's outcome is unknown. Do not assume a retry is deduplicated. See [ingest retries](../ingest-retries.md).
 
+## Upgrade
+
+For a same-host upgrade from v1.23.0, pause intake and verify a separate stopped copy before switching service. Follow the [v2.0.0 upgrade guide](upgrade-v2.md).
+
 ## Restart and restore
 
 Bog validates selected retained authority and committed frames before serving. It advances checkpoints as new data arrives and retains old generations while readers hold captures. For an ordinary WAL, a populated WAL requires its valid commit marker. Do not remove storage artifacts to force startup after corruption or an ambiguous layout; preserve them for diagnosis.

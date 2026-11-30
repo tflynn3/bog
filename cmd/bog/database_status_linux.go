@@ -108,7 +108,7 @@ func readVmRSS(r io.Reader) (uint64, error) {
 			return 0, errors.New("invalid VmRSS value")
 		}
 		kib, err := strconv.ParseUint(fields[0], 10, 64)
-		if err != nil || kib == 0 || kib > math.MaxUint64/1024 {
+		if err != nil || kib > math.MaxUint64/1024 {
 			return 0, errors.New("invalid VmRSS value")
 		}
 		return kib * 1024, nil

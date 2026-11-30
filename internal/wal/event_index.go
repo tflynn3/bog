@@ -175,9 +175,9 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 			continue
 		}
 		add := func(row store.Row) error {
-			if event, ok := ingest.MapEvent(row.Line); ok {
+			if event, ok := ingest.ProjectEvent(row.Line); ok {
 				f.eventRowBytes = max(f.eventRowBytes, len(line))
-				w.rows = ingest.AppendPostings(w.rows, event, row.TS, ordinal,
+				w.rows = event.AppendPostings(w.rows, row.TS, ordinal,
 					uint32(off), uint32(len(line)), crc32.Checksum(line, table))
 			}
 			return nil

@@ -25,9 +25,34 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 	parts := []eventPart{
 		literal(queryRecordPrefix), literal(string(stamp)), literal(`,"line":`), quoted(row.Raw.Line),
 		literal(`,"event":{"class_uid":`), literal(strconv.Itoa(e.ClassUID)),
-		literal(`,"src_endpoint":{"ip":`), quoted(e.SourceIP), literal(`}`),
+	}
+	if e.SourceIP != "" {
+		parts = append(parts, literal(`,"src_endpoint":{"ip":`), quoted(e.SourceIP), literal(`}`))
 	}
 	switch e.ClassUID {
+	case ingest.ProcessActivity, ingest.AccountChange:
+		parts = append(parts, literal(`,"activity_id":`), literal(strconv.Itoa(e.ActivityID)))
+		if e.Status != 0 {
+			parts = append(parts, literal(`,"status_id":`), literal(strconv.Itoa(e.Status)))
+		}
+		if e.ActorUID != "" {
+			parts = append(parts, literal(`,"actor":{"user":{"uid":`), quoted(e.ActorUID), literal(`}}`))
+		}
+		if e.ClassUID == ingest.ProcessActivity {
+			parts = append(parts, literal(`,"process":{"cmd_line":`), quoted(e.CommandLine), literal(`}`))
+		} else if e.UserUID != "" || e.User != "" {
+			parts = append(parts, literal(`,"user":{`))
+			if e.UserUID != "" {
+				parts = append(parts, literal(`"uid":`), quoted(e.UserUID))
+			}
+			if e.User != "" {
+				if e.UserUID != "" {
+					parts = append(parts, literal(","))
+				}
+				parts = append(parts, literal(`"name":`), quoted(e.User))
+			}
+			parts = append(parts, literal(`}`))
+		}
 	case ingest.Authentication:
 		parts = append(parts, literal(`,"user":{"name":`), quoted(e.User),
 			literal(`},"status_id":`), literal(strconv.Itoa(e.Status)))

@@ -111,9 +111,9 @@ func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.Block
 		}
 		search.add(key, pos, line)
 		if postings != nil {
-			if event, ok := ingest.MapEvent(string(line)); ok {
+			if event, ok := ingest.ProjectEvent(string(line)); ok {
 				offset, skip := pos.Coordinates()
-				*postings = ingest.AppendPostings(*postings, event, row.Time, row.Ordinal, offset, skip, 0)
+				*postings = event.AppendPostings(*postings, row.Time, row.Ordinal, offset, skip, 0)
 			}
 		}
 		s.first = min(s.first, key.Ordinal)

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Bog</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/ui/style.css">
   <script defer src="/ui/events.js"></script>
   <script defer src="/ui/search.js"></script>
@@ -39,15 +40,47 @@
             <select id="event-class" name="class_uid">
               <option value="3002">Authentication</option>
               <option value="4002">HTTP Activity</option>
+              <option value="1007">Process Activity</option>
+              <option value="3001">Account Change</option>
             </select>
           </label>
+          <label for="event-source-ip">Source IP
+            <input id="event-source-ip" name="src_endpoint.ip" type="text" spellcheck="false">
+          </label>
         </div>
-        <fieldset id="event-auth-filters">
-          <legend>Authentication filters</legend>
+        <fieldset id="event-identity-filters">
+          <legend>Event filters</legend>
           <div class="event-filters">
-            <label for="event-user">User
-              <input id="event-user" name="user.name" type="text">
-            </label>
+            <div data-event-classes="3002 3001">
+              <label for="event-user">
+                <span id="event-user-label">User</span>
+                <input id="event-user" name="user.name" type="text">
+              </label>
+            </div>
+            <div data-event-classes="1007 3001" hidden>
+              <label for="event-actor-uid">Audit actor UID
+                <input id="event-actor-uid" name="actor.user.uid" type="text" inputmode="numeric" disabled>
+              </label>
+            </div>
+            <div data-event-classes="1007" hidden>
+              <label for="event-command">Command
+                <input id="event-command" name="process.cmd_line" type="text" disabled>
+              </label>
+            </div>
+            <div data-event-classes="3001" hidden>
+              <label for="event-account-uid">Target UID
+                <input id="event-account-uid" name="user.uid" type="text" inputmode="numeric" disabled>
+              </label>
+            </div>
+            <div data-event-classes="3001" hidden>
+              <label for="event-account-activity">Action
+                <select id="event-account-activity" name="activity_id" disabled>
+                  <option value="">Any action</option>
+                  <option value="1">Create</option>
+                  <option value="6">Delete</option>
+                </select>
+              </label>
+            </div>
             <label for="event-auth-status">Status
               <select id="event-auth-status" name="status_id">
                 <option value="">Any status</option>

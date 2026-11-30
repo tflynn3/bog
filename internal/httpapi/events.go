@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
@@ -19,55 +20,83 @@ func parseEvents(r *http.Request) (EventRequest, error) {
 	if err != nil {
 		return req, errors.New("invalid query")
 	}
-	if err := checkQueryFields(q, "start", "end", "limit", "class_uid", "user.name", "status_id", "http_request.url.path", "http_response.code"); err != nil {
+	fields := []string{"start", "end", "limit", "class_uid", "src_endpoint.ip"}
+	f := &req.Filter
+	switch q.Get("class_uid") {
+	case "1007":
+		f.ClassUID = ingest.ProcessActivity
+		fields = append(fields, "activity_id", "actor.user.uid", "process.cmd_line", "status_id")
+	case "3001":
+		f.ClassUID = ingest.AccountChange
+		fields = append(fields, "activity_id", "actor.user.uid", "user.uid", "user.name", "status_id")
+	case "3002":
+		f.ClassUID = ingest.Authentication
+		fields = append(fields, "user.name", "status_id")
+	case "4002":
+		f.ClassUID = ingest.HTTPActivity
+		fields = append(fields, "http_request.url.path", "http_response.code")
+	default:
+		return req, errors.New("invalid class_uid: expected 1007, 3001, 3002 or 4002")
+	}
+	if err := checkQueryFields(q, fields...); err != nil {
 		return req, err
 	}
 	req.Start, req.End, req.Limit, err = parseQueryBounds(q)
 	if err != nil {
 		return req, err
 	}
-	switch q.Get("class_uid") {
-	case "3002":
-		req.Filter.ClassUID = ingest.Authentication
-		if q.Has("http_request.url.path") || q.Has("http_response.code") {
-			return req, errors.New("HTTP Activity filters require class_uid=4002")
-		}
-		if q.Has("user.name") {
-			req.Filter.User = q.Get("user.name")
-			if req.Filter.User == "" || !utf8.ValidString(req.Filter.User) {
-				return req, errors.New("invalid user.name")
+	for _, field := range []struct {
+		name string
+		dst  *string
+	}{
+		{"user.name", &f.User},
+		{"actor.user.uid", &f.ActorUID},
+		{"user.uid", &f.UserUID},
+		{"process.cmd_line", &f.CommandLine},
+		{"http_request.url.path", &f.Path},
+	} {
+		if q.Has(field.name) {
+			*field.dst = q.Get(field.name)
+			if *field.dst == "" || !utf8.ValidString(*field.dst) {
+				return req, fmt.Errorf("invalid %s", field.name)
 			}
 		}
-		if q.Has("status_id") {
-			switch q.Get("status_id") {
-			case "1":
-				req.Filter.Status = ingest.Success
-			case "2":
-				req.Filter.Status = ingest.Failure
-			default:
-				return req, errors.New("invalid status_id: expected 1 or 2")
+	}
+	if q.Has("src_endpoint.ip") {
+		f.SourceIP = ingest.NormalizeIP(q.Get("src_endpoint.ip"))
+		if f.SourceIP == "" {
+			return req, errors.New("invalid src_endpoint.ip: expected an IPv4 or IPv6 address")
+		}
+	}
+	if q.Has("status_id") {
+		switch q.Get("status_id") {
+		case "1":
+			f.Status = ingest.Success
+		case "2":
+			f.Status = ingest.Failure
+		default:
+			return req, errors.New("invalid status_id: expected 1 or 2")
+		}
+	}
+	if q.Has("activity_id") {
+		switch q.Get("activity_id") {
+		case "1":
+			f.ActivityID = 1
+		case "6":
+			if f.ClassUID != ingest.AccountChange {
+				return req, errors.New("invalid activity_id: expected 1 for Process Activity")
 			}
+			f.ActivityID = ingest.DeleteAccount
+		default:
+			return req, errors.New("invalid activity_id")
 		}
-	case "4002":
-		req.Filter.ClassUID = ingest.HTTPActivity
-		if q.Has("user.name") || q.Has("status_id") {
-			return req, errors.New("Authentication filters require class_uid=3002")
+	}
+	if q.Has("http_response.code") {
+		code := q.Get("http_response.code")
+		f.Code, err = strconv.Atoi(code)
+		if len(code) != 3 || !decimal.MatchString(code) || err != nil || f.Code < 100 || f.Code > 599 {
+			return req, errors.New("invalid http_response.code: expected a status from 100 to 599")
 		}
-		if q.Has("http_request.url.path") {
-			req.Filter.Path = q.Get("http_request.url.path")
-			if req.Filter.Path == "" || !utf8.ValidString(req.Filter.Path) {
-				return req, errors.New("invalid http_request.url.path")
-			}
-		}
-		if q.Has("http_response.code") {
-			code := q.Get("http_response.code")
-			req.Filter.Code, err = strconv.Atoi(code)
-			if len(code) != 3 || !decimal.MatchString(code) || err != nil || req.Filter.Code < 100 || req.Filter.Code > 599 {
-				return req, errors.New("invalid http_response.code: expected a status from 100 to 599")
-			}
-		}
-	default:
-		return req, errors.New("invalid class_uid: expected 3002 or 4002")
 	}
 	return req, nil
 }

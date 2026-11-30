@@ -721,7 +721,14 @@ func requireEventRows(t *testing.T, body io.Reader, want ...store.Row) {
 			Line  string
 			Event struct {
 				ClassUID int `json:"class_uid"`
-				Source   struct {
+				Activity int `json:"activity_id"`
+				Status   int `json:"status_id"`
+				Actor    struct{ User struct{ UID string } }
+				User     struct{ UID, Name string }
+				Process  struct {
+					CommandLine string `json:"cmd_line"`
+				}
+				Source struct {
 					IP string
 				} `json:"src_endpoint"`
 				Request struct {
@@ -734,10 +741,12 @@ func requireEventRows(t *testing.T, body io.Reader, want ...store.Row) {
 		if err := dec.Decode(&got); err != nil {
 			t.Fatalf("row %d: %v", i, err)
 		}
-		e, ok := ingest.MapEvent(row.Line)
+		e, ok := ingest.ProjectEvent(row.Line)
 		if !ok || !got.TS.Equal(row.TS) || got.Line != row.Line || got.Event.ClassUID != e.ClassUID ||
 			got.Event.Source.IP != e.SourceIP || got.Event.Request.Method != e.Method ||
-			got.Event.Request.URL.Path != e.Path || got.Event.Response.Code != e.Code {
+			got.Event.Request.URL.Path != e.Path || got.Event.Response.Code != e.Code ||
+			got.Event.Activity != e.ActivityID || got.Event.Status != e.Status || got.Event.Actor.User.UID != e.ActorUID ||
+			got.Event.User.UID != e.UserUID || got.Event.User.Name != e.User || got.Event.Process.CommandLine != e.CommandLine {
 			t.Fatalf("row %d = %+v for %+v", i, got, row)
 		}
 	}
@@ -805,7 +814,7 @@ func TestEventsRetainedCutoverAndRepair(t *testing.T) {
 		}
 		post(late, early, tie)
 		req := httpapi.EventRequest{Start: eventEpoch, End: eventEpoch.Add(time.Minute),
-			Filter: ingest.EventFilter{ClassUID: ingest.HTTPActivity, Path: "/target"}, Limit: 10}
+			Filter: ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.HTTPActivity, Path: "/target"}}, Limit: 10}
 		req.ScanBytes = s.EventScanBytes(req)
 		held, err := s.OpenEvents(t.Context(), req, nil)
 		if err != nil {

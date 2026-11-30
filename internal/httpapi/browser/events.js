@@ -1,8 +1,10 @@
 (() => {
   const form = document.getElementById('event-search-form');
   const eventClass = form.elements.class_uid;
-  const authFilters = document.getElementById('event-auth-filters');
+  const identityFilters = document.getElementById('event-identity-filters');
   const httpFilters = document.getElementById('event-http-filters');
+  const identityFields = identityFilters.querySelectorAll('[data-event-classes]');
+  const userLabel = document.getElementById('event-user-label');
   const status = document.getElementById('event-status');
   const table = document.getElementById('event-results-table');
   const results = document.getElementById('event-results');
@@ -13,6 +15,10 @@
   const classNames = new Map(Array.from(eventClass.options, option => [option.value, option.textContent]));
   const fieldLabels = new Map([
     ['class_uid', 'Class UID'],
+    ['activity_id', 'Action'],
+    ['actor.user.uid', 'Audit actor UID'],
+    ['process.cmd_line', 'Command'],
+    ['user.uid', 'Target UID'],
     ['user.name', 'User'],
     ['src_endpoint.ip', 'Source IP'],
     ['status_id', 'Status'],
@@ -41,23 +47,39 @@
   }
 
   function updateFilters() {
-    authFilters.hidden = authFilters.disabled = eventClass.value !== '3002';
+    identityFilters.hidden = identityFilters.disabled = eventClass.value === '4002';
     httpFilters.hidden = httpFilters.disabled = eventClass.value !== '4002';
+    for (const field of identityFields) {
+      field.hidden = field.querySelector('input, select').disabled =
+        !field.dataset.eventClasses.split(' ').includes(eventClass.value);
+    }
+    if (eventClass.value === '3001' || eventClass.value === '3002') {
+      const label = eventClass.value === '3001' ? 'Target account' : 'User';
+      if (userLabel.textContent !== label) {
+        form.elements.namedItem('user.name').value = '';
+        userLabel.textContent = label;
+      }
+    }
   }
 
-  function addFields(parent, object, prefix = '') {
+  function addFields(parent, object, classUID, prefix = '') {
     for (const [key, value] of Object.entries(object)) {
       const name = prefix + key;
       if (value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length) {
-        addFields(parent, value, name + '.');
+        addFields(parent, value, classUID, name + '.');
         continue;
       }
       const label = document.createElement('dt');
-      label.textContent = fieldLabels.get(name) || name;
+      label.textContent = name === 'user.name' && classUID === 3001 ? 'Target account' : fieldLabels.get(name) || name;
       const field = document.createElement('dd');
       let display = typeof value === 'string' ? value : JSON.stringify(value);
       if (name === 'status_id' && value === 1) display = 'Success (1)';
       if (name === 'status_id' && value === 2) display = 'Failure (2)';
+      if (name === 'activity_id') {
+        if (classUID === 1007 && value === 1) display = 'Launch (1)';
+        if (classUID === 3001 && value === 1) display = 'Create (1)';
+        if (classUID === 3001 && value === 6) display = 'Delete (6)';
+      }
       field.textContent = display;
       parent.append(label, field);
     }
@@ -67,7 +89,7 @@
     const wasOpen = openButton === button;
     closeDetail();
     if (wasOpen) return;
-    addFields(fields, row.event);
+    addFields(fields, row.event, row.event.class_uid);
     rawLine.textContent = row.line;
     detail.hidden = false;
     openButton = button;

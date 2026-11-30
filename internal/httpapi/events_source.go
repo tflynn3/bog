@@ -32,14 +32,14 @@ type EventSourceScanBound interface {
 
 type EventRequest struct {
 	Start, End time.Time
-	Filter     ingest.EventFilter
+	Filter     ingest.OCSFFilter
 	Limit      int
 	ScanBytes  uint64 // Reserved by HTTP before OpenEvents.
 }
 
 type EventRow struct {
 	Raw   store.Row
-	Event ingest.Event
+	Event ingest.OCSFEvent
 }
 
 type EventCapture interface {

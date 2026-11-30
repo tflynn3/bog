@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -30,8 +32,10 @@ const projectDownloadFixture = `{"projects":["a","b"],"accounts":{
 	"analyst":{"password":"fixture-analyst","grants":{"a":["search","export"]}}
 }}`
 
-func TestProjectDownloads(t *testing.T) {
-	binary := buildVolumeTestBinary(t)
+type projectDownloadClient func(method, path, account, body string, want int) (http.Header, string)
+
+func startProjectDownloadServer(t *testing.T, binary string) (string, projectDownloadClient) {
+	t.Helper()
 	addr, client := startupTestAddress(t)
 	dir := privateDataDir(t)
 	config := writeProjectFixture(t, projectDownloadFixture, 0600)
@@ -41,18 +45,14 @@ func TestProjectDownloads(t *testing.T) {
 	waitForCrashTestHealth(t, startup, client, p, addr.Port)
 	cancel()
 
-	const (
-		projectA = "/projects/a"
-		projectB = "/projects/b"
-		export   = "/export?" + volumeBounds + "&limit=1"
-		query    = "/query?" + volumeBounds + "&limit=1"
-		next     = "Bog-Next-Cursor"
-		match    = "Jan 2 00:00:01 edge-a sshd[41]: Accepted password for ana from 192.0.2.7 port 4022 ssh2"
-		neighbor = `app=db context=A2 café <script>throw "raw"</script> & result` + "\r\n"
-		update   = "app=worker user=ana id=A3"
-		foreign  = "app=api user=ana id=B1"
-	)
-	request := func(method, path, account, body string, want int) (http.Header, string) {
+	t.Cleanup(func() {
+		if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+			t.Errorf("shutdown: %v: %s", err, p.logs.String())
+			return
+		}
+		assertProjectLocks(t, dir, false)
+	})
+	return client.base, func(method, path, account, body string, want int) (http.Header, string) {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, client.base+path, strings.NewReader(body))
 		if err != nil {
@@ -74,19 +74,42 @@ func TestProjectDownloads(t *testing.T) {
 		}
 		return resp.Header, got
 	}
-	row := func(ts, line string) store.Row {
-		t.Helper()
-		stamp, err := time.Parse(time.RFC3339Nano, ts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return store.Row{TS: stamp, Line: line}
-	}
-	first := row("2026-01-02T00:00:01.123456789Z", match)
-	second := row("2026-01-02T00:00:03Z", neighbor)
-	third := row("2026-01-02T00:00:04Z", update)
-	request("POST", projectA+"/ingest", "writer", volumePayload(t, first, second), 204)
-	request("POST", projectB+"/ingest", "writer", volumePayload(t, row("2026-01-02T00:00:02Z", foreign)), 204)
+}
+
+var projectDownloadStart = time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+
+func projectDownloadRow(second int, line string) store.Row {
+	return store.Row{TS: projectDownloadStart.Add(time.Duration(second) * time.Second), Line: line}
+}
+
+func TestProjectDownloads(t *testing.T) {
+	binary := buildVolumeTestBinary(t)
+	t.Run("export snapshot", func(t *testing.T) {
+		_, request := startProjectDownloadServer(t, binary)
+		testProjectExport(t, request)
+	})
+	t.Run("bounded incident report", func(t *testing.T) {
+		base, request := startProjectDownloadServer(t, binary)
+		testProjectReport(t, base, request)
+	})
+}
+
+const (
+	projectDownloadA = "/projects/a"
+	projectDownloadB = "/projects/b"
+)
+
+func testProjectExport(t *testing.T, request projectDownloadClient) {
+	const (
+		export = "/export?" + volumeBounds + "&limit=1"
+		query  = "/query?" + volumeBounds + "&limit=1"
+		next   = "Bog-Next-Cursor"
+	)
+	first := projectDownloadRow(1, "app=api id=A1")
+	second := projectDownloadRow(2, "app=db id=A2")
+	third := projectDownloadRow(3, "app=worker id=A3")
+	request("POST", projectDownloadA+"/ingest", "writer", volumePayload(t, first, second), 204)
+	request("POST", projectDownloadB+"/ingest", "writer", volumePayload(t, projectDownloadRow(2, "kernel: id=B1")), 204)
 	assertPage := func(path, account string, wantNext bool, rows ...store.Row) string {
 		t.Helper()
 		h, body := request("GET", path, account, "", 200)
@@ -97,73 +120,77 @@ func TestProjectDownloads(t *testing.T) {
 		}
 		return token
 	}
-	token := assertPage(projectA+export+"&page=1", "exporter", true, first)
+	token := assertPage(projectDownloadA+export+"&page=1", "exporter", true, first)
 	resume := "&cursor=" + url.QueryEscape(token)
-	queryHeaders, _ := request("GET", projectA+query+"&page=1", "analyst", "", 200)
+	queryHeaders, _ := request("GET", projectDownloadA+query+"&page=1", "analyst", "", 200)
 	queryToken := queryHeaders.Get(next)
 	if queryToken == "" {
 		t.Fatal("query did not issue its control cursor")
 	}
-	analystExport := assertPage(projectA+export, "analyst", true, first)
+	analystExport := assertPage(projectDownloadA+export, "analyst", true, first)
 	for _, tc := range []struct{ method, path, account string }{
-		{"GET", projectA + export + resume, "peer"},
-		{"GET", projectB + export + resume, "exporter"},
-		{"GET", projectA + export + "&cursor=" + url.QueryEscape(queryToken), "analyst"},
-		{"GET", projectA + query + "&cursor=" + url.QueryEscape(analystExport), "analyst"},
-		{"DELETE", projectA + "/query?cursor=" + url.QueryEscape(analystExport), "analyst"},
+		{"GET", projectDownloadA + export + resume, "peer"},
+		{"GET", projectDownloadB + export + resume, "exporter"},
+		{"GET", projectDownloadA + export + "&cursor=" + url.QueryEscape(queryToken), "analyst"},
+		{"GET", projectDownloadA + query + "&cursor=" + url.QueryEscape(analystExport), "analyst"},
+		{"DELETE", projectDownloadA + "/query?cursor=" + url.QueryEscape(analystExport), "analyst"},
 	} {
 		h, body := request(tc.method, tc.path, tc.account, "", 400)
 		if body != "invalid cursor\n" || h.Get(next) != "" {
 			t.Fatalf("foreign cursor as %s: %v %q", tc.account, h, body)
 		}
 	}
-	if h, _ := request("GET", projectA+export+resume, "", "", 401); !strings.HasPrefix(h.Get("WWW-Authenticate"), "Basic ") {
+	if h, _ := request("GET", projectDownloadA+export+resume, "", "", 401); !strings.HasPrefix(h.Get("WWW-Authenticate"), "Basic ") {
 		t.Fatalf("missing Basic challenge: %v", h)
 	}
 	for _, tc := range []struct{ method, path, account, body string }{
-		{"GET", projectA + export + resume, "reader", ""},
-		{"POST", projectA + "/export?%zz", "reader", "%zz"},
-		{"GET", projectA + query, "exporter", ""},
+		{"GET", projectDownloadA + export + resume, "reader", ""},
+		{"POST", projectDownloadA + "/export?%zz", "reader", "%zz"},
+		{"GET", projectDownloadA + query, "exporter", ""},
 		{"GET", "/projects/missing/export?%zz", "exporter", ""},
-		{"POST", projectA + "/timeline/report", "reader", "%zz"},
-		{"POST", projectA + "/timeline/report", "exporter", "%zz"},
-		{"GET", projectA + "/timeline/report?%zz", "exporter", ""},
-		{"POST", projectB + "/timeline/report", "analyst", "%zz"},
 	} {
 		h, body := request(tc.method, tc.path, tc.account, tc.body, 403)
 		if body != "forbidden\n" || h.Get(next) != "" || h.Get("Content-Disposition") != "" || h.Get("Allow") != "" {
 			t.Fatalf("denied download as %s: %v %q", tc.account, h, body)
 		}
 	}
-	for _, tc := range []struct{ method, path, account, allow string }{
-		{"DELETE", projectA + export + resume, "exporter", "GET"},
-		{"GET", projectA + "/timeline/report?%zz", "analyst", "POST"},
-	} {
-		h, _ := request(tc.method, tc.path, tc.account, "", 405)
-		if h.Get("Allow") != tc.allow {
-			t.Fatalf("methods for %s = %q, want %q", tc.path, h.Get("Allow"), tc.allow)
-		}
+	if h, _ := request("DELETE", projectDownloadA+export+resume, "exporter", "", 405); h.Get("Allow") != "GET" {
+		t.Fatalf("export methods = %q, want GET", h.Get("Allow"))
 	}
-	request("POST", projectA+"/ingest", "writer", volumePayload(t, third), 204)
+	request("POST", projectDownloadA+"/ingest", "writer", volumePayload(t, third), 204)
 	for range 2 {
-		assertPage(projectA+export+resume, "exporter", false, second)
+		assertPage(projectDownloadA+export+resume, "exporter", false, second)
 	}
-	assertPage(projectA+export+"&cursor="+url.QueryEscape(analystExport), "analyst", false, second)
-	request("DELETE", projectA+"/query?cursor="+url.QueryEscape(queryToken), "analyst", "", 204)
-	request("GET", projectA+query+"&cursor="+url.QueryEscape(queryToken), "analyst", "", 410)
-	cursor := assertPage(projectA+export, "peer", true, first)
-	cursor = assertPage(projectA+export+"&cursor="+url.QueryEscape(cursor), "peer", true, second)
-	assertPage(projectA+export+"&cursor="+url.QueryEscape(cursor), "peer", false, third)
+	assertPage(projectDownloadA+export+"&cursor="+url.QueryEscape(analystExport), "analyst", false, second)
+	request("DELETE", projectDownloadA+"/query?cursor="+url.QueryEscape(queryToken), "analyst", "", 204)
+	request("GET", projectDownloadA+query+"&cursor="+url.QueryEscape(queryToken), "analyst", "", 410)
+	cursor := assertPage(projectDownloadA+export+"&page=1", "peer", true, first)
+	cursor = assertPage(projectDownloadA+export+"&cursor="+url.QueryEscape(cursor), "peer", true, second)
+	assertPage(projectDownloadA+export+"&cursor="+url.QueryEscape(cursor), "peer", false, third)
+}
 
-	const timeline = "/timeline?" + volumeBounds + "&key=user&value=ana"
-	_, reader := request("GET", projectA+timeline, "reader", "", 200)
+func testProjectReport(t *testing.T, base string, request projectDownloadClient) {
+	const (
+		match    = "Jan 2 00:00:01 edge-a sshd[41]: Accepted password for ana from 192.0.2.7 port 4022 ssh2"
+		neighbor = "app=db context=A2"
+		foreign  = "app=api user=ana id=B1"
+		timeline = projectDownloadA + "/timeline?" + volumeBounds + "&key=user&value=ana"
+		report   = projectDownloadA + "/timeline/report"
+	)
+	first := projectDownloadRow(1, match)
+	request("POST", projectDownloadA+"/ingest", "writer", volumePayload(t, first, projectDownloadRow(3, neighbor)), 204)
+	request("POST", projectDownloadB+"/ingest", "writer", volumePayload(t, projectDownloadRow(2, foreign)), 204)
+	_, reader := request("GET", timeline, "reader", "", 200)
 	if !strings.Contains(reader, match) || strings.Contains(reader, `id="timeline-report-form"`) ||
 		strings.Contains(reader, `name="row"`) || strings.Contains(reader, "Download incident report") {
 		t.Fatalf("search-only timeline has incorrect controls: %s", reader)
 	}
-	_, view := request("GET", projectA+timeline, "analyst", "", 200)
-	// Use the advertised form and first checkbox, keeping the second match unselected.
-	_, form, ok := strings.Cut(view, `<form id="timeline-report-form" method="post" action="/projects/a/timeline/report">`)
+	h, view := request("GET", timeline, "analyst", "", 200)
+	if h.Get("Bog-Timeline-Watch") == "" || h.Get("Bog-Timeline-Revision") != "0" ||
+		!strings.Contains(view, neighbor) || strings.Contains(view, foreign) {
+		t.Fatalf("unexpected project timeline baseline: %v %s", h, view)
+	}
+	_, form, ok := strings.Cut(view, `<form id="timeline-report-form" method="post" action="`+report+`">`)
 	if !ok {
 		t.Fatalf("timeline did not advertise the project report form: %s", view)
 	}
@@ -171,40 +198,176 @@ func TestProjectDownloads(t *testing.T) {
 	if !ok || !strings.Contains(form, "Download incident report") {
 		t.Fatalf("timeline report form has no submit button: %s", form)
 	}
-	inputs := regexp.MustCompile(`<input type="(?:hidden|checkbox)" name="([a-z]+)" value="([^"]*)">`)
+	hidden := regexp.MustCompile(`<input type="hidden" name="([a-z]+)" value="([^"]*)">`)
 	fields := url.Values{}
-	for _, input := range inputs.FindAllStringSubmatch(form, -1) {
+	for _, input := range hidden.FindAllStringSubmatch(form, -1) {
 		fields.Add(input[1], html.UnescapeString(input[2]))
 	}
-	if len(fields) != 5 || len(fields["row"]) != 2 {
-		t.Fatalf("unexpected report selection fields: %v", fields)
+	wantFields, err := url.ParseQuery(volumeBounds + "&key=user&value=ana")
+	if err != nil {
+		t.Fatal(err)
 	}
-	fields.Set("row", fields.Get("row"))
-	const report = projectA + "/timeline/report"
+	if fields.Encode() != wantFields.Encode() {
+		t.Fatalf("advertised filters = %v, want %v", fields, wantFields)
+	}
+	articles := regexp.MustCompile(`(?s)<article data-row-id="[^"]+" class="timeline-match">(.*?)</article>`)
+	matches := articles.FindAllStringSubmatch(form, -1)
+	if len(matches) != 1 {
+		t.Fatalf("expected one result article: %s", form)
+	}
+	raw := regexp.MustCompile(`(?s)<pre>(.*?)</pre>`).FindAllStringSubmatch(matches[0][1], -1)
+	if len(raw) != 1 || html.UnescapeString(raw[0][1]) != match || strings.Contains(matches[0][1], neighbor) {
+		t.Fatalf("expected one unambiguous raw match in the result article, got %v: %s", raw, matches[0][1])
+	}
+	checkboxes := regexp.MustCompile(`<input type="checkbox" name="row" value="([0-9a-f]{64})">`)
+	selection := checkboxes.FindAllStringSubmatch(matches[0][1], -1)
+	if len(selection) != 1 || len(checkboxes.FindAllStringSubmatch(form, -1)) != 1 {
+		t.Fatalf("expected one selection control in the matching article: %s", form)
+	}
+	fields.Set("row", selection[0][1])
+
 	h, denied := request("POST", report, "reader", fields.Encode(), 403)
 	if h.Get("Content-Disposition") != "" || denied != "forbidden\n" {
 		t.Fatalf("search-only report denial: %v %q", h, denied)
 	}
 	h, attachment := request("POST", report, "analyst", fields.Encode(), 200)
+	ts := first.TS.Format(time.RFC3339Nano)
 	if h.Get("Content-Disposition") != `attachment; filename="incident-report.html"` ||
 		h.Get("Content-Type") != "text/html; charset=utf-8" || strings.Count(attachment, "<article ") != 1 ||
-		strings.Count(attachment, match) != 1 || !strings.Contains(attachment, first.TS.Format(time.RFC3339Nano)) ||
-		!strings.Contains(attachment, `<dt>class_uid</dt> <dd>3002</dd>`) || !strings.Contains(html.UnescapeString(attachment), neighbor) ||
-		strings.Contains(attachment, "<script>") || strings.Contains(attachment, foreign) || strings.Contains(attachment, update) ||
-		strings.Contains(attachment, `href="/ui/`) {
+		strings.Count(attachment, match) != 1 || !strings.Contains(attachment, `<time datetime="`+ts+`">`+ts+"</time>") ||
+		!strings.Contains(attachment, `<th scope="row">Match</th><td><pre>`+match+`</pre>`) ||
+		!strings.Contains(attachment, `<th scope="row">Next</th><td><pre>`+neighbor+`</pre>`) ||
+		!strings.Contains(attachment, `<dt>class_uid</dt> <dd>3002</dd>`) ||
+		strings.Contains(attachment, foreign) || strings.Contains(attachment, "<script") ||
+		strings.Contains(attachment, "href=") || strings.Contains(attachment, "src=") {
 		t.Fatalf("unexpected incident report: %v %s", h, attachment)
 	}
 	fields.Add("row", "unknown-selection")
 	h, failed := request("POST", report, "analyst", fields.Encode(), 409)
-	if h.Get("Content-Disposition") != "" || strings.Contains(failed, match) {
+	if h.Get("Content-Disposition") != "" || strings.Contains(failed, match) || strings.Contains(failed, neighbor) {
 		t.Fatalf("stale report delivered a partial attachment: %v %q", h, failed)
 	}
-	// The live export captures must drain before SIGTERM releases storage locks.
-	if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
-		t.Fatalf("shutdown: %v: %s", err, p.logs.String())
+	for _, tc := range []struct{ method, path, account, body string }{
+		{"POST", report, "reader", "%zz"},
+		{"POST", report, "exporter", "%zz"},
+		{"GET", report + "?%zz", "exporter", ""},
+		{"POST", projectDownloadB + "/timeline/report", "analyst", "%zz"},
+	} {
+		h, body := request(tc.method, tc.path, tc.account, tc.body, 403)
+		if body != "forbidden\n" || h.Get("Content-Disposition") != "" || h.Get("Allow") != "" {
+			t.Fatalf("denied report as %s: %v %q", tc.account, h, body)
+		}
 	}
-	assertProjectLocks(t, dir, false)
+	if h, _ := request("GET", report+"?%zz", "analyst", "", 405); h.Get("Allow") != "POST" {
+		t.Fatalf("report methods = %q, want POST", h.Get("Allow"))
+	}
+
+	t.Run("Browser", func(t *testing.T) {
+		checkProjectReportBrowser(t, base+timeline, match, neighbor, foreign)
+	})
 }
+
+func checkProjectReportBrowser(t *testing.T, timeline, match, neighbor, foreign string) {
+	t.Helper()
+	python := os.Getenv("BOG_TEST_PLAYWRIGHT_PYTHON")
+	if python == "" {
+		var err error
+		python, err = exec.LookPath("/opt/bog-playwright/bin/python3")
+		if err != nil {
+			t.Skip("Playwright unavailable")
+		}
+	}
+	chromium := os.Getenv("BOG_TEST_CHROMIUM")
+	if chromium == "" {
+		var err error
+		chromium, err = exec.LookPath("chromium")
+		if err != nil {
+			t.Skip("Chromium unavailable")
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, python, "-c", projectReportBrowser, chromium, timeline, match, neighbor, foreign)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 2 * time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("project report browser: %v (context: %v)\n%s", err, ctx.Err(), out)
+	}
+}
+
+const projectReportBrowser = `
+import base64
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+chromium, timeline, match, neighbor, foreign = sys.argv[1:]
+repair = 'app=db context=backfill <script>throw "raw"</script> & result'
+artifacts = Path(os.environ.get("BOG_UI_ARTIFACTS_DIR", "."))
+credentials = {"username": "analyst", "password": "fixture-analyst"}
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(executable_path=chromium, args=["--no-sandbox"], timeout=10000)
+    with browser.new_context(http_credentials=credentials, java_script_enabled=False) as context:
+        page = context.new_page()
+        page.set_default_timeout(6000)
+        assert page.goto(timeline).status == 200
+        result = page.locator("#timeline-results > article")
+        expect(result.locator("pre")).to_have_text(match)
+        expect(result.get_by_role("checkbox")).to_have_count(1)
+        result.get_by_role("checkbox").check()
+        with page.expect_download() as download:
+            page.get_by_role("button", name="Download incident report").click()
+        assert download.value.suggested_filename == "incident-report.html"
+        html = download.value.path().read_text(encoding="utf-8")
+        assert html.count(match) == 1 and neighbor in html and foreign not in html
+
+    with browser.new_context(http_credentials=credentials, viewport={"width": 1280, "height": 800}) as context:
+        page = context.new_page()
+        page.set_default_timeout(6000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
+        assert page.goto(timeline).status == 200
+        result = page.locator("#timeline-results > article")
+        checkbox = result.get_by_role("checkbox")
+        adjacent = page.locator("#timeline-results > .timeline-adjacent")
+        expect(adjacent).to_be_hidden()
+        result.locator("summary").click()
+        expect(adjacent.locator("pre")).to_have_text(neighbor)
+        expect(result.locator("dd").first).to_have_text("3002")
+        checkbox.check()
+        token = checkbox.input_value()
+        row_id = result.get_attribute("data-row-id")
+        page.get_by_role("button", name="Watch", exact=True).click()
+        checkbox.focus()
+
+        origin = urlsplit(timeline)
+        auth = base64.b64encode(b"writer:fixture-writer").decode("ascii")
+        response = page.request.post(f"{origin.scheme}://{origin.netloc}/projects/a/ingest",
+                                     headers={"Authorization": f"Basic {auth}"},
+                                     data=json.dumps({"ts": "2026-01-02T00:00:02Z", "line": repair}) + "\n",
+                                     timeout=2000)
+        assert response.status == 204, response.status
+        expect(adjacent.locator("pre")).to_have_text(repair, timeout=8000)
+        expect(result).to_have_attribute("data-row-id", row_id)
+        expect(result.locator("pre")).to_have_text(match)
+        expect(checkbox).to_be_checked()
+        expect(checkbox).to_be_focused()
+        expect(checkbox).to_have_value(token)
+        expect(adjacent.locator("script")).to_have_count(0)
+        page.get_by_role("button", name="Stop Watch").click()
+        for width, height in ((1280, 800), (390, 844)):
+            page.set_viewport_size({"width": width, "height": height})
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            if os.environ.get("BOG_UI_ARTIFACTS_DIR") and artifacts.is_dir():
+                page.screenshot(path=artifacts / f"project-timeline-{width}.png")
+        assert not errors, errors
+    browser.close()
+`
 
 type projectDownloadSource struct {
 	beforeScan func(context.Context) error

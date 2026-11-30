@@ -12,6 +12,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 - Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, longer incident codes, and newly acknowledged logs. Eight-byte probes can distinguish longer codes even when their seven-byte fragments are common.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins.
+- Reconstruct an incident across local sources in a browser timeline, inspect neighboring raw lines and mapped fields, and pivot between identifiers.
 - Inspect database status, search history, and follow newly committed rows in the browser.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
 - Create and verify a live backup and restore it on another Linux host; check storage prerequisites and verify a stopped copy before a v1.23.0 upgrade.
@@ -42,7 +43,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 
 | Binary | Purpose | More information |
 | --- | --- | --- |
-| `bog` | Serve logs, check storage, or create, verify and restore backups | Flags and [backup guide](docs/guides/backup-restore.md) |
+| `bog` | Serve logs, check storage, or create, verify and restore backups | Flags below and [backup guide](docs/guides/backup-restore.md) |
 | `bog-export` | Export a complete paginated query to NDJSON, optionally with a progress checkpoint | [Exporter guide](cmd/bog-export/README.md) |
 | `bog-verify` | Verify a backup, compare it with a server, or run a restore drill | [Verifier guide](cmd/bog-verify/README.md) |
 
@@ -63,6 +64,8 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-query-concurrency` | `8` | Maximum concurrent admitted queries |
 | `-query-work-budget` | `1073741824` | Maximum work units per query |
 
+Backup subcommands use `bog backup -url URL -name NAME`, `bog verify-backup -backup BUNDLE`, and `bog restore-backup -backup BUNDLE -dest DIRECTORY`; see the backup guide for the complete procedure.
+
 To import existing lines and follow new ones, see the [source following guide](docs/guides/source-following.md) for input formats, checkpoints, and recovery.
 
 ## HTTP & OCSF Query API
@@ -74,6 +77,7 @@ To import existing lines and follow new ones, see the [source following guide](d
 | `DELETE /query?cursor=TOKEN` | Release a paginated query capture |
 | `GET /events` | Search supported indexed OCSF events |
 | `GET /tail` | Stream newly committed rows as server-sent events |
+| `GET /timeline` | Render an incident timeline as HTML |
 | `GET /healthz` | Return 200 when the server is listening |
 | `GET /ready` | Report write readiness and its reason |
 | `GET /statusz` | Report database, write, event-search, disk and memory status as JSON |
@@ -113,7 +117,7 @@ Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search durati
 
 ## Browser UI
 
-The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. During event-index recovery the status indicates that raw search remains available. The UI uses the same unauthenticated listener as the API.
+The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. The Incident timeline searches an exact user, host, or request ID across supported lines, shows surrounding raw context, and offers pivots and Watch. See the [incident timeline guide](docs/guides/incident-timeline.md) for matching rules and limits. During event-index recovery the status indicates that raw search remains available. The UI uses the same unauthenticated listener as the API.
 
 ## Storage & Recovery
 
@@ -123,6 +127,7 @@ For live backup, verification, and restore on another host, follow the [backup a
 
 ## Documentation Index
 
+- [Incident timeline](docs/guides/incident-timeline.md) for browser investigation and matching rules
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
 - [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters
 - [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)

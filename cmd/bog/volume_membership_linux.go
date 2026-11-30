@@ -300,7 +300,7 @@ type multiVolumeRefusal struct {
 }
 
 func (e *multiVolumeRefusal) Error() string {
-	return fmt.Sprintf("%s is unavailable for multi-volume storage at %q", e.operation, e.path)
+	return fmt.Sprintf("%s requires a single-directory database (multi-volume database at %q)", e.operation, e.path)
 }
 
 func fenceVolumeOperation(root *os.Root, path, additional, operation string) error {

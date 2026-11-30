@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -261,5 +262,54 @@ func assertBackupCaptures(t *testing.T, s *retained, want uint64) {
 	t.Helper()
 	if got := s.budget.Usage().InUse[checkpoint.LiveCaptures]; got != want {
 		t.Errorf("live captures = %d, want %d", got, want)
+	}
+}
+
+func TestExpandedBackupRouteRefusesAfterValidation(t *testing.T) {
+	a, b, parent := privateDataDir(t), privateDataDir(t), t.TempDir()
+	storage, err := openExpandedStorage(t.Context(), a, b, nil)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, storage.close(context.Background())) })
+	c, err := parseFlags([]string{"-backup-dir", parent}, io.Discard)
+	requireCheckpointOK(t, err)
+	probe, err := storage.active.root.Open(".")
+	requireCheckpointOK(t, err)
+	handler, api := newStorageHandler(t.Context(), c, storage, probe, false)
+	t.Cleanup(func() { requireCheckpointOK(t, errors.Join(api.Close(context.Background()), probe.Close())) })
+	for _, tc := range []struct {
+		method, body string
+		status       int
+		response     string
+	}{
+		{http.MethodGet, "", http.StatusMethodNotAllowed, "method not allowed\n"},
+		{http.MethodPost, `{"name":"../bad"}`, http.StatusBadRequest, "invalid backup name\n"},
+		{http.MethodPost, `{"name":"copy"}` + strings.Repeat(" ", maxBackupRequestBytes), http.StatusRequestEntityTooLarge, "backup request too large\n"},
+		{http.MethodPost, `{"name":"copy"}`, http.StatusServiceUnavailable, "live backup unavailable for multi-volume database\n"},
+	} {
+		out := backupTestRequest(t.Context(), handler, tc.method, "/backups", tc.body)
+		if out.Code != tc.status || out.Body.String() != tc.response {
+			t.Errorf("%s response = %d %q, want %d %q", tc.method, out.Code, out.Body.String(), tc.status, tc.response)
+		}
+		if tc.status == http.StatusMethodNotAllowed && out.Header().Get("Allow") != http.MethodPost {
+			t.Errorf("Allow = %q", out.Header().Get("Allow"))
+		}
+	}
+	entries, err := os.ReadDir(parent)
+	requireCheckpointOK(t, err)
+	if len(entries) != 0 {
+		t.Fatalf("refusal created entries: %v", entries)
+	}
+	if got := storage.active.budget.Usage().Peak[checkpoint.LiveCaptures]; got != 0 {
+		t.Errorf("peak live captures = %d, want 0", got)
+	}
+}
+
+func TestBackupWrappedMultiVolumeRefusal(t *testing.T) {
+	handler := newBackupHandler(t.Context(), t.TempDir(), func(context.Context, string) (backup.Receipt, error) {
+		return backup.Receipt{}, fmt.Errorf("wrapped: %w", &multiVolumeRefusal{operation: "live backup", path: "disk"})
+	})
+	out := backupTestRequest(t.Context(), handler, http.MethodPost, "/backups", `{"name":"copy"}`)
+	if out.Code != http.StatusServiceUnavailable || out.Body.String() != "live backup unavailable for multi-volume database\n" {
+		t.Fatalf("response: %d %q", out.Code, out.Body.String())
 	}
 }

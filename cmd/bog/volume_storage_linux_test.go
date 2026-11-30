@@ -202,16 +202,26 @@ func TestVolumeStartupRefusesIncompleteInputs(t *testing.T) {
 	}
 	assertRefusal(a, b, "must be empty", "-additional-data-dir", b)
 	rename(filepath.Join(b, ".keep"), hidden)
+	original, err := openRetained(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(appendUpgradeBatch(original.Append, volumePayload(t, store.Row{TS: eventEpoch, Line: "original row"})), closeStartupStorage(original)); err != nil {
+		t.Fatal(err)
+	}
 	owner, err := openExpandedStorage(t.Context(), a, b, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	missingReference := filepath.Join(t.TempDir(), "missing.ndjson")
 	assertRefusal(a, a, "lock", "-export-stopped")
-	assertRefusal(b, b, "lock", "-verify-upgrade-from", "unused")
-	if err := owner.close(t.Context()); err != nil {
+	assertRefusal(b, b, "lock", "-verify-upgrade-from", missingReference)
+	if err := errors.Join(appendUpgradeBatch(owner.active.Append, volumePayload(t, store.Row{TS: eventEpoch, Line: "additional row"})), owner.close(t.Context())); err != nil {
 		t.Fatal(err)
 	}
 
+	const exportRefusal = "stopped export requires a single-directory database (multi-volume database"
+	const verifyRefusal = "upgrade verification requires a single-directory database (multi-volume database"
 	for _, test := range []struct {
 		name, dir, affected, diagnostic string
 		args                            []string
@@ -219,12 +229,12 @@ func TestVolumeStartupRefusesIncompleteInputs(t *testing.T) {
 		{"lone A", a, b, "multi-volume", nil},
 		{"lone B", b, a, "multi-volume", nil},
 		{"roles swapped", b, a, "registered as additional", []string{"-additional-data-dir", a}},
-		{"export original", a, a, "multi-volume", []string{"-export-stopped"}},
-		{"export additional", b, b, "multi-volume", []string{"-export-stopped"}},
-		{"export expanded", a, b, "multi-volume", []string{"-export-stopped", "-additional-data-dir", b}},
-		{"verify original", a, a, "multi-volume", []string{"-verify-upgrade-from", "unused"}},
-		{"verify additional", b, b, "multi-volume", []string{"-verify-upgrade-from", "unused"}},
-		{"verify expanded", a, b, "multi-volume", []string{"-verify-upgrade-from", "unused", "-additional-data-dir", b}},
+		{"export original", a, a, exportRefusal, []string{"-export-stopped"}},
+		{"export additional", b, b, exportRefusal, []string{"-export-stopped"}},
+		{"export expanded", a, b, exportRefusal, []string{"-export-stopped", "-additional-data-dir", b}},
+		{"verify original", a, a, verifyRefusal, []string{"-verify-upgrade-from", missingReference}},
+		{"verify additional", b, b, verifyRefusal, []string{"-verify-upgrade-from", missingReference}},
+		{"verify expanded", a, b, verifyRefusal, []string{"-verify-upgrade-from", missingReference, "-additional-data-dir", b}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			msg := assertRefusal(test.dir, test.affected, test.diagnostic, test.args...)
@@ -309,7 +319,10 @@ func TestVolumeSearchAndMappedCrashRecovery(t *testing.T) {
 		t.Fatalf("browser write directory = %q, want %q", got, b)
 	}
 	client.expect(t, http.MethodPost, "/backups", "{", http.StatusBadRequest)
-	client.expect(t, http.MethodPost, "/backups", `{"name":"expanded"}`, http.StatusInternalServerError)
+	body := client.expect(t, http.MethodPost, "/backups", `{"name":"expanded"}`, http.StatusServiceUnavailable)
+	if string(body) != "live backup unavailable for multi-volume database\n" {
+		t.Fatalf("expanded backup response = %q", body)
+	}
 	if _, err := os.Lstat(filepath.Join(filepath.Dir(b), "expanded")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("backup created output or failed to stat: %v", err)
 	}

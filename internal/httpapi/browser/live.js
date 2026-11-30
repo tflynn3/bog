@@ -1,24 +1,10 @@
 (() => {
   const section = document.getElementById('live-tail');
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.textContent = 'Live tail';
-
-  const status = document.createElement('p');
-  status.setAttribute('role', 'status');
-  status.setAttribute('aria-live', 'polite');
-
-  const table = document.createElement('table');
-  table.setAttribute('aria-label', 'Live tail');
-  const heading = table.createTHead().insertRow();
-  for (const label of ['Timestamp', 'Raw line']) {
-    const cell = document.createElement('th');
-    cell.scope = 'col';
-    cell.textContent = label;
-    heading.appendChild(cell);
-  }
-  const rows = table.createTBody();
-  section.append(button, status, table);
+  const button = document.getElementById('live-toggle');
+  const status = document.getElementById('live-status');
+  const rows = document.getElementById('live-results');
+  const prefix = document.body.dataset.projectPrefix || '';
+  const searches = prefix ? document.querySelectorAll('[data-search-panel]') : [];
 
   let source = null;
 
@@ -28,6 +14,7 @@
     source = null;
     status.textContent = 'Disconnected';
     button.textContent = 'Live tail';
+    if (searches.length) section.before(...searches);
   }
 
   button.addEventListener('click', () => {
@@ -38,8 +25,10 @@
     rows.replaceChildren();
     status.textContent = 'Connecting…';
     button.textContent = 'Stop live tail';
-    const connection = new EventSource((document.body.dataset.projectPrefix || '') + '/tail');
+    const connection = new EventSource(prefix + '/tail');
     source = connection;
+    // Keep the current searches for Stop while the project shows live rows.
+    for (const search of searches) search.remove();
     connection.addEventListener('ready', () => {
       if (source === connection) status.textContent = 'Live';
     });

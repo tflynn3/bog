@@ -28,7 +28,7 @@
         <dt>Filesystem available (bytes)</dt><dd id="filesystem-available-bytes">{{.Status.Available}}</dd>
       </dl>
     </section>
-    {{end}}<section aria-labelledby="event-search-heading">
+    {{end}}<section data-search-panel aria-labelledby="event-search-heading">
       <h2 id="event-search-heading">Event search</h2>
       <form id="event-search-form" aria-labelledby="event-search-heading">
         <div class="event-filters">
@@ -121,7 +121,7 @@
         </div>
       </div>
     </section>
-    <section aria-labelledby="search-heading">
+    <section data-search-panel aria-labelledby="search-heading">
       <h2 id="search-heading">Search history</h2>
       <form id="search-form">
         <label for="start">Start (UTC)</label>
@@ -136,7 +136,14 @@
       <table><thead><tr><th scope="col">Timestamp</th><th scope="col">Raw line</th></tr></thead><tbody id="results"></tbody></table>
       <button id="next" type="button" disabled>Next</button>
     </section>
-    <section id="live-tail"></section>
+    {{if .Live}}<section id="live-tail" aria-label="Live tail">
+      <button id="live-toggle" type="button">Live tail</button>
+      <p id="live-status" role="status" aria-live="polite"></p>
+      <table id="live-results-table" aria-label="Live tail">
+        <thead><tr><th scope="col">Timestamp</th><th scope="col">Raw line</th></tr></thead>
+        <tbody id="live-results"></tbody>
+      </table>
+    </section>{{end}}
   </main>
 </body>
 </html>

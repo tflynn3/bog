@@ -26,7 +26,6 @@
       overflow-wrap: anywhere;
     }
     .timeline-detail h3 { margin: .5rem 0; font-size: 1rem; }
-    .timeline-detail h4 { margin: .75rem 0 .25rem; font-size: .875rem; }
     .timeline-detail pre { white-space: pre-wrap; margin: 0 0 1rem; font-size: .875rem; }
     .timeline-detail dl {
       display: grid;
@@ -95,18 +94,15 @@
               {{with .Event.Code}}<dt>http_response.code</dt> <dd>{{.}}</dd>{{end}}
             </dl>
             {{end}}
-            <h3>Raw line</h3>
-            <pre>{{raw .Row.Line}}</pre>
-            {{if or .HasPrevious .HasNext}}
-            <h3>Raw context</h3>
             {{if .HasPrevious}}
-            <h4>Previous raw line</h4>
+            <h3>Previous raw line (context)</h3>
             <pre>{{raw .Previous}}</pre>
             {{end}}
+            <h3>Raw line</h3>
+            <pre>{{raw .Row.Line}}</pre>
             {{if .HasNext}}
-            <h4>Next raw line</h4>
+            <h3>Next raw line (context)</h3>
             <pre>{{raw .Next}}</pre>
-            {{end}}
             {{end}}
             <h3>Pivots</h3>
             <div class="timeline-pivots">

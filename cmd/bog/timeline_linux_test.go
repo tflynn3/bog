@@ -60,9 +60,24 @@ func TestRetainedIncidentTimeline(t *testing.T) {
 		assertTimelineFields(t, rows[0], map[string]string{
 			"class_uid": "3002", "user.name": "ana", "src_endpoint.ip": "192.0.2.7",
 		})
-		previous, next := "<pre>"+html.EscapeString(before.Line)+"</pre>", "<pre>"+html.EscapeString(after.Line)+"</pre>"
-		if i, j := strings.Index(rows[1], previous), strings.Index(rows[1], next); i < 0 || j <= i {
-			t.Fatalf("missing ordered raw context: %s", rows[1])
+		previous := timelineTestRawBlock{"Previous raw line (context)", before.Line}
+		matched := timelineTestRawBlock{"Raw line", warning.Line}
+		next := timelineTestRawBlock{"Next raw line (context)", after.Line}
+		assertTimelineRawBlocks(t, rows[1], previous, matched, next)
+		for _, tc := range []struct {
+			name       string
+			start, end int
+			want       []timelineTestRawBlock
+		}{
+			{"previous only", 2, 4, []timelineTestRawBlock{previous, matched}},
+			{"next only", 3, 5, []timelineTestRawBlock{matched, next}},
+			{"no neighbors", 3, 4, []timelineTestRawBlock{matched}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bounds := timelineTestBounds(ts(tc.start), ts(tc.end))
+				rows := assertTimelineMatches(t, client, bounds, "user", "ana", warning)
+				assertTimelineRawBlocks(t, rows[0], tc.want...)
+			})
 		}
 		pivot := timelineTestPath(bounds, "host", "edge-01")
 		if !strings.Contains(html.UnescapeString(rows[0]), `href="`+pivot+`"`) {
@@ -217,13 +232,36 @@ func assertTimelineMatches(t *testing.T, client serviceClient, bounds url.Values
 	}
 	for i, row := range want {
 		articles[i], _, _ = strings.Cut(articles[i], "</article>")
-		_, raw, hasStart := strings.Cut(articles[i], "<pre>")
-		raw, _, hasEnd := strings.Cut(raw, "</pre>")
-		if !hasStart || !hasEnd || html.UnescapeString(raw) != row.Line || !strings.Contains(articles[i], row.TS.Format(time.RFC3339)) {
+		_, detail, _ := strings.Cut(articles[i], `<div class="timeline-detail">`)
+		_, afterHeading, _ := strings.Cut(detail, "<h3>Raw line</h3>")
+		raw := "<pre>" + html.EscapeString(row.Line) + "</pre>"
+		timestamp := row.TS.Format(time.RFC3339)
+		if !strings.HasPrefix(strings.TrimSpace(afterHeading), raw) || !strings.Contains(articles[i], timestamp) {
 			t.Fatalf("timeline match %d lacks timestamp or exact raw text %q: %s", i, row.Line, articles[i])
 		}
 	}
 	return articles
+}
+
+type timelineTestRawBlock struct {
+	heading, line string
+}
+
+func assertTimelineRawBlocks(t *testing.T, article string, want ...timelineTestRawBlock) {
+	t.Helper()
+	_, detail, hasStart := strings.Cut(article, `<div class="timeline-detail">`)
+	detail, _, hasEnd := strings.Cut(detail, "</details>")
+	parts := strings.Split(detail, "<pre>")
+	if !hasStart || !hasEnd || len(parts)-1 != len(want) {
+		t.Fatalf("want %d raw blocks in the opened detail: %s", len(want), article)
+	}
+	for i, block := range want {
+		heading := "<h3>" + block.heading + "</h3>"
+		raw := html.EscapeString(block.line) + "</pre>"
+		if !strings.HasSuffix(strings.TrimSpace(parts[i]), heading) || !strings.HasPrefix(parts[i+1], raw) {
+			t.Fatalf("raw block %d: want %q above %q in %s", i+1, block.heading, block.line, detail)
+		}
+	}
 }
 
 func assertTimelineFields(t *testing.T, article string, want map[string]string) {

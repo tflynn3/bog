@@ -117,7 +117,7 @@ func run(c config) (result error) {
 	process, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	if c.projectConfig != "" {
-		return serveProjects(process, c)
+		return serveProjectsWithProjectors(process, c)
 	}
 	if c.upgrade.exportStopped {
 		return exportStoppedWithVolumes(process, c.dir, c.additionalDir, os.Stdout)

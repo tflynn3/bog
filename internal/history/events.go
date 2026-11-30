@@ -32,6 +32,46 @@ type segmentEvents struct {
 	count int
 }
 
+// segmentIndexBuilder reuses decode scratch and postings across segments.
+type segmentIndexBuilder struct {
+	dir         *os.File
+	nextOrdinal uint64
+	events      bool
+	scratch     checkpoint.BlockScratch
+	postings    []ingest.Posting
+}
+
+// prepare validates the source before considering its derived sidecar. A
+// generation install always walks the rows for query and ordinal metadata.
+// Successor preparation only needs that walk when rebuilding the sidecar.
+func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta checkpoint.Segment, data []byte, walkRows bool, searchBudget int) error {
+	if err := s.openVerifiedBlock(b.dir, meta, data); err != nil {
+		return err
+	}
+	var postings *[]ingest.Posting
+	if b.events {
+		valid, err := s.loadEvents(ctx, b.dir, b.nextOrdinal)
+		if err != nil {
+			return segmentError(s.name, err)
+		}
+		if !valid {
+			b.postings = b.postings[:0]
+			postings = &b.postings
+		}
+	}
+	if walkRows || postings != nil {
+		if err := s.index(ctx, data, &b.scratch, b.nextOrdinal, postings, searchBudget); err != nil {
+			return err
+		}
+	}
+	if postings != nil {
+		if err := s.writeEvents(ctx, b.dir, b.postings); err != nil {
+			return segmentError(s.name, err)
+		}
+	}
+	return nil
+}
+
 func (s *segment) eventHeader() [eventHeaderSize]byte {
 	var b [eventHeaderSize]byte
 	copy(b[:], eventVersion)
@@ -40,6 +80,9 @@ func (s *segment) eventHeader() [eventHeaderSize]byte {
 }
 
 func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint64) (_ bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	name := s.name + eventIndexSuffix
 	f, stat, err := openRegular(dir, name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -96,7 +139,10 @@ func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint
 	return true, nil
 }
 
-func (s *segment) writeEvents(dir *os.File, rows []ingest.Posting) (err error) {
+func (s *segment) writeEvents(ctx context.Context, dir *os.File, rows []ingest.Posting) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	stage, final := s.name+eventStageSuffix, s.name+eventIndexSuffix
 	if len(rows) == 0 {
 		// Empty segments need no sidecar or filesystem data blocks.
@@ -144,6 +190,9 @@ func (s *segment) writeEvents(dir *os.File, rows []ingest.Posting) (err error) {
 		return f.Sync()
 	}()
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := renameat(int(dir.Fd()), stage, final); err != nil {
@@ -335,8 +384,7 @@ func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (er
 		previous[s.name] = s
 	}
 	var buf []byte
-	var scratch checkpoint.BlockScratch
-	var postings []ingest.Posting
+	builder := segmentIndexBuilder{dir: g.dir, nextOrdinal: m.NextOrdinal, events: true}
 	for _, meta := range m.Segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -365,22 +413,8 @@ func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (er
 		if cap(buf) < int(meta.Size) {
 			buf = make([]byte, meta.Size)
 		}
-		b := buf[:meta.Size]
-		if err := s.openVerifiedBlock(g.dir, meta, b); err != nil {
+		if err := builder.prepare(ctx, &s, meta, buf[:meta.Size], false, 0); err != nil {
 			return err
-		}
-		valid, err := s.loadEvents(ctx, g.dir, m.NextOrdinal)
-		if err != nil {
-			return segmentError(s.name, err)
-		}
-		if !valid {
-			postings = postings[:0]
-			if err := s.index(ctx, b, &scratch, m.NextOrdinal, &postings, 0); err != nil {
-				return err
-			}
-			if err := s.writeEvents(g.dir, postings); err != nil {
-				return segmentError(s.name, err)
-			}
 		}
 	}
 	return nil

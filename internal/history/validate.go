@@ -14,10 +14,9 @@ import (
 
 func (g *generation) validate(ctx context.Context, m manifest, buf []byte, options validationOptions) error {
 	var localBits []byte
-	var scratch checkpoint.BlockScratch
 	var source bytes.Reader
 	var total uint64
-	var postings []ingest.Posting
+	builder := segmentIndexBuilder{dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events}
 	// Each admitted generation keeps at most 4 MiB of filter bits. Divide
 	// the allowance among its segments, keeping retired generations independent.
 	var searchBudget int
@@ -30,30 +29,8 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 		}
 		s, meta := &g.segments[i], m.Segments[i]
 		b := buf[:int(meta.Size)]
-		if err := s.openVerifiedBlock(g.dir, meta, b); err != nil {
+		if err := builder.prepare(ctx, s, meta, b, true, searchBudget); err != nil {
 			return err
-		}
-		source.Reset(b)
-		build := false
-		if options.events {
-			valid, err := s.loadEvents(ctx, g.dir, m.NextOrdinal)
-			if err != nil {
-				return segmentError(s.name, err)
-			}
-			build = !valid
-		}
-		var index *[]ingest.Posting
-		if build {
-			postings = postings[:0]
-			index = &postings
-		}
-		if err := s.index(ctx, b, &scratch, m.NextOrdinal, index, searchBudget); err != nil {
-			return err
-		}
-		if build {
-			if err := s.writeEvents(g.dir, postings); err != nil {
-				return segmentError(s.name, err)
-			}
 		}
 		count := s.block.Info.Rows
 		total += uint64(count)
@@ -64,7 +41,8 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 			}
 			bits := localBits[:size]
 			clear(bits)
-			if err := s.markOrdinals(ctx, &source, &scratch, bits, s.first, s.last+1); err != nil {
+			source.Reset(b)
+			if err := s.markOrdinals(ctx, &source, &builder.scratch, bits, s.first, s.last+1); err != nil {
 				return err
 			}
 			s.dense = true
@@ -73,7 +51,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	if total != m.NextOrdinal {
 		return fmt.Errorf("%w: checkpoint row count differs from manifest", ErrIntegrity)
 	}
-	return g.validateOrdinals(ctx, buf, total, &scratch)
+	return g.validateOrdinals(ctx, buf, total, &builder.scratch)
 }
 
 func (s *segment) openVerifiedBlock(dir *os.File, meta checkpoint.Segment, b []byte) error {

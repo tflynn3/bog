@@ -35,6 +35,8 @@ Except for `GET /healthz`, shared routes require Basic authentication. The root 
 | `export` | `GET /export` | Paginated raw NDJSON export |
 | `search` and `export` | `POST /timeline/report` | Download an offline incident report |
 
+The shared home page also links to `GET /projects/timeline`, which searches all projects accessible to the account. `POST /projects/timeline/report` exports selected entries when the account has both search and export permission for every selected project. See the [incident timeline guide](incident-timeline.md#shared-project-timeline) for ordering and snapshot behavior.
+
 A missing or incorrect credential returns 401; an account without the required project grant receives 403. Project captures are scoped to the issuing account and project. Use the same account, project, and route for continuations; retire unused search captures through the project query route. The query bounds, ordering, and cursor rules in the [query capture guide](query-captures.md) also apply to project export.
 
 For example, after starting the configuration above, enter the appropriate password when curl prompts:

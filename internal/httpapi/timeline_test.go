@@ -57,7 +57,11 @@ func TestTimelineUnfilteredContextAcrossPages(t *testing.T) {
 		t.Fatalf("expected two matches, status %d: %s", w.Code, w.Body.String())
 	}
 	for i, match := range []int{127, 256} {
-		raw := strings.Split(matches[i], "<pre>")[1:]
+		_, context, ok := strings.Cut(matches[i], `<table class="timeline-raw"`)
+		if !ok {
+			t.Fatalf("match %d: missing raw lines table", match)
+		}
+		raw := strings.Split(context, "<pre>")[1:]
 		if len(raw) != 3 {
 			t.Fatalf("match %d: expected three raw rows: %s", match, matches[i])
 		}
@@ -67,6 +71,39 @@ func TestTimelineUnfilteredContextAcrossPages(t *testing.T) {
 				t.Errorf("match %d, raw row %d: expected %s, got %s", match, offset, want, block)
 			}
 		}
+	}
+}
+
+func TestTimelineMatchPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name, line, escaped string
+	}{
+		{"literal HTML", "user=ana <script>\"a&b\"</script>", "user=ana &lt;script&gt;&#34;a&amp;b&#34;&lt;/script&gt;"},
+		{"leading newline and carriage return", "\nuser=ana \r\n", "\n\nuser=ana &#13;\n"},
+		{"surrounding whitespace", "  user=ana  \t", "  user=ana  \t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := time.Date(2026, 1, 2, 0, 0, 1, 0, time.UTC)
+			s := &store.Store{}
+			s.Publish([]store.Row{
+				{TS: ts.Add(-time.Second), Line: "user=anabel"},
+				{TS: ts, Line: tc.line},
+			})
+			w := httptest.NewRecorder()
+			New(s, nil).ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/timeline?start=2026-01-02T00:00:00Z&key=user&value=ana", nil))
+			body := w.Body.String()
+			_, firstRaw, ok := strings.Cut(body, "<pre>")
+			if w.Code != http.StatusOK || !ok || !strings.HasPrefix(firstRaw, tc.escaped+"</pre>") {
+				t.Fatalf("expected the exact escaped match in the first raw block, status %d: %s", w.Code, body)
+			}
+			const previous = `<tr><th scope="row">Context</th><td><pre>user=anabel</pre></td></tr>`
+			match := `<tr><th scope="row">Match</th><td><pre>` + tc.escaped + `</pre></td></tr>`
+			if strings.Count(body, "data-row-id=") != 1 || !strings.Contains(body, previous) ||
+				strings.Index(body, previous) >= strings.Index(body, match) {
+				t.Fatalf("expected distinct context and match detail rows in order: %s", body)
+			}
+		})
 	}
 }
 

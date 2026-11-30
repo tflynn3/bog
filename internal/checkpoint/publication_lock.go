@@ -13,12 +13,22 @@ const publicationLockName = "bog.checkpoint.lock"
 // the pinned directory. Readers acquiring a history generation use a shared
 // lock. Publishers and reclaimers use an exclusive lock. Close the returned
 // file to unlock. A competing operation returns EWOULDBLOCK.
-func LockPublication(dir *os.File, exclusive bool) (_ *os.File, err error) {
+func LockPublication(dir *os.File, exclusive bool) (*os.File, error) {
+	return lockPublication(dir, exclusive, true)
+}
+
+// LockExistingPublication takes a shared lock without creating a file.
+// Read-only inspection uses this under the exclusive data-directory lock.
+func LockExistingPublication(dir *os.File) (*os.File, error) {
+	return lockPublication(dir, false, false)
+}
+
+func lockPublication(dir *os.File, exclusive, create bool) (_ *os.File, err error) {
 	const flags = syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
 	dirFD := int(dir.Fd())
 	fd, err := openat(dirFD, publicationLockName, flags, 0)
 	created := false
-	if errors.Is(err, os.ErrNotExist) {
+	if create && errors.Is(err, os.ErrNotExist) {
 		fd, err = openat(dirFD, publicationLockName, flags|syscall.O_CREAT|syscall.O_EXCL, 0600)
 		created = err == nil
 		if errors.Is(err, os.ErrExist) {

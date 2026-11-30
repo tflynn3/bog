@@ -83,7 +83,13 @@ type retiredGeneration struct {
 	ordinary   bool
 }
 
-func openRetained(path string) (_ *retained, err error) {
+func openRetained(path string) (*retained, error) {
+	return openRetainedChecked(context.Background(), path, nil)
+}
+
+// openRetainedChecked runs verification under the same owner lock as
+// recovery. The recovered instance is handed directly to the listener.
+func openRetainedChecked(ctx context.Context, path string, verify func(*retained) error) (_ *retained, err error) {
 	budget := checkpoint.NewBudget(checkpoint.Limits{
 		checkpoint.StagingBytes:      4 << 30,
 		checkpoint.ReplayTailBytes:   wal.MaxTailBytes,
@@ -99,9 +105,13 @@ func openRetained(path string) (_ *retained, err error) {
 		s.wal = w
 		s.root, s.dir = w.Directory()
 		s.publisher = checkpoint.NewDictionaryPublisher(s.root, s.dir, budget)
-		ctx := context.Background()
-		if err := s.recover(ctx); err != nil {
+		if err := s.recover(ctx, verify != nil); err != nil {
 			return errors.Join(err, s.catalog.Close())
+		}
+		if verify != nil {
+			if err := verify(s); err != nil {
+				return errors.Join(err, s.catalog.Close())
+			}
 		}
 		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
 			return errors.Join(err, s.catalog.Close())
@@ -120,7 +130,7 @@ func openRetained(path string) (_ *retained, err error) {
 	return s, nil
 }
 
-func (s *retained) recover(ctx context.Context) error {
+func (s *retained) recover(ctx context.Context, allowCopy bool) error {
 	a, authorityErr := s.wal.ReadAuthority()
 	if authorityErr != nil && !errors.Is(authorityErr, os.ErrNotExist) {
 		return fmt.Errorf("read retained authority: %w", authorityErr)
@@ -140,7 +150,7 @@ func (s *retained) recover(ctx context.Context) error {
 	}
 	switch {
 	case authorityErr == nil:
-		if err := s.recoverSelected(ctx, a); err != nil {
+		if err := s.recoverSelected(ctx, a, allowCopy); err != nil {
 			return err
 		}
 		if err := s.recoverRetiredGenerations(ctx); err != nil {
@@ -251,8 +261,12 @@ func (s *retained) anyEntries(names ...string) (bool, error) {
 	return found, nil
 }
 
-func (s *retained) recoverSelected(ctx context.Context, a wal.Authority) error {
-	return s.wal.OpenSelected(a, func(c *wal.Capture) error {
+func (s *retained) recoverSelected(ctx context.Context, a wal.Authority, allowCopy bool) error {
+	open := s.wal.OpenSelected
+	if allowCopy {
+		open = s.wal.OpenSelectedCopy
+	}
+	return open(a, func(c *wal.Capture) error {
 		point, err := checkpointPoint(a)
 		if err != nil {
 			return err

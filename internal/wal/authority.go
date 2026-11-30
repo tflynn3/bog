@@ -52,18 +52,22 @@ type authorityEnvelope struct {
 
 // ReadArtifact opens a service-owned regular file relative to the pinned
 // directory. The caller owns the returned descriptor.
-func (l *Log) ReadArtifact(name string) (*os.File, error) {
+func (l *Log) ReadArtifact(name string) (*os.File, error) { return readArtifact(l.dir, name) }
+
+func readArtifact(dir *os.File, name string) (*os.File, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
 		return nil, os.ErrInvalid
 	}
-	return openRegular(l.dir, name, os.O_RDONLY)
+	return openRegular(dir, name, os.O_RDONLY)
 }
 
-func (l *Log) ReadAuthority() (_ Authority, err error) {
-	f, err := l.ReadArtifact(AuthorityName)
+func (l *Log) ReadAuthority() (Authority, error) { return readAuthority(l.root, l.dir) }
+
+func readAuthority(root *os.Root, dir *os.File) (_ Authority, err error) {
+	f, err := readArtifact(dir, AuthorityName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if err := l.checkUnselected(); err != nil {
+			if err := checkUnselected(root); err != nil {
 				return Authority{}, err
 			}
 		}
@@ -81,8 +85,8 @@ func (l *Log) ReadAuthority() (_ Authority, err error) {
 // appends and reclamation begin only after both are durable. An interrupted
 // initial activation can still recover from its untouched ordinary or restore
 // source. Once activated, a missing selector must never fall back to it.
-func (l *Log) checkUnselected() error {
-	if _, err := l.root.Lstat(authorityRequired); errors.Is(err, os.ErrNotExist) {
+func checkUnselected(root *os.Root) error {
+	if _, err := root.Lstat(authorityRequired); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
@@ -184,7 +188,18 @@ func (l *Log) selectAuthority(a Authority) (string, error) {
 
 // OpenSelected validates the exact selected tail before any suffix truncation.
 // validateGeneration is called after replay and before any recovery mutation.
-func (l *Log) OpenSelected(a Authority, validateGeneration func(*Capture) error) (err error) {
+func (l *Log) OpenSelected(a Authority, validateGeneration func(*Capture) error) error {
+	return l.openSelected(a, false, validateGeneration)
+}
+
+// OpenSelectedCopy recovers a stopped directory copy. A new tail identity
+// is accepted only after validating the selected suffix and generation, and
+// is durably recorded before writable authority becomes available.
+func (l *Log) OpenSelectedCopy(a Authority, validateGeneration func(*Capture) error) error {
+	return l.openSelected(a, true, validateGeneration)
+}
+
+func (l *Log) openSelected(a Authority, allowCopy bool, validateGeneration func(*Capture) error) (err error) {
 	if err := a.validate(); err != nil {
 		return err
 	}
@@ -209,26 +224,20 @@ func (l *Log) OpenSelected(a Authority, validateGeneration func(*Capture) error)
 			err = errors.Join(err, reader.release())
 		}
 	}()
-	if reader.identity != (FileIdentity{a.TailDevice, a.TailInode}) {
+	rebind := reader.identity != (FileIdentity{a.TailDevice, a.TailInode})
+	if rebind && !allowCopy {
 		return errors.New("selected WAL tail identity changed")
 	}
 	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	if info.Size() < a.CommittedEnd-a.TailBase {
-		return errors.New("selected WAL tail is truncated")
-	}
 	reader.base = a.TailBase
 	boundary := captureBoundary{a.CommittedEnd, a.CommittedOrdinal}
 	c := &Capture{lease: &captureLease{file: reader, boundary: boundary}}
-	sum := sha256.New().(hash.Cloner)
-	frames := io.NewSectionReader(c, a.CoveredOffset, a.CommittedEnd-a.CoveredOffset)
-	if _, err := io.Copy(sum, frames); err != nil {
+	sum, err := validateSelectedSuffix(c, info.Size(), a)
+	if err != nil {
 		return err
-	}
-	if hex.EncodeToString(sum.Sum(nil)) != a.SuffixSHA256 {
-		return errors.New("selected WAL suffix checksum mismatch")
 	}
 	next, err := l.scanRecovery(c, a.CoveredOffset, a.CommittedEnd, a.NextOrdinal, nil)
 	if err != nil {
@@ -249,12 +258,33 @@ func (l *Log) OpenSelected(a Authority, validateGeneration func(*Capture) error)
 	if err := finishReplay(f, info.Size(), a.CommittedEnd-a.TailBase); err != nil {
 		return err
 	}
+	if rebind {
+		a.TailDevice, a.TailInode = reader.identity.device, reader.identity.inode
+		if _, err := l.selectAuthority(a); err != nil {
+			return fmt.Errorf("rebind copied WAL tail: %w", err)
+		}
+	}
 	if err := errors.Join(l.cleanOrphans(), l.dir.Sync()); err != nil {
 		return err
 	}
 	l.f, l.authority, l.suffix = f, a, sum
 	l.committed, l.offset = boundary, a.CommittedEnd-a.TailBase
 	return nil
+}
+
+func validateSelectedSuffix(input io.ReaderAt, size int64, a Authority) (hash.Cloner, error) {
+	if size < a.CommittedEnd-a.TailBase {
+		return nil, errors.New("selected WAL tail is truncated")
+	}
+	sum := sha256.New().(hash.Cloner)
+	length := a.CommittedEnd - a.CoveredOffset
+	if _, err := io.CopyN(sum, io.NewSectionReader(input, a.CoveredOffset, length), length); err != nil {
+		return nil, fmt.Errorf("read selected WAL suffix: %w", err)
+	}
+	if hex.EncodeToString(sum.Sum(nil)) != a.SuffixSHA256 {
+		return nil, errors.New("selected WAL suffix checksum mismatch")
+	}
+	return sum, nil
 }
 
 // RetiredTail may be reclaimed after Drained closes. The writer has already

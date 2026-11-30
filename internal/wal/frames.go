@@ -82,18 +82,8 @@ func readFrame(input io.Reader, pos, end int64, header *[frameHeader]byte, paylo
 func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordinal uint64,
 	visit func([]byte) error, index func(Frame) error, events *eventTailWriter, search *frameSearch,
 ) error {
-	r := bufio.NewReaderSize(io.NewSectionReader(input, start, end-start), 64<<10)
-	var payload []byte
-	var header [frameHeader]byte
-	pos := start
-	for i := 0; pos < end; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := readFrame(r, pos, end, &header, &payload); err != nil {
-			return err
-		}
-		frame := Frame{Start: pos, End: pos + frameHeader + int64(len(payload)), FirstOrdinal: ordinal, NextOrdinal: ordinal}
+	return walkFramePayloads(ctx, input, start, end, func(i int, pos, end int64, payload []byte) error {
+		frame := Frame{Start: pos, End: end, FirstOrdinal: ordinal, NextOrdinal: ordinal}
 		if i < MaxLiveFrames {
 			frame.search = search.prepare()
 		}
@@ -115,10 +105,28 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 				return err
 			}
 		}
-		if err := index(frame); err != nil {
+		ordinal = frame.NextOrdinal
+		return index(frame)
+	})
+}
+
+func walkFramePayloads(ctx context.Context, input io.ReaderAt, start, end int64, visit func(int, int64, int64, []byte) error) error {
+	r := bufio.NewReaderSize(io.NewSectionReader(input, start, end-start), 64<<10)
+	var payload []byte
+	var header [frameHeader]byte
+	pos := start
+	for i := 0; pos < end; i++ {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		pos, ordinal = frame.End, frame.NextOrdinal
+		if err := readFrame(r, pos, end, &header, &payload); err != nil {
+			return err
+		}
+		next := pos + frameHeader + int64(len(payload))
+		if err := visit(i, pos, next, payload); err != nil {
+			return err
+		}
+		pos = next
 	}
 	return ctx.Err()
 }
@@ -126,14 +134,7 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 // ValidatePrefix checks a checkpoint boundary against the ordinary WAL. The
 // first free ordinal must have been derived from whole checked frames.
 func ValidatePrefix(input io.ReaderAt, end int64, ordinal uint64) error {
-	if end < int64(len(magic)) {
-		return errors.New("invalid WAL prefix end")
-	}
-	var next uint64
-	err := scanFrames(context.Background(), input, int64(len(magic)), end, 0, nil, func(f Frame) error {
-		next = f.NextOrdinal
-		return nil
-	}, nil, nil)
+	next, err := WalkCommittedRows(context.Background(), input, int64(len(magic)), end, 0, nil)
 	if err != nil {
 		return err
 	}

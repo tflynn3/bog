@@ -32,7 +32,7 @@ func Open(dir string, s *store.Store) (_ *Log, err error) {
 			}
 			return errors.New("retained writable authority requires checkpoint-aware recovery")
 		}
-		if err := l.checkUnselected(); err != nil {
+		if err := checkUnselected(l.root); err != nil {
 			return err
 		}
 		if err := rejectRestoreImage(l.root); err != nil {
@@ -254,23 +254,10 @@ type recoveryFile interface {
 }
 
 func (l *Log) recoverOrdinary(f recoveryFile, check func(*os.File, int64, uint64) error) error {
-	info, err := f.Stat()
+	size, end, hasMarker, err := ordinaryBounds(l.dir, f)
 	if err != nil {
 		return err
 	}
-	size := info.Size()
-	end, hasMarker, err := l.committedEnd(size)
-	if err != nil {
-		return err
-	}
-	var header [len(magic)]byte
-	if _, err := f.ReadAt(header[:], 0); err != nil {
-		return fmt.Errorf("read WAL magic: %w", err)
-	}
-	if string(header[:]) != magic {
-		return errors.New("invalid WAL magic")
-	}
-
 	var builder *store.RecoveryBuilder
 	if l.s != nil {
 		builder = store.NewRecoveryBuilder()
@@ -369,8 +356,31 @@ func (l *Log) addFrame(frame Frame) {
 	l.frames = append(l.frames, frame)
 }
 
-func (l *Log) committedEnd(size int64) (int64, bool, error) {
-	marker, err := openRegular(l.dir, markerName, os.O_RDONLY)
+func ordinaryBounds(dir *os.File, f interface {
+	io.ReaderAt
+	Stat() (os.FileInfo, error)
+}) (size, end int64, hasMarker bool, err error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	size = info.Size()
+	end, hasMarker, err = committedEnd(dir, size)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	var header [len(magic)]byte
+	if _, err := f.ReadAt(header[:], 0); err != nil {
+		return 0, 0, false, fmt.Errorf("read WAL magic: %w", err)
+	}
+	if string(header[:]) != magic {
+		return 0, 0, false, errors.New("invalid WAL magic")
+	}
+	return size, end, hasMarker, nil
+}
+
+func committedEnd(dir *os.File, size int64) (int64, bool, error) {
+	marker, err := openRegular(dir, markerName, os.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
 		if size != int64(len(magic)) {
 			return 0, false, errors.New("missing commit marker for populated WAL")

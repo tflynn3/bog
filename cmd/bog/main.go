@@ -25,6 +25,7 @@ type config struct {
 	checkStorage                       bool
 	storageCheckJSON                   bool
 	startupErrorJSON                   bool
+	upgrade                            upgradeFlags
 }
 
 const defaultRetainedQueryWork = 1 << 30
@@ -38,6 +39,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&c.dir, "data-dir", ".", "existing data directory")
 	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
+	c.upgrade.register(fs)
 	storageCheckFormat := fs.String("storage-check-format", "text", "storage check output format (text or json)")
 	startupErrorFormat := fs.String("startup-error-format", "text", "startup storage error format (text or json)")
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "HTTP listen address")
@@ -55,6 +57,9 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 		fs.SetOutput(output)
 		fs.Usage()
 		return c, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if err := c.upgrade.validate(fs, c.checkStorage); err != nil {
+		return c, err
 	}
 	switch *storageCheckFormat {
 	case "text":
@@ -86,7 +91,21 @@ func run(c config) error {
 	if c.checkStorage {
 		return runStorageCheck(os.Stdout, c.dir, c.storageCheckJSON)
 	}
-	storage, err := openRetained(c.dir)
+	process, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	if c.upgrade.exportStopped {
+		return exportStopped(process, c.dir, os.Stdout)
+	}
+	var verified uint64
+	var verify func(*retained) error
+	if reference := c.upgrade.reference; reference != "" {
+		verify = func(s *retained) error {
+			var err error
+			verified, err = verifyRecovered(process, s, reference)
+			return err
+		}
+	}
+	storage, err := openRetainedChecked(process, c.dir, verify)
 	if err != nil {
 		return &startupStorageError{dir: c.dir, err: err}
 	}
@@ -112,9 +131,14 @@ func run(c config) error {
 	if addr == "" {
 		addr = ":http"
 	}
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signals)
+	if err := process.Err(); err != nil {
+		return closeStartup(errors.Join(err, probe.Close()))
+	}
+	if verify != nil {
+		if err := writeUpgradeResult(os.Stdout, verified); err != nil {
+			return closeStartup(errors.Join(err, probe.Close()))
+		}
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return closeStartup(errors.Join(fmt.Errorf("listen on %q: %w", addr, err), probe.Close()))
@@ -136,7 +160,7 @@ func run(c config) error {
 	go func() { served <- server.Serve(listener) }()
 	var serveErr, storageErr error
 	select {
-	case <-signals:
+	case <-process.Done():
 	case serveErr = <-served:
 	case storageErr = <-storage.fatal:
 	}

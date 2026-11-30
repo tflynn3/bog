@@ -196,15 +196,8 @@ func (w *ReferenceWalk) nextRow(ctx context.Context) (Row, bool, error) {
 			return Row{}, false, err
 		}
 		if w.tail != nil && w.tail.valid && (len(w.segments) == 0 || w.tail.key.less(w.segments[0].key)) {
-			line := make([]byte, w.tail.size)
-			if _, err := io.ReadFull(w.tail.input, line); err != nil {
-				return Row{}, false, fmt.Errorf("read reference WAL row: %w", err)
-			}
-			row := Row{store.Row{TS: w.tail.key.Time, Line: string(line)}, w.tail.key.Ordinal}
-			if err := w.tail.advance(); err != nil {
-				return Row{}, false, err
-			}
-			return row, true, nil
+			row, err := w.tail.nextRow()
+			return row, err == nil, err
 		}
 		if len(w.segments) == 0 {
 			return Row{}, false, nil

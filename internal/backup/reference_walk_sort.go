@@ -26,6 +26,7 @@ const (
 
 type referenceSorter struct {
 	ctx       context.Context
+	parent    string
 	directory string
 	runID     uint64
 	levels    [referenceLevels][]string
@@ -50,7 +51,7 @@ func (s *referenceSorter) flush() error {
 		return nil
 	}
 	if s.directory == "" {
-		dir, err := os.MkdirTemp("", "bog-verify-")
+		dir, err := os.MkdirTemp(s.parent, "bog-verify-")
 		if err != nil {
 			return fmt.Errorf("create reference scratch directory: %w", err)
 		}

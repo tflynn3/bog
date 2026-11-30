@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"bog/internal/checkpoint"
+	"bog/internal/ingest"
 )
 
 var (
@@ -58,13 +59,14 @@ type Generation struct {
 // Catalog owns the current generation. Its zero value is ready for use. It
 // must not be copied after first use.
 type Catalog struct {
-	replace sync.Mutex
-	mu      sync.Mutex
-	current *generation
-	closed  bool
-	retired []retiredDirectory
-	budget  *checkpoint.Budget
-	events  bool
+	replace   sync.Mutex
+	mu        sync.Mutex
+	current   *generation
+	closed    bool
+	retired   []retiredDirectory
+	budget    *checkpoint.Budget
+	events    bool
+	projector *ingest.EventProjector
 }
 
 type generation struct {
@@ -77,6 +79,7 @@ type generation struct {
 	publicationLock *os.File // Protects a startup generation until pin registration succeeds.
 	charge          *checkpoint.Reservation
 	segments        []segment
+	projector       *ingest.EventProjector
 }
 
 func (g *generation) release() error {
@@ -99,7 +102,12 @@ func NewCatalog(budget *checkpoint.Budget) *Catalog {
 
 // NewEventCatalog also maintains derived indexes for the selected segments.
 func NewEventCatalog(budget *checkpoint.Budget) *Catalog {
-	return &Catalog{budget: budget, events: true}
+	return NewEventCatalogWithProjector(budget, nil)
+}
+
+// NewEventCatalogWithProjector binds the event policy to installed generations.
+func NewEventCatalogWithProjector(budget *checkpoint.Budget, projector *ingest.EventProjector) *Catalog {
+	return &Catalog{budget: budget, events: true, projector: projector}
 }
 
 // Replace validates and installs the manifest in path for new captures.

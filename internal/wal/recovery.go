@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"bog/internal/ingest"
 	"bog/internal/store"
 )
 
@@ -25,7 +26,7 @@ func Open(dir string, s *store.Store) (_ *Log, err error) {
 	if s == nil {
 		return nil, errors.New("WAL requires a store")
 	}
-	return openOwner(dir, s, func(l *Log) error {
+	return openOwner(dir, s, nil, func(l *Log) error {
 		if _, err := l.root.Lstat(AuthorityName); !errors.Is(err, os.ErrNotExist) {
 			if err != nil {
 				return err
@@ -45,10 +46,16 @@ func Open(dir string, s *store.Store) (_ *Log, err error) {
 // OpenRuntime holds the owner lock through recovery and until Close. The
 // callback must install one writable file before returning successfully.
 func OpenRuntime(dir string, recover func(*Log) error) (*Log, error) {
-	return openOwner(dir, nil, recover)
+	return OpenRuntimeWithProjector(dir, nil, recover)
 }
 
-func openOwner(dir string, s *store.Store, recover func(*Log) error) (_ *Log, err error) {
+// OpenRuntimeWithProjector installs the event projection before recovery.
+// The policy stays fixed for the lifetime of the WAL owner.
+func OpenRuntimeWithProjector(dir string, projector *ingest.EventProjector, recover func(*Log) error) (*Log, error) {
+	return openOwner(dir, nil, projector, recover)
+}
+
+func openOwner(dir string, s *store.Store, projector *ingest.EventProjector, recover func(*Log) error) (_ *Log, err error) {
 	locked, err := openLockedDirectory(dir)
 	if err != nil {
 		return nil, err
@@ -65,7 +72,7 @@ func openOwner(dir string, s *store.Store, recover func(*Log) error) (_ *Log, er
 	if err := errors.Join(syncDataDirectoryParent(parent), closeDataDirectoryParent(parent)); err != nil {
 		return nil, err
 	}
-	l := &Log{s: s, root: locked.root, dir: locked.dir, syncDir: locked.dir.Sync}
+	l := &Log{s: s, root: locked.root, dir: locked.dir, syncDir: locked.dir.Sync, projector: projector}
 	if err := recover(l); err != nil {
 		return nil, errors.Join(fmt.Errorf("recover storage on filesystem %#x: %w", locked.fsType, err), l.closeFiles())
 	}

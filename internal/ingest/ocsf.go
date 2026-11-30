@@ -41,8 +41,13 @@ func ProjectEvent(line string) (OCSFEvent, bool) {
 // NormalizeIP accepts a bare address and returns its canonical spelling, or
 // the empty string for an invalid address. Zones are local interface names.
 func NormalizeIP(value string) string {
+	// A full IPv6 address with embedded dotted IPv4 takes at most 45 bytes.
+	// Reject zones before ParseAddr can intern a zone name.
+	if len(value) > 45 || strings.Contains(value, "%") {
+		return ""
+	}
 	addr, err := netip.ParseAddr(value)
-	if err != nil || addr.Zone() != "" {
+	if err != nil {
 		return ""
 	}
 	return addr.String()

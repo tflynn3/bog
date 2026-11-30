@@ -45,11 +45,14 @@ func (f EventFilter) Matches(e Event) bool {
 		(f.Code == 0 || f.Code == e.Code)
 }
 
+const httpMethodPattern = "[!#$%&'*+.^_\x60|~0-9A-Za-z-]+"
+
 var (
 	sshSignIn = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) ([^[:space:]]+) sshd\[[0-9]+\]: ` +
 		`(Accepted|Failed) (password|publickey) for (invalid user )?([^[:space:]]+) from ([0-9A-Fa-f:.]+) port ([0-9]+) ssh2` +
 		`(: [^[:space:]]+ (?:SHA256|MD5):[^[:space:]]+)?$`)
-	commonLog = regexp.MustCompile(`^([0-9A-Fa-f:.]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "([!#$%&'*+.^_\x60|~0-9A-Za-z-]+) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
+	commonLog  = regexp.MustCompile(`^([0-9A-Fa-f:.]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "(` + httpMethodPattern + `) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
+	httpMethod = regexp.MustCompile("^" + httpMethodPattern + "$")
 )
 
 // MapEvent recognizes OpenSSH password and public-key sign-ins in traditional

@@ -412,7 +412,7 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		if err != nil {
 			return RetiredTail{}, err
 		}
-		events = &eventTailWriter{tail: tail}
+		events = &eventTailWriter{tail: tail, projector: l.projector}
 	}
 	var frames []Frame
 	var bounds frameBounds

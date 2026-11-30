@@ -17,6 +17,7 @@ import (
 	"bog/internal/backup"
 	"bog/internal/checkpoint"
 	"bog/internal/history"
+	"bog/internal/ingest"
 	"bog/internal/wal"
 )
 
@@ -36,6 +37,7 @@ type retained struct {
 	publisher *checkpoint.Publisher
 	catalog   *history.Catalog
 	budget    *checkpoint.Budget
+	projector *ingest.EventProjector
 
 	// Opens after the WAL publishes its derived postings. Event search, append,
 	// and compaction share this gate. Raw captures are available independently.
@@ -89,7 +91,11 @@ func openRetained(path string) (*retained, error) {
 
 // openRetainedChecked runs verification under the same owner lock as
 // recovery. The recovered instance is handed directly to the listener.
-func openRetainedChecked(ctx context.Context, path string, verify func(*retained) error) (_ *retained, err error) {
+func openRetainedChecked(ctx context.Context, path string, verify func(*retained) error) (*retained, error) {
+	return openRetainedWithProjector(ctx, path, verify, nil)
+}
+
+func openRetainedWithProjector(ctx context.Context, path string, verify func(*retained) error, projector *ingest.EventProjector) (_ *retained, err error) {
 	budget := checkpoint.NewBudget(checkpoint.Limits{
 		checkpoint.StagingBytes:      4 << 30,
 		checkpoint.ReplayTailBytes:   wal.MaxTailBytes,
@@ -97,11 +103,12 @@ func openRetainedChecked(ctx context.Context, path string, verify func(*retained
 		checkpoint.LiveCaptures:      73, // 64 paginated captures + 8 concurrent queries + 1 maintenance reader.
 	})
 	s := &retained{
-		catalog: history.NewEventCatalog(budget), budget: budget, views: make(map[string]*retainedView),
-		wake: make(chan struct{}, 1), done: make(chan struct{}), fatal: make(chan error, 1),
+		catalog: history.NewEventCatalogWithProjector(budget, projector), budget: budget, projector: projector,
+		views: make(map[string]*retainedView),
+		wake:  make(chan struct{}, 1), done: make(chan struct{}), fatal: make(chan error, 1),
 		progress: make(chan struct{}),
 	}
-	_, err = wal.OpenRuntime(path, func(w *wal.Log) error {
+	_, err = wal.OpenRuntimeWithProjector(path, projector, func(w *wal.Log) error {
 		s.wal = w
 		s.root, s.dir = w.Directory()
 		s.publisher = checkpoint.NewDictionaryPublisher(s.root, s.dir, budget)

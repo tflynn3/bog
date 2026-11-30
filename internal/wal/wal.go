@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"bog/internal/ingest"
 	"bog/internal/store"
 )
 
@@ -32,6 +33,7 @@ type file interface {
 	Close() error
 }
 type Log struct {
+	projector *ingest.EventProjector
 	ioMu      sync.Mutex // group disk commit and retained replacement
 	authority Authority  // writes under ioMu and mu
 	suffix    hash.Cloner
@@ -255,7 +257,7 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	}
 	var events *eventTailWriter
 	if tail := l.captures; tail != nil && tail.events != nil {
-		events = &eventTailWriter{tail: tail.events, next: tail.events.end}
+		events = &eventTailWriter{tail: tail.events, next: tail.events.end, projector: l.projector}
 		defer func() {
 			if err != nil && events.dirty {
 				if cleanupErr := tail.events.file.Truncate(tail.events.end); cleanupErr != nil {

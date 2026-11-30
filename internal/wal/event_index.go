@@ -120,7 +120,7 @@ func (l *Log) enableEventSearch(ctx context.Context, openTail func() (*eventTail
 	}
 
 	frames := append([]Frame(nil), c.lease.frames...)
-	writer := eventTailWriter{tail: tail}
+	writer := eventTailWriter{tail: tail, projector: l.projector}
 	var eventFrames, eventRowBytes int
 	var header [frameHeader]byte
 	var payload []byte
@@ -158,10 +158,11 @@ func (l *Log) enableEventSearch(ctx context.Context, openTail func() (*eventTail
 // A writer reuses its scratch across frames. Neither a failed append nor a
 // failed tail replacement can publish its prepared posting ranges.
 type eventTailWriter struct {
-	tail  *eventTail
-	next  int64
-	rows  []ingest.Posting
-	dirty bool
+	projector *ingest.EventProjector
+	tail      *eventTail
+	next      int64
+	rows      []ingest.Posting
+	dirty     bool
 }
 
 func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) error {
@@ -175,7 +176,7 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 			continue
 		}
 		add := func(row store.Row) error {
-			if event, ok := ingest.ProjectEvent(row.Line); ok {
+			if event, ok := w.projector.Project(row.Line); ok {
 				f.eventRowBytes = max(f.eventRowBytes, len(line))
 				w.rows = event.AppendPostings(w.rows, row.TS, ordinal,
 					uint32(off), uint32(len(line)), crc32.Checksum(line, table))

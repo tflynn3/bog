@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"bog/internal/httpapi"
+	"bog/internal/ingest"
 )
 
 type config struct {
@@ -29,6 +30,7 @@ type config struct {
 	follow                             *followFlags
 	followJournal                      bool
 	journalFile                        string
+	eventProjector                     *ingest.EventProjector
 }
 
 const defaultRetainedQueryWork = 1 << 30
@@ -46,6 +48,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	registerFollowFlags(fs, &c.follow)
 	fs.BoolVar(&c.followJournal, "follow-journal", false, "follow the local journal")
 	fs.StringVar(&c.journalFile, "journal-file", "", "follow an explicit journal file")
+	mappings := fs.String("ocsf-mappings", "", "load local OCSF projection rules from this JSON file")
 	storageCheckFormat := fs.String("storage-check-format", "text", "storage check output format (text or json)")
 	startupErrorFormat := fs.String("startup-error-format", "text", "startup storage error format (text or json)")
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "HTTP listen address")
@@ -93,6 +96,13 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	if c.queryWorkBudget == 0 {
 		return c, errors.New("query-work-budget must be positive")
 	}
+	if *mappings != "" {
+		var err error
+		c.eventProjector, err = loadOCSFMappings(*mappings)
+		if err != nil {
+			return c, fmt.Errorf("ocsf-mappings %q: %w", *mappings, err)
+		}
+	}
 	return c, nil
 }
 
@@ -114,7 +124,7 @@ func run(c config) (result error) {
 			return err
 		}
 	}
-	storage, err := openRetainedChecked(process, c.dir, verify)
+	storage, err := openRetainedWithProjector(process, c.dir, verify, c.eventProjector)
 	if err != nil {
 		return &startupStorageError{dir: c.dir, err: err}
 	}

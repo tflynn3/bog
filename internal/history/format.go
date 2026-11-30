@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"bog/internal/checkpoint"
+	"bog/internal/ingest"
 )
 
 const (
@@ -165,8 +166,9 @@ func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation,
 }
 
 type validationOptions struct {
-	search bool
-	events bool
+	search    bool
+	events    bool
+	projector *ingest.EventProjector
 }
 
 func loadGeneration(ctx context.Context, dir *os.File, name string, options validationOptions) (*generation, *checkpoint.Manifest, error) {
@@ -181,7 +183,7 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 	if m.Version == 1 && !ok {
 		return nil, nil, fmt.Errorf("%w: invalid WAL prefix checksum", ErrIntegrity)
 	}
-	g := &generation{dir: dir, drained: make(chan struct{}), segments: make([]segment, len(m.Segments))}
+	g := &generation{dir: dir, drained: make(chan struct{}), segments: make([]segment, len(m.Segments)), projector: options.projector}
 	g.info = Generation{
 		ID: id, Boundary: Boundary{SourceSHA256: source, CoveredOffset: m.CoveredOffset, NextOrdinal: m.NextOrdinal},
 		Drained: g.drained,

@@ -71,7 +71,7 @@ func prepareFollowers(paths *followFlags, dir string, commit sourceCommit) (*fol
 			return nil, errors.Join(err, f.close())
 		}
 		for _, w := range f.workers {
-			if os.SameFile(d.info, w.(*fileFollower).source.info) {
+			if file, ok := w.(*fileFollower); ok && os.SameFile(d.info, file.source.info) {
 				return nil, errors.Join(fmt.Errorf("duplicate follow-file %q", p), d.file.Close(), f.close())
 			}
 		}

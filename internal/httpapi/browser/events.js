@@ -149,7 +149,10 @@
     request = controller;
     status.textContent = 'Searching events…';
     try {
-      const response = await fetch('/events?' + params, {signal: controller.signal});
+      const prefix = document.body.dataset.projectPrefix || '';
+      const response = await (prefix
+        ? fetch(prefix + '/events?' + params, {signal: controller.signal})
+        : fetch('/events?' + params, {signal: controller.signal}));
       if (!response.ok) {
         const reason = (await response.text()).trim();
         throw new Error(`HTTP ${response.status}${reason ? ` (${reason})` : ''}`);

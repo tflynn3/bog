@@ -25,7 +25,7 @@ func TestBrowserRoutes(t *testing.T) {
 	}{
 		{"GET", "/", 200, "text/html", `<script defer src="/ui/events.js"></script>`},
 		{"GET", "/ui/search.js", 200, "text/javascript", "Bog-Next-Cursor"},
-		{"GET", "/ui/events.js", 200, "text/javascript", "fetch('/events?"},
+		{"GET", "/ui/events.js", 200, "text/javascript", "/events?'"},
 		{"GET", "/ui/status.js", 404, "", ""},
 		{"GET", "/ui/style.css", 200, "text/css", "white-space"},
 		{"GET", "/missing", 404, "", ""},
@@ -513,5 +513,33 @@ func TestBrowserStatusRunsOnlyForSupportedGETs(t *testing.T) {
 				t.Fatalf("HTTP %d with %d status calls, want %d with %d calls", w.Code, calls, tc.code, tc.calls)
 			}
 		})
+	}
+}
+
+func TestProjectBrowserPage(t *testing.T) {
+	ctx := context.WithValue(t.Context(), projectCursorScopeKey{}, projectCursorScope{account: "reader", project: "a"})
+	req := httptest.NewRequest(http.MethodGet, "/projects/a/", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	NewBrowserHandler(func(context.Context) (BrowserStatus, error) {
+		t.Error("project requested standalone status")
+		return BrowserStatus{}, nil
+	}).ServeHTTP(w, req)
+	body := w.Body.String()
+	for _, want := range []string{`data-project-prefix="/projects/a"`, `href="/projects/a/timeline"`, `src="/ui/search.js"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if w.Code != http.StatusOK || strings.Contains(body, `id="database-status"`) {
+		t.Fatalf("unexpected project page: %d %s", w.Code, body)
+	}
+	for file, want := range map[string]string{"search.js": "/query?", "events.js": "/events?", "live.js": "/tail", "timeline-watch.js": "/timeline/watch"} {
+		asset, err := browserAssets.ReadFile("browser/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(asset), "document.body.dataset.projectPrefix") || !strings.Contains(string(asset), want) {
+			t.Errorf("%s does not use project prefix", file)
+		}
 	}
 }

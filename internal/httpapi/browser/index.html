@@ -10,11 +10,11 @@
   <script defer src="/ui/search.js"></script>
   {{if .Live}}<script defer src="/ui/live.js"></script>{{end}}
 </head>
-<body>
+<body data-project-prefix="{{.Prefix}}">
   <main>
     <h1>Bog</h1>
-    <nav><a href="/timeline">Incident timeline</a></nav>
-    <section id="database-status" aria-labelledby="database-status-heading">
+    <nav><a href="{{.Prefix}}/timeline">Incident timeline</a></nav>
+    {{if not .Prefix}}<section id="database-status" aria-labelledby="database-status-heading">
       <h2 id="database-status-heading">Database status</h2>
       <dl class="database-status">
         <dt>Database health</dt><dd id="database-health">{{.Status.Health}}</dd>
@@ -28,7 +28,7 @@
         <dt>Filesystem available (bytes)</dt><dd id="filesystem-available-bytes">{{.Status.Available}}</dd>
       </dl>
     </section>
-    <section aria-labelledby="event-search-heading">
+    {{end}}<section aria-labelledby="event-search-heading">
       <h2 id="event-search-heading">Event search</h2>
       <form id="event-search-form" aria-labelledby="event-search-heading">
         <div class="event-filters">

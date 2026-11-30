@@ -70,11 +70,11 @@
     }
   </style>
 </head>
-<body>
+<body data-project-prefix="{{.Prefix}}">
 <main>
-  <nav><a href="/">Bog home</a></nav>
+  <nav><a href="{{.Prefix}}/">Bog home</a></nav>
   <h1>Incident timeline</h1>
-  <form id="timeline-search-form" method="get" action="/timeline">
+  <form id="timeline-search-form" method="get" action="{{.Prefix}}/timeline">
     <div class="event-filters">
       <label>Start (UTC) <input name="start" value="{{.Start}}" placeholder="2026-01-02T00:00:00Z" required></label>
       <label>End (UTC) <input name="end" value="{{.End}}" placeholder="Optional"></label>
@@ -89,7 +89,7 @@
     </div>
     <button type="submit">Search timeline</button>
   </form>
-  {{if .Searched}}
+  {{if and .Searched (not .Prefix)}}
   <form id="timeline-report-form" method="post" action="/timeline/report">
     <input type="hidden" name="start" value="{{.Start}}">
     <input type="hidden" name="end" value="{{.End}}">
@@ -101,7 +101,7 @@
     {{if .Searched}}
     <header class="timeline-report-actions">
       <h2>Results</h2>
-      <button type="submit" {{if not .Rows}}disabled{{end}}>Download incident report</button>
+      {{if not .Prefix}}<button type="submit" {{if not .Rows}}disabled{{end}}>Download incident report</button>{{end}}
     </header>
     {{else}}
     <h2>Results</h2>
@@ -127,12 +127,12 @@
                     <h3>Pivots</h3>
                     <div class="timeline-pivots">
                       {{range $key, $values := .IDs}}{{range $values}}
-                      <a href="{{pivot $.Start $.End $key .}}">{{$key}}: {{.}}</a>
+                      <a href="{{pivot $.Prefix $.Start $.End $key .}}">{{$key}}: {{.}}</a>
                       {{end}}{{end}}
                     </div>
                   </div>
                 </details>
-                <label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"> Include in report</label>
+                {{if not $.Prefix}}<label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"> Include in report</label>{{end}}
               </td>
             </tr>
             {{if .HasNext}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}
@@ -144,7 +144,7 @@
       <p>Choose an identifier and time range to search.</p>
     {{end}}
   </section>
-  {{if .Searched}}</form>{{end}}
+  {{if and .Searched (not .Prefix)}}</form>{{end}}
 </main>
 </body>
 </html>

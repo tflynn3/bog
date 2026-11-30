@@ -11,7 +11,7 @@
     next.disabled = true;
     status.textContent = 'Searching…';
     try {
-      const response = await fetch('/query?' + params.toString());
+      const response = await fetch(((document.body.dataset.projectPrefix || '') + '/query?') + params.toString());
       if (!response.ok) throw new Error((await response.text()).trim() || `HTTP ${response.status}`);
       const body = await response.text();
       const rows = body.split('\n').filter(line => line !== '').map(line => JSON.parse(line));

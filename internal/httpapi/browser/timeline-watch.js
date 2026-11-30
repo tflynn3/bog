@@ -29,7 +29,7 @@
   }
 
   const url = location.pathname + location.search;
-  const watchURL = '/timeline/watch' + location.search;
+  const watchURL = (document.body.dataset.projectPrefix || '') + '/timeline/watch' + location.search;
   const tokenHeader = 'Bog-Timeline-Watch';
   const revisionHeader = 'Bog-Timeline-Revision';
   const navigation = performance.getEntriesByType('navigation')[0];

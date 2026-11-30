@@ -12,6 +12,7 @@ exit 37
 RUNNER
 chmod +x "$tmp/verifier"
 sha=0123456789012345678901234567890123456789
+default_journeys=bog/3.0/O1/J1,bog/3.0/O1/J2,bog/3.0/O1/J3
 expect_status() {
   expected=$1
   shift
@@ -20,13 +21,13 @@ expect_status() {
   [ "$status" -eq "$expected" ] || { printf 'expected status %s, got %s\n' "$expected" "$status" >&2; exit 1; }
 }
 expect_status 37 SLIPWAY_PARAM_REPOSITORY=repo SLIPWAY_PARAM_BRANCH=main SLIPWAY_PARAM_COMMIT="$sha" \
-  SLIPWAY_PARAM_MODE=full SLIPWAY_PARAM_JOURNEYS=bog/1.13/O1/J1,bog/1.13/O1/J2 \
-  EXPECTED_JOURNEYS=bog/1.13/O1/J1,bog/1.13/O1/J2
+  SLIPWAY_PARAM_MODE=full SLIPWAY_PARAM_JOURNEYS=bog/3.0/O1/J2 \
+  EXPECTED_JOURNEYS=bog/3.0/O1/J2
 expect_status 37 SLIPWAY_REPOSITORY=repo SLIPWAY_CANDIDATE_BRANCH=main SLIPWAY_CANDIDATE_COMMIT="$sha" \
   SLIPWAY_PARAM_REPOSITORY=other SLIPWAY_PARAM_BRANCH=other SLIPWAY_PARAM_COMMIT=invalid \
-  EXPECTED_JOURNEYS=bog/1.22/O1/J1,bog/1.22/O1/J2
+  EXPECTED_JOURNEYS="$default_journeys"
 expect_status 37 SLIPWAY_PARAM_REPOSITORY=repo SLIPWAY_PARAM_BRANCH=main SLIPWAY_PARAM_COMMIT="$sha" \
-  SLIPWAY_PARAM_JOURNEYS= EXPECTED_JOURNEYS=bog/1.22/O1/J1,bog/1.22/O1/J2
+  SLIPWAY_PARAM_JOURNEYS= EXPECTED_JOURNEYS="$default_journeys"
 expect_status 2 SLIPWAY_REPOSITORY=other \
   SLIPWAY_PARAM_REPOSITORY=repo SLIPWAY_PARAM_BRANCH=main SLIPWAY_PARAM_COMMIT="$sha"
 for commit in '' abc "${sha}0" 012345678901234567890123456789012345678A; do

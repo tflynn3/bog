@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"html/template"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -60,10 +63,15 @@ func TestRetainedIncidentTimeline(t *testing.T) {
 		assertTimelineFields(t, rows[0], map[string]string{
 			"class_uid": "3002", "user.name": "ana", "src_endpoint.ip": "192.0.2.7",
 		})
-		previous := timelineTestRawBlock{"Previous raw line (context)", before.Line}
-		matched := timelineTestRawBlock{"Raw line", warning.Line}
-		next := timelineTestRawBlock{"Next raw line (context)", after.Line}
-		assertTimelineRawBlocks(t, rows[1], previous, matched, next)
+		previous := timelineTestRawBlock{"Context", before.Line}
+		matched := timelineTestRawBlock{"Match", warning.Line}
+		next := timelineTestRawBlock{"Context", after.Line}
+		rawBlocks := []timelineTestRawBlock{previous, matched, next}
+		assertTimelineRawBlocks(t, rows[0], timelineTestRawBlock{"Match", first.Line}, previous)
+		assertTimelineRawBlocks(t, rows[1], rawBlocks...)
+		t.Run("opened match in browser", func(t *testing.T) {
+			assertTimelineBrowserContext(t, client, timelineTestPath(bounds, "user", "ana"), rawBlocks)
+		})
 		for _, tc := range []struct {
 			name       string
 			start, end int
@@ -129,6 +137,8 @@ func TestRetainedIncidentTimeline(t *testing.T) {
 		bounds := timelineTestBounds(ts(3), ts(6))
 		assertTimelineQuery(t, client, bounds, prefix, file, matching)
 		rows := assertTimelineMatches(t, client, bounds, "request", "r-7", file, matching)
+		assertTimelineRawBlocks(t, rows[0], timelineTestRawBlock{"Context", prefix.Line}, timelineTestRawBlock{"Match", file.Line}, timelineTestRawBlock{"Context", matching.Line})
+		assertTimelineRawBlocks(t, rows[1], timelineTestRawBlock{"Context", file.Line}, timelineTestRawBlock{"Match", matching.Line})
 		assertTimelineFields(t, rows[1], map[string]string{
 			"class_uid": "4002", "http_request.url.path": "/v1/orders", "http_response.code": "503",
 		})
@@ -232,11 +242,9 @@ func assertTimelineMatches(t *testing.T, client serviceClient, bounds url.Values
 	}
 	for i, row := range want {
 		articles[i], _, _ = strings.Cut(articles[i], "</article>")
-		_, detail, _ := strings.Cut(articles[i], `<div class="timeline-detail">`)
-		_, afterHeading, _ := strings.Cut(detail, "<h3>Raw line</h3>")
-		raw := "<pre>" + html.EscapeString(row.Line) + "</pre>"
+		raw := timelineTestRawBlock{"Match", row.Line}.markup()
 		timestamp := row.TS.Format(time.RFC3339)
-		if !strings.HasPrefix(strings.TrimSpace(afterHeading), raw) || !strings.Contains(articles[i], timestamp) {
+		if !strings.Contains(articles[i], raw) || !strings.Contains(articles[i], `<time datetime="`+timestamp+`">`) {
 			t.Fatalf("timeline match %d lacks timestamp or exact raw text %q: %s", i, row.Line, articles[i])
 		}
 	}
@@ -244,25 +252,113 @@ func assertTimelineMatches(t *testing.T, client serviceClient, bounds url.Values
 }
 
 type timelineTestRawBlock struct {
-	heading, line string
+	Label, Line string
+}
+
+func (b timelineTestRawBlock) markup() string {
+	return `<tr><th scope="row">` + b.Label + "</th><td><pre>" + html.EscapeString(b.Line) + "</pre></td></tr>"
 }
 
 func assertTimelineRawBlocks(t *testing.T, article string, want ...timelineTestRawBlock) {
 	t.Helper()
-	_, detail, hasStart := strings.Cut(article, `<div class="timeline-detail">`)
-	detail, _, hasEnd := strings.Cut(detail, "</details>")
-	parts := strings.Split(detail, "<pre>")
-	if !hasStart || !hasEnd || len(parts)-1 != len(want) {
-		t.Fatalf("want %d raw blocks in the opened detail: %s", len(want), article)
+	_, table, hasStart := strings.Cut(article, `<table class="timeline-raw"`)
+	table, _, hasEnd := strings.Cut(table, "</table>")
+	rows := strings.Split(table, "<tr>")[1:]
+	if !hasStart || !hasEnd || len(rows) != len(want) {
+		t.Fatalf("want %d raw rows in the opened detail: %s", len(want), article)
 	}
 	for i, block := range want {
-		heading := "<h3>" + block.heading + "</h3>"
-		raw := html.EscapeString(block.line) + "</pre>"
-		if !strings.HasSuffix(strings.TrimSpace(parts[i]), heading) || !strings.HasPrefix(parts[i+1], raw) {
-			t.Fatalf("raw block %d: want %q above %q in %s", i+1, block.heading, block.line, detail)
+		row, _, _ := strings.Cut(rows[i], "</tr>")
+		if got := "<tr>" + row + "</tr>"; got != block.markup() {
+			t.Fatalf("raw row %d: got %s, want %s", i+1, got, block.markup())
 		}
 	}
 }
+
+func assertTimelineBrowserContext(t *testing.T, client serviceClient, path string, want []timelineTestRawBlock) {
+	t.Helper()
+	chromium := os.Getenv("BOG_TEST_CHROMIUM")
+	if chromium == "" {
+		var err error
+		chromium, err = exec.LookPath("chromium")
+		if err != nil {
+			t.Skip("Chromium unavailable. Set BOG_TEST_CHROMIUM to its executable path.")
+		}
+	}
+	target, err := url.Parse(client.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = client.http.Transport
+	mux := http.NewServeMux()
+	mux.Handle("/", proxy)
+	// The same-origin driver opens the details in the browser. All fixture
+	// data, timeline markup, and assets come from the shipped listener.
+	mux.HandleFunc("/_timeline-test", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if err := timelineBrowserDriver.Execute(w, struct {
+			Path string
+			Rows []timelineTestRawBlock
+		}{path, want}); err != nil {
+			t.Errorf("serve timeline browser driver: %v", err)
+		}
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, chromium, "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+		"--disable-background-networking", "--no-first-run", "--no-proxy-server",
+		"--user-data-dir="+t.TempDir(), "--dump-dom", server.URL+"/_timeline-test")
+	cmd.WaitDelay = 2 * time.Second
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("Chromium: %v (context: %v)\n%s", err, ctx.Err(), stderr.String())
+	}
+	if !strings.Contains(string(out), `<body data-timeline-test="passed">`) {
+		t.Fatalf("opened timeline context browser regression:\n%s", out)
+	}
+}
+
+var timelineBrowserDriver = template.Must(template.New("timeline-test").Parse(`
+<!doctype html>
+<meta charset="utf-8">
+<body>
+<output id="result"></output>
+<script>
+function check(frame) {
+  try {
+    const want = {{.Rows}};
+    const assert = (ok, message) => { if (!ok) throw new Error(message); };
+    const matches = frame.contentDocument.querySelectorAll('#timeline-results article[data-row-id]');
+    assert(matches.length === 2, 'expected two timeline matches');
+    matches[0].querySelector('summary').click();
+    const match = matches[1];
+    match.querySelector('summary').click();
+    assert(match.querySelector('details').open, 'second match did not open');
+    const rows = match.querySelectorAll('table.timeline-raw tbody tr');
+    assert(rows.length === want.length, 'wrong number of raw rows');
+    const visible = match.innerText;
+    let offset = 0;
+    for (const [i, row] of Array.from(rows).entries()) {
+      const {Label, Line} = want[i];
+      assert(row.querySelector('th').innerText === Label, 'wrong label for raw row ' + i);
+      assert(row.querySelector('pre').innerText === Line, 'wrong raw text for row ' + i);
+      const index = visible.indexOf(Line);
+      assert(index >= offset, 'raw row is out of visible order: ' + Line);
+      offset = index + Line.length;
+    }
+    document.body.dataset.timelineTest = 'passed';
+  } catch (error) {
+    document.getElementById('result').textContent = error.message;
+  }
+}
+</script>
+<iframe src="{{.Path}}" title="Incident timeline under test" onload="check(this)"></iframe>
+</body>`))
 
 func assertTimelineFields(t *testing.T, article string, want map[string]string) {
 	t.Helper()

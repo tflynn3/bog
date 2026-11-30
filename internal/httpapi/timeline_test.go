@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -33,6 +34,39 @@ func TestTimelineWindowAndContext(t *testing.T) {
 	body := w.Body.String()
 	if strings.Count(body, "data-row-id=") != 100 || !strings.Contains(body, "Older matches omitted") || !strings.Contains(body, "neighbor") || !strings.Contains(body, "&lt;match&gt;") {
 		t.Fatalf("unexpected timeline: %s", body)
+	}
+}
+
+func TestTimelineUnfilteredContextAcrossPages(t *testing.T) {
+	ts := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	rows := make([]store.Row, 258)
+	for i := range rows {
+		rows[i] = store.Row{TS: ts, Line: fmt.Sprintf("unfiltered <row-%d>", i)}
+	}
+	// One match ends a source page, and the other starts a source page.
+	rows[127].Line = "user=ana <end-of-page>"
+	rows[256].Line = "user=ana <start-of-page>"
+	s := &store.Store{}
+	s.Publish(rows)
+	a := NewWithQueryResources(s, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+	closeRetirementTestAPI(t, a)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/timeline?start=2026-01-02T00:00:00Z&key=user&value=ana", nil))
+	matches := strings.Split(w.Body.String(), "data-row-id=")[1:]
+	if w.Code != http.StatusOK || len(matches) != 2 {
+		t.Fatalf("expected two matches, status %d: %s", w.Code, w.Body.String())
+	}
+	for i, match := range []int{127, 256} {
+		raw := strings.Split(matches[i], "<pre>")[1:]
+		if len(raw) != 3 {
+			t.Fatalf("match %d: expected three raw rows: %s", match, matches[i])
+		}
+		for offset, block := range raw {
+			want := html.EscapeString(rows[match+offset-1].Line) + "</pre>"
+			if !strings.HasPrefix(block, want) {
+				t.Errorf("match %d, raw row %d: expected %s, got %s", match, offset, want, block)
+			}
+		}
 	}
 }
 

@@ -18,6 +18,7 @@
     }
     .timeline-match time { font-weight: 600; }
     .timeline-preview { color: #465866; }
+    .timeline-match details[open] > summary .timeline-preview { display: none; }
     .timeline-detail {
       padding: .75rem 1rem;
       margin: 0 0 1rem;
@@ -26,7 +27,10 @@
       overflow-wrap: anywhere;
     }
     .timeline-detail h3 { margin: .5rem 0; font-size: 1rem; }
-    .timeline-detail pre { white-space: pre-wrap; margin: 0 0 1rem; font-size: .875rem; }
+    .timeline-raw { width: 100%; border-collapse: collapse; table-layout: fixed; margin-bottom: 1rem; }
+    .timeline-raw th { width: 5rem; text-align: left; vertical-align: top; }
+    .timeline-raw th, .timeline-raw td { padding: .35rem .5rem; border-bottom: 1px solid #d6dee3; }
+    .timeline-raw pre { white-space: pre-wrap; margin: 0; font-size: .875rem; }
     .timeline-detail dl {
       display: grid;
       grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
@@ -94,16 +98,14 @@
               {{with .Event.Code}}<dt>http_response.code</dt> <dd>{{.}}</dd>{{end}}
             </dl>
             {{end}}
-            {{if .HasPrevious}}
-            <h3>Previous raw line (context)</h3>
-            <pre>{{raw .Previous}}</pre>
-            {{end}}
-            <h3>Raw line</h3>
-            <pre>{{raw .Row.Line}}</pre>
-            {{if .HasNext}}
-            <h3>Next raw line (context)</h3>
-            <pre>{{raw .Next}}</pre>
-            {{end}}
+            <h3>Raw lines</h3>
+            <table class="timeline-raw" aria-label="Raw lines">
+              <tbody>
+                {{if .HasPrevious}}<tr><th scope="row">Context</th><td><pre>{{raw .Previous}}</pre></td></tr>{{end}}
+                <tr><th scope="row">Match</th><td><pre>{{raw .Row.Line}}</pre></td></tr>
+                {{if .HasNext}}<tr><th scope="row">Context</th><td><pre>{{raw .Next}}</pre></td></tr>{{end}}
+              </tbody>
+            </table>
             <h3>Pivots</h3>
             <div class="timeline-pivots">
               {{range $key, $values := .IDs}}{{range $values}}

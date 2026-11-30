@@ -11,7 +11,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
 - Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, longer incident codes, and newly acknowledged logs. Eight-byte probes can distinguish longer codes even when their seven-byte fragments are common.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
-- Search indexed OCSF Authentication and HTTP Activity events derived from supported log lines.
+- Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins.
 - Inspect database status, search history, and follow newly committed rows in the browser.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
 - Check Linux storage prerequisites, diagnose startup failures, and verify a stopped database copy during a v1.23.0 to v2.0.0 upgrade.
@@ -96,14 +96,16 @@ When all capture slots are occupied, new paginated walks and event searches can 
 
 | `class_uid` | Supported input | Optional filters |
 | --- | --- | --- |
-| `3002` | IPv4 OpenSSH password sign-ins in syslog | `user.name`, `status_id` (`1` accepted, `2` failed) |
-| `4002` | IPv4 web requests in Common Log Format | `http_request.url.path`, `http_response.code` (100–599) |
+| `1007` | Linux audit `USER_CMD` | `activity_id` (1), `actor.user.uid`, `process.cmd_line`, `status_id` |
+| `3001` | Linux audit `ADD_USER` and `DEL_USER` | `activity_id` (1 create, 6 delete), `actor.user.uid`, `user.uid`, `user.name`, `status_id` |
+| `3002` | OpenSSH password and public-key sign-ins in traditional syslog | `user.name`, `status_id` |
+| `4002` | Web requests in Common Log Format | `http_request.url.path`, `http_response.code` (100–599) |
 
 ```sh
 curl 'http://127.0.0.1:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z&class_uid=3002&user.name=ana&status_id=2&limit=10'
 ```
 
-Event rows include the original line and mapped `event` object. URL-encode filter values; HTTP paths preserve percent escapes and omit the query string. Event search returns a single response without a cursor and shares query admission and work limits. All ingested lines remain available to raw search. If the first matching row cannot fit the response limit, search returns 422; exhausted query work returns 503.
+All classes also accept `src_endpoint.ip`, a single bare IPv4 or IPv6 address compared in canonical form. `status_id` is 1 for success and 2 for failure. Event rows include the original line and mapped `event` object. URL-encode filter values; HTTP paths preserve percent escapes and omit the query string. Event search returns a single response without a cursor and shares query admission and work limits. All ingested lines remain available to raw search, including lines that do not map to an event. See the [OCSF event guide](docs/guides/ocsf-events.md) for supported formats and examples. If the first matching row cannot fit the response limit, search returns 422; exhausted query work returns 503.
 
 Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search duration histograms. See the [monitoring guide](docs/guides/monitoring.md) for metric names, labels, and missing measurements.
 
@@ -120,6 +122,7 @@ For preflight, disk-full recovery, startup diagnostics, and restoring file acces
 ## Documentation Index
 
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
+- [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters
 - [Storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)

@@ -73,7 +73,7 @@ scans it exactly. Summary memory is bounded; reaching that bound does not
 make rows invisible. Results preserve timestamp and append order across both
 sources, including after restart.
 
-Filters operate on bytes, including the bytes of UTF-8 characters. One-byte literals use byte membership; two- through six-byte literals probe the complete byte sequence. For longer literals, retained search samples up to 32 windows of each applicable width: six, seven, and eight bytes, including the first and last. If a wider bitmap is unavailable, the remaining summary and exact scan still preserve correctness. Selective
+Filters operate on bytes, including the bytes of UTF-8 characters. One-byte literals use byte membership; two- through six-byte literals probe the complete byte sequence. For longer literals, retained search samples up to 32 windows of each applicable width: six, seven, eight, and nine bytes, including the first and last. If a wider bitmap is unavailable, the remaining summary and exact scan still preserve correctness. Selective
 markers can reduce work for rare or absent terms, but performance depends on
 the data, range, checkpoint layout, available summaries, and suffix. The optimization does not guarantee a latency or work
 budget. Inspect

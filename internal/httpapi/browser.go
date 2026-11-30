@@ -47,6 +47,13 @@ func (h browserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		name = "style.css"
 	case "/ui/live.js":
 		name = "live.js"
+	case "/ui/timeline-watch.js":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		name = "timeline-watch.js"
 	default:
 		http.NotFound(w, r)
 		return

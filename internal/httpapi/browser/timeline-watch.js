@@ -11,66 +11,92 @@
   button.textContent = 'Watch';
   button.setAttribute('aria-pressed', 'false');
   status.setAttribute('role', 'status');
+  controls.style.marginBottom = '0.75rem';
   status.style.marginLeft = '0.75em';
   controls.append(button, status);
   results.before(controls);
 
-  let watching = false;
-  let generation = 0;
+  let session = null;
   let timer = null;
-  let controller = null;
 
   function stop() {
-    watching = false;
-    generation++;
+    if (!session) return;
     clearTimeout(timer);
     timer = null;
-    if (controller) controller.abort();
-    controller = null;
+    session.abort();
+    session = null;
     button.textContent = 'Resume Watch';
     button.setAttribute('aria-pressed', 'false');
     status.textContent = 'Stopped';
   }
 
-  async function refresh(current) {
-    const request = new AbortController();
-    controller = request;
-    try {
-      const response = await fetch(url, {signal: request.signal, cache: 'no-store'});
-      if (!response.ok || response.redirected || !response.headers.get('content-type')?.toLowerCase().startsWith('text/html')) throw new Error('Invalid timeline response');
-      const html = await response.text();
-      const doc = new DOMParser().parseFromString(html, 'text/html');
-      const snapshots = doc.querySelectorAll('#timeline-results');
-      if (snapshots.length !== 1) throw new Error('Invalid timeline snapshot');
-      if (!watching || current !== generation) return;
-      const open = new Set(Array.from(results.querySelectorAll('article[data-row-id]')).filter(row => row.querySelector('details')?.open).map(row => row.getAttribute('data-row-id')));
-      const snapshot = snapshots[0];
-      for (const row of snapshot.querySelectorAll('article[data-row-id]')) {
-        if (open.has(row.getAttribute('data-row-id'))) {
-          const details = row.querySelector('details');
-          if (details) details.open = true;
-        }
+  function reconcile(snapshot) {
+    const previous = Array.from(results.children);
+    const rows = new Map();
+    const metadata = [];
+    for (const child of previous) {
+      if (child.localName === 'article') rows.set(child.dataset.rowId, child);
+      else metadata.push(child);
+    }
+
+    // Validate the incoming order before touching the live results.
+    const seen = new Set();
+    const children = Array.from(snapshot.children, child => {
+      if (child.localName !== 'article') {
+        const old = metadata.shift();
+        return old?.isEqualNode(child) ? old : child;
       }
-      results.replaceChildren(...snapshot.childNodes);
-      status.textContent = 'Watching';
-    } catch (error) {
-      if (watching && current === generation) status.textContent = 'Watching · refresh failed; retrying';
+      const id = child.dataset.rowId;
+      const details = child.querySelector('details');
+      if (!id || seen.has(id) || !details) throw new Error('Invalid timeline row');
+      seen.add(id);
+
+      const old = rows.get(id);
+      if (!old) return child;
+      details.open = old.querySelector('details')?.open ?? false;
+      return old.isEqualNode(child) ? old : child;
+    });
+
+    const retained = new Set(children);
+    for (const child of previous) {
+      if (!retained.has(child)) child.remove();
+    }
+    let current = results.firstElementChild;
+    for (const child of children) {
+      if (child === current) current = current.nextElementSibling;
+      else results.insertBefore(child, current);
+    }
+  }
+
+  async function refresh(signal) {
+    if (signal.aborted) return;
+    try {
+      const response = await fetch(url, {signal, cache: 'no-store', redirect: 'error'});
+      if (signal.aborted) return;
+      const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+      if (response.status !== 200 || type !== 'text/html') throw new Error('Invalid timeline response');
+      const html = await response.text();
+      if (signal.aborted) return;
+      const snapshots = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('#timeline-results');
+      if (snapshots.length !== 1) throw new Error('Invalid timeline snapshot');
+      reconcile(snapshots[0]);
+      if (status.textContent !== 'Watching') status.textContent = 'Watching';
+    } catch {
+      if (!signal.aborted) status.textContent = 'Watching · refresh failed; retrying';
     } finally {
-      if (controller === request) controller = null;
-      if (watching && current === generation) timer = setTimeout(() => refresh(current), 1000);
+      if (!signal.aborted) timer = setTimeout(() => refresh(signal), 1000);
     }
   }
 
   button.addEventListener('click', () => {
-    if (watching) {
+    if (session) {
       stop();
     } else {
-      watching = true;
-      const current = ++generation;
+      session = new AbortController();
       button.textContent = 'Stop Watch';
       button.setAttribute('aria-pressed', 'true');
       status.textContent = 'Watching';
-      refresh(current);
+      refresh(session.signal);
     }
   });
   window.addEventListener('pagehide', stop);

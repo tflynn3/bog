@@ -15,36 +15,29 @@ func TestTimelineWatchBrowser(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	mux := http.NewServeMux()
-	mux.HandleFunc("/timeline", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/", NewBrowserHandler(nil))
+	mux.HandleFunc("GET /timeline", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, err := io.WriteString(w, `<!doctype html><script defer src="/ui/timeline-watch.js"></script><script defer src="/driver.js"></script><section id="timeline-results"><article data-row-id="1"><details><summary>one</summary></details></article></section>`)
+		_, err := io.WriteString(w, `<!doctype html><script defer src="/ui/timeline-watch.js"></script><script defer src="/driver.js"></script>
+<section id="timeline-results"><h2>Results</h2><article data-row-id="1"><details><summary>1</summary><pre>&lt;safe&gt;</pre></details></article></section>`)
 		if err != nil {
-			t.Error(err)
-		}
-	})
-	mux.HandleFunc("/ui/timeline-watch.js", func(w http.ResponseWriter, r *http.Request) {
-		b, err := browserAssets.ReadFile("browser/timeline-watch.js")
-		if err != nil {
-			t.Error(err)
-			http.Error(w, "missing", 500)
-			return
-		}
-		w.Header().Set("Content-Type", "text/javascript")
-		if _, err := w.Write(b); err != nil {
 			t.Error(err)
 		}
 	})
 	done := make(chan struct{})
-	mux.HandleFunc("/wait", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /wait", func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-done:
-			w.WriteHeader(204)
+			w.WriteHeader(http.StatusNoContent)
 		case <-r.Context().Done():
 		case <-ctx.Done():
 		}
 	})
-	mux.HandleFunc("POST /done", func(w http.ResponseWriter, r *http.Request) { close(done); w.WriteHeader(204) })
-	mux.HandleFunc("/driver.js", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /done", func(w http.ResponseWriter, r *http.Request) {
+		close(done)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /driver.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		if _, err := io.WriteString(w, watchDriver); err != nil {
 			t.Error(err)
@@ -56,38 +49,131 @@ func TestTimelineWatchBrowser(t *testing.T) {
 }
 
 func TestTimelineWatchAsset(t *testing.T) {
-	w := httptest.NewRecorder()
-	// The production API owns this asset route.
-	New(nil, nil).ServeHTTP(w, httptest.NewRequest("GET", "/ui/timeline-watch.js", nil))
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "timeline-results") {
-		t.Fatalf("asset: %d %s", w.Code, w.Body.String())
+	for _, endpoint := range []struct {
+		name    string
+		handler http.Handler
+	}{
+		{"browser", NewBrowserHandler(nil)},
+		{"api", New(nil, nil)},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			const asset = "/ui/timeline-watch.js"
+			for _, tc := range []struct {
+				method string
+				code   int
+			}{
+				{http.MethodGet, http.StatusOK},
+				{http.MethodHead, http.StatusMethodNotAllowed},
+				{http.MethodPost, http.StatusMethodNotAllowed},
+			} {
+				t.Run(tc.method, func(t *testing.T) {
+					w := httptest.NewRecorder()
+					endpoint.handler.ServeHTTP(w, httptest.NewRequest(tc.method, asset, nil))
+					if w.Code != tc.code {
+						t.Fatalf("status = %d, want %d", w.Code, tc.code)
+					}
+					if tc.method == http.MethodGet {
+						if w.Header().Get("Content-Type") != "text/javascript; charset=utf-8" ||
+							w.Header().Get("X-Content-Type-Options") != "nosniff" ||
+							!strings.Contains(w.Body.String(), "timeline-results") {
+							t.Fatalf("unexpected asset headers or body: %v %s", w.Header(), w.Body.String())
+						}
+					} else if w.Header().Get("Allow") != "GET" || w.Body.Len() != 0 {
+						t.Fatalf("unexpected method refusal: %v %q", w.Header(), w.Body.String())
+					}
+				})
+			}
+		})
 	}
 }
 
 const watchDriver = `
-const frame = document.createElement('iframe'); frame.hidden = true; frame.src = '/wait'; document.body.append(frame);
+const frame = document.createElement('iframe');
+frame.hidden = true;
+frame.src = '/wait';
+document.body.append(frame);
+
 const originalFetch = window.fetch;
 const requests = [];
 window.fetch = (url, options) => new Promise(resolve => requests.push({url, options, resolve}));
-const snapshot = ids => '<section id="timeline-results">' + ids.map(id => '<article data-row-id="'+id+'"><details><summary>'+id+'</summary><pre>&lt;safe&gt;</pre></details></article>').join('') + '</section>';
-const answer = (i, ids, status = 200) => requests[i].resolve(new Response(snapshot(ids), {status, headers: {'Content-Type':'text/html'}}));
-const assert = (v, m) => { if (!v) throw Error(m); };
-const wait = async f => { const end = Date.now()+4000; while (!f()) { assert(Date.now()<end, 'timeout'); await new Promise(r=>setTimeout(r,20)); } };
+const htmlHeaders = {'Content-Type': 'text/html; charset=utf-8'};
+const snapshot = (ids, context = '', notice = '') =>
+  '<section id="timeline-results"><h2>Results</h2>' + notice + ids.map(id =>
+    '<article data-row-id="' + id + '"><details><summary>' + id + '</summary><pre>&lt;safe&gt;</pre>' +
+    (id === '1' ? context : '') + '</details></article>').join('') + '</section>';
+const answer = (i, html, status = 200) => requests[i].resolve(new Response(html, {status, headers: htmlHeaders}));
+const assert = (value, message) => { if (!value) throw Error(message); };
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const wait = async (condition, message) => {
+  const end = Date.now() + 4000;
+  while (!condition()) {
+    assert(Date.now() < end, message);
+    await sleep(20);
+  }
+};
+
 async function run() {
- const button = document.querySelector('button');
- const results = document.querySelector('#timeline-results');
- const ids = () => Array.from(results.querySelectorAll('article')).map(x=>x.dataset.rowId).join(',');
- button.click(); await wait(()=>requests.length===1); assert(document.querySelector('[role=status]').textContent.includes('Watching'), 'status');
- answer(0,['1','3']); await wait(()=>ids()==='1,3');
- results.querySelector('details').open = true;
- await wait(()=>requests.length===2); answer(1,['1','2','3']); await wait(()=>ids()==='1,2,3');
- assert(results.querySelector('details').open, 'open detail lost');
- assert(results.querySelector('pre').textContent === '<safe>' && !results.querySelector('pre').children.length, 'unsafe content');
- await wait(()=>requests.length===3); answer(2,[],503); await wait(()=>document.querySelector('[role=status]').textContent.includes('failed')); assert(ids()==='1,2,3','failure replaced results');
- await wait(()=>requests.length===4); button.click(); assert(requests[3].options.signal.aborted, 'request not aborted');
- answer(3,['stale']); await new Promise(r=>setTimeout(r,50)); assert(ids()==='1,2,3','stale update');
- button.click(); await wait(()=>requests.length===5); assert(requests.every(r=>r.url===location.pathname+location.search), 'bounds changed');
- answer(4,['1','2','3','4']); await wait(()=>ids()==='1,2,3,4'); button.click();
+  const button = document.querySelector('button');
+  const status = document.querySelector('[role=status]');
+  const results = document.querySelector('#timeline-results');
+  const ids = () => Array.from(results.querySelectorAll('article'), row => row.dataset.rowId).join(',');
+  const row = id => results.querySelector('article[data-row-id="' + id + '"]');
+  const firstRow = row('1');
+
+  button.click();
+  await wait(() => requests.length === 1, 'first poll missing');
+  assert(status.textContent === 'Watching', 'watch status');
+  await sleep(1100);
+  assert(requests.length === 1, 'overlapping poll');
+  answer(0, snapshot(['1', '3']));
+  await wait(() => ids() === '1,3', 'first refresh did not apply');
+  assert(row('1') === firstRow, 'unchanged first row was replaced');
+
+  row('1').querySelector('details').open = true;
+  const lastRow = row('3');
+  const lastSummary = lastRow.querySelector('summary');
+  lastSummary.focus();
+  await wait(() => requests.length === 2, 'second poll missing');
+  answer(1, snapshot(['1', '2', '3'], '<p>new context</p>', '<p>Older matches omitted</p>'));
+  await wait(() => ids() === '1,2,3', 'late row did not insert in order');
+  assert(row('1').querySelector('p').textContent === 'new context', 'changed context stayed stale');
+  assert(row('1').querySelector('details').open, 'changed row lost its open detail');
+  assert(row('3') === lastRow && document.activeElement === lastSummary, 'unchanged row or focus lost');
+  assert(row('2').querySelector('pre').textContent === '<safe>' && !row('2').querySelector('pre').children.length, 'unsafe content');
+  assert(results.querySelector(':scope > p').textContent === 'Older matches omitted', 'notice missing');
+
+  await wait(() => requests.length === 3, 'third poll missing');
+  answer(2, snapshot([]), 503);
+  await wait(() => status.textContent.includes('failed'), 'no refusal status');
+  assert(ids() === '1,2,3', 'refusal replaced results');
+  await wait(() => requests.length === 4, 'no retry after refusal');
+  answer(3, snapshot(['2', '2']));
+  await wait(() => requests.length === 5, 'no retry after duplicate IDs');
+  assert(ids() === '1,2,3', 'duplicate snapshot changed results');
+
+  let finishBody;
+  requests[4].resolve({
+    status: 200, headers: new Headers(htmlHeaders),
+    text: () => new Promise(resolve => { finishBody = resolve; })
+  });
+  await wait(() => finishBody, 'pending response body missing');
+  button.click();
+  assert(requests[4].options.signal.aborted && status.textContent === 'Stopped', 'stop did not abort');
+  button.click();
+  await wait(() => requests.length === 6, 'resume poll missing');
+  answer(5, snapshot(['2', '3', '4']));
+  await wait(() => ids() === '2,3,4', 'resumed response did not apply');
+  finishBody(snapshot(['stale']));
+  await wait(() => requests.length === 7, 'resumed session did not poll again');
+  assert(ids() === '2,3,4' && status.textContent === 'Watching', 'stale body changed resumed results or status');
+  assert(row('3') === lastRow && !results.querySelector(':scope > p'), 'stale notice or replaced row');
+  assert(requests.every(request => request.url === location.pathname + location.search), 'filter changed');
+  window.dispatchEvent(new Event('pagehide'));
+  assert(requests[6].options.signal.aborted, 'pagehide did not abort');
 }
-run().then(()=>document.documentElement.dataset.browserTest='passed', e=>document.documentElement.dataset.browserTest=e.message).finally(()=>originalFetch('/done',{method:'POST'}));
+run().then(() => {
+  document.documentElement.dataset.browserTest = 'passed';
+}, error => {
+  document.documentElement.dataset.browserTest = error.message;
+}).finally(() => originalFetch('/done', {method: 'POST'}));
 `

@@ -142,3 +142,27 @@ func TestProjectFlags(t *testing.T) {
 		t.Error("accepted empty project-config flag")
 	}
 }
+
+func TestProjectOptionsStrict(t *testing.T) {
+	for _, tc := range []struct {
+		options string
+		valid   bool
+	}{
+		{`{"a":{"follow_files":["/tmp/a"],"follow_journals":["/tmp/j"],"follow_journal":true,"ocsf_mappings":"/tmp/m"}}`, true},
+		{`{"missing":{}}`, false},
+		{`{"a":{"follow_file":[]}}`, false},
+		{`{"a":{"follow_journal":null}}`, false},
+		{`{"a":{"follow_files":"/tmp/a"}}`, false},
+		{`{"a":{},"\u0061":{}}`, false},
+	} {
+		data := strings.Replace(validProjectFixture, `"projects":`, `"project_options":`+tc.options+`,"projects":`, 1)
+		cfg, err := loadProjectConfig(writeProjectFixture(t, data, 0600))
+		if (err == nil) != tc.valid {
+			t.Errorf("options %s: %v", tc.options, err)
+			continue
+		}
+		if tc.valid && (len(cfg.options["a"].FollowFiles) != 1 || !bool(cfg.options["a"].FollowJournal)) {
+			t.Error("options lost")
+		}
+	}
+}

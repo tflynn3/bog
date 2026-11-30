@@ -52,6 +52,11 @@ func (f *followers) addJournal(path, dir string, commit sourceCommit) error {
 	}
 	hash := sha256.Sum256([]byte(key))
 	j := &journalFollower{selection: path, statePath: filepath.Join(dir, "bog-journal-"+hex.EncodeToString(hash[:])+".json"), position: journalPosition{Version: 1}, commit: commit}
+	for _, worker := range f.workers {
+		if prior, ok := worker.(*journalFollower); ok && prior.statePath == j.statePath {
+			return errors.New("duplicate journal selection")
+		}
+	}
 	file, err := os.Open(j.statePath)
 	if err == nil {
 		b, e := io.ReadAll(io.LimitReader(file, 65537))

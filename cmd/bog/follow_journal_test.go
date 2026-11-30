@@ -31,6 +31,29 @@ func TestJournalDecode(t *testing.T) {
 		t.Fatal("invalid UTF-8 accepted")
 	}
 }
+
+func TestJournalSelectionRequiresDistinctCheckpoints(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	selection := filepath.Join(dir, "fixture.journal")
+	checkpointDir := t.TempDir()
+	var f followers
+	if err := f.addJournal(selection, checkpointDir, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, alias := range []string{selection, "./other/../fixture.journal"} {
+		if err := f.addJournal(alias, checkpointDir, nil); err == nil || !strings.Contains(err.Error(), "duplicate journal selection") {
+			t.Fatalf("expected duplicate selection refusal for %q, got %v", alias, err)
+		}
+	}
+	if len(f.workers) != 1 {
+		t.Fatalf("expected one worker for the checkpoint, got %d", len(f.workers))
+	}
+	if err := f.addJournal(selection, t.TempDir(), nil); err != nil {
+		t.Fatalf("same selection in another checkpoint directory: %v", err)
+	}
+}
+
 func TestJournalResumeAndFence(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")

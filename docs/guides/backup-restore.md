@@ -2,6 +2,8 @@
 
 Bog v2.3.0 can capture committed history while ingest continues. A backup represents a single recovery point, not subsequent writes. The server pins its captured storage until publication completes. Run the server and commands on Linux with trusted, service-owned local storage. The HTTP listener has no built-in authentication; restrict access to it, especially when enabling backup creation.
 
+Live backup supports single-directory databases only. For a registered two-directory database, a valid `POST /backups` request returns 503 with `live backup unavailable for multi-volume database`; no bundle is created. Stopped export and upgrade verification also refuse multi-volume databases. See [local volume expansion](local-volumes.md) before expanding.
+
 ## Create and verify a backup
 
 Build `bog` with `go build ./cmd/bog`. Create the data and backup parent directories before starting the server; the parent must support advisory locks, atomic rename, and directory sync. For example, on the source host:

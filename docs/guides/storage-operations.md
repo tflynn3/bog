@@ -2,6 +2,8 @@
 
 Bog runs on Linux with one writer per data directory. Run it as the service user on a trusted local filesystem; protect the directory and its files from other writers. Writable storage files must be regular files with exactly one link. Keep the complete directory together, including authority, checkpoint, segment, and WAL files.
 
+For a database expanded across two local directories, keep both members and their membership records together and use the same directory roles at every start. See [local volume expansion](local-volumes.md) for setup and restrictions.
+
 ## Preflight before startup
 
 Stop Bog and run the check as the service user against the existing directory:

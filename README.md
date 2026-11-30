@@ -2,7 +2,7 @@
 
 ## Overview
 
-Bog is a durable raw-log service for Linux. One process owns one local data directory and serves ingest, search, and a browser UI over HTTP. The listener has no built-in authentication or per-stream isolation: anyone who can reach it can ingest and query all data. Use a trusted network or an authenticated access layer.
+Bog is a durable raw-log service for Linux. One process owns a local database and serves ingest, search, and a browser UI over HTTP. A database can span two registered local data directories. The listener has no built-in authentication or per-stream isolation: anyone who can reach it can ingest and query all data. Use a trusted network or an authenticated access layer.
 
 ## Highlights
 
@@ -15,7 +15,8 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 - Reconstruct an incident across local sources in a browser timeline, inspect neighboring raw lines and mapped fields, and download selected entries as an offline HTML report.
 - Inspect database status, search history, and follow newly committed rows in the browser.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
-- Create and verify a live backup and restore it on another Linux host; check storage prerequisites and verify a stopped copy before a v1.23.0 upgrade.
+- Expand a searchable history onto a second local directory while retaining access to older rows.
+- Create and verify a single-directory live backup and restore it on another Linux host; check storage prerequisites and verify a stopped copy before a v1.23.0 upgrade.
 
 ## Quickstart
 
@@ -50,6 +51,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `bog` flag | Default | Purpose |
 | --- | --- | --- |
 | `-data-dir` | `.` | Existing data directory |
+| `-additional-data-dir` | empty | Register a second local directory for new writes; empty on first registration |
 | `-backup-dir` | empty | Enable live backup publication into this existing directory |
 | `-addr` | `127.0.0.1:8080` | HTTP listen address |
 | `-check-storage` | `false` | Check Linux storage prerequisites and exit without serving |
@@ -65,7 +67,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-query-concurrency` | `8` | Maximum concurrent admitted queries |
 | `-query-work-budget` | `1073741824` | Maximum work units per query |
 
-Backup subcommands use `bog backup -url URL -name NAME`, `bog verify-backup -backup BUNDLE`, and `bog restore-backup -backup BUNDLE -dest DIRECTORY`; see the backup guide for the complete procedure.
+For two-directory setup and its operational limits, see [local volume expansion](docs/guides/local-volumes.md). Backup subcommands use `bog backup -url URL -name NAME`, `bog verify-backup -backup BUNDLE`, and `bog restore-backup -backup BUNDLE -dest DIRECTORY`; see the backup guide for the complete procedure.
 
 To import existing lines and follow new ones, see the [source following guide](docs/guides/source-following.md) for input formats, checkpoints, and recovery.
 
@@ -85,7 +87,7 @@ To import existing lines and follow new ones, see the [source following guide](d
 | `GET /statusz` | Report database, write, event-search, disk and memory status as JSON |
 | `GET /checkpointz` | Report checkpoint rows, storage sizes and WAL retirement as JSON |
 | `GET /metrics` | Expose OpenMetrics storage, memory, and search measurements |
-| `POST /backups` | Create a named live backup when `-backup-dir` is configured |
+| `POST /backups` | Create a named live backup for a single-directory database when `-backup-dir` is configured |
 | `GET /` | Browser UI |
 
 Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain exactly one string `ts` and one string `line`; timestamps are RFC3339 with an explicit zone and at most nine fractional digits. The whole batch is validated before writing. Invalid or empty batches return 400, oversized batches 413, and capacity or confirmed disk-full failures 503. An uncertain commit terminates the process; a lost response can leave the outcome unknown, and retries can duplicate rows. See [ingest retries](docs/ingest-retries.md).
@@ -125,6 +127,8 @@ The root page shows health, write and event-search status, checkpoint compressio
 
 Use a trusted, service-owned local filesystem and parent directory supporting advisory locking, atomic rename, file and directory sync, and powersafe overwrite. Keep the entire data directory together. Bog acquires an exclusive lock and validates durable authority before listening; it selects a retained generation and committed WAL suffix, advances checkpoints during ingest, and pins captures through query delivery. On restart it validates committed data before discarding incomplete trailing bytes. A drain failure keeps the lock until process exit.
 
+To expand onto a second local directory, follow the [local volume expansion guide](docs/guides/local-volumes.md). Both registered directories are required at startup; live backup, stopped export, and upgrade verification do not support a multi-volume database.
+
 For live backup, verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
 
 ## Documentation Index
@@ -132,6 +136,7 @@ For live backup, verification, and restore on another host, follow the [backup a
 - [Incident timeline](docs/guides/incident-timeline.md) for browser investigation and matching rules
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
 - [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters; [local mappings](docs/guides/ocsf-mappings.md) for custom formats
+- [Local volume expansion](docs/guides/local-volumes.md) for two-directory setup and limitations
 - [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)

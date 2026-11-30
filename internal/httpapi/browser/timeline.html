@@ -19,33 +19,33 @@
     .timeline-match details { margin-top: .35rem; }
     .timeline-match summary { cursor: pointer; width: fit-content; }
     .timeline-match:not(:has(details[open])) .timeline-context { display: none; }
-    .timeline-detail {
+    .timeline-detail, .timeline-ocsf {
       padding: .75rem 1rem;
       margin-top: .5rem;
       border-radius: .35rem;
       background: #f5f7f8;
       overflow-wrap: anywhere;
     }
-    .timeline-detail h3 { margin: .5rem 0; font-size: 1rem; }
+    .timeline-detail h3, .timeline-ocsf h3 { margin: .5rem 0; font-size: 1rem; }
     .timeline-raw { table-layout: fixed; margin: 0; }
     .timeline-raw th { width: 4.5rem; white-space: nowrap; }
     .timeline-raw th, .timeline-raw td { padding: .35rem .25rem; border: 0; }
     .timeline-raw td { white-space: normal; }
     .timeline-context { color: #465866; }
     .timeline-raw pre { white-space: pre-wrap; margin: 0; font-size: .875rem; }
-    .timeline-detail dl {
+    .timeline-match dl {
       display: grid;
       grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
       margin: .5rem 0 1rem;
       gap: .25rem 1rem;
     }
-    .timeline-detail dt, .timeline-detail dd { font-family: monospace; }
-    .timeline-detail dd { margin: 0; white-space: pre-wrap; }
+    .timeline-match dt, .timeline-match dd { font-family: monospace; }
+    .timeline-match dd { margin: 0; white-space: pre-wrap; }
     .timeline-pivots { display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
     @media (max-width: 40rem) {
       #timeline-results { padding: 1rem; }
-      .timeline-detail dl { grid-template-columns: minmax(0, 1fr); }
-      .timeline-detail dd { margin-bottom: .5rem; }
+      .timeline-match dl { grid-template-columns: minmax(0, 1fr); }
+      .timeline-match dd { margin-bottom: .5rem; }
     }
   </style>
 </head>
@@ -73,6 +73,7 @@
     {{if .Searched}}
       {{if .Omitted}}<p>Older matches omitted. Showing the newest 100 results.</p>{{end}}
       {{if not .Rows}}<p>No matches</p>{{end}}
+      {{$showOCSF := and .Watch (not .End)}}
       {{range .Rows}}
       <article data-row-id="{{.Position}}" class="timeline-match">
         <table class="timeline-raw" aria-label="Raw lines">
@@ -80,25 +81,13 @@
             {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
             {{$ts := .Row.TS.Format "2006-01-02T15:04:05.999999999Z07:00"}}
             <tr><th scope="row">Match</th><td><time datetime="{{$ts}}">{{$ts}}</time>{{template "rawLine" .Row.Line}}
+                {{if and $showOCSF .Event.ClassUID}}
+                <div class="timeline-ocsf">{{template "ocsfFields" .Event}}</div>
+                {{end}}
                 <details>
                   <summary>Details</summary>
                   <div class="timeline-detail">
-                    {{if .Event.ClassUID}}
-                    <h3>OCSF fields</h3>
-                    <dl>
-                      <dt>class_uid</dt> <dd>{{.Event.ClassUID}}</dd>
-                      {{with .Event.ActivityID}}<dt>activity_id</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.ActorUID}}<dt>actor.user.uid</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.User}}<dt>user.name</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.UserUID}}<dt>user.uid</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.SourceIP}}<dt>src_endpoint.ip</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.Status}}<dt>status_id</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.CommandLine}}<dt>process.cmd_line</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.Method}}<dt>http_request.http_method</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.Path}}<dt>http_request.url.path</dt> <dd>{{.}}</dd>{{end}}
-                      {{with .Event.Code}}<dt>http_response.code</dt> <dd>{{.}}</dd>{{end}}
-                    </dl>
-                    {{end}}
+                    {{if and (not $showOCSF) .Event.ClassUID}}{{template "ocsfFields" .Event}}{{end}}
                     <h3>Pivots</h3>
                     <div class="timeline-pivots">
                       {{range $key, $values := .IDs}}{{range $values}}
@@ -122,3 +111,19 @@
 </body>
 </html>
 {{define "rawLine"}}<pre>{{range rawChunks .}}{{.}}{{end}}</pre>{{end}}
+{{define "ocsfFields"}}
+  <h3>OCSF fields</h3>
+  <dl>
+    <dt>class_uid</dt> <dd>{{.ClassUID}}</dd>
+    {{with .ActivityID}}<dt>activity_id</dt> <dd>{{.}}</dd>{{end}}
+    {{with .ActorUID}}<dt>actor.user.uid</dt> <dd>{{.}}</dd>{{end}}
+    {{with .User}}<dt>user.name</dt> <dd>{{.}}</dd>{{end}}
+    {{with .UserUID}}<dt>user.uid</dt> <dd>{{.}}</dd>{{end}}
+    {{with .SourceIP}}<dt>src_endpoint.ip</dt> <dd>{{.}}</dd>{{end}}
+    {{with .Status}}<dt>status_id</dt> <dd>{{.}}</dd>{{end}}
+    {{with .CommandLine}}<dt>process.cmd_line</dt> <dd>{{.}}</dd>{{end}}
+    {{with .Method}}<dt>http_request.http_method</dt> <dd>{{.}}</dd>{{end}}
+    {{with .Path}}<dt>http_request.url.path</dt> <dd>{{.}}</dd>{{end}}
+    {{with .Code}}<dt>http_response.code</dt> <dd>{{.}}</dd>{{end}}
+  </dl>
+{{end}}

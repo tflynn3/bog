@@ -32,7 +32,9 @@ type timelineWatchSession struct {
 }
 
 func (s *timelineWatchSession) close() {
-	s.window.close()
+	if s.window != nil {
+		s.window.close()
+	}
 	if s.pending != nil && s.pending.window != nil {
 		s.pending.window.close()
 	}

@@ -25,7 +25,9 @@ func (a *API) refreshTimelineWatch(w http.ResponseWriter, r *http.Request, sourc
 			session.window, session.next, session.pending = pending.window, pending.through, nil
 			session.revision++
 			setWatchHeaders(w, session)
-			old.close()
+			if old != nil {
+				old.close()
+			}
 			return nil
 		})
 		return nil

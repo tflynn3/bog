@@ -75,7 +75,7 @@ func (a *API) timelineWithWatch(w http.ResponseWriter, r *http.Request, source T
 	}
 	defer a.captures.finishQuery()
 	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
-	a.openTimelineWatch(w, r, source, view, filter, work, true)
+	a.openTimelineWatch(w, r, source, view, filter, work)
 }
 
 func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source TimelineWatchSource) {
@@ -114,7 +114,9 @@ func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source 
 	}
 	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
 	if id == "" {
-		a.openTimelineWatch(w, r, source, view, filter, work, false)
+		if err := a.rebuildTimelineWatch(w, r, source, view, filter, work); err != nil {
+			writeQueryError(w, err)
+		}
 		return
 	}
 	revision, err := strconv.ParseUint(r.Header.Get(timelineWatchRevision), 10, 64)
@@ -150,12 +152,12 @@ func (a *API) timelineWatchDigest(filter PageFilter, view timelineView) [32]byte
 	return a.filterDigest(filter)
 }
 
-func (a *API) openTimelineWatch(w http.ResponseWriter, r *http.Request, source TimelineWatchSource, view timelineView, filter PageFilter, work *store.QueryWork, navigation bool) {
+func (a *API) openTimelineWatch(w http.ResponseWriter, r *http.Request, source TimelineWatchSource, view timelineView, filter PageFilter, work *store.QueryWork) {
 	resources := a.initResources()
 	window := &timelineWatchWindow{memory: queryReservation{budget: &resources.response}}
 	session := &timelineWatchSession{
 		filter: a.timelineWatchDigest(filter, view), window: window,
-		memory: queryReservation{budget: &resources.response}, claimed: !navigation,
+		memory: queryReservation{budget: &resources.response},
 	}
 	parked := false
 	defer func() {
@@ -175,23 +177,14 @@ func (a *API) openTimelineWatch(w http.ResponseWriter, r *http.Request, source T
 			return err
 		}
 		a.renderTimelineWatch(w, r, view, window, work, func() error {
-			err := session.memory.grow(2048) // Session, timer, and pending descriptor.
-			if err == nil {
-				err = a.watch.put(session)
-			}
-			if err != nil && navigation {
+			if err := a.parkTimelineWatch(session); err != nil {
 				// Static results can still be delivered if the Watch cache is
 				// saturated. The browser can open a session on demand.
 				return nil
 			}
-			if err != nil {
-				return err
-			}
 			parked = true
 			setWatchHeaders(w, session)
-			if navigation {
-				w.Header().Set("Server-Timing", `bog-timeline-watch;desc="`+session.id+`"`)
-			}
+			w.Header().Set("Server-Timing", `bog-timeline-watch;desc="`+session.id+`"`)
 			return nil
 		})
 		return nil
@@ -199,6 +192,41 @@ func (a *API) openTimelineWatch(w http.ResponseWriter, r *http.Request, source T
 	if err != nil {
 		writeQueryError(w, err)
 	}
+}
+
+// Rebuild a missing baseline using the same bounded ordinal scans as a live
+// delta. Only a complete snapshot replaces the results already in the browser.
+func (a *API) rebuildTimelineWatch(w http.ResponseWriter, r *http.Request, source TimelineWatchSource, view timelineView, filter PageFilter, work *store.QueryWork) error {
+	var head uint64
+	if err := a.withTimelineWatchCapture(r.Context(), source, work, func(capture TimelineWatchCapture) error {
+		head = capture.NextOrdinal()
+		return work.Charge()
+	}); err != nil {
+		return err
+	}
+	budget := &a.initResources().response
+	session := &timelineWatchSession{
+		filter: a.timelineWatchDigest(filter, view), claimed: true,
+		memory: queryReservation{budget: budget},
+		pending: &timelineWatchPending{
+			through: head, limit: timelineWatchChunk,
+			window: &timelineWatchWindow{memory: queryReservation{budget: budget}},
+		},
+	}
+	if err := a.parkTimelineWatch(session); err != nil {
+		session.close()
+		return err
+	}
+	setWatchHeaders(w, session)
+	w.WriteHeader(http.StatusAccepted)
+	return nil
+}
+
+func (a *API) parkTimelineWatch(session *timelineWatchSession) error {
+	if err := session.memory.grow(2048); err != nil { // Session, timer, and pending descriptor.
+		return err
+	}
+	return a.watch.put(session)
 }
 
 func (a *API) withTimelineWatchCapture(ctx context.Context, source TimelineWatchSource, work *store.QueryWork, use func(TimelineWatchCapture) error) error {

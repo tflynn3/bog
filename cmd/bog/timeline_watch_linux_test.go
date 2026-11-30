@@ -69,9 +69,11 @@ func TestShippedTimelineWatch(t *testing.T) {
 	defer cancelBrowser()
 	cmd := exec.CommandContext(browserCtx, python, "-c", shippedTimelineWatchDriver, chromium, client.base+"/timeline?"+filter.Encode(), app)
 	cmd.WaitDelay = 2 * time.Second
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("shipped timeline Watch: %v (context: %v)\n%s", err, browserCtx.Err(), out)
 	}
+	t.Logf("Chromium Watch observations:\n%s", out)
 	stopTimelineTestServer(t, p)
 }
 
@@ -178,16 +180,18 @@ with sync_playwright() as playwright:
         expect_order(1)
         assert live_snapshot() == original
 
-        # Observe a refresh that started after the ingest acknowledgement.
-        committed_requests = None
-        with page.expect_response(
-            lambda response: committed_requests is not None
-            and is_refresh(response) and response.status == 200 and response.request in refreshes[committed_requests:],
-            timeout=8000,
-        ) as pending:
-            ingest((5, raw05), (2, raw02))
-            committed_requests = len(refreshes)
-        response = pending.value
+        responses = []
+        page.on("response", lambda response: responses.append(response) if is_refresh(response) else None)
+        ingest((5, raw05), (2, raw02))
+        committed_requests = len(refreshes)
+        expect_order(1, 5)
+        post_ingest = next((response for response in responses
+                            if response.request in refreshes[committed_requests:]), None)
+        if post_ingest is None:
+            post_ingest = page.wait_for_event("response", predicate=lambda response: is_refresh(response)
+                                               and response.request in refreshes[committed_requests:])
+        response = next(response for response in responses if response.status == 200)
+        print(f"First post-ingest refresh: HTTP {post_ingest.status}; snapshot: HTTP {response.status}", flush=True)
         assert response.url == watch and response.status == 200, (response.url, response.status)
         assert response.headers["content-type"] == "text/html; charset=utf-8", response.headers
         wire = page.evaluate("(html) => (" + inspect_snapshot +
@@ -207,17 +211,26 @@ with sync_playwright() as playwright:
         expect(match.locator("pre")).to_be_visible()
         assert match.locator("pre").text_content() == raw05
         expect(access.locator(".timeline-context")).to_be_hidden()
+
+        def expect_access_fields():
+            for field, value in fields05.items():
+                detail = access.locator("dt").get_by_text(field, exact=True).locator("xpath=following-sibling::dd[1]")
+                expect(detail).to_be_visible()
+                expect(detail).to_have_text(value)
+
+        expect_access_fields()
+        print(f"T05 before expansion: Match visible={match.locator('pre').is_visible()}, "
+              f"OCSF visible={access.locator('dl').is_visible()}", flush=True)
         match.evaluate("row => { window.accessMatch = row; }")
         access.locator("summary").click()
         expect(match.locator("pre")).to_be_visible()
         assert match.evaluate("row => row === window.accessMatch"), "opening details replaced the Match"
         assert match.locator("pre").text_content() == raw05
         expect(access.locator(".timeline-context")).to_be_visible()
-        for field, value in fields05.items():
-            detail = access.locator("dt").get_by_text(field, exact=True).locator("xpath=following-sibling::dd[1]")
-            expect(detail).to_be_visible()
-            expect(detail).to_have_text(value)
+        expect_access_fields()
         expect(access.locator("details")).to_have_js_property("open", True)
+        print(f"T05 after expansion: Match visible={match.locator('pre').is_visible()}, "
+              f"OCSF visible={access.locator('dl').is_visible()}", flush=True)
         with open(app, "a", encoding="utf-8") as followed:
             written = followed.write(raw03 + "\n")
         assert written == len(raw03) + 1, written
@@ -274,9 +287,46 @@ with sync_playwright() as playwright:
         expect(match_at(6).locator("pre")).to_be_visible()
         expect(page.get_by_role("status")).to_have_text("Watching")
         active_filter()
+
+        # Retire the issuing session while stopped to force the same 410 a
+        # browser receives after idle expiry. One-shot navigation still fails.
+        page.get_by_role("button", name="Stop Watch", exact=True).click()
+        token = navigation.headers["bog-timeline-watch"]
+        retired = page.request.delete(watch, headers={"Bog-Timeline-Watch": token}, timeout=5000)
+        assert retired.status == 204, (retired.status, retired.text())
         ingest((7, raw07))
+        refusal = page.request.get(timeline, timeout=5000)
+        assert refusal.status == 503 and refusal.text() == "query work budget exhausted\n", (refusal.status, refusal.text())
+        assert live_snapshot() == resumed
+        page.evaluate("""selector => {
+            window.recoveryStates = [];
+            const observer = new MutationObserver(() => window.recoveryStates.push(
+                Array.from(document.querySelectorAll(selector), row => [row.dataset.rowId, row.querySelector('details').open])));
+            observer.observe(document.querySelector('#timeline-results'), {childList: true, subtree: true, attributes: true});
+        }""", rows_selector)
+        recovery_start = len(responses)
+        with page.expect_response(lambda response: is_refresh(response) and response.status == 410) as expired:
+            page.get_by_role("button", name="Resume Watch", exact=True).click()
+        assert expired.value.request.headers["bog-timeline-watch"] == token
         expect_order(1, 3, 5, 6, 7)
-        assert_matches(live_snapshot(), (1, raw01), (3, raw03), (5, raw05), (6, raw06), (7, raw07))
+        recovered = live_snapshot()
+        assert_matches(recovered, (1, raw01), (3, raw03), (5, raw05), (6, raw06), (7, raw07))
+        recovery = responses[recovery_start:]
+        assert [response.status for response in recovery[:2]] == [410, 202], [response.status for response in recovery]
+        opening = recovery[1]
+        replacement = opening.headers["bog-timeline-watch"]
+        assert "bog-timeline-watch" not in opening.request.headers and replacement != token
+        progress = [response for response in recovery[2:] if response.status == 202]
+        assert len(progress) > 3 and all(response.request.headers["bog-timeline-watch"] == replacement
+                                         and response.headers["bog-timeline-revision"] == "0" for response in progress)
+        states = page.evaluate("window.recoveryStates")
+        assert states == [[[row["id"], row["timestamp"] == ts(5)] for row in recovered]], states
+        assert [row["id"] for row in recovered[:4]] == [row["id"] for row in resumed], recovered
+        assert row_at(3).evaluate("row => row === window.lateRow"), "unchanged row lost during recovery"
+        assert match.evaluate("row => row === window.accessMatch"), "Match remounted during recovery"
+        expect(access.locator("details")).to_have_js_property("open", True)
+        expect_access_fields()
+        active_filter()
         assert all(request.url == watch for request in refreshes), [request.url for request in refreshes]
         assert not page_errors, page_errors
         page.close()

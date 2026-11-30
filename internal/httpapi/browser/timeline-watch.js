@@ -156,15 +156,18 @@
       }
       const incomingToken = response.headers.get(tokenHeader);
       const incomingRevision = response.headers.get(revisionHeader);
+      const validToken = /^[0-9a-f]{32}$/.test(incomingToken);
       if (!legacy && (response.status === 202 || response.status === 204)) {
-        if (!token || incomingToken !== token || incomingRevision !== revision) throw new Error('Invalid Watch progress');
+        const expectedToken = token ? incomingToken === token : response.status === 202 && validToken;
+        if (!expectedToken || incomingRevision !== revision) throw new Error('Invalid Watch progress');
+        token = incomingToken;
         status.textContent = 'Watching';
         if (response.status === 202) delay = 25;
         return;
       }
       const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
       if (response.status !== 200 || type !== 'text/html') throw new Error('Invalid timeline response');
-      if (!legacy && (!/^[0-9a-f]{32}$/.test(incomingToken) || !/^(0|[1-9]\d*)$/.test(incomingRevision) ||
+      if (!legacy && (!validToken || !/^(0|[1-9]\d*)$/.test(incomingRevision) ||
           (token && (incomingToken !== token || BigInt(incomingRevision) <= BigInt(revision))))) throw new Error('Invalid Watch session');
       const html = await response.text();
       if (signal.aborted) return;

@@ -81,6 +81,9 @@ func (c *watchTestCapture) Baseline(ctx context.Context, q PageFilter, work *sto
 	slices.SortFunc(ordered, func(a, b TimelineWatchRow) int { return a.Position.Compare(b.Position) })
 	for _, row := range ordered {
 		if watchTestInRange(row, q) {
+			if err := work.Charge(uint64(len(row.Line))); err != nil {
+				return err
+			}
 			if err := visit(row); err != nil {
 				return err
 			}
@@ -233,7 +236,7 @@ func TestTimelineWatchCancellationAndIdleExpiry(t *testing.T) {
 		a := NewWithPageSourceAndQueryResources(source, nil, DefaultQueryMaxResponseBytes, 2, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
 		closeRetirementTestAPI(t, a)
 		const path = timelineWatchPath + watchTestQuery
-		open := watchTestRequest(a, t.Context(), http.MethodGet, path, "", "")
+		open := watchTestRequest(a, t.Context(), http.MethodGet, "/timeline"+watchTestQuery, "", "")
 		id := open.Header().Get(timelineWatchToken)
 		if open.Code != http.StatusOK || id == "" {
 			t.Fatalf("watch open: %d %s", open.Code, open.Body)
@@ -261,6 +264,85 @@ func TestTimelineWatchCancellationAndIdleExpiry(t *testing.T) {
 			t.Fatalf("expired session remained available or charged: %d", w.Code)
 		}
 	})
+}
+
+func TestTimelineWatchRebuildAfterExpiry(t *testing.T) {
+	for _, rows := range []int{0, 125} {
+		t.Run(fmt.Sprint(rows), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const budget = 80_000
+				const query = "?start=2026-01-02T00:00:00Z&key=request&value=r-7"
+				source := &watchTestSource{maxDelta: 9}
+				a := NewWithPageSourceAndQueryResources(source, nil, DefaultQueryMaxResponseBytes, 2, budget, DefaultQueryResourceLimits())
+				closeRetirementTestAPI(t, a)
+				request := func(method, id, rev string) *httptest.ResponseRecorder {
+					t.Helper()
+					w := watchTestRequest(a, t.Context(), method, timelineWatchPath+query, id, rev)
+					if source.pinned() != 0 || a.initResources().scan.used != 0 {
+						t.Fatal("request left a storage capture or scan reserved")
+					}
+					return w
+				}
+				initial := watchTestRequest(a, t.Context(), http.MethodGet, "/timeline"+query, "", "")
+				oldID := initial.Header().Get(timelineWatchToken)
+				if initial.Code != http.StatusOK || oldID == "" {
+					t.Fatalf("initial timeline: %d %s", initial.Code, initial.Body)
+				}
+				for i := 0; i < rows; i++ {
+					source.append(i%2, fmt.Sprintf("request_id=r-7 seq=%d", i))
+					source.append(0, "request_id=r-70 "+strings.Repeat("x", 720))
+				}
+				time.Sleep(queryCaptureLifetime + time.Second)
+				synctest.Wait()
+				if w := request(http.MethodGet, oldID, "0"); w.Code != http.StatusGone {
+					t.Fatalf("expired Watch: %d %s", w.Code, w.Body)
+				}
+				if rows > 0 {
+					w := watchTestRequest(a, t.Context(), http.MethodGet, "/timeline"+query, "", "")
+					assertQueryRejection(t, w, http.StatusServiceUnavailable, store.ErrQueryWorkExhausted.Error())
+				}
+				opened := request(http.MethodGet, "", "")
+				id := opened.Header().Get(timelineWatchToken)
+				if opened.Code != http.StatusAccepted || id == "" || id == oldID || opened.Header().Get(timelineWatchRevision) != "0" || opened.Body.Len() != 0 {
+					t.Fatalf("rebuild open: %d %v %s", opened.Code, opened.Header(), opened.Body)
+				}
+				// Commits after the rebuild opens belong to the next refresh.
+				source.append(2, "request_id=r-7 after-open")
+				if w := request(http.MethodDelete, oldID, ""); w.Code != http.StatusNoContent {
+					t.Fatalf("re-retiring old token returned %d", w.Code)
+				}
+				finish := func(rev, nextRev string) string {
+					t.Helper()
+					for range 128 {
+						w := request(http.MethodGet, id, rev)
+						if w.Code == http.StatusOK && w.Header().Get(timelineWatchRevision) == nextRev {
+							return w.Body.String()
+						}
+						if w.Code != http.StatusAccepted || w.Header().Get(timelineWatchRevision) != rev || w.Body.Len() != 0 {
+							t.Fatalf("rebuild progress: %d %v %s", w.Code, w.Header(), w.Body)
+						}
+					}
+					t.Fatal("Watch never published the rebuilt window")
+					return ""
+				}
+				body := finish("0", "1")
+				if count := strings.Count(body, "data-row-id="); count != min(rows, timelineMatchLimit) ||
+					strings.Contains(body, "Older matches omitted") != (rows > timelineMatchLimit) || strings.Contains(body, "after-open") ||
+					strings.Contains(body, "No matches") != (rows == 0) {
+					t.Fatalf("rebuilt snapshot has %d rows or incorrect content", count)
+				}
+				if replay := request(http.MethodGet, id, "0"); replay.Code != http.StatusOK || replay.Body.String() != body {
+					t.Fatal("the completed rebuild was not replayable")
+				}
+				if body := finish("1", "2"); !strings.Contains(body, "after-open") {
+					t.Fatal("commit after rebuild was not delivered on refresh")
+				}
+				if w := request(http.MethodDelete, id, ""); w.Code != http.StatusNoContent || a.initResources().response.used != 0 {
+					t.Fatalf("rebuilt session failed to retire or release memory: %d", w.Code)
+				}
+			})
+		})
+	}
 }
 
 func TestTimelineWatchWindowMatchesFreshSnapshot(t *testing.T) {

@@ -244,8 +244,10 @@ func assertTimelineMatches(t *testing.T, client serviceClient, bounds url.Values
 		articles[i], _, _ = strings.Cut(articles[i], "</article>")
 		raw := timelineTestRawBlock{"Match", row.Line}.markup()
 		timestamp := row.TS.Format(time.RFC3339)
-		if !strings.Contains(articles[i], raw) || !strings.Contains(articles[i], `<time datetime="`+timestamp+`">`) {
-			t.Fatalf("timeline match %d lacks timestamp or exact raw text %q: %s", i, row.Line, articles[i])
+		if strings.Count(articles[i], `<th scope="row">Match</th>`) != 1 || strings.Count(articles[i], raw) != 1 ||
+			strings.Count(articles[i], "<time ") != 1 || !strings.Contains(articles[i], `<time datetime="`+timestamp+`">`) ||
+			strings.Count(articles[i], "<pre>") != 1+strings.Count(articles[i], `<th scope="row">Context</th>`) {
+			t.Fatalf("timeline result %d must have one timestamp and one exact match %q: %s", i, row.Line, articles[i])
 		}
 	}
 	return articles
@@ -256,20 +258,24 @@ type timelineTestRawBlock struct {
 }
 
 func (b timelineTestRawBlock) markup() string {
-	return `<tr><th scope="row">` + b.Label + "</th><td><pre>" + html.EscapeString(b.Line) + "</pre></td></tr>"
+	row := "<tr>"
+	if b.Label == "Context" {
+		row = `<tr class="timeline-context">`
+	}
+	return row + `<th scope="row">` + b.Label + "</th><td><pre>" + html.EscapeString(b.Line) + "</pre></td></tr>"
 }
 
 func assertTimelineRawBlocks(t *testing.T, article string, want ...timelineTestRawBlock) {
 	t.Helper()
 	_, table, hasStart := strings.Cut(article, `<table class="timeline-raw"`)
 	table, _, hasEnd := strings.Cut(table, "</table>")
-	rows := strings.Split(table, "<tr>")[1:]
+	rows := strings.Split(table, "<tr")[1:]
 	if !hasStart || !hasEnd || len(rows) != len(want) {
-		t.Fatalf("want %d raw rows in the opened detail: %s", len(want), article)
+		t.Fatalf("want %d raw rows in the result: %s", len(want), article)
 	}
 	for i, block := range want {
 		row, _, _ := strings.Cut(rows[i], "</tr>")
-		if got := "<tr>" + row + "</tr>"; got != block.markup() {
+		if got := "<tr" + row + "</tr>"; got != block.markup() {
 			t.Fatalf("raw row %d: got %s, want %s", i+1, got, block.markup())
 		}
 	}
@@ -337,10 +343,19 @@ function check(frame) {
     assert(matches.length === 2, 'expected two timeline matches');
     matches[0].querySelector('summary').click();
     const match = matches[1];
+    const rows = Array.from(match.querySelectorAll('table.timeline-raw tbody tr'));
+    const rawLines = match.querySelectorAll('pre');
+    assert(rows.length === want.length && rawLines.length === rows.length, 'wrong number of raw rows');
+    assert(match.querySelectorAll('time').length === 1, 'expected one timestamp');
+    const visibleRows = () => rows.filter(row => row.getClientRects().length > 0);
+    const [closedRow, ...extraRows] = visibleRows();
+    assert(closedRow === rows[1] && extraRows.length === 0, 'only Match should be visible when closed');
+    const rawMatch = closedRow.querySelector('pre');
+    assert(rawMatch.textContent === want[1].Line, 'wrong collapsed match text');
     match.querySelector('summary').click();
     assert(match.querySelector('details').open, 'second match did not open');
-    const rows = match.querySelectorAll('table.timeline-raw tbody tr');
-    assert(rows.length === want.length, 'wrong number of raw rows');
+    assert(visibleRows().length === rows.length, 'all raw rows should be visible when open');
+    assert(rawMatch.getClientRects().length > 0, 'the original match must stay visible');
     const visible = match.innerText;
     let offset = 0;
     for (const [i, row] of Array.from(rows).entries()) {

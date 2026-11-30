@@ -32,7 +32,8 @@ func TestTimelineWindowAndContext(t *testing.T) {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	if strings.Count(body, "data-row-id=") != 100 || !strings.Contains(body, "Older matches omitted") || !strings.Contains(body, "neighbor") || !strings.Contains(body, "&lt;match&gt;") {
+	if strings.Count(body, "data-row-id=") != 100 || strings.Count(body, `<th scope="row">Match</th>`) != 100 ||
+		!strings.Contains(body, "Older matches omitted") || !strings.Contains(body, "neighbor") || !strings.Contains(body, "&lt;match&gt;") {
 		t.Fatalf("unexpected timeline: %s", body)
 	}
 }
@@ -62,7 +63,7 @@ func TestTimelineUnfilteredContextAcrossPages(t *testing.T) {
 			t.Fatalf("match %d: missing raw lines table", match)
 		}
 		raw := strings.Split(context, "<pre>")[1:]
-		if len(raw) != 3 {
+		if len(raw) != 3 || strings.Count(matches[i], "<pre>") != len(raw) {
 			t.Fatalf("match %d: expected three raw rows: %s", match, matches[i])
 		}
 		for offset, block := range raw {
@@ -74,7 +75,7 @@ func TestTimelineUnfilteredContextAcrossPages(t *testing.T) {
 	}
 }
 
-func TestTimelineMatchPreview(t *testing.T) {
+func TestTimelineMatchRenderedOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name, line, escaped string
 	}{
@@ -93,15 +94,13 @@ func TestTimelineMatchPreview(t *testing.T) {
 			New(s, nil).ServeHTTP(w, httptest.NewRequest(http.MethodGet,
 				"/timeline?start=2026-01-02T00:00:00Z&key=user&value=ana", nil))
 			body := w.Body.String()
-			_, firstRaw, ok := strings.Cut(body, "<pre>")
-			if w.Code != http.StatusOK || !ok || !strings.HasPrefix(firstRaw, tc.escaped+"</pre>") {
-				t.Fatalf("expected the exact escaped match in the first raw block, status %d: %s", w.Code, body)
-			}
-			const previous = `<tr><th scope="row">Context</th><td><pre>user=anabel</pre></td></tr>`
+			const previous = `<tr class="timeline-context"><th scope="row">Context</th><td><pre>user=anabel</pre></td></tr>`
 			match := `<tr><th scope="row">Match</th><td><pre>` + tc.escaped + `</pre></td></tr>`
-			if strings.Count(body, "data-row-id=") != 1 || !strings.Contains(body, previous) ||
-				strings.Index(body, previous) >= strings.Index(body, match) {
-				t.Fatalf("expected distinct context and match detail rows in order: %s", body)
+			if w.Code != http.StatusOK || strings.Count(body, "data-row-id=") != 1 ||
+				strings.Count(body, "<time ") != 1 || strings.Count(body, "<pre>") != 2 ||
+				strings.Count(body, `<th scope="row">Match</th>`) != 1 || strings.Count(body, match) != 1 ||
+				!strings.Contains(body, previous) || strings.Index(body, previous) >= strings.Index(body, match) {
+				t.Fatalf("expected one timestamp and exact escaped match after the context row, status %d: %s", w.Code, body)
 			}
 		})
 	}

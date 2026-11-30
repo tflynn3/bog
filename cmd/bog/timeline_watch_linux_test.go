@@ -96,7 +96,8 @@ inspect_snapshot = """root => Array.from(root.querySelectorAll(
     return {
         id: row.dataset.rowId,
         timestamp: row.querySelector('time').dateTime,
-        primary: row.querySelector('pre').textContent,
+        times: row.querySelectorAll('time').length,
+        rawCount: row.querySelectorAll('pre').length,
         rawRows: Array.from(row.querySelectorAll('.timeline-raw tr'), raw =>
             [raw.querySelector('th').textContent, raw.querySelector('pre').textContent]),
         fields: Object.fromEntries(Array.from(row.querySelectorAll('dt'),
@@ -112,7 +113,7 @@ with sync_playwright() as playwright:
         page_errors = []
         page.on("pageerror", lambda error: page_errors.append(str(error)))
         refreshes = []
-        page.on("request", lambda request: refreshes.append(request.url)
+        page.on("request", lambda request: refreshes.append(request)
                 if request.resource_type == "fetch" else None)
 
         def ingest(*rows):
@@ -129,6 +130,10 @@ with sync_playwright() as playwright:
         def row_at(second):
             return page.locator(rows_selector).filter(has=page.locator(f'time[datetime="{ts(second)}"]'))
 
+        def match_at(second):
+            return row_at(second).get_by_role("row").filter(
+                has=page.get_by_role("rowheader", name="Match", exact=True))
+
         def live_snapshot():
             return page.evaluate("() => (" + inspect_snapshot + ")(document)")
 
@@ -137,11 +142,12 @@ with sync_playwright() as playwright:
             ids = {row["id"] for row in snapshot}
             assert "" not in ids and len(ids) == len(matches), snapshot
             for row, (_, raw) in zip(snapshot, matches):
-                assert row["primary"] == raw, row
+                assert row["times"] == 1 and row["rawCount"] == len(row["rawRows"]), row
                 assert [line for label, line in row["rawRows"] if label == "Match"] == [raw], row
 
         def active_filter():
             assert page.url == timeline, page.url
+            assert page.evaluate("window.timelineDocument === document"), "timeline navigated"
             expect(page.locator('[name="start"]')).to_have_value(ts(0))
             expect(page.locator('[name="end"]')).to_have_value("")
             expect(page.locator('[name="key"]')).to_have_value("request")
@@ -149,8 +155,12 @@ with sync_playwright() as playwright:
 
         navigation = page.goto(timeline)
         assert navigation.status == 200, navigation.status
+        page.evaluate("() => { window.timelineDocument = document; }")
         active_filter()
         expect_order(1)
+        original = live_snapshot()
+        assert_matches(original, (1, raw01))
+        expect(match_at(1).locator("pre")).to_be_visible()
 
         def is_refresh(response):
             return response.request.resource_type == "fetch" and response.url == timeline
@@ -160,15 +170,17 @@ with sync_playwright() as playwright:
             expect(page.get_by_role("status")).to_have_text("Watching")
         assert initial.value.status == 200, initial.value.status
         expect_order(1)
-        original = live_snapshot()
-        assert_matches(original, (1, raw01))
+        assert live_snapshot() == original
 
-        # Leave fetch and the polling timer intact. Observe the first refresh
-        # after the ingest acknowledgement without holding or routing requests.
-        committed = False
-        with page.expect_response(lambda response: committed and is_refresh(response), timeout=8000) as pending:
+        # Observe a refresh that started after the ingest acknowledgement.
+        committed_requests = None
+        with page.expect_response(
+            lambda response: committed_requests is not None
+            and is_refresh(response) and response.request in refreshes[committed_requests:],
+            timeout=8000,
+        ) as pending:
             ingest((5, raw05), (2, raw02))
-            committed = True
+            committed_requests = len(refreshes)
         response = pending.value
         assert response.url == timeline and response.status == 200, (response.url, response.status)
         assert response.headers["content-type"] == "text/html; charset=utf-8", response.headers
@@ -185,15 +197,16 @@ with sync_playwright() as playwright:
         active_filter()
 
         access = row_at(5)
-        preview = access.get_by_role("figure")
-        expect(preview.get_by_text("Match", exact=True)).to_be_visible()
-        expect(preview.locator("pre")).to_be_visible()
-        assert preview.locator("pre").inner_text() == raw05
-        access.locator("summary").click()
-        expect(preview).to_be_hidden()
-        match = access.get_by_role("row").filter(has=page.get_by_role("rowheader", name="Match", exact=True))
+        match = match_at(5)
         expect(match.locator("pre")).to_be_visible()
         assert match.locator("pre").text_content() == raw05
+        expect(access.locator(".timeline-context")).to_be_hidden()
+        match.evaluate("row => { window.accessMatch = row; }")
+        access.locator("summary").click()
+        expect(match.locator("pre")).to_be_visible()
+        assert match.evaluate("row => row === window.accessMatch"), "opening details replaced the Match"
+        assert match.locator("pre").text_content() == raw05
+        expect(access.locator(".timeline-context")).to_be_visible()
         for field, value in fields05.items():
             detail = access.locator("dt").get_by_text(field, exact=True).locator("xpath=following-sibling::dd[1]")
             expect(detail).to_be_visible()
@@ -206,6 +219,7 @@ with sync_playwright() as playwright:
         expect_order(1, 3, 5)
         before_stop = live_snapshot()
         assert_matches(before_stop, (1, raw01), (3, raw03), (5, raw05))
+        expect(match_at(3).locator("pre")).to_be_visible()
         assert [before_stop[0]["id"], before_stop[2]["id"]] == [row["id"] for row in wire], before_stop
         expect(access.locator("details")).to_have_js_property("open", True)
         previous = match.locator("xpath=preceding-sibling::tr[1]")
@@ -217,7 +231,7 @@ with sync_playwright() as playwright:
         stopped_at = len(refreshes)
         ingest((6, raw06))
         page.wait_for_timeout(5000)
-        assert len(refreshes) == stopped_at, refreshes
+        assert len(refreshes) == stopped_at, [request.url for request in refreshes]
         assert live_snapshot() == before_stop
         active_filter()
 
@@ -228,9 +242,10 @@ with sync_playwright() as playwright:
         assert [row["id"] for row in resumed[:3]] == [row["id"] for row in before_stop], resumed
         assert row_at(3).evaluate("row => row === window.lateRow"), "unchanged row lost on resume"
         expect(access.locator("details")).to_have_js_property("open", True)
+        expect(match_at(6).locator("pre")).to_be_visible()
         expect(page.get_by_role("status")).to_have_text("Watching")
         active_filter()
-        assert all(url == timeline for url in refreshes), refreshes
+        assert all(request.url == timeline for request in refreshes), [request.url for request in refreshes]
         assert not page_errors, page_errors
         page.close()
     finally:

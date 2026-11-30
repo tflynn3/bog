@@ -11,24 +11,13 @@
     form { align-items: end; margin-bottom: 1.25rem; }
     #timeline-results > h2 { margin-top: 0; }
     .timeline-match {
-      display: flex;
-      flex-direction: column;
       border-top: 1px solid #d6dee3;
       padding: .75rem .25rem;
       overflow-wrap: anywhere;
     }
-    .timeline-match > details { order: -1; }
     .timeline-match time { font-weight: 600; }
     .timeline-match summary { cursor: pointer; width: fit-content; }
-    .timeline-preview {
-      display: flex;
-      align-items: baseline;
-      gap: .75rem;
-      margin: .35rem 0;
-      color: #465866;
-    }
-    .timeline-preview figcaption { flex: none; font-weight: 600; }
-    .timeline-match:has(> details[open]) .timeline-preview { display: none; }
+    .timeline-match > details:not([open]) + .timeline-raw .timeline-context { display: none; }
     .timeline-detail {
       padding: .75rem 1rem;
       margin-top: .5rem;
@@ -37,10 +26,11 @@
       overflow-wrap: anywhere;
     }
     .timeline-detail h3 { margin: .5rem 0; font-size: 1rem; }
-    .timeline-raw { width: 100%; border-collapse: collapse; table-layout: fixed; margin-bottom: 1rem; }
-    .timeline-raw th { width: 5rem; text-align: left; vertical-align: top; }
-    .timeline-raw th, .timeline-raw td { padding: .35rem .5rem; border-bottom: 1px solid #d6dee3; }
-    .timeline-match pre { white-space: pre-wrap; margin: 0; font-size: .875rem; min-width: 0; }
+    .timeline-raw { table-layout: fixed; margin: .35rem 0 0; }
+    .timeline-raw th { width: 4.5rem; white-space: nowrap; }
+    .timeline-raw th, .timeline-raw td { padding: .35rem .25rem; border: 0; }
+    .timeline-context { color: #465866; }
+    .timeline-raw pre { white-space: pre-wrap; margin: 0; font-size: .875rem; }
     .timeline-detail dl {
       display: grid;
       grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
@@ -83,11 +73,6 @@
       {{if not .Rows}}<p>No matches</p>{{end}}
       {{range .Rows}}
       <article data-row-id="{{.Position}}" class="timeline-match">
-        {{/* Keep the primary raw block first and the expanded context in source order. */}}
-        <figure class="timeline-preview">
-          <figcaption>Match</figcaption>
-          <pre>{{raw .Row.Line}}</pre>
-        </figure>
         <details>
           <summary>
             {{$ts := .Row.TS.Format "2006-01-02T15:04:05.999999999Z07:00"}}
@@ -110,14 +95,6 @@
               {{with .Event.Code}}<dt>http_response.code</dt> <dd>{{.}}</dd>{{end}}
             </dl>
             {{end}}
-            <h3>Raw lines</h3>
-            <table class="timeline-raw" aria-label="Raw lines">
-              <tbody>
-                {{if .HasPrevious}}<tr><th scope="row">Context</th><td><pre>{{raw .Previous}}</pre></td></tr>{{end}}
-                <tr><th scope="row">Match</th><td><pre>{{raw .Row.Line}}</pre></td></tr>
-                {{if .HasNext}}<tr><th scope="row">Context</th><td><pre>{{raw .Next}}</pre></td></tr>{{end}}
-              </tbody>
-            </table>
             <h3>Pivots</h3>
             <div class="timeline-pivots">
               {{range $key, $values := .IDs}}{{range $values}}
@@ -126,6 +103,13 @@
             </div>
           </div>
         </details>
+        <table class="timeline-raw" aria-label="Raw lines">
+          <tbody>
+            {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Context</th><td><pre>{{raw .Previous}}</pre></td></tr>{{end}}
+            <tr><th scope="row">Match</th><td><pre>{{raw .Row.Line}}</pre></td></tr>
+            {{if .HasNext}}<tr class="timeline-context"><th scope="row">Context</th><td><pre>{{raw .Next}}</pre></td></tr>{{end}}
+          </tbody>
+        </table>
       </article>
       {{end}}
     {{else}}

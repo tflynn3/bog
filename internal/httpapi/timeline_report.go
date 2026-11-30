@@ -129,6 +129,9 @@ func (a *API) timelineReport(w http.ResponseWriter, r *http.Request) {
 		if err := r.Context().Err(); err != nil {
 			return err
 		}
+		if projectCursorScopeFor(r.Context()).project != "" && !authorizeExportPublication(w, r) {
+			return nil
+		}
 		w.Header().Set("Content-Disposition", `attachment; filename="incident-report.html"`)
 		writeTimelineHTML(w, body)
 		return nil

@@ -66,7 +66,8 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 	if a.legacy != nil {
 		tokenSize = legacyCursorReservation
 	}
-	params, err := parseQuery(r, tokenSize)
+	scope := projectCursorScopeFor(r.Context())
+	params, err := parseQuery(r, tokenSize, scope.export)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -84,12 +85,12 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 		if a.legacy != nil {
 			a.resumeLegacyQuery(w, params, work)
 		} else {
-			a.resumeQuery(w, ctx, params.filter, params.limit, params.cursor, work)
+			a.resumeQuery(w, r, params.filter, params.limit, params.cursor, work)
 		}
 		return
 	}
 	if params.page {
-		a.openQuery(w, ctx, params, work)
+		a.openQuery(w, r, params, work)
 		return
 	}
 	a.ordinaryQuery(w, ctx, params, work)
@@ -151,7 +152,7 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 	response.write(w, "")
 }
 
-func (a *API) openQuery(w http.ResponseWriter, ctx context.Context, params queryParams, work *store.QueryWork) {
+func (a *API) openQuery(w http.ResponseWriter, r *http.Request, params queryParams, work *store.QueryWork) {
 	capture, err := a.captures.reserve(a.initResources().captures)
 	if err != nil {
 		writeQueryError(w, err)
@@ -166,7 +167,7 @@ func (a *API) openQuery(w http.ResponseWriter, ctx context.Context, params query
 	if a.legacy != nil {
 		token, err = a.prepareLegacyOpening(capture, params, &response, work)
 	} else {
-		token, err = a.prepareRetainedOpening(ctx, capture, params, &response, work)
+		token, err = a.prepareRetainedOpening(r.Context(), capture, params, &response, work)
 	}
 	if err == nil && token != "" {
 		// Register the plan before the client can see the token. The opening
@@ -179,6 +180,9 @@ func (a *API) openQuery(w http.ResponseWriter, ctx context.Context, params query
 	if err != nil {
 		response.release()
 		writeQueryError(w, err)
+		return
+	}
+	if projectCursorScopeFor(r.Context()).export && !authorizeExportPublication(w, r) {
 		return
 	}
 	if token == "" {

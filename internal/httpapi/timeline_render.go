@@ -33,10 +33,10 @@ func parseTimelineTemplate(name string) *template.Template {
 var timelineWatchEnabled = func() bool { _, err := browserAssets.ReadFile("browser/timeline-watch.js"); return err == nil }()
 
 type timelineView struct {
-	Start, End, Key, Value   string
-	Prefix                   string
-	Rows                     []timelineRow
-	Omitted, Searched, Watch bool
+	Start, End, Key, Value              string
+	Prefix                              string
+	Rows                                []timelineRow
+	Omitted, Searched, Watch, CanReport bool
 }
 
 type timelineReportView struct {

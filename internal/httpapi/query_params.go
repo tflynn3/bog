@@ -21,7 +21,7 @@ type queryParams struct {
 
 var decimal = regexp.MustCompile(`^[0-9]+$`)
 
-func parseQuery(r *http.Request, tokenSize int) (queryParams, error) {
+func parseQuery(r *http.Request, tokenSize int, export bool) (queryParams, error) {
 	var params queryParams
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -39,6 +39,7 @@ func parseQuery(r *http.Request, tokenSize int) (queryParams, error) {
 	if (page && (q.Get("page") != "1" || continuation)) || (continuation && cursor == "") {
 		return params, errors.New("invalid pagination")
 	}
+	page = page || (export && !continuation)
 	// Reserve room for the largest cursor and ordinary headers within the
 	// server's 1 MiB header limit, using the original request target.
 	if page && len(r.RequestURI)+tokenSize+4096 > 1<<20 {

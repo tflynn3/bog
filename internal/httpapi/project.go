@@ -78,6 +78,7 @@ const (
 	projectSend projectPermission = iota
 	projectSearch
 	projectExport
+	projectReport
 )
 
 var projectRoutes = map[string]projectPermission{
@@ -89,7 +90,7 @@ var projectRoutes = map[string]projectPermission{
 	"/timeline":        projectSearch,
 	"/timeline/watch":  projectSearch,
 	"/export":          projectExport,
-	"/timeline/report": projectExport,
+	"/timeline/report": projectReport,
 }
 
 func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -139,22 +140,33 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch permission {
 	case projectSend:
 		admission, err = h.policy.AdmitIngest(name, scope)
-	case projectSearch:
+	case projectSearch, projectReport:
 		_, err = h.policy.AdmitQuery(name, scope)
-	case projectExport:
-		_, err = h.policy.AdmitExport(name, scope)
 	}
 	if err != nil || project.API == nil {
 		projectError(w, r, "forbidden", http.StatusForbidden)
 		return
 	}
 
-	ctx := context.WithValue(r.Context(), projectCursorScopeKey{}, projectCursorScope{account: name, project: id})
+	ctx := context.WithValue(r.Context(), projectCursorScopeKey{}, projectCursorScope{
+		account: name, project: id, export: permission == projectExport,
+	})
+	requiresExport := permission == projectExport || permission == projectReport
+	// A timeline view uses the optional grant to render its report controls.
+	if requiresExport || route == "/timeline" || route == timelineWatchPath {
+		export, err := h.policy.AdmitExport(name, scope)
+		if err == nil {
+			ctx = context.WithValue(ctx, projectExportAccessKey{}, projectExportAccess{h.policy, export})
+		} else if requiresExport {
+			projectError(w, r, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
 	r = r.WithContext(ctx)
 	localURL := *r.URL
 	localURL.Path, localURL.RawPath = route, ""
+	// Pagination measures RequestURI with the original project prefix.
 	r.URL = &localURL
-	r.RequestURI = localURL.RequestURI()
 
 	switch route {
 	case "/":
@@ -169,9 +181,6 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		project.Tail.ServeHTTP(w, r)
-	case "/export", "/timeline/report":
-		// Reserved project operations already enforce their grant at admission.
-		http.NotFound(w, r)
 	default:
 		project.API.ServeHTTP(w, r)
 	}
@@ -183,6 +192,7 @@ var projectListPage = template.Must(template.New("projects").Parse(`<!doctype ht
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Projects | Bog</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/ui/style.css">
 </head>
 <body>

@@ -184,7 +184,9 @@ func (c *queryCapture) cursor(filter [32]byte, scan, offset int, last PagePositi
 	return cursorData{Capture: c.id, Filter: filter, Scan: uint16(scan), Offset: uint16(offset), After: positionDigest(last)}
 }
 
-func (a *API) resumeQuery(w http.ResponseWriter, ctx context.Context, filter PageFilter, limit int, raw string, work *store.QueryWork) {
+func (a *API) resumeQuery(w http.ResponseWriter, r *http.Request, filter PageFilter, limit int, raw string, work *store.QueryWork) {
+	ctx := r.Context()
+	scope := projectCursorScopeFor(ctx)
 	if len(raw) != cursorTokenSize {
 		writeQueryError(w, store.ErrInvalidQueryCursor)
 		return
@@ -193,7 +195,7 @@ func (a *API) resumeQuery(w http.ResponseWriter, ctx context.Context, filter Pag
 		writeQueryError(w, err)
 		return
 	}
-	cursor, err := a.decodeScopedCursor(raw, projectCursorScopeFor(ctx))
+	cursor, err := a.decodeScopedCursor(raw, scope)
 	if err != nil || cursor.Filter != a.filterDigest(filter) {
 		writeQueryError(w, store.ErrInvalidQueryCursor)
 		return
@@ -214,6 +216,9 @@ func (a *API) resumeQuery(w http.ResponseWriter, ctx context.Context, filter Pag
 			a.captures.retire(capture)
 		}
 		writeQueryError(w, err)
+		return
+	}
+	if scope.export && !authorizeExportPublication(w, r) {
 		return
 	}
 	response.write(w, token)

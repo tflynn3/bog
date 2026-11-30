@@ -166,10 +166,10 @@ func TestProjectServingRestart(t *testing.T) {
 			t.Fatalf("unexpected denial for %s: %q %v", test.path, body, h)
 		}
 	}
-	request("GET", projectA+"/export", "exporter", "", 404)
+	request("GET", projectA+"/export", "exporter", "", 400)
 	request("GET", projectA+"/events", "reader", "", 400)
 	for _, path := range []string{
-		"/query", "/events", "/tail", "/timeline", "/timeline/watch", "/statusz", "/ready", "/checkpointz", "/metrics",
+		"/query", "/events", "/tail", "/timeline", "/timeline/watch", "/export", "/statusz", "/ready", "/checkpointz", "/metrics",
 		projectA + "/query/", projectA + "//query", "/projects/%61/query", "/projects/a%2Fb/query", "/projects/a/../a/query",
 		projectA, projectA + "//", "/projects/%61/", projectA + "/ui/search.js", "/ui/%73earch.js", "/ui/search.js/",
 	} {

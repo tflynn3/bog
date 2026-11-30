@@ -89,8 +89,8 @@
     </div>
     <button type="submit">Search timeline</button>
   </form>
-  {{if and .Searched (not .Prefix)}}
-  <form id="timeline-report-form" method="post" action="/timeline/report">
+  {{if and .Searched .CanReport}}
+  <form id="timeline-report-form" method="post" action="{{.Prefix}}/timeline/report">
     <input type="hidden" name="start" value="{{.Start}}">
     <input type="hidden" name="end" value="{{.End}}">
     <input type="hidden" name="key" value="{{.Key}}">
@@ -101,7 +101,7 @@
     {{if .Searched}}
     <header class="timeline-report-actions">
       <h2>Results</h2>
-      {{if not .Prefix}}<button type="submit" {{if not .Rows}}disabled{{end}}>Download incident report</button>{{end}}
+      {{if .CanReport}}<button type="submit" {{if not .Rows}}disabled{{end}}>Download incident report</button>{{end}}
     </header>
     {{else}}
     <h2>Results</h2>
@@ -132,7 +132,7 @@
                     </div>
                   </div>
                 </details>
-                {{if not $.Prefix}}<label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"> Include in report</label>{{end}}
+                {{if $.CanReport}}<label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"> Include in report</label>{{end}}
               </td>
             </tr>
             {{if .HasNext}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}
@@ -144,7 +144,7 @@
       <p>Choose an identifier and time range to search.</p>
     {{end}}
   </section>
-  {{if and .Searched (not .Prefix)}}</form>{{end}}
+  {{if and .Searched .CanReport}}</form>{{end}}
 </main>
 </body>
 </html>

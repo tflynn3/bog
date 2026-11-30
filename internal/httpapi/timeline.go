@@ -17,6 +17,7 @@ func parseTimelineQuery(r *http.Request) (timelineView, PageFilter, error) {
 	}
 	v, filter, err := parseTimelineFilter(values)
 	v.Prefix = browserProjectPrefix(r.Context())
+	v.CanReport = v.Prefix == "" || projectExportAccessFor(r.Context()).policy != nil
 	return v, filter, err
 }
 

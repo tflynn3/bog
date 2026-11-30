@@ -64,6 +64,7 @@ type projectCursorScopeKey struct{}
 
 type projectCursorScope struct {
 	account, project string
+	export           bool
 }
 
 func projectCursorScopeFor(ctx context.Context) projectCursorScope {
@@ -80,7 +81,11 @@ func (a *API) scopedCursorMAC(payload []byte, scope projectCursorScope) []byte {
 	if scope.project == "" {
 		mac.Write([]byte("bog-cursor-v1\x00"))
 	} else {
-		mac.Write([]byte("bog-project-cursor-v1\x00"))
+		if scope.export {
+			mac.Write([]byte("bog-project-export-cursor-v1\x00"))
+		} else {
+			mac.Write([]byte("bog-project-cursor-v1\x00"))
+		}
 		// Config validation excludes embedded NUL in both identifiers.
 		mac.Write([]byte(scope.account))
 		mac.Write([]byte{0})

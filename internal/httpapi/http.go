@@ -114,6 +114,11 @@ func (a *API) handler(concurrency int) http.Handler {
 	queryRoutes := http.NewServeMux()
 	admitted := queryAdmission(concurrency, queryRoutes)
 	a.registerInvestigationRoutes(mux, queryRoutes, admitted)
+	a.registerTimelineReport(mux, queryRoutes, admitted)
+	return mux
+}
+
+func (a *API) registerTimelineReport(mux, queryRoutes *http.ServeMux, admitted http.Handler) {
 	queryRoutes.HandleFunc("/timeline/report", a.timelineReport)
 	mux.HandleFunc("/timeline/report", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -123,7 +128,6 @@ func (a *API) handler(concurrency int) http.Handler {
 		}
 		admitted.ServeHTTP(w, r)
 	})
-	return mux
 }
 
 // The outer mux selects methods before admission. The inner mux uses the

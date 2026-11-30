@@ -73,7 +73,11 @@ func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes,
 		a.ingestBytes = &project.ingestBytes
 		a.fatal = project.uncertainAppend
 		mux, queries := http.NewServeMux(), http.NewServeMux()
-		a.registerInvestigationRoutes(mux, queries, queryAdmissionWithSlots(project.querySlots, queries))
+		admitted := queryAdmissionWithSlots(project.querySlots, queries)
+		a.registerInvestigationRoutes(mux, queries, admitted)
+		a.registerTimelineReport(mux, queries, admitted)
+		queries.HandleFunc("/export", a.query)
+		mux.Handle("/export", queryGET(admitted))
 		a.routes = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if projectCursorScopeFor(r.Context()).project == "" {
 				http.NotFound(w, r)

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"html/template"
 	"io"
@@ -19,7 +20,13 @@ var timelineTemplate = parseTimelineTemplate("timeline.html")
 
 func parseTimelineTemplate(name string) *template.Template {
 	return template.Must(template.New(name).
-		Funcs(template.FuncMap{"pivot": timelinePivot, "rawChunks": timelineRawChunks, "reportRowID": timelineReportRowID}).
+		Funcs(template.FuncMap{
+			"pivot":            timelinePivot,
+			"rawChunks":        timelineRawChunks,
+			"reportRowID":      timelineReportRowID,
+			"rawContainsNUL":   timelineRawContainsNUL,
+			"rawPayloadChunks": timelineRawPayloadChunks,
+		}).
 		ParseFS(browserAssets, "browser/"+name, "browser/timeline-fields.html"))
 }
 
@@ -29,6 +36,11 @@ type timelineView struct {
 	Start, End, Key, Value   string
 	Rows                     []timelineRow
 	Omitted, Searched, Watch bool
+}
+
+type timelineReportView struct {
+	timelineView
+	RestoreRawLines bool
 }
 
 func timelinePivot(start, end, key, value string) string {
@@ -66,6 +78,26 @@ func timelineRawChunks(line string) iter.Seq[template.HTML] {
 	}
 }
 
+func timelineRawContainsNUL(line string) bool {
+	return strings.IndexByte(line, 0) >= 0
+}
+
+func timelineRawPayloadChunks(line string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		// HTML parsing drops or replaces NUL. Encode the original UTF-8 bytes
+		// in an attribute and let the offline report restore them as text.
+		// Multiples of three keep Base64 padding at the end of the attribute.
+		const chunkBytes = timelineRawChunkBytes - timelineRawChunkBytes%3
+		for len(line) > 0 {
+			n := min(len(line), chunkBytes)
+			if !yield(base64.URLEncoding.EncodeToString([]byte(line[:n]))) {
+				return
+			}
+			line = line[n:]
+		}
+	}
+}
+
 func (a *API) renderTimeline(w http.ResponseWriter, v timelineView, memory *queryReservation, work *store.QueryWork) {
 	body, err := a.prepareTimelineHTML(timelineTemplate, v, memory, work)
 	if err != nil {
@@ -80,10 +112,21 @@ func (a *API) prepareTimelineHTML(page *template.Template, v timelineView, memor
 	// can hold escaped fields, percent-encoded pivots, and formatter copies.
 	largestText := max(timelineEscapedTextBytes(v.Value), timelineEscapedTextBytes(v.Start), timelineEscapedTextBytes(v.End))
 	var largestRawChunk, largestID uint64
+	report := page == timelineReportTemplate
+	restoreRawLines := false
 	for _, row := range v.Rows {
-		if err := work.Charge(queryDeliveryWork(len(row.Row.Line)+len(row.Previous)+len(row.Next)),
-			1+cursorBlockWork(len(row.Position))); err != nil {
+		rawWork := queryDeliveryWork(len(row.Row.Line) + len(row.Previous) + len(row.Next))
+		if report {
+			// Reserve the raw input passes for NUL detection here and in
+			// the template, and for escaping or Base64 encoding.
+			rawWork *= 3
+		}
+		if err := work.Charge(rawWork, 1+cursorBlockWork(len(row.Position))); err != nil {
 			return nil, err
+		}
+		if report && !restoreRawLines {
+			restoreRawLines = timelineRawContainsNUL(row.Row.Line) ||
+				timelineRawContainsNUL(row.Previous) || timelineRawContainsNUL(row.Next)
 		}
 		largestRawChunk = max(largestRawChunk, uint64(min(timelineRawChunkBytes,
 			max(len(row.Row.Line), len(row.Previous), len(row.Next)))))
@@ -104,13 +147,18 @@ func (a *API) prepareTimelineHTML(page *template.Template, v timelineView, memor
 	defer scratch.release()
 	pivotBytes := 32 * (largestID + uint64(len(v.Start)+len(v.End)))
 	// Each input byte expands to at most five output bytes. Allow for the
-	// replacer's buffer and string, plus template formatting and write copies.
+	// encoder's buffer and string, plus template formatting and write copies.
+	// Base64 chunks fit the same allowance, including the input byte slice.
 	rawScratch := 4 * 5 * largestRawChunk
 	if err := scratch.grow(2048 + max(rawScratch, 8*largestText, pivotBytes)); err != nil {
 		return nil, err
 	}
 	body := timelineBuffer{limit: a.maxResponseBytes, memory: memory, work: work}
-	if err := page.Execute(&body, v); err != nil {
+	var data any = v
+	if report {
+		data = timelineReportView{v, restoreRawLines}
+	}
+	if err := page.Execute(&body, data); err != nil {
 		return nil, err
 	}
 	scratch.release()

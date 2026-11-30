@@ -51,14 +51,32 @@
       <h2><time datetime="{{$ts}}">{{$ts}}</time></h2>
       <table aria-label="Raw lines">
         <tbody>
-          {{if .HasPrevious}}<tr><th scope="row">Previous</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
-          <tr class="report-match"><th scope="row">Match</th><td>{{template "rawLine" .Row.Line}}</td></tr>
-          {{if .HasNext}}<tr><th scope="row">Next</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}
+          {{if .HasPrevious}}<tr><th scope="row">Previous</th><td>{{template "reportRawLine" .Previous}}</td></tr>{{end}}
+          <tr class="report-match"><th scope="row">Match</th><td>{{template "reportRawLine" .Row.Line}}</td></tr>
+          {{if .HasNext}}<tr><th scope="row">Next</th><td>{{template "reportRawLine" .Next}}</td></tr>{{end}}
         </tbody>
       </table>
       {{if .Event.ClassUID}}{{template "ocsfFields" .Event}}{{end}}
     </article>
     {{end}}
   </main>
+  {{if .RestoreRawLines}}
+  <script>
+    (() => {
+      const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+      for (const line of document.querySelectorAll('pre[data-raw-line]')) {
+        const encoded = line.dataset.rawLine.replaceAll('-', '+').replaceAll('_', '/');
+        line.textContent = decoder.decode(Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0)));
+      }
+    })();
+  </script>
+  {{end}}
 </body>
 </html>
+{{define "reportRawLine" -}}
+  {{if rawContainsNUL . -}}
+    <pre data-raw-line="{{range rawPayloadChunks .}}{{.}}{{end}}"></pre>
+  {{- else -}}
+    {{template "rawLine" .}}
+  {{- end}}
+{{- end}}

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,9 +21,11 @@ import (
 
 func TestShippedIncidentReport(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "bog")
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+	buildCtx, cancelBuild := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancelBuild()
+	build := exec.CommandContext(buildCtx, "go", "build", "-o", binary, ".")
+	build.WaitDelay = 2 * time.Second
+	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build bog: %v\n%s", err, out)
 	}
 
@@ -113,43 +116,88 @@ func TestShippedIncidentReport(t *testing.T) {
 		}
 		client, p := startTimelineTestServer(t, binary)
 		filter := url.Values{"start": {"2026-01-02T00:00:00Z"}, "end": {""}, "key": {"request"}, "value": {"r+&%界"}}
-		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		destination := t.TempDir()
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, python, "-c", shippedTimelineReportDriver, chromium, client.base, filter.Encode(), t.TempDir())
-		cmd.WaitDelay = 2 * time.Second
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("download and open incident report in Chromium: %v (context: %v)\n%s", err, ctx.Err(), out)
+		run := func(stage string) {
+			t.Helper()
+			cmd := exec.CommandContext(ctx, python, "-c", shippedTimelineReportDriver, chromium, client.base, filter.Encode(), destination, stage)
+			cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+			cmd.WaitDelay = 4 * time.Second
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s incident report in Chromium: %v (context: %v)\n%s", stage, err, ctx.Err(), out)
+			}
 		}
+		run("download")
 		stopTimelineTestServer(t, p)
+		run("open")
 	})
 }
 
 const shippedTimelineReportDriver = `
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-chromium, origin, query, destination = sys.argv[1:]
+chromium, origin, query, destination, stage = sys.argv[1:]
 artifact_dir = Path(os.environ.get("BOG_UI_ARTIFACTS_DIR") or destination)
 timeline = origin + "/timeline?" + query
 rows = "#timeline-results > article"
 report_file = Path(destination) / "incident-report.html"
+no_script_file = Path(destination) / "no-script.html"
 stamp = lambda second: f"2026-01-02T00:00:0{second}Z"
 initial = '192.0.2.7 - - [02/Jan/2026:00:00:03 +0000] "GET /orders?request_id=r%2B%26%25%E7%95%8C HTTP/1.1" 503 531'
-backfill = "  request_id=r+&%界 phase=queued  "
-neighbor = '\nnonmatching <script>alert("literal")</script> & "quotes"\r\n' + "x" * 540
+backfill = '\n  request_id=r+&%界 phase=queued <b>rétry</b> \r\n'
+neighbor = '\ufeff\nprevious \x00<script>alert("literal")</script> & "🦉"\r\n' + "x" * 540
+tied = '\nrequest_id=r+&%界 phase=tied \x00<b>rétry</b>\r\n'
+after = '\nnext \x00<img src="https://example.invalid/pixel"> 🦉\r\n'
+filters = {"start": stamp(0), "end": "", "key": "request", "value": "r+&%界"}
 
-with sync_playwright() as pw:
-    browser = pw.chromium.launch(executable_path=chromium, args=["--disable-dev-shm-usage"])
-    try:
-        page = browser.new_page(viewport={"width": 1280, "height": 800}, accept_downloads=True)
+def terminate(signum, frame):
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGTERM, terminate)
+
+def report_form(page, count):
+    form = page.locator('form[method="post"][action="/timeline/report"]')
+    expect(form).to_have_count(1)
+    expect(form.locator('input[type="hidden"]')).to_have_count(len(filters))
+    for name, value in filters.items():
+        control = form.locator(f'input[type="hidden"][name="{name}"]')
+        expect(control).to_have_count(1)
+        expect(control).to_have_value(value)
+    expect(form.locator('input[type="checkbox"][name="row"]')).to_have_count(count)
+    expect(form.locator('.timeline-context input')).to_have_count(0)
+    return form
+
+def edit_search(page):
+    search = page.locator('form[method="get"][action="/timeline"]')
+    search.locator('[name="start"]').fill(stamp(4))
+    search.locator('[name="end"]').fill(stamp(5))
+    search.locator('[name="key"]').select_option("host")
+    search.locator('[name="value"]').fill("unsubmitted")
+
+def download_report(page, form, path):
+    with page.expect_download() as download_event:
+        form.get_by_role("button", name="Download incident report").click()
+    download = download_event.value
+    assert download.suggested_filename == report_file.name, download.suggested_filename
+    download.save_as(path)
+
+def collect_errors(page, errors):
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
+
+def download_reports(browser):
+    with browser.new_context(viewport={"width": 1280, "height": 800}, accept_downloads=True) as live:
+        page = live.new_page()
         page.set_default_timeout(6000)
         errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
+        collect_errors(page, errors)
 
         def ingest(*entries):
             body = "".join(json.dumps({"ts": stamp(second), "line": line}) + "\n" for second, line in entries)
@@ -159,24 +207,35 @@ with sync_playwright() as pw:
         ingest((3, initial))
         response = page.goto(timeline)
         assert response.status == 200, response.status
-        form = page.locator('form[method="post"][action="/timeline/report"]')
-        expect(form).to_have_count(1)
-        selected = page.locator(rows).filter(has=page.locator(f'time[datetime="{stamp(3)}"]'))
-        checkbox = selected.get_by_role("checkbox", name="Include in report")
+        form = report_form(page, 1)
+        selected = page.locator(rows).first
+        stable_id = selected.get_attribute("data-row-id")
+        selected = page.locator(f'{rows}[data-row-id="{stable_id}"]')
+        match = selected.locator(".timeline-raw-block:not(.timeline-context)")
+        checkbox = match.get_by_role("checkbox", name="Include in report")
         checkbox.check()
         token = checkbox.get_attribute("value")
         selected.get_by_text("Details", exact=True).click()
+        match.evaluate("row => { window.originalMatch = row; }")
 
         page.get_by_role("button", name="Watch", exact=True).click()
         expect(page.get_by_role("status")).to_have_text("Watching")
-        ingest((1, backfill), (2, neighbor))
-        expect(page.locator(rows + " time")).to_have_text([stamp(1), stamp(3)], timeout=10000)
+        ingest((1, backfill), (2, neighbor), (3, tied), (4, after))
+        expect(page.locator(rows + " time")).to_have_text([stamp(1), stamp(3), stamp(3)], timeout=10000)
+        report_form(page, 3)
         expect(checkbox).to_be_checked()
         expect(checkbox).to_have_value(token)
         expect(selected.locator("details")).to_have_js_property("open", True)
-        first = page.locator(rows).first.get_by_role("checkbox", name="Include in report")
-        expect(first).not_to_be_checked()
-        first.check()
+        assert match.evaluate("row => row === window.originalMatch"), "context repair remounted Match"
+        context_lines = selected.locator(".timeline-context pre")
+        expect(context_lines).to_have_count(2)
+        assert context_lines.first.text_content().startswith("\ufeff\nprevious ")
+        assert context_lines.last.text_content().startswith("\nrequest_id=r+&%界 ")
+        for index in (0, 2):
+            new = page.locator(rows).nth(index).locator(".timeline-raw-block:not(.timeline-context)")
+            new_checkbox = new.get_by_role("checkbox", name="Include in report")
+            expect(new_checkbox).not_to_be_checked()
+            new_checkbox.check()
         page.get_by_role("button", name="Stop Watch").click()
         if artifact_dir.is_dir():
             page.screenshot(path=artifact_dir / "05-timeline-report-selection.png")
@@ -186,53 +245,76 @@ with sync_playwright() as pw:
             page.screenshot(path=artifact_dir / "05-timeline-report-selection-mobile.png")
         page.set_viewport_size({"width": 1280, "height": 800})
 
-        # Editing the search form does not change the displayed snapshot's filter.
-        page.get_by_label("Value", exact=True).fill("unsubmitted")
+        edit_search(page)
+        report_form(page, 3)
         data = form.evaluate("(form) => Array.from(new FormData(form).entries())")
-        assert dict(data) == {"start": stamp(0), "end": "", "key": "request", "value": "r+&%界", "row": token}, data
-        assert data.count(["row", token]) == 1 and sum(name == "row" for name, _ in data) == 2, data
-        with page.expect_download() as download_event:
-            form.get_by_role("button", name="Download incident report").click()
-        download = download_event.value
-        assert download.suggested_filename == report_file.name, download.suggested_filename
-        download.save_as(report_file)
+        assert {name: value for name, value in data if name != "row"} == filters, data
+        tokens = [value for name, value in data if name == "row"]
+        assert len(set(tokens)) == 3 and tokens[1] == token, data
+        download_report(page, form, report_file)
         assert not errors, errors
 
-        for width, height in [(1280, 800), (390, 844)]:
-            with browser.new_context(viewport={"width": width, "height": height}, offline=True) as offline:
-                saved = offline.new_page()
-                requests = []
-                saved.on("request", lambda request: requests.append(request.url))
-                saved.on("pageerror", lambda error: errors.append(str(error)))
-                saved.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
-                saved.goto(report_file.as_uri())
-                expect(saved.get_by_role("heading", name="Incident report", exact=True)).to_be_visible()
-                expect(saved.locator("article time")).to_have_text([stamp(1), stamp(3)])
-                assert saved.locator("article").evaluate_all("""articles => articles.map(
-                    article => Array.from(article.querySelectorAll('tr'),
-                        tr => [tr.querySelector('th').textContent, tr.querySelector('pre').textContent]))""") == [
-                    [["Match", backfill], ["Next", neighbor]],
-                    [["Previous", neighbor], ["Match", initial]]
-                ]
-                fields = saved.locator("article").last
-                for name, value in {"class_uid": "4002", "http_response.code": "503", "src_endpoint.ip": "192.0.2.7"}.items():
-                    expect(fields.locator("dt").get_by_text(name, exact=True).locator("xpath=following-sibling::dd[1]")).to_have_text(value)
-                expect(saved.locator("script, link, img, iframe")).to_have_count(0)
-                assert requests == [report_file.as_uri()], requests
-                assert saved.evaluate("document.documentElement.scrollWidth === innerWidth")
-                assert not errors, errors
-                if artifact_dir.is_dir():
-                    saved.screenshot(path=artifact_dir / f"06-incident-report-{width}.png")
+    with browser.new_context(java_script_enabled=False, accept_downloads=True) as no_script:
+        page = no_script.new_page()
+        page.set_default_timeout(6000)
+        response = page.goto(timeline)
+        assert response.status == 200, response.status
+        form = report_form(page, 3)
+        for row in page.locator(rows).all():
+            expect(row.locator("tr:not(.timeline-context) input[name=row]")).to_have_count(1)
+        page.locator(rows).last.locator("tr:not(.timeline-context) input[name=row]").check()
+        edit_search(page)
+        report_form(page, 3)
+        download_report(page, form, no_script_file)
 
-        # The static form also submits the filter when scripting is disabled.
-        with browser.new_context(java_script_enabled=False, accept_downloads=True) as no_script:
-            page = no_script.new_page()
-            response = page.goto(timeline)
-            assert response.status == 200, response.status
-            page.locator(rows).last.get_by_role("checkbox", name="Include in report").check()
-            with page.expect_download() as download_event:
-                page.get_by_role("button", name="Download incident report").click()
-            assert download_event.value.suggested_filename == report_file.name
+def inspect_reports(browser):
+    tied_context = [["Previous", initial], ["Match", tied], ["Next", after]]
+    for width, height in [(1280, 800), (390, 844)]:
+        with browser.new_context(viewport={"width": width, "height": height}, offline=True) as offline:
+            offline.route("http://**/*", lambda route: route.abort())
+            offline.route("https://**/*", lambda route: route.abort())
+            for path, times, contexts in [
+                (report_file, [stamp(1), stamp(3), stamp(3)], [
+                    [["Match", backfill], ["Next", neighbor]],
+                    [["Previous", neighbor], ["Match", initial], ["Next", tied]],
+                    tied_context,
+                ]),
+                (no_script_file, [stamp(3)], [tied_context]),
+            ]:
+                saved = offline.new_page()
+                try:
+                    requests, errors = [], []
+                    saved.on("request", lambda request: requests.append(request.url))
+                    collect_errors(saved, errors)
+                    saved.goto(path.as_uri())
+                    expect(saved.get_by_role("heading", name="Incident report", exact=True)).to_be_visible()
+                    expect(saved.locator("article time")).to_have_text(times)
+                    actual = saved.locator("article").evaluate_all("""articles => articles.map(
+                        article => Array.from(article.querySelectorAll('tr'),
+                            tr => [tr.querySelector('th').textContent, tr.querySelector('pre').textContent]))""")
+                    assert actual == contexts, actual
+                    expect(saved.locator("link, img, iframe, pre *")).to_have_count(0)
+                    expect(saved.locator("script")).to_have_count(1)
+                    assert requests == [path.as_uri()], requests
+                    assert saved.evaluate("document.documentElement.scrollWidth === innerWidth")
+                    assert not errors, errors
+                    if path == report_file:
+                        fields = saved.locator("article").nth(1)
+                        for name, value in {"class_uid": "4002", "http_request.url.path": "/orders",
+                                            "http_response.code": "503", "src_endpoint.ip": "192.0.2.7"}.items():
+                            expect(fields.locator("dt").get_by_text(name, exact=True).locator("xpath=following-sibling::dd[1]")).to_have_text(value)
+                        if artifact_dir.is_dir():
+                            saved.screenshot(path=artifact_dir / f"06-incident-report-{width}.png")
+                finally:
+                    saved.close()
+
+with sync_playwright() as pw:
+    browser = pw.chromium.launch(executable_path=chromium, args=["--disable-dev-shm-usage"])
+    try:
+        if stage == "download":
+            download_reports(browser)
+        else:
+            inspect_reports(browser)
     finally:
         browser.close()
 `

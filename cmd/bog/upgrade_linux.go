@@ -23,11 +23,13 @@ import (
 type upgradeFlags struct {
 	exportStopped bool
 	reference     string
+	backupDir     string
 }
 
 func (u *upgradeFlags) register(fs *flag.FlagSet) {
 	fs.BoolVar(&u.exportStopped, "export-stopped", false, "export committed history from a stopped database as NDJSON and exit")
 	fs.StringVar(&u.reference, "verify-upgrade-from", "", "verify a stopped database copy against an NDJSON file before listening")
+	fs.StringVar(&u.backupDir, "backup-dir", "", "existing directory for live backup publication on a trusted HTTP listener")
 }
 
 func (u upgradeFlags) validate(fs *flag.FlagSet, checkStorage bool) error {

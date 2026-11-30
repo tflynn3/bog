@@ -1,0 +1,78 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+
+	"bog/internal/backup"
+	"bog/internal/checkpoint"
+	"bog/internal/wal"
+)
+
+type backupRecoveryView struct{ *recoveryView }
+
+func (v backupRecoveryView) Point() backup.RecoveryPoint {
+	return backup.RecoveryPoint(v.recoveryView.Point())
+}
+
+func (s *retained) exportBackup(ctx context.Context, destination string) (receipt backup.Receipt, err error) {
+	s.mu.Lock()
+	view, err := s.pinLocked(ctx)
+	s.mu.Unlock()
+	if err != nil {
+		return backup.Receipt{}, err
+	}
+	defer func() {
+		if closeErr := view.close(); closeErr != nil {
+			receipt = backup.Receipt{}
+			err = errors.Join(err, fmt.Errorf("release backup capture: %w", closeErr))
+		}
+		s.signalMaintenance()
+	}()
+
+	size := view.point.CommittedEnd - view.point.CoveredOffset
+	if size < 0 || size > wal.MaxTailBytes {
+		return backup.Receipt{}, fmt.Errorf("backup suffix size %d outside WAL limit: %w", size, checkpoint.ErrExhausted)
+	}
+	// Retained captures already carry the exact digest from the selector.
+	// The ordinary WAL needs one streaming pass over its pinned suffix.
+	if view.name == ordinaryManifest {
+		view.point.SuffixSHA256, err = digestBackupSuffix(ctx, &view.recoveryView, size)
+		if err != nil {
+			return backup.Receipt{}, fmt.Errorf("hash ordinary backup suffix: %w", err)
+		}
+	}
+	return backup.ExportRecoveryViewWithReceipt(ctx, backupRecoveryView{&view.recoveryView}, destination, wal.MaxTailBytes)
+}
+
+func digestBackupSuffix(ctx context.Context, view *recoveryView, size int64) (_ [sha256.Size]byte, err error) {
+	r, err := view.OpenSuffix()
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	defer func() { err = errors.Join(err, r.Close()) }()
+	h := sha256.New()
+	n, err := io.Copy(h, backupContextReader{ctx, r})
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	if n != size {
+		return [sha256.Size]byte{}, io.ErrUnexpectedEOF
+	}
+	return [sha256.Size]byte(h.Sum(nil)), ctx.Err()
+}
+
+type backupContextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r backupContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}

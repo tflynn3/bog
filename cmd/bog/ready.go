@@ -33,6 +33,9 @@ func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File,
 	mux.HandleFunc("/metrics", api.MetricsHandler(metricsGaugeProvider(handler.Snapshot, processRSS)))
 	mux.Handle("/tail", liveHandler(ctx, s.wal))
 	mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
+	if c.upgrade.backupDir != "" {
+		mux.HandleFunc("/backups", newBackupHandler(ctx, c.upgrade.backupDir, s.exportBackup))
+	}
 	if capacity {
 		mux.HandleFunc("/_capacity/compaction", s.compactionHandler(api))
 	}

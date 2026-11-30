@@ -3,7 +3,6 @@ package backup
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -35,13 +34,6 @@ type RecoveryView interface {
 
 type segmentOpener interface {
 	OpenSegment(name string) (io.ReadCloser, error)
-}
-
-// Receipt identifies a published bundle by its total recovered row count and
-// the lowercase hexadecimal SHA-256 of the complete bog.backup metadata file.
-type Receipt struct {
-	Rows          uint64 `json:"rows"`
-	RecoveryPoint string `json:"recovery_point"`
 }
 
 // ValidDestinationName reports whether name is a single directory basename
@@ -112,7 +104,7 @@ func exportRecoveryView(ctx context.Context, view RecoveryView, destination stri
 		return Receipt{}, err
 	}
 	sum := sha256.Sum256(encoded)
-	return Receipt{Rows: m.committedOrdinal, RecoveryPoint: hex.EncodeToString(sum[:])}, nil
+	return newReceipt(point.CommittedOrdinal, sum), nil
 }
 
 type cancellableReadCloser struct {

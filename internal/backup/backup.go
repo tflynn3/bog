@@ -116,7 +116,11 @@ type Receipt struct {
 }
 
 func (i image) receipt() Receipt {
-	return Receipt{Rows: i.recoveredOrdinal, RecoveryPoint: hex.EncodeToString(i.metadataDigest[:])}
+	return newReceipt(i.recoveredOrdinal, i.metadataDigest)
+}
+
+func newReceipt(rows uint64, metadataDigest [sha256.Size]byte) Receipt {
+	return Receipt{Rows: rows, RecoveryPoint: hex.EncodeToString(metadataDigest[:])}
 }
 
 func inspect(root *os.Root) (image, error) {

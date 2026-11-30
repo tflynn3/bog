@@ -37,6 +37,7 @@ type timelineView struct {
 	Prefix                              string
 	Rows                                []timelineRow
 	Omitted, Searched, Watch, CanReport bool
+	Shared                              bool
 }
 
 type timelineReportView struct {
@@ -109,6 +110,10 @@ func (a *API) renderTimeline(w http.ResponseWriter, v timelineView, memory *quer
 }
 
 func (a *API) prepareTimelineHTML(page *template.Template, v timelineView, memory *queryReservation, work *store.QueryWork) ([]byte, error) {
+	return prepareTimelineHTML(page, v, memory, work, a.maxResponseBytes)
+}
+
+func prepareTimelineHTML(page *template.Template, v timelineView, memory *queryReservation, work *store.QueryWork, maxResponseBytes int) ([]byte, error) {
 	// Raw text reaches the template one chunk at a time. Other expressions
 	// can hold escaped fields, percent-encoded pivots, and formatter copies.
 	largestText := max(timelineEscapedTextBytes(v.Value), timelineEscapedTextBytes(v.Start), timelineEscapedTextBytes(v.End))
@@ -117,7 +122,7 @@ func (a *API) prepareTimelineHTML(page *template.Template, v timelineView, memor
 	restoreRawLines := false
 	for _, row := range v.Rows {
 		rawWork := queryDeliveryWork(len(row.Row.Line) + len(row.Previous) + len(row.Next))
-		if report {
+		if report || v.Shared {
 			// Reserve the raw input passes for NUL detection here and in
 			// the template, and for escaping or Base64 encoding.
 			rawWork *= 3
@@ -154,7 +159,7 @@ func (a *API) prepareTimelineHTML(page *template.Template, v timelineView, memor
 	if err := scratch.grow(2048 + max(rawScratch, 8*largestText, pivotBytes)); err != nil {
 		return nil, err
 	}
-	body := timelineBuffer{limit: a.maxResponseBytes, memory: memory, work: work}
+	body := timelineBuffer{limit: maxResponseBytes, memory: memory, work: work}
 	var data any = v
 	if report {
 		data = timelineReportView{v, restoreRawLines}

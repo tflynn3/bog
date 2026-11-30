@@ -71,6 +71,7 @@ var projectListPage = template.Must(template.New("projects").Parse(`<!doctype ht
 <body>
   <main>
     <h1>Projects</h1>
+    {{if .Timeline}}<nav><a href="/projects/timeline">Incident timeline</a></nav>{{end}}
     {{if .Projects}}<ul>{{range .Projects}}
       <li><a href="/projects/{{.}}/">{{.}}</a></li>{{end}}
     </ul>{{else}}<p>No projects available.</p>{{end}}
@@ -127,12 +128,10 @@ func (h *projectHandler) listProjects(w http.ResponseWriter, r *http.Request, na
 	var page struct {
 		Projects []string
 		Status   *installationStatusView
+		Timeline bool
 	}
-	for _, id := range h.ids {
-		if _, err := h.policy.AdmitQuery(name, ProjectScope(id)); err == nil && h.projects[id].API != nil {
-			page.Projects = append(page.Projects, id)
-		}
-	}
+	page.Projects = h.searchableProjects(name)
+	page.Timeline = h.timeline != nil && len(page.Projects) != 0
 	if monitor && h.status != nil {
 		snapshot, err := h.status(r.Context())
 		if err != nil {

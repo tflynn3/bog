@@ -16,6 +16,15 @@ type timelineWatchMatch struct {
 	position, previous, next TimelineWatchPosition
 }
 
+// ProjectID reads the project qualifier from a combined timeline row ID.
+func (r timelineRow) ProjectID() string {
+	project, position, _ := strings.Cut(string(r.Position), "/")
+	if strings.Contains(position, "/") {
+		return project
+	}
+	return ""
+}
+
 // The source strings and projections in a window are immutable. A delta
 // edits a separately admitted copy of the window, so refusal leaves the
 // previous complete chunk available for retry.
@@ -43,7 +52,7 @@ func (w *timelineWatchWindow) close() {
 	w.memory.release()
 }
 
-func (w *timelineWatchWindow) project(raw TimelineWatchRow, key, value string, work *store.QueryWork) (timelineWatchMatch, error) {
+func (w *timelineWatchWindow) project(raw TimelineWatchRow, key, value, project string, work *store.QueryWork) (timelineWatchMatch, error) {
 	if err := work.Charge(1, queryDeliveryWork(len(raw.Line))); err != nil {
 		return timelineWatchMatch{}, err
 	}
@@ -59,6 +68,9 @@ func (w *timelineWatchWindow) project(raw TimelineWatchRow, key, value string, w
 	}
 	pos := raw.Position
 	id := pos.Time.Format(time.RFC3339Nano) + "/" + strconv.FormatUint(pos.Ordinal, 10)
+	if project != "" {
+		id = project + "/" + id
+	}
 	bytes := timelineRowOverhead + 2*uint64(len(line)) + uint64(len(id))
 	for _, values := range ids {
 		bytes += uint64(cap(values)) * timelineStringHeaderBytes
@@ -92,30 +104,36 @@ func (w *timelineWatchWindow) setNeighbor(match *timelineWatchMatch, row Timelin
 }
 
 func (w *timelineWatchWindow) baseline(ctx context.Context, capture TimelineWatchCapture, filter PageFilter, v timelineView, work *store.QueryWork) error {
+	return w.baselineProject(ctx, capture, filter, v, work, "")
+}
+
+func (w *timelineWatchWindow) baselineProject(ctx context.Context, capture TimelineWatchCapture, filter PageFilter, v timelineView, work *store.QueryWork, project string) error {
 	var previous TimelineWatchRow
+	var pending timelineWatchMatch
 	hasPrevious := false
 	scratch := queryReservation{budget: w.memory.budget}
 	defer scratch.release()
-	return capture.Baseline(ctx, filter, work, func(raw TimelineWatchRow) error {
-		if n := len(w.matches); n != 0 && !w.matches[n-1].HasNext {
-			if err := w.setNeighbor(&w.matches[n-1], raw, false); err != nil {
+	// Finish each match's context before merging it into the window. The
+	// preceding and following raw rows always belong to this capture.
+	err := capture.Baseline(ctx, filter, work, func(raw TimelineWatchRow) error {
+		if pending.IDs != nil {
+			if err := w.setNeighbor(&pending, raw, false); err != nil {
+				return err
+			}
+			if err := w.insertBaseline(pending, work); err != nil {
 				return err
 			}
 		}
-		match, err := w.project(raw, v.Key, v.Value, work)
+		match, err := w.project(raw, v.Key, v.Value, project, work)
 		if err != nil {
 			return err
 		}
-		if match.IDs != nil {
-			if hasPrevious {
-				if err := w.setNeighbor(&match, previous, true); err != nil {
-					return err
-				}
-			}
-			if err := w.insert(len(w.matches), match); err != nil {
+		if match.IDs != nil && hasPrevious {
+			if err := w.setNeighbor(&match, previous, true); err != nil {
 				return err
 			}
 		}
+		pending = match
 		n := uint64(len(raw.Line))
 		if err := scratch.grow(n); err != nil {
 			return err
@@ -125,6 +143,30 @@ func (w *timelineWatchWindow) baseline(ctx context.Context, capture TimelineWatc
 		hasPrevious = true
 		return nil
 	})
+	if err == nil && pending.IDs != nil {
+		err = w.insertBaseline(pending, work)
+	}
+	return err
+}
+
+func (w *timelineWatchWindow) insertBaseline(match timelineWatchMatch, work *store.QueryWork) error {
+	i := len(w.matches)
+	if project := match.ProjectID(); project != "" {
+		i = sort.Search(i, func(i int) bool {
+			other := w.matches[i]
+			if order := other.position.Time.Compare(match.position.Time); order != 0 {
+				return order > 0
+			}
+			if id := other.ProjectID(); id != project {
+				return id > project
+			}
+			return other.position.Ordinal >= match.position.Ordinal
+		})
+		if err := work.Charge(8, uint64(len(w.matches)-i)); err != nil {
+			return err
+		}
+	}
+	return w.insert(i, match)
 }
 
 func (w *timelineWatchWindow) insert(i int, match timelineWatchMatch) error {
@@ -183,7 +225,7 @@ func (w *timelineWatchWindow) addDelta(raw TimelineWatchRow, baseline uint64, v 
 	if i == 0 && w.omitted {
 		return changed, nil // This row cannot enter the newest-100 window.
 	}
-	match, err := w.project(raw, v.Key, v.Value, work)
+	match, err := w.project(raw, v.Key, v.Value, "", work)
 	if err != nil || match.IDs == nil {
 		return changed, err
 	}

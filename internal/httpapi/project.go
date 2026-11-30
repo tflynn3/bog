@@ -53,6 +53,7 @@ type projectHandler struct {
 	ids      []string
 	browser  http.Handler
 	status   InstallationStatusProvider
+	timeline *projectTimeline
 }
 
 // ProjectAccount holds the startup credential and installation-wide permission.
@@ -80,6 +81,20 @@ func NewProjectHandler(policy *streampolicy.Engine, credentials map[string][sha2
 
 // NewProjectHandlerWithStatus also exposes installation status to monitors.
 func NewProjectHandlerWithStatus(policy *streampolicy.Engine, accounts map[string]ProjectAccount, projects map[string]ProjectHandlers, status InstallationStatusProvider) http.Handler {
+	return newProjectHandler(policy, accounts, projects, status)
+}
+
+// NewProjectHandlerWithTimeline serves the shared incident timeline using the
+// same admission pool and per-request limits as the individual project APIs.
+func NewProjectHandlerWithTimeline(policy *streampolicy.Engine, accounts map[string]ProjectAccount, projects map[string]ProjectHandlers,
+	status InstallationStatusProvider, resources *ProjectResources, maxResponseBytes int, workBudget uint64,
+) http.Handler {
+	h := newProjectHandler(policy, accounts, projects, status)
+	h.timeline = &projectTimeline{resources: resources, maxResponseBytes: maxResponseBytes, workBudget: workBudget}
+	return h
+}
+
+func newProjectHandler(policy *streampolicy.Engine, accounts map[string]ProjectAccount, projects map[string]ProjectHandlers, status InstallationStatusProvider) *projectHandler {
 	return &projectHandler{
 		policy: policy, accounts: maps.Clone(accounts), projects: maps.Clone(projects),
 		ids: slices.Sorted(maps.Keys(projects)), browser: NewBrowserHandler(nil), status: status,
@@ -137,6 +152,11 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/statusz":
 		h.serveInstallationStatus(w, r, account.Monitor)
 		return
+	case projectTimelinePath:
+		if h.timeline != nil {
+			h.serveProjectTimeline(w, r, name)
+			return
+		}
 	case "/ui/search.js", "/ui/events.js", "/ui/style.css", "/ui/live.js", "/ui/timeline-watch.js":
 		h.browser.ServeHTTP(w, r)
 		return

@@ -2,6 +2,7 @@
   const results = document.getElementById('timeline-results');
   const params = new URLSearchParams(location.search);
   if (!results || !params.get('start') || !params.get('key') || !params.get('value')) return;
+  const shared = document.body.hasAttribute('data-shared-timeline');
 
   const report = document.getElementById('timeline-report-form');
   const selectionStatus = document.getElementById('timeline-report-selection');
@@ -18,7 +19,7 @@
   });
 
   const search = document.getElementById('timeline-search-form');
-  if (search) {
+  if (search && !shared) {
     // Keep the displayed filter in the report controls. Serialize live edits
     // only as part of the separate GET form's native submission.
     const fields = ['start', 'end', 'key', 'value'].map(name => [name, search.elements.namedItem(name)]);
@@ -30,19 +31,20 @@
 
   const url = location.pathname + location.search;
   const prefix = document.body.dataset.projectPrefix || '';
-  const watchURL = prefix + '/timeline/watch' + location.search;
+  const watchURL = shared ? url : prefix + '/timeline/watch' + location.search;
   const tokenHeader = 'Bog-Timeline-Watch';
   const revisionHeader = 'Bog-Timeline-Revision';
   const tokenPattern = prefix ? /^[A-Za-z0-9_-]{64}$/ : /^[0-9a-f]{32}$/;
   const navigation = performance.getEntriesByType('navigation')[0];
   let token = navigation?.serverTiming?.find(entry => entry.name === 'bog-timeline-watch')?.description ?? '';
   let revision = '0';
-  let legacy = false;
+  let refreshPage = shared;
 
-  // A following timeline uses one result article per match. Its raw preview
-  // and context are ordinary content of that result, with no nested table rows.
-  const following = !params.get('end');
-  if (following) {
+  // Shared and open-ended timelines keep the raw preview and context in a
+  // simple grid within each match.
+  const useRawGrid = shared || !params.get('end');
+  if (shared) restoreRawLines(results);
+  if (useRawGrid) {
     const style = document.createElement('style');
     style.textContent = [
       '.timeline-raw-block { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); align-items: start; gap: .25rem; padding: .35rem .25rem; }',
@@ -52,17 +54,19 @@
     formatRawPreview(results);
   }
 
-  const controls = document.createElement('div');
-  const button = document.createElement('button');
-  const status = document.createElement('span');
-  button.type = 'button';
-  button.textContent = 'Watch';
-  button.setAttribute('aria-pressed', 'false');
-  status.setAttribute('role', 'status');
-  controls.style.marginBottom = '0.75rem';
-  status.style.marginLeft = '0.75em';
-  controls.append(button, status);
-  results.before(controls);
+  const button = shared ? document.getElementById('timeline-watch-toggle') : document.createElement('button');
+  const status = shared ? document.getElementById('timeline-watch-status') : document.createElement('span');
+  if (!shared) {
+    const controls = document.createElement('div');
+    button.type = 'button';
+    button.textContent = 'Watch';
+    button.setAttribute('aria-pressed', 'false');
+    status.setAttribute('role', 'status');
+    controls.style.marginBottom = '0.75rem';
+    status.style.marginLeft = '0.75em';
+    controls.append(button, status);
+    results.before(controls);
+  }
 
   let session = null;
   let timer = null;
@@ -101,6 +105,16 @@
     }
   }
 
+  function restoreRawLines(snapshot) {
+    const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+    for (const line of snapshot.querySelectorAll('pre[data-raw-line]')) {
+      const decoded = atob(line.dataset.rawLine.replaceAll('-', '+').replaceAll('_', '/'));
+      const bytes = new Uint8Array(decoded.length);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = decoded.charCodeAt(i);
+      line.textContent = decoder.decode(bytes);
+    }
+  }
+
   // A stable ID binds both the projected details and the exact Match text.
   // Keep those elements mounted when just the adjacent context has changed.
   function updateContext(old, incoming) {
@@ -126,7 +140,8 @@
   }
 
   function reconcile(snapshot) {
-    if (following) formatRawPreview(snapshot);
+    if (shared) restoreRawLines(snapshot);
+    if (useRawGrid) formatRawPreview(snapshot);
     const previous = Array.from(results.children);
     const rows = new Map();
     const metadata = [];
@@ -186,10 +201,10 @@
     let delay = 1000;
     try {
       const headers = token ? {[tokenHeader]: token, [revisionHeader]: revision} : {};
-      const response = await fetch(legacy ? url : watchURL, {signal, headers, cache: 'no-store', redirect: 'error'});
+      const response = await fetch(refreshPage ? url : watchURL, {signal, headers, cache: 'no-store', redirect: 'error'});
       if (signal.aborted) return;
-      if (!legacy && response.status === 404 && !token) {
-        legacy = true;
+      if (!refreshPage && response.status === 404 && !token) {
+        refreshPage = true;
         delay = 0;
         return;
       }
@@ -202,7 +217,7 @@
       const incomingToken = response.headers.get(tokenHeader);
       const incomingRevision = response.headers.get(revisionHeader);
       const validToken = tokenPattern.test(incomingToken);
-      if (!legacy && (response.status === 202 || response.status === 204)) {
+      if (!refreshPage && (response.status === 202 || response.status === 204)) {
         const expectedToken = token ? incomingToken === token : response.status === 202 && validToken;
         if (!expectedToken || incomingRevision !== revision) throw new Error('Invalid Watch progress');
         token = incomingToken;
@@ -212,14 +227,17 @@
       }
       const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
       if (response.status !== 200 || type !== 'text/html') throw new Error('Invalid timeline response');
-      if (!legacy && (!validToken || !/^(0|[1-9]\d*)$/.test(incomingRevision) ||
+      if (!refreshPage && (!validToken || !/^(0|[1-9]\d*)$/.test(incomingRevision) ||
           (token && (incomingToken !== token || BigInt(incomingRevision) <= BigInt(revision))))) throw new Error('Invalid Watch session');
       const html = await response.text();
       if (signal.aborted) return;
-      const snapshots = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('#timeline-results');
-      if (snapshots.length !== 1) throw new Error('Invalid timeline snapshot');
+      const page = new DOMParser().parseFromString(html, 'text/html');
+      const snapshots = page.querySelectorAll('#timeline-results');
+      if (snapshots.length !== 1 || (shared && !page.body.hasAttribute('data-shared-timeline'))) {
+        throw new Error('Invalid timeline snapshot');
+      }
       reconcile(snapshots[0]);
-      if (!legacy) {
+      if (!refreshPage) {
         token = incomingToken;
         revision = incomingRevision;
       }
@@ -244,7 +262,7 @@
   });
   window.addEventListener('pagehide', event => {
     stop();
-    if (token && !event.persisted) {
+    if (!refreshPage && token && !event.persisted) {
       fetch(watchURL, {method: 'DELETE', headers: {[tokenHeader]: token}, keepalive: true}).catch(() => {});
     }
   });

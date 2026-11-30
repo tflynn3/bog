@@ -14,7 +14,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 - Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins.
 - Inspect database status, search history, and follow newly committed rows in the browser.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
-- Check Linux storage prerequisites, diagnose startup failures, and verify a stopped database copy during a v1.23.0 to v2.0.0 upgrade.
+- Create and verify a live backup and restore it on another Linux host; check storage prerequisites and verify a stopped copy before a v1.23.0 upgrade.
 
 ## Quickstart
 
@@ -42,13 +42,14 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 
 | Binary | Purpose | More information |
 | --- | --- | --- |
-| `bog` | Serve logs or check storage | Flags below |
+| `bog` | Serve logs, check storage, or create, verify and restore backups | Flags and [backup guide](docs/guides/backup-restore.md) |
 | `bog-export` | Export a complete paginated query to NDJSON, optionally with a progress checkpoint | [Exporter guide](cmd/bog-export/README.md) |
 | `bog-verify` | Verify a backup, compare it with a server, or run a restore drill | [Verifier guide](cmd/bog-verify/README.md) |
 
 | `bog` flag | Default | Purpose |
 | --- | --- | --- |
 | `-data-dir` | `.` | Existing data directory |
+| `-backup-dir` | empty | Enable live backup publication into this existing directory |
 | `-addr` | `127.0.0.1:8080` | HTTP listen address |
 | `-check-storage` | `false` | Check Linux storage prerequisites and exit without serving |
 | `-follow-file` | none | Follow a timestamped application log file; repeat for multiple files |
@@ -78,6 +79,7 @@ To import existing lines and follow new ones, see the [source following guide](d
 | `GET /statusz` | Report database, write, event-search, disk and memory status as JSON |
 | `GET /checkpointz` | Report checkpoint rows, storage sizes and WAL retirement as JSON |
 | `GET /metrics` | Expose OpenMetrics storage, memory, and search measurements |
+| `POST /backups` | Create a named live backup when `-backup-dir` is configured |
 | `GET /` | Browser UI |
 
 Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain exactly one string `ts` and one string `line`; timestamps are RFC3339 with an explicit zone and at most nine fractional digits. The whole batch is validated before writing. Invalid or empty batches return 400, oversized batches 413, and capacity or confirmed disk-full failures 503. An uncertain commit terminates the process; a lost response can leave the outcome unknown, and retries can duplicate rows. See [ingest retries](docs/ingest-retries.md).
@@ -117,13 +119,13 @@ The root page shows health, write and event-search status, checkpoint compressio
 
 Use a trusted, service-owned local filesystem and parent directory supporting advisory locking, atomic rename, file and directory sync, and powersafe overwrite. Keep the entire data directory together. Bog acquires an exclusive lock and validates durable authority before listening; it selects a retained generation and committed WAL suffix, advances checkpoints during ingest, and pins captures through query delivery. On restart it validates committed data before discarding incomplete trailing bytes. A drain failure keeps the lock until process exit.
 
-For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
+For live backup, verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
 
 ## Documentation Index
 
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
 - [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters
-- [Storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
+- [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)
 - [Searching raw logs for incident markers](docs/guides/raw-search.md)

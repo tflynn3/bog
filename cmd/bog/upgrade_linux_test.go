@@ -372,3 +372,32 @@ func upgradeFiles(t *testing.T, path string) map[string]string {
 type upgradeErrorWriter struct{ err error }
 
 func (w upgradeErrorWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestStoppedOperationsRefuseMultiVolume(t *testing.T) {
+	a, b := privateDataDir(t), privateDataDir(t)
+	storage, err := openExpandedStorage(t.Context(), a, b, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	binary := buildVolumeTestBinary(t)
+	_, client := startupTestAddress(t)
+	for _, op := range []struct {
+		name, operation string
+		flags           []string
+	}{
+		{"export", "stopped export", []string{"-export-stopped"}},
+		{"verify", "upgrade verification", []string{"-verify-upgrade-from", filepath.Join(t.TempDir(), "missing")}},
+	} {
+		for _, dir := range []string{a, b} {
+			t.Run(op.name+"/"+filepath.Base(filepath.Dir(dir)), func(t *testing.T) {
+				msg := runFailingStartup(t, binary, dir, client, 1, op.flags...)
+				if !strings.Contains(msg, "multi-volume database") || !strings.Contains(msg, dir) || !strings.Contains(msg, op.operation) {
+					t.Fatalf("diagnostic: %q", msg)
+				}
+			})
+		}
+	}
+}

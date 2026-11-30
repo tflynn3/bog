@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 
 	"bog/internal/wal"
 )
@@ -39,5 +40,10 @@ func reportRunError(out io.Writer, err error, asJSON bool) error {
 			})
 		}
 	}
-	return log.New(out, "", log.LstdFlags).Output(1, err.Error())
+	message := err.Error()
+	var refusal *multiVolumeRefusal
+	if errors.As(err, &refusal) {
+		message = strings.Replace(message, refusal.Error(), fmt.Sprintf("%s is unavailable for multi-volume database at %q", refusal.operation, refusal.path), 1)
+	}
+	return log.New(out, "", log.LstdFlags).Output(1, message)
 }

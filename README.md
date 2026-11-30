@@ -2,10 +2,11 @@
 
 ## Overview
 
-Bog is a durable raw-log service for Linux. One process owns a local database and serves ingest, search, and a browser UI over HTTP. A database can span two registered local data directories. The listener has no built-in authentication or per-stream isolation: anyone who can reach it can ingest and query all data. Use a trusted network or an authenticated access layer.
+Bog is a durable raw-log service for Linux. One process owns a local database and serves ingest, search, and a browser UI over HTTP. Standalone mode can span two registered local data directories and relies on a trusted network or authenticated access layer. Shared mode uses a private account file, HTTP Basic authentication, and per-project send, search, and export grants on a loopback listener.
 
 ## Highlights
 
+- Share a private installation across projects with independent send, search, and export permissions.
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart.
 - Import and follow timestamped application log files and Linux journal entries, preserving their original timestamps and lines.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
@@ -51,6 +52,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `bog` flag | Default | Purpose |
 | --- | --- | --- |
 | `-data-dir` | `.` | Existing data directory |
+| `-project-config` | empty | Enable shared mode using a private JSON account and project configuration |
 | `-additional-data-dir` | empty | Register a second local directory for new writes; empty on first registration |
 | `-backup-dir` | empty | Enable live backup publication into this existing directory |
 | `-addr` | `127.0.0.1:8080` | HTTP listen address |
@@ -72,6 +74,8 @@ For two-directory setup and its operational limits, see [local volume expansion]
 To import existing lines and follow new ones, see the [source following guide](docs/guides/source-following.md) for input formats, checkpoints, and recovery.
 
 ## HTTP & OCSF Query API
+
+The routes below describe standalone mode. Shared mode exposes project operations under `/projects/<project>/` with Basic authentication and independent grants; its route inventory and restrictions are in the [shared-mode guide](docs/guides/shared-mode.md).
 
 | Method and route | Purpose |
 | --- | --- |
@@ -121,7 +125,7 @@ Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search durati
 
 ## Browser UI
 
-The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. The Incident timeline searches an exact user, host, or request ID across supported lines, shows surrounding raw context, and offers pivots and Watch. Select entries and download an offline HTML incident report for handoff. See the [incident timeline guide](docs/guides/incident-timeline.md) for matching rules, reports, and limits. During event-index recovery the status indicates that raw search remains available. The UI uses the same unauthenticated listener as the API.
+The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. The Incident timeline searches an exact user, host, or request ID across supported lines, shows surrounding raw context, and offers pivots and Watch. Select entries and download an offline HTML incident report for handoff. See the [incident timeline guide](docs/guides/incident-timeline.md) for matching rules, reports, and limits. During event-index recovery the status indicates that raw search remains available. In standalone mode the UI uses the same unauthenticated listener as the API. In shared mode, authenticated users see projects for which they have search access.
 
 ## Storage & Recovery
 
@@ -133,6 +137,7 @@ For live backup, verification, and restore on another host, follow the [backup a
 
 ## Documentation Index
 
+- [Shared mode](docs/guides/shared-mode.md) for project configuration, permissions, and operational limits
 - [Incident timeline](docs/guides/incident-timeline.md) for browser investigation and matching rules
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
 - [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters; [local mappings](docs/guides/ocsf-mappings.md) for custom formats

@@ -26,6 +26,7 @@ type config struct {
 	storageCheckJSON                   bool
 	startupErrorJSON                   bool
 	upgrade                            upgradeFlags
+	follow                             *followFlags
 }
 
 const defaultRetainedQueryWork = 1 << 30
@@ -40,6 +41,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs.StringVar(&c.dir, "data-dir", ".", "existing data directory")
 	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
 	c.upgrade.register(fs)
+	registerFollowFlags(fs, &c.follow)
 	storageCheckFormat := fs.String("storage-check-format", "text", "storage check output format (text or json)")
 	startupErrorFormat := fs.String("startup-error-format", "text", "startup storage error format (text or json)")
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "HTTP listen address")
@@ -87,7 +89,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	return c, nil
 }
 
-func run(c config) error {
+func run(c config) (result error) {
 	if c.checkStorage {
 		return runStorageCheck(os.Stdout, c.dir, c.storageCheckJSON)
 	}
@@ -127,6 +129,12 @@ func run(c config) error {
 		return closeStartup(errors.Join(errors.New("readiness directory differs from WAL directory"), probe.Close()))
 	}
 
+	followers, err := prepareFollowers(c.follow, c.dir, storage.AppendContext)
+	if err != nil {
+		return closeStartup(errors.Join(err, probe.Close()))
+	}
+	defer func() { result = errors.Join(result, followers.workerError(), followers.close()) }()
+
 	addr := c.addr
 	if addr == "" {
 		addr = ":http"
@@ -148,6 +156,7 @@ func run(c config) error {
 	defer stopBackground()
 	handler, api := newReadyHandler(background, c, storage, probe, capacity)
 	storage.startMaintenance(capacity)
+	followers.start()
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -166,10 +175,14 @@ func run(c config) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	followers.stop()
 	storage.stopMaintenance()
 	// Stop long-lived tails and readiness probes before draining HTTP.
 	stopBackground()
 	drain := func() error {
+		if err := followers.wait(ctx); err != nil {
+			return errors.Join(storageErr, fmt.Errorf("join source followers (WAL remains open until exit): %w", err), probe.Close())
+		}
 		if err := server.Shutdown(ctx); err != nil {
 			return errors.Join(storageErr, fmt.Errorf("shutdown HTTP server (WAL remains open until exit): %w", err), probe.Close())
 		}

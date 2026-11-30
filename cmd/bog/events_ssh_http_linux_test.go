@@ -123,16 +123,14 @@ func writePreSSHAndIPv6Sidecar(t *testing.T, path string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const version = ingest.EventIndexVersion + ingest.AuditProjectionVersion
 	const previous = "BOGEVT01AUDIT001"
-	const headerSize = len(version) + sha256.Size
-	if len(current) != headerSize+20*ingest.PostingSize+sha256.Size || !bytes.HasPrefix(current, []byte(version)) {
+	if len(current) != retainedEventHeaderSize+20*ingest.PostingSize+sha256.Size || !bytes.HasPrefix(current, []byte(retainedEventVersion)) {
 		t.Fatalf("unexpected current sidecar in %s", path)
 	}
 	// Preserve the segment digest, order, and row locators for the IPv4
 	// password and HTTP rows. Recompute the checksum for the old payload.
-	previousBody := append([]byte(previous), current[len(version):headerSize]...)
-	for postings := current[headerSize : len(current)-sha256.Size]; len(postings) != 0; postings = postings[ingest.PostingSize:] {
+	previousBody := append([]byte(previous), current[len(retainedEventVersion):retainedEventDigestEnd]...)
+	for postings := current[retainedEventHeaderSize : len(current)-sha256.Size]; len(postings) != 0; postings = postings[ingest.PostingSize:] {
 		record := postings[:ingest.PostingSize]
 		if ingest.DecodePosting(record).Ordinal < 2 {
 			previousBody = append(previousBody, record...)

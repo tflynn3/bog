@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -20,9 +22,90 @@ import (
 	"bog/internal/wal"
 )
 
+const (
+	retainedEventVersion    = ingest.EventIndexVersion + ingest.AuditProjectionVersion
+	retainedEventDigestEnd  = len(retainedEventVersion) + sha256.Size
+	retainedEventHeaderSize = retainedEventDigestEnd + sha256.Size
+)
+
 type retainedUpgradeEvent struct {
 	store.Row
 	event string
+}
+
+func TestMappedEventSidecarPreparedBeforeSelection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	projector, err := ingest.CompileEventMappings([]byte(shippedMappings))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	s, err := openRetainedWithProjector(ctx, dir, nil, projector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.close(closeCtx); err != nil {
+			t.Error(err)
+		}
+	})
+	rows := []store.Row{
+		{TS: eventEpoch, Line: "Jan  2 00:00:01 host sshd[42]: Accepted password for Bea from 192.0.2.7 port 4242 ssh2"},
+		{TS: eventEpoch, Line: "local-auth user=Ana status=1 ip=2001:0DB8:0::7"},
+	}
+	if err := s.Append(encodeCheckpointBatch(t, rows), rows); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the WAL mutation lock so catalog installation cannot rebuild the
+	// sidecar before the test inspects the output of successor preparation.
+	gate := s.wal.BeginReplacement()
+	done := make(chan error, 1)
+	go func() { done <- s.compact(ctx, compactionJob{cutoff: uint64(len(rows))}) }()
+	defer func() {
+		gate.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("compact: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("compaction did not exit after releasing selection")
+		}
+	}()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	var sidecar string
+	for sidecar == "" {
+		files, err := filepath.Glob(filepath.Join(dir, "bog-segment-*.events"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(files) == 1 {
+			sidecar = files[0]
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("wait for prepared sidecar: %v", ctx.Err())
+		case <-tick.C:
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, wal.AuthorityName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("authority changed before WAL selection: %v", err)
+	}
+	data, err := os.ReadFile(sidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := projector.MappingIdentity()
+	if len(data) != retainedEventHeaderSize+8*ingest.PostingSize+sha256.Size ||
+		!bytes.Equal(data[retainedEventDigestEnd:retainedEventHeaderSize], identity[:]) {
+		t.Fatal("successor sidecar should contain the active identity and four postings per row")
+	}
 }
 
 func TestRetainedEventMappingUpgrade(t *testing.T) {
@@ -103,7 +186,19 @@ func TestRetainedEventMappingUpgrade(t *testing.T) {
 	digest := sha256.Sum256(snapshot[segment])
 	legacy := retainedUpgradeLegacyPostings(t, snapshot[segment], web.Row)
 	current := read(t, index)
-	const currentVersion = ingest.EventIndexVersion + ingest.AuditProjectionVersion
+	var projector *ingest.EventProjector
+	identity := projector.MappingIdentity()
+	if len(current) < retainedEventHeaderSize+sha256.Size ||
+		!bytes.HasPrefix(current, []byte(retainedEventVersion)) ||
+		!bytes.Equal(current[len(retainedEventVersion):retainedEventDigestEnd], digest[:]) ||
+		!bytes.Equal(current[retainedEventDigestEnd:retainedEventHeaderSize], identity[:]) {
+		t.Fatal("invalid built-in event sidecar header")
+	}
+	checksumAt := len(current) - sha256.Size
+	checksum := sha256.Sum256(current[:checksumAt])
+	if !bytes.Equal(current[checksumAt:], checksum[:]) {
+		t.Fatal("sidecar checksum should cover the entire header and posting payload")
+	}
 
 	check := func(t *testing.T) {
 		t.Helper()
@@ -131,17 +226,21 @@ func TestRetainedEventMappingUpgrade(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name, version string
+		name, version  string
+		currentPayload bool
 	}{
-		{"v2.1.0", "BOGEVT01"},
-		{"previous posting version", "BOGEVT01" + ingest.AuditProjectionVersion},
-		{"previous audit revision", ingest.EventIndexVersion + "AUDIT000"},
+		{"v2.1.0", "BOGEVT01", false},
+		{"previous posting version", "BOGEVT01" + ingest.AuditProjectionVersion, false},
+		{"previous audit revision", ingest.EventIndexVersion + "AUDIT000", false},
+		{"header without mapping identity", retainedEventVersion, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var sidecar bytes.Buffer
 			sidecar.WriteString(tc.version)
 			sidecar.Write(digest[:])
-			if err := ingest.WritePostings(&sidecar, legacy); err != nil {
+			if tc.currentPayload {
+				sidecar.Write(current[retainedEventHeaderSize : len(current)-sha256.Size])
+			} else if err := ingest.WritePostings(&sidecar, legacy); err != nil {
 				t.Fatal(err)
 			}
 			checksum := sha256.Sum256(sidecar.Bytes())
@@ -154,7 +253,7 @@ func TestRetainedEventMappingUpgrade(t *testing.T) {
 				return
 			}
 			rebuilt := read(t, index)
-			if !bytes.HasPrefix(rebuilt, []byte(currentVersion)) || !bytes.Equal(rebuilt, current) {
+			if !bytes.Equal(rebuilt, current) {
 				t.Fatal("rebuilt sidecar differs from the current checkpoint index")
 			}
 			before, err := os.Stat(index)

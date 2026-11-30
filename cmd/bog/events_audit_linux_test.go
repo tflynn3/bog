@@ -120,17 +120,15 @@ func writePreAccountFixSidecar(t *testing.T, path string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const version = ingest.EventIndexVersion + ingest.AuditProjectionVersion
 	const previousVersion = "BOGEVT02AUDIT001"
-	const headerSize = len(version) + sha256.Size
-	if len(current) != headerSize+3*ingest.PostingSize+sha256.Size || !bytes.HasPrefix(current, []byte(version)) {
+	if len(current) != retainedEventHeaderSize+3*ingest.PostingSize+sha256.Size || !bytes.HasPrefix(current, []byte(retainedEventVersion)) {
 		t.Fatalf("unexpected current sidecar in %s", path)
 	}
 	// Keep the segment digest and the USER_CMD posting. The old mapper
 	// omitted both account rows and the malformed command.
-	body := append([]byte(previousVersion), current[len(version):headerSize]...)
+	body := append([]byte(previousVersion), current[len(retainedEventVersion):retainedEventDigestEnd]...)
 	processKey := (ingest.EventFilter{ClassUID: ingest.ProcessActivity}).IndexKey()
-	for postings := current[headerSize : len(current)-sha256.Size]; len(postings) != 0; postings = postings[ingest.PostingSize:] {
+	for postings := current[retainedEventHeaderSize : len(current)-sha256.Size]; len(postings) != 0; postings = postings[ingest.PostingSize:] {
 		record := postings[:ingest.PostingSize]
 		if ingest.DecodePosting(record).Key == processKey {
 			body = append(body, record...)
@@ -221,7 +219,7 @@ func TestAuditEventsAcrossWALReplayAndRetainedUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version := ingest.EventIndexVersion + ingest.AuditProjectionVersion; len(data) < len(version) || string(data[:len(version)]) != version {
+	if len(data) < retainedEventHeaderSize+sha256.Size || !bytes.HasPrefix(data, []byte(retainedEventVersion)) {
 		t.Fatal("startup did not replace the old sidecar header")
 	}
 }
@@ -233,13 +231,11 @@ func writeLegacyEventSidecar(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const version = ingest.EventIndexVersion + ingest.AuditProjectionVersion
-	const headerSize = len(version) + sha256.Size
-	if len(data) < headerSize+sha256.Size || string(data[:len(version)]) != version {
+	if len(data) < retainedEventHeaderSize+sha256.Size || !bytes.HasPrefix(data, []byte(retainedEventVersion)) {
 		t.Fatalf("invalid current sidecar header in %s", path)
 	}
-	body := append([]byte("BOGEVT01"), data[len(version):headerSize]...)
-	postings := data[headerSize : len(data)-sha256.Size]
+	body := append([]byte("BOGEVT01"), data[len(retainedEventVersion):retainedEventDigestEnd]...)
+	postings := data[retainedEventHeaderSize : len(data)-sha256.Size]
 	if len(postings)%ingest.PostingSize != 0 {
 		t.Fatalf("invalid posting payload in %s", path)
 	}

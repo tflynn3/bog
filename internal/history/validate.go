@@ -9,14 +9,13 @@ import (
 	"sort"
 
 	"bog/internal/checkpoint"
-	"bog/internal/ingest"
 )
 
 func (g *generation) validate(ctx context.Context, m manifest, buf []byte, options validationOptions) error {
 	var localBits []byte
 	var source bytes.Reader
 	var total uint64
-	builder := segmentIndexBuilder{dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events}
+	builder := segmentIndexBuilder{dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector}
 	// Each admitted generation keeps at most 4 MiB of filter bits. Divide
 	// the allowance among its segments, keeping retired generations independent.
 	var searchBudget int
@@ -69,18 +68,19 @@ func (s *segment) openVerifiedBlock(dir *os.File, meta checkpoint.Segment, b []b
 	return nil
 }
 
-func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.BlockScratch, nextOrdinal uint64, postings *[]ingest.Posting, searchBudget int) error {
+func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte, buildEvents bool, searchBudget int) error {
 	block := &s.block
 	count := block.Info.Rows
 	step := (count + maxSeekPoints - 1) / maxSeekPoints
 	s.points = make([]seekPoint, 0, (count+step-1)/step)
-	s.first = nextOrdinal
+	s.first = b.nextOrdinal
 	search := newSearchRangeBuilder(block.Info, searchBudget)
+	b.postings = b.postings[:0]
 	var prev Position
 	i := 0
-	err := block.Walk(ctx, b, scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
+	err := block.Walk(ctx, data, &b.scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
 		key := Position{row.Time, row.Ordinal}
-		if key.Ordinal >= nextOrdinal || (i != 0 && !prev.less(key)) {
+		if key.Ordinal >= b.nextOrdinal || (i != 0 && !prev.less(key)) {
 			return corrupt(s.name, "invalid row order or ordinal")
 		}
 		s.maxLineBytes = max(s.maxLineBytes, row.LineBytes)
@@ -88,10 +88,13 @@ func (s *segment) index(ctx context.Context, b []byte, scratch *checkpoint.Block
 			s.points = append(s.points, seekPoint{key: key, position: pos})
 		}
 		search.add(key, pos, line)
-		if postings != nil {
-			if event, ok := ingest.ProjectEvent(string(line)); ok {
+		if buildEvents {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if event, ok := b.projector.Project(string(line)); ok {
 				offset, skip := pos.Coordinates()
-				*postings = event.AppendPostings(*postings, row.Time, row.Ordinal, offset, skip, 0)
+				b.postings = event.AppendPostings(b.postings, row.Time, row.Ordinal, offset, skip, 0)
 			}
 		}
 		s.first = min(s.first, key.Ordinal)

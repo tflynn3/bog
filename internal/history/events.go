@@ -21,12 +21,13 @@ const (
 	eventIndexSuffix = ".events"
 	eventStageSuffix = ".events.tmp"
 	eventVersion     = ingest.EventIndexVersion + ingest.AuditProjectionVersion
-	eventHeaderSize  = len(eventVersion) + sha256.Size
+	eventDigestEnd   = len(eventVersion) + sha256.Size
+	eventHeaderSize  = eventDigestEnd + sha256.Size
 )
 
-// The version, segment digest, ordered fixed-width postings and final SHA-256
-// form a disposable sidecar. The original manifest and segments remain the
-// only retained authority and backup inputs.
+// The version, segment digest, mapping identity, ordered fixed-width postings,
+// and final SHA-256 form a disposable sidecar. The original manifest and
+// segments remain the only retained authority and backup inputs.
 type segmentEvents struct {
 	stat  os.FileInfo
 	count int
@@ -37,6 +38,7 @@ type segmentIndexBuilder struct {
 	dir         *os.File
 	nextOrdinal uint64
 	events      bool
+	projector   *ingest.EventProjector
 	scratch     checkpoint.BlockScratch
 	postings    []ingest.Posting
 }
@@ -48,38 +50,38 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 	if err := s.openVerifiedBlock(b.dir, meta, data); err != nil {
 		return err
 	}
-	var postings *[]ingest.Posting
+	var header [eventHeaderSize]byte
+	var rebuildEvents bool
 	if b.events {
-		valid, err := s.loadEvents(ctx, b.dir, b.nextOrdinal)
+		header = s.eventHeader(b.projector.MappingIdentity())
+		valid, err := s.loadEvents(ctx, b.dir, b.nextOrdinal, header)
 		if err != nil {
 			return segmentError(s.name, err)
 		}
-		if !valid {
-			b.postings = b.postings[:0]
-			postings = &b.postings
-		}
+		rebuildEvents = !valid
 	}
-	if walkRows || postings != nil {
-		if err := s.index(ctx, data, &b.scratch, b.nextOrdinal, postings, searchBudget); err != nil {
+	if walkRows || rebuildEvents {
+		if err := b.index(ctx, s, data, rebuildEvents, searchBudget); err != nil {
 			return err
 		}
 	}
-	if postings != nil {
-		if err := s.writeEvents(ctx, b.dir, b.postings); err != nil {
+	if rebuildEvents {
+		if err := s.writeEvents(ctx, b.dir, header, b.postings); err != nil {
 			return segmentError(s.name, err)
 		}
 	}
 	return nil
 }
 
-func (s *segment) eventHeader() [eventHeaderSize]byte {
+func (s *segment) eventHeader(mappingIdentity [sha256.Size]byte) [eventHeaderSize]byte {
 	var b [eventHeaderSize]byte
 	copy(b[:], eventVersion)
-	copy(b[len(eventVersion):], s.digest[:])
+	copy(b[len(eventVersion):eventDigestEnd], s.digest[:])
+	copy(b[eventDigestEnd:], mappingIdentity[:])
 	return b
 }
 
-func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint64) (_ bool, err error) {
+func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint64, header [eventHeaderSize]byte) (_ bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -96,7 +98,6 @@ func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint
 	if payload < 0 || payload%ingest.PostingSize != 0 || payload/ingest.PostingSize > 4*int64(s.block.Info.Rows) {
 		return false, nil
 	}
-	header := s.eventHeader()
 	var b [eventHeaderSize]byte
 	if _, err := io.ReadFull(f, b[:]); err != nil {
 		return false, err
@@ -139,7 +140,7 @@ func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint
 	return true, nil
 }
 
-func (s *segment) writeEvents(ctx context.Context, dir *os.File, rows []ingest.Posting) (err error) {
+func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHeaderSize]byte, rows []ingest.Posting) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -173,7 +174,6 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, rows []ingest.P
 		}
 		h := sha256.New()
 		writer := io.MultiWriter(f, h)
-		header := s.eventHeader()
 		if _, err := writer.Write(header[:]); err != nil {
 			return err
 		}
@@ -384,7 +384,7 @@ func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (er
 		previous[s.name] = s
 	}
 	var buf []byte
-	builder := segmentIndexBuilder{dir: g.dir, nextOrdinal: m.NextOrdinal, events: true}
+	builder := segmentIndexBuilder{dir: g.dir, nextOrdinal: m.NextOrdinal, events: true, projector: g.projector}
 	for _, meta := range m.Segments {
 		if err := ctx.Err(); err != nil {
 			return err

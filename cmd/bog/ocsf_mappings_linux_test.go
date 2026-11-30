@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -91,7 +92,7 @@ func TestShippedOCSFMappings(t *testing.T) {
 	httpEvent := row(3, "edge 2001:DB8::7 "+path+" 204")
 	badCode := row(4, "edge 2001:DB8::7 "+path+" 700")
 	rawOnly := row(5, "unmapped literal log line")
-	suffix := []store.Row{fallback, auth, badCode, rawOnly, httpEvent}
+	suffix := []store.Row{badCode, rawOnly, httpEvent}
 	post := func(rows ...store.Row) {
 		t.Helper()
 		var payload bytes.Buffer
@@ -133,7 +134,7 @@ func TestShippedOCSFMappings(t *testing.T) {
 	}
 
 	p := start()
-	post(builtin)
+	post(builtin, fallback, auth)
 	post(suffix...)
 	t.Run("append", check)
 	for _, method := range []string{http.MethodHead, http.MethodPost, http.MethodDelete} {
@@ -146,21 +147,21 @@ func TestShippedOCSFMappings(t *testing.T) {
 
 	p = start()
 	t.Run("WAL replay", check)
-	client.expect(t, http.MethodPost, "/_capacity/compaction?action=start&cutoff=1", "", http.StatusOK)
+	client.expect(t, http.MethodPost, "/_capacity/compaction?action=start&cutoff=3", "", http.StatusOK)
 	compactionCtx, cancelCompaction := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelCompaction()
 	for {
 		var status compactionStatus
-		_, body := client.expectResponseContext(t, compactionCtx, http.MethodGet, "/_capacity/compaction?action=status&cutoff=1", "", http.StatusOK)
+		_, body := client.expectResponseContext(t, compactionCtx, http.MethodGet, "/_capacity/compaction?action=status&cutoff=3", "", http.StatusOK)
 		if err := json.Unmarshal(body, &status); err != nil {
 			t.Fatal(err)
 		}
-		if status.State == "complete" && status.CoveredRows == 1 {
+		if status.State == "complete" && status.CoveredRows == 3 && status.CommittedRows == 6 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Run("replacement tail", check)
+	t.Run("live mapped checkpoint and replacement tail", check)
 	p.stop(t)
 
 	p = start("-query-work-budget=1200")
@@ -169,6 +170,140 @@ func TestShippedOCSFMappings(t *testing.T) {
 		t.Fatalf("budget refusal = %q", body)
 	}
 	p.stop(t)
+
+	t.Run("apply mappings to retained history", func(t *testing.T) {
+		testShippedRetainedOCSFMappings(t, binary)
+	})
+}
+
+func testShippedRetainedOCSFMappings(t *testing.T, binary string) {
+	t.Helper()
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	dir := privateDataDir(t)
+	rules := filepath.Join(t.TempDir(), "rules.json")
+	addr, client := startupTestAddress(t)
+	client.http.Timeout = 10 * time.Second
+	start := func(t *testing.T, config string) *child {
+		t.Helper()
+		var flags []string
+		if config != "" {
+			if err := os.WriteFile(rules, []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			flags = []string{"-ocsf-mappings", rules}
+		}
+		p := startChild(t, binary, dir, addr.String(), "", flags...)
+		client.waitReady(t, p)
+		return p
+	}
+	post := func(rows []store.Row) {
+		t.Helper()
+		client.expect(t, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, rows)), http.StatusNoContent)
+	}
+	indexes := func(t *testing.T) []string {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".events") || strings.HasSuffix(entry.Name(), ".events.tmp") {
+				names = append(names, filepath.Join(dir, entry.Name()))
+			}
+		}
+		return names
+	}
+	checkpointed := store.Row{TS: eventEpoch, Line: "gateway auth user=ana ip=2001:0DB8:0::7"}
+	recent := store.Row{TS: checkpointed.TS, Line: "gateway auth user=ana ip=2001:db8::7"}
+	const batches, batchRows = 6, 6144
+	const seedCount = batches * batchRows
+	p := start(t, "")
+	// Cross the automatic 16 MiB checkpoint threshold in the final batch.
+	padding := "padding " + strings.Repeat("x", 440)
+	rows := make([]store.Row, batchRows)
+	for batch := range batches {
+		for i := range rows {
+			rows[i] = store.Row{TS: eventEpoch.Add(time.Duration(batch*batchRows+i) * time.Millisecond), Line: padding}
+		}
+		if batch == 0 {
+			rows[0] = checkpointed
+		}
+		post(rows)
+	}
+	checkpointCtx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	for {
+		header, data := client.expectResponseContext(t, checkpointCtx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+		if decodeCheckpointStatus(t, header, data).Rows == seedCount {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	post([]store.Row{recent})
+	p.stop(t)
+	if got := indexes(t); len(got) != 0 {
+		t.Fatalf("unmapped checkpoint has event index artifacts %v", got)
+	}
+
+	const mapping = `{"mappings":[{"class_uid":3002,"pattern":"^gateway auth user=(?P<name>\\S+) ip=(?P<ip>\\S+)$","fields":{"user.name":"${name}","src_endpoint.ip":"${ip}","status_id":1}}]}`
+	const equivalent = `{"mappings": [
+		{"fields": {"status_id": 1, "src_endpoint.ip": "${ip}", "user.name": "${name}"},
+		 "pattern": "^gateway auth user=(?P<name>\\S+) ip=(?P<ip>\\S+)$", "class_uid": 3002}
+	]}`
+	const eventQuery = "/events?" + retainedUpgradeBounds + "&class_uid=3002&user.name=ana"
+	rawQuery := "/query?" + retainedUpgradeBounds + "&contains=" + url.QueryEscape("gateway auth user=ana")
+	var previous os.FileInfo
+	for _, tc := range []struct {
+		name, config string
+		status       int
+		reuse        bool
+	}{
+		{"add mapping", mapping, 1, false},
+		{"reuse equivalent mapping", equivalent, 1, true},
+		{"edit mapping", strings.Replace(mapping, `"status_id":1`, `"status_id":2`, 1), 2, false},
+		{"remove mapping", "", 0, false},
+	} {
+		if !t.Run(tc.name, func(t *testing.T) {
+			p := start(t, tc.config)
+			header, body := client.expectResponse(t, http.MethodGet, "/checkpointz", "", http.StatusOK)
+			if got := decodeCheckpointStatus(t, header, body).Rows; got != seedCount {
+				t.Fatalf("checkpoint covers %d rows, want %d with the recent append still in the WAL", got, seedCount)
+			}
+			for _, status := range []int{1, 2} {
+				var want []wantLocalEvent
+				if tc.status == status {
+					event := fmt.Sprintf(`{"class_uid":3002,"src_endpoint":{"ip":"2001:db8::7"},"user":{"name":"ana"},"status_id":%d}`, status)
+					want = []wantLocalEvent{{checkpointed, event}, {recent, event}}
+				}
+				query := fmt.Sprintf("%s&status_id=%d", eventQuery, status)
+				requireLocalEvents(t, client.expect(t, http.MethodGet, query, "", http.StatusOK), want)
+			}
+			requireRawEventRows(t, bytes.NewReader(client.expect(t, http.MethodGet, rawQuery, "", http.StatusOK)), []store.Row{checkpointed, recent})
+			p.stop(t)
+
+			files := indexes(t)
+			if tc.status == 0 {
+				if len(files) != 0 {
+					t.Fatalf("removing the last mapping left event index artifacts %v", files)
+				}
+				return
+			}
+			if len(files) != 1 || !strings.HasSuffix(files[0], ".events") {
+				t.Fatalf("mapped checkpoint event index artifacts = %v", files)
+			}
+			info, err := os.Stat(files[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if previous != nil && os.SameFile(previous, info) != tc.reuse {
+				t.Fatalf("expected sidecar reuse = %t after restart", tc.reuse)
+			}
+			previous = info
+		}) {
+			break
+		}
+	}
 }
 
 type wantLocalEvent struct {

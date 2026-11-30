@@ -7,6 +7,7 @@ Bog is a durable raw-log service for Linux. One process owns one local data dire
 ## Highlights
 
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart.
+- Import and follow timestamped application log files and Linux journal entries, preserving their original timestamps and lines.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
 - Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, longer incident codes, and newly acknowledged logs. Eight-byte probes can distinguish longer codes even when their seven-byte fragments are common.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
@@ -50,6 +51,9 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-data-dir` | `.` | Existing data directory |
 | `-addr` | `127.0.0.1:8080` | HTTP listen address |
 | `-check-storage` | `false` | Check Linux storage prerequisites and exit without serving |
+| `-follow-file` | none | Follow a timestamped application log file; repeat for multiple files |
+| `-follow-journal` | `false` | Import and follow the local Linux journal using `journalctl` |
+| `-journal-file` | empty | Follow an explicit journal file; requires `-follow-journal` |
 | `-export-stopped` | `false` | Export committed history from a stopped database as NDJSON and exit |
 | `-verify-upgrade-from` | empty | Compare recovered history with an NDJSON reference before listening |
 | `-storage-check-format` | `text` | Preflight output: `text` or `json` |
@@ -57,6 +61,8 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-query-max-response-bytes` | `33554432` | Maximum encoded NDJSON bytes per response |
 | `-query-concurrency` | `8` | Maximum concurrent admitted queries |
 | `-query-work-budget` | `1073741824` | Maximum work units per query |
+
+To import existing lines and follow new ones, see the [source following guide](docs/guides/source-following.md) for input formats, checkpoints, and recovery.
 
 ## HTTP & OCSF Query API
 
@@ -113,6 +119,7 @@ For preflight, disk-full recovery, startup diagnostics, and restoring file acces
 
 ## Documentation Index
 
+- [Source following](docs/guides/source-following.md) for application files and Linux journals
 - [Storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)

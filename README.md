@@ -14,7 +14,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats without rebuilding Bog.
 - Reconstruct an incident across local sources in a browser timeline, inspect neighboring raw lines and mapped fields, and download selected entries as an offline HTML report.
-- Inspect database status, search history, and follow newly committed rows in the browser.
+- Inspect database status, search history, and follow newly committed rows in the browser. Shared-mode monitors can view installation status without project access.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
 - Expand a searchable history onto a second local directory while retaining access to older rows.
 - Create and verify a single-directory live backup and restore it on another Linux host; check storage prerequisites and verify a stopped copy before a v1.23.0 upgrade.
@@ -94,38 +94,18 @@ The routes below describe standalone mode. Shared mode exposes project operation
 | `POST /backups` | Create a named live backup for a single-directory database when `-backup-dir` is configured |
 | `GET /` | Browser UI |
 
-Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain exactly one string `ts` and one string `line`; timestamps are RFC3339 with an explicit zone and at most nine fractional digits. The whole batch is validated before writing. Invalid or empty batches return 400, oversized batches 413, and capacity or confirmed disk-full failures 503. An uncertain commit terminates the process; a lost response can leave the outcome unknown, and retries can duplicate rows. See [ingest retries](docs/ingest-retries.md).
-
-`GET /query` requires RFC3339 `start` and `end` and accepts a case-sensitive literal `contains` and a `limit` (default 500, 1–1000). The half-open interval is `[start,end)`. Results are NDJSON ordered by timestamp and append order, including duplicates. Add `page=1` to start a snapshot walk and send each `Bog-Next-Cursor` as `cursor` with the same bounds and filter until the header is absent. Cursors are process-local. An invalid or mismatched cursor returns 400, and an expired capture returns 410. A byte-limited ordinary query can be short without a cursor, so use pagination for a complete walk. See the [pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md).
-
-For rare incident markers such as `!`, `E7`, `E1234`, or the longer code `E1234567`, raw search can skip checkpoint ranges and committed WAL frames that cannot contain a nonempty literal. Eight-byte probes can prune longer codes even when their seven-byte fragments are common. This includes newly acknowledged rows that have not yet reached a checkpoint. Exact matching still decides the result; unavailable summaries fall back to scanning. See [raw search guidance](docs/guides/raw-search.md) for examples and limits.
-
-Use `DELETE /query?cursor=TOKEN` when you finish or abandon a walk. Supply any cursor from that walk, including the one used to request its final page. Retirement uses only the cursor and returns an empty 204, including on repeats. Missing, malformed, or foreign cursors return 400 with `invalid cursor\n`, even when the request includes search bounds. After retirement, new continuations with the original bounds and filter return 410 with `query capture expired\n` and no next cursor. Requests already using the capture can finish before its slot becomes available.
-
-For a step-by-step walk and retirement request, see [query captures](docs/guides/query-captures.md). Keep continuations on the issuing process; after a restart, begin a new walk.
-
-When all capture slots are occupied, new paginated walks and event searches can return 503 `query capacity exhausted`. An ordinary raw query without `page` or `cursor` does not consume a retained capture slot and can still run, subject to concurrent query, scan, response and work limits. Retire unused walks to free capacity; see [query admission](docs/query-admission.md).
-
-`/events` requires `start`, `end`, and `class_uid`; its optional `limit` has the same range. Filters are exact and case-sensitive, and all supplied filters must match.
-
-| `class_uid` | Supported input | Optional filters |
-| --- | --- | --- |
-| `1007` | Linux audit `USER_CMD` | `activity_id` (1), `actor.user.uid`, `process.cmd_line`, `status_id` |
-| `3001` | Linux audit `ADD_USER` and `DEL_USER` | `activity_id` (1 create, 6 delete), `actor.user.uid`, `user.uid`, `user.name`, `status_id` |
-| `3002` | OpenSSH password and public-key sign-ins in traditional syslog | `user.name`, `status_id` |
-| `4002` | Web requests in Common Log Format | `http_request.url.path`, `http_response.code` (100–599) |
+Send UTF-8 NDJSON to `/ingest`; a 204 confirms the entire batch was committed. Search with RFC3339 `start` and `end` bounds and an optional case-sensitive `contains` filter. Use `page=1` and continuation cursors for a complete snapshot walk. `/events` searches indexed OCSF projections while raw search retains every line.
 
 ```sh
 curl 'http://127.0.0.1:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z&class_uid=3002&user.name=ana&status_id=2&limit=10'
+curl http://127.0.0.1:8080/metrics
 ```
 
-All classes also accept `src_endpoint.ip`, a single bare IPv4 or IPv6 address compared in canonical form. `status_id` is 1 for success and 2 for failure. Event rows include the original line and mapped `event` object. URL-encode filter values; HTTP paths preserve percent escapes and omit the query string. Event search returns a single response without a cursor and shares query admission and work limits. All ingested lines remain available to raw search, including lines that do not map to an event. Use `-ocsf-mappings` to project local formats into these same classes; rules also apply to retained history after restart. See the [OCSF event guide](docs/guides/ocsf-events.md) and [local mapping guide](docs/guides/ocsf-mappings.md) for formats and examples. If the first matching row cannot fit the response limit, search returns 422; exhausted query work returns 503.
-
-Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search duration histograms. See the [monitoring guide](docs/guides/monitoring.md) for metric names, labels, and missing measurements.
+See the [HTTP and OCSF API guide](docs/guides/http-api.md) for input validation, pagination, errors, event classes, and filters. The [monitoring guide](docs/guides/monitoring.md) describes metrics and shared installation status.
 
 ## Browser UI
 
-The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. The Incident timeline searches an exact user, host, or request ID across supported lines, shows surrounding raw context, and offers pivots and Watch. Select entries and download an offline HTML incident report for handoff. See the [incident timeline guide](docs/guides/incident-timeline.md) for matching rules, reports, and limits. During event-index recovery the status indicates that raw search remains available. In standalone mode the UI uses the same unauthenticated listener as the API. In shared mode, authenticated users see projects for which they have search access.
+The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. The Incident timeline searches an exact user, host, or request ID across supported lines, shows surrounding raw context, and offers pivots and Watch. Select entries and download an offline HTML incident report for handoff. See the [incident timeline guide](docs/guides/incident-timeline.md) for matching rules, reports, and limits. During event-index recovery the status indicates that raw search remains available. In standalone mode the UI uses the same unauthenticated listener as the API. In shared mode, authenticated users see projects for which they have search access; accounts with the independent monitor capability also see installation status.
 
 ## Storage & Recovery
 
@@ -137,6 +117,7 @@ For live backup, verification, and restore on another host, follow the [backup a
 
 ## Documentation Index
 
+- [HTTP and OCSF API](docs/guides/http-api.md) for request and response contracts
 - [Shared mode](docs/guides/shared-mode.md) for project configuration, permissions, and operational limits
 - [Incident timeline](docs/guides/incident-timeline.md) for browser investigation and matching rules
 - [Source following](docs/guides/source-following.md) for application files and Linux journals

@@ -14,7 +14,8 @@ cat > projects.json <<'JSON'
   "projects": ["operations"],
   "accounts": {
     "collector": {"password": "replace-collector-secret", "grants": {"operations": ["send"]}},
-    "analyst": {"password": "replace-analyst-secret", "grants": {"operations": ["search", "export"]}}
+    "analyst": {"password": "replace-analyst-secret", "grants": {"operations": ["search", "export"]}},
+    "operator": {"password": "replace-operator-secret", "monitor": true, "grants": {}}
   }
 }
 JSON
@@ -25,7 +26,7 @@ Configuration is loaded at startup. It supports 1–8 projects and 1–256 accou
 
 ## Permissions and routes
 
-Except for `GET /healthz`, shared routes require Basic authentication. The root page lists projects for which the account has search access. Project routes use the prefix `/projects/<project>`:
+Except for `GET /healthz`, shared routes require Basic authentication. The root page lists projects for which the account has search access. An account with `"monitor": true` also sees installation status there and can read `GET /statusz`. Monitoring is independent of project grants; a monitor-only account has an empty `grants` object and cannot search or export project data. Project routes use the prefix `/projects/<project>`:
 
 | Permission | Project routes | Access |
 | --- | --- | --- |
@@ -44,8 +45,8 @@ printf '%s\n' '{"ts":"2025-01-01T00:00:00Z","line":"hello"}' | \
 curl -u analyst 'http://127.0.0.1:8080/projects/operations/query?start=2025-01-01T00:00:00Z&end=2025-01-02T00:00:00Z&contains=hello&limit=10'
 ```
 
-Open <http://127.0.0.1:8080/> and sign in as an account with search permission to use the project browser. The [incident timeline guide](incident-timeline.md) describes timeline searches and reports.
+Open <http://127.0.0.1:8080/> and sign in as an account with search permission to use the project browser. The [incident timeline guide](incident-timeline.md) describes timeline searches and reports. Sign in as the operator to view installation status, or run `curl -u operator http://127.0.0.1:8080/statusz` and enter the password when prompted. See [monitoring](monitoring.md) for the status fields and response behavior.
 
 ## Operational limits
 
-Shared mode requires a literal loopback address and numeric port. It cannot be combined with `-additional-data-dir`, `-check-storage`, `-storage-check-format`, `-export-stopped`, `-verify-upgrade-from`, `-backup-dir`, `-follow-file`, `-follow-journal`, `-journal-file`, or `-ocsf-mappings`. Standalone status, readiness, metrics, checkpoint and backup routes are not exposed in shared mode. Built-in event projections remain available. Shared owners share query and ingest admission resources, so capacity pressure in one project can affect others. Plan for the limits described in the [system architecture](../architecture/SYSTEM.md).
+Shared mode requires a literal loopback address and numeric port. It cannot be combined with `-additional-data-dir`, `-check-storage`, `-storage-check-format`, `-export-stopped`, `-verify-upgrade-from`, `-backup-dir`, `-follow-file`, `-follow-journal`, `-journal-file`, or `-ocsf-mappings`. Shared `GET /statusz` provides installation-wide status to monitor accounts. Standalone `/ready`, `/metrics`, `/checkpointz`, and backup routes are not exposed in shared mode. Built-in event projections remain available. Shared owners share query and ingest admission resources, so capacity pressure in one project can affect others. Plan for the limits described in the [system architecture](../architecture/SYSTEM.md).

@@ -1,7 +1,7 @@
 # Monitor Bog
 
-Bog serves OpenMetrics on the normal HTTP listener. Scrape it from a trusted
-network or through an authenticated access layer; the listener has no built-in
+In standalone mode Bog serves OpenMetrics on the normal HTTP listener. Scrape it from a trusted
+network or through an authenticated access layer; the standalone listener has no built-in
 authentication.
 
 ```sh
@@ -35,3 +35,24 @@ or user input. Compare rates and duration distributions over time, and use
 [query admission](../query-admission.md) and [raw search guidance](raw-search.md)
 to investigate work-budget refusals. A work-budget refusal does not establish
 that a search has no matches.
+
+## Shared installation status
+
+Shared mode exposes installation-wide status to accounts configured with `"monitor": true`. Sign in at `/` to see the status panel, or request the JSON snapshot:
+
+```sh
+curl -i -u operator http://127.0.0.1:8080/statusz
+```
+
+Curl prompts for the password. Configure the account as shown in the [shared-mode guide](shared-mode.md). Monitoring does not grant access to project data, and project grants do not grant monitoring. Missing or invalid credentials return 401; an authenticated account without monitoring returns 403. For a monitor, methods other than GET return 405 with `Allow: GET`; an unavailable snapshot returns 503. Successful responses use `Cache-Control: no-store`.
+
+| JSON field | Meaning |
+| --- | --- |
+| `write_status` | Aggregate write readiness, including disk-full state. |
+| `raw_search_status` | Aggregate raw search readiness. |
+| `event_search_status` | OCSF search readiness across projects, including partial recovery. |
+| `filesystem_available_bytes` | Available space on the shared data filesystem, or `null` when unavailable. |
+| `resident_memory_bytes` | Process resident memory, or `null` when unavailable. |
+| `resident_memory_budget_bytes` | Configured process memory budget. |
+
+These are installation-wide observations, not per-project measurements. Shared mode does not expose standalone `/metrics`, `/ready`, or `/checkpointz`.

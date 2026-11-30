@@ -60,7 +60,10 @@ func newBackupHandler(server context.Context, parent string, export func(context
 		}
 		receipt, err := export(ctx, filepath.Join(parent, request.Name))
 		if err != nil {
+			var refusal *multiVolumeRefusal
 			switch {
+			case errors.As(err, &refusal):
+				http.Error(w, "live backup unavailable for multi-volume database", http.StatusServiceUnavailable)
 			case errors.Is(err, backup.ErrPublicationUncertain):
 				log.Printf("publish backup %q: %v", request.Name, err)
 				http.Error(w, "backup publication uncertain", http.StatusInternalServerError)

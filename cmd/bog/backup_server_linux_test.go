@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -261,5 +262,52 @@ func assertBackupCaptures(t *testing.T, s *retained, want uint64) {
 	t.Helper()
 	if got := s.budget.Usage().InUse[checkpoint.LiveCaptures]; got != want {
 		t.Errorf("live captures = %d, want %d", got, want)
+	}
+}
+
+func TestExpandedBackupRouteRefusesAfterValidation(t *testing.T) {
+	a, b, parent := privateDataDir(t), privateDataDir(t), t.TempDir()
+	storage, err := openExpandedStorage(t.Context(), a, b, nil)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, storage.close(context.Background())) })
+	c, err := parseFlags([]string{"-backup-dir", parent}, io.Discard)
+	requireCheckpointOK(t, err)
+	probe, err := storage.active.root.Open(".")
+	requireCheckpointOK(t, err)
+	handler, api := newStorageHandler(t.Context(), c, storage, probe, false)
+	t.Cleanup(func() { requireCheckpointOK(t, errors.Join(api.Close(context.Background()), probe.Close())) })
+	for _, tc := range []struct {
+		method, body string
+		status       int
+		response     string
+	}{
+		{"GET", "", 405, "method not allowed\n"},
+		{"POST", `{"name":"../bad"}`, 400, "invalid backup name\n"},
+		{"POST", strings.Repeat(" ", maxBackupRequestBytes+1), 413, "backup request too large\n"},
+		{"POST", `{"name":"copy"}`, 503, "live backup unavailable for multi-volume database\n"},
+	} {
+		out := backupTestRequest(t.Context(), handler, tc.method, "/backups", tc.body)
+		if out.Code != tc.status || out.Body.String() != tc.response {
+			t.Errorf("%s: %d %q", tc.method, out.Code, out.Body.String())
+		}
+		if tc.status == 405 && out.Header().Get("Allow") != "POST" {
+			t.Errorf("Allow = %q", out.Header().Get("Allow"))
+		}
+	}
+	entries, err := os.ReadDir(parent)
+	requireCheckpointOK(t, err)
+	if len(entries) != 0 {
+		t.Fatalf("refusal created entries: %v", entries)
+	}
+	assertBackupCaptures(t, storage.active, 0)
+}
+
+func TestBackupWrappedMultiVolumeRefusal(t *testing.T) {
+	handler := newBackupHandler(t.Context(), t.TempDir(), func(context.Context, string) (backup.Receipt, error) {
+		return backup.Receipt{}, fmt.Errorf("wrapped: %w", &multiVolumeRefusal{operation: "live backup", path: "disk"})
+	})
+	out := backupTestRequest(t.Context(), handler, "POST", "/backups", `{"name":"copy"}`)
+	if out.Code != 503 || out.Body.String() != "live backup unavailable for multi-volume database\n" {
+		t.Fatalf("response: %d %q", out.Code, out.Body.String())
 	}
 }

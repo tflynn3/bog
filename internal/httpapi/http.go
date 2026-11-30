@@ -29,6 +29,7 @@ type API struct {
 	ingestBytes      *queryByteBudget
 	maxResponseBytes int
 	queryWorkBudget  uint64
+	observeSearch    SearchObserver
 	cursorKey        [32]byte
 }
 
@@ -110,7 +111,8 @@ func (a *API) handler(concurrency int) http.Handler {
 	mux.HandleFunc("/ingest", a.ingest)
 	queryRoutes := http.NewServeMux()
 	queryRoutes.HandleFunc("/query", a.query)
-	query := queryAdmission(concurrency, queryRoutes)
+	admitted := queryAdmission(concurrency, queryRoutes)
+	query := a.observeSearch.wrap(SearchRouteQuery, admitted)
 	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -126,7 +128,7 @@ func (a *API) handler(concurrency int) http.Handler {
 		queryRoutes.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
 			a.events(w, r, source)
 		})
-		mux.Handle("/events", queryGET(query))
+		mux.Handle("/events", queryGET(a.observeSearch.wrap(SearchRouteEvents, admitted)))
 	}
 	return mux
 }

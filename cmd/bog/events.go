@@ -43,28 +43,40 @@ func (s *retained) EventAvailability() error {
 }
 
 func (s *retained) OpenEvents(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork) (httpapi.EventCapture, error) {
-	if err := s.EventAvailability(); err != nil {
+	return openRetainedEvents(ctx, req, work, s.EventAvailability, s.pin, s)
+}
+
+func openRetainedEvents(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork,
+	available func() error, pin func(context.Context) (*retainedView, error), owner *retained,
+) (httpapi.EventCapture, error) {
+	if err := available(); err != nil {
 		return nil, err
 	}
 	if err := work.Charge(1); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	view, err := s.pinLocked(ctx)
-	s.mu.Unlock()
+	view, err := pin(ctx)
 	if errors.Is(err, checkpoint.ErrExhausted) {
 		return nil, errors.Join(httpapi.ErrQueryCaptureCapacityExhausted, err)
 	}
 	if err != nil {
 		return nil, err
 	}
-	frames, rowBytes := view.tail.EventScanStats()
-	g := view.reader.Generation()
-	capture := &eventCapture{owner: s, view: view}
-	if s.eventScanBound(frames, g.EventSegments, rowBytes, g.MaxLineBytes) > req.ScanBytes {
+	capture := &eventCapture{owner: owner, view: view}
+	if view.eventScanBytes() > req.ScanBytes {
 		return nil, errors.Join(httpapi.ErrQueryScanCapacityExhausted, capture.Close())
 	}
 	return capture, nil
+}
+
+func (v *retainedView) eventScanBytes() uint64 {
+	frames, rowBytes := v.tail.EventScanStats()
+	g := v.reader.Generation()
+	n := v.s.eventScanBound(frames, g.EventSegments, rowBytes, g.MaxLineBytes)
+	if v.original != nil {
+		n += v.original.eventScanBytes()
+	}
+	return n
 }
 
 type eventCapture struct {
@@ -89,24 +101,31 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 	}
 	key := filter.IndexKey()
 	end := req.End
-	view := c.view
 	var runs eventHeap
-	add := func(run ingest.EventRun) error {
-		i, err := run.Seek(key, req.Start, work)
-		if err != nil {
+	addView := func(view *retainedView, offset uint64) error {
+		add := func(run ingest.EventRun) error {
+			i, err := run.Seek(key, req.Start, work)
+			if err != nil {
+				return err
+			}
+			cursor := eventCursor{run: run, i: i, offset: offset}
+			ok, err := cursor.read(key, end, work)
+			if ok {
+				runs = append(runs, cursor)
+			}
 			return err
 		}
-		cursor := eventCursor{run: run, i: i}
-		ok, err := cursor.read(key, end, work)
-		if ok {
-			runs = append(runs, cursor)
+		if err := view.tail.EventRuns(req.Start, end, work, add); err != nil {
+			return err
 		}
-		return err
+		return view.reader.EventRuns(ctx, req.Start, end, work, add)
 	}
-	if err := view.tail.EventRuns(req.Start, end, work, add); err != nil {
-		return err
+	if original := c.view.original; original != nil {
+		if err := addView(original, 0); err != nil {
+			return err
+		}
 	}
-	if err := view.reader.EventRuns(ctx, req.Start, end, work, add); err != nil {
+	if err := addView(c.view, c.view.offset); err != nil {
 		return err
 	}
 	if err := work.Charge(2 * uint64(len(runs))); err != nil {
@@ -153,6 +172,7 @@ type eventCursor struct {
 	run     ingest.EventRun
 	i       int
 	posting ingest.Posting
+	offset  uint64
 }
 
 func (c *eventCursor) read(key uint64, end time.Time, work *store.QueryWork) (bool, error) {
@@ -169,10 +189,15 @@ func (c *eventCursor) read(key uint64, end time.Time, work *store.QueryWork) (bo
 
 type eventHeap []eventCursor
 
-func (h eventHeap) Len() int           { return len(h) }
-func (h eventHeap) Less(i, j int) bool { return ingest.ComparePostings(h[i].posting, h[j].posting) < 0 }
-func (h eventHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *eventHeap) Push(x any)        { *h = append(*h, x.(eventCursor)) }
+func (h eventHeap) Len() int { return len(h) }
+func (h eventHeap) Less(i, j int) bool {
+	a, b := h[i].posting, h[j].posting
+	a.Ordinal += h[i].offset
+	b.Ordinal += h[j].offset
+	return ingest.ComparePostings(a, b) < 0
+}
+func (h eventHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *eventHeap) Push(x any)   { *h = append(*h, x.(eventCursor)) }
 func (h *eventHeap) Pop() any {
 	last := len(*h) - 1
 	cursor := (*h)[last]

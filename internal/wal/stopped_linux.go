@@ -29,6 +29,9 @@ func WithStoppedDirectory(path string, inspect func(StoppedDirectory) error) err
 // Directory returns the borrowed, locked directory descriptor.
 func (d StoppedDirectory) Directory() *os.File { return d.locked.dir }
 
+// Root returns the borrowed pathname-independent root of the stopped owner.
+func (d StoppedDirectory) Root() *os.Root { return d.locked.root }
+
 // ReadAuthority selects the retained format or reports os.ErrNotExist for
 // ordinary authority. A missing selector after activation fails closed.
 func (d StoppedDirectory) ReadAuthority() (Authority, error) {

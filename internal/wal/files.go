@@ -49,7 +49,11 @@ func openParent(dir *os.File) (*os.File, error) {
 }
 
 func (l *Log) removeStage(name string) error {
-	if err := l.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+	return removeStage(l.root, name)
+}
+
+func removeStage(root *os.Root, name string) error {
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove WAL staging entry: %w", err)
 	}
 	return nil

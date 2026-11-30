@@ -28,6 +28,7 @@ const (
 type DatabaseStatus struct {
 	Health                      string            `json:"health"`
 	WriteStatus                 WriteStatus       `json:"write_status"`
+	ActiveWriteDirectory        string            `json:"active_write_directory,omitempty"`
 	EventSearchStatus           EventSearchStatus `json:"event_search_status"`
 	FilesystemAvailableBytes    *uint64           `json:"filesystem_available_bytes"`
 	DataDirectoryAllocatedBytes *uint64           `json:"data_directory_allocated_bytes"`
@@ -68,6 +69,7 @@ const unavailable = "Unavailable"
 type browserStatusView struct {
 	Health, Write, EventSearch, Compression, RSS, Budget, Allocated, Available string
 	DiskFull                                                                   bool
+	ActiveDirectory                                                            string
 }
 
 func renderBrowserStatus(snapshot *BrowserStatus) browserStatusView {
@@ -79,6 +81,7 @@ func renderBrowserStatus(snapshot *BrowserStatus) browserStatusView {
 		return view
 	}
 	db := snapshot.Database
+	view.ActiveDirectory = db.ActiveWriteDirectory
 	if db.Health == "online" {
 		view.Health = "Online"
 	}

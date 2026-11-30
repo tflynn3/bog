@@ -21,19 +21,21 @@ type timelineWatchCapture struct {
 }
 
 func (s *retained) OpenTimelineWatch(ctx context.Context, work *store.QueryWork) (httpapi.TimelineWatchCapture, error) {
+	return openRetainedWatch(ctx, work, s.pin, s)
+}
+
+func openRetainedWatch(ctx context.Context, work *store.QueryWork, pin func(context.Context) (*retainedView, error), owner *retained) (httpapi.TimelineWatchCapture, error) {
 	if err := work.Charge(1); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	view, err := s.pinLocked(ctx)
-	s.mu.Unlock()
+	view, err := pin(ctx)
 	if errors.Is(err, checkpoint.ErrExhausted) {
 		return nil, errors.Join(httpapi.ErrQueryCaptureCapacityExhausted, err)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &timelineWatchCapture{owner: s, view: view}, nil
+	return &timelineWatchCapture{owner: owner, view: view}, nil
 }
 
 func (c *timelineWatchCapture) Close() error {
@@ -42,14 +44,24 @@ func (c *timelineWatchCapture) Close() error {
 	return err
 }
 
-func (c *timelineWatchCapture) NextOrdinal() uint64 { return c.view.tail.NextOrdinal() }
+func (c *timelineWatchCapture) NextOrdinal() uint64 {
+	return c.view.offset + c.view.point.CommittedOrdinal
+}
 
 func (c *timelineWatchCapture) ScanBytes(baseline bool) uint64 {
 	if baseline {
 		return c.view.scanBound(timelineWatchPageSize)
 	}
-	frame, line := c.view.tail.ScanBounds()
-	generation := c.view.reader.Generation()
+	bound := c.view.watchScanBytes()
+	if original := c.view.original; original != nil {
+		bound = max(bound, original.watchScanBytes()) + 2*pageLineBytes
+	}
+	return bound
+}
+
+func (v *retainedView) watchScanBytes() uint64 {
+	frame, line := v.tail.ScanBounds()
+	generation := v.reader.Generation()
 	line = max(line, generation.MaxLineBytes)
 	// One payload and its decoder, one checkpoint read page/restart,
 	// and at most two candidate context lines plus reusable line scratch.
@@ -87,32 +99,85 @@ func (c *timelineWatchCapture) Delta(ctx context.Context, filter httpapi.PageFil
 		return from, errors.New("invalid Watch ordinal range")
 	}
 	end := from + min(through-from, limit)
-	covered := c.view.point.NextOrdinal
-	if from < covered {
-		q := history.Query{Start: filter.Start, End: filter.End}
-		err := c.view.reader.ScanWatchDelta(ctx, q, from, min(covered, end), work, func(row checkpoint.BlockRow) error {
-			return visit(watchSourceRow(row.Ordinal, row.Row))
-		})
-		if err != nil {
-			return from, err
+	if original := c.view.original; original != nil {
+		if from < c.view.offset {
+			if err := original.watchDelta(ctx, filter, from, min(end, c.view.offset), work, visit); err != nil {
+				return from, err
+			}
 		}
-	}
-	if end > covered {
-		err := c.view.tail.ScanWatchDelta(ctx, filter.Start, filter.End, max(covered, from), end, work, func(ordinal uint64, row store.Row) error {
-			return visit(watchSourceRow(ordinal, row))
-		})
-		if err != nil {
-			return from, err
+		if end > c.view.offset {
+			err := c.view.watchDelta(ctx, filter, max(from, c.view.offset)-c.view.offset, end-c.view.offset, work, func(row httpapi.TimelineWatchRow) error {
+				row.Position.Ordinal += c.view.offset
+				return visit(row)
+			})
+			if err != nil {
+				return from, err
+			}
 		}
+	} else if err := c.view.watchDelta(ctx, filter, from, end, work, visit); err != nil {
+		return from, err
 	}
 	return end, nil
 }
 
-func (c *timelineWatchCapture) Neighbors(ctx context.Context, filter httpapi.PageFilter, through uint64, anchor httpapi.TimelineWatchPosition, work *store.QueryWork) (httpapi.TimelineWatchNeighbors, error) {
-	var result httpapi.TimelineWatchNeighbors
-	if through > c.NextOrdinal() {
-		return result, errors.New("invalid Watch ordinal boundary")
+func (v *retainedView) watchDelta(ctx context.Context, filter httpapi.PageFilter, from, end uint64, work *store.QueryWork, visit func(httpapi.TimelineWatchRow) error) error {
+	covered := v.point.NextOrdinal
+	if from < covered {
+		q := history.Query{Start: filter.Start, End: filter.End}
+		err := v.reader.ScanWatchDelta(ctx, q, from, min(covered, end), work, func(row checkpoint.BlockRow) error {
+			return visit(watchSourceRow(row.Ordinal, row.Row))
+		})
+		if err != nil {
+			return err
+		}
 	}
+	if end > covered {
+		return v.tail.ScanWatchDelta(ctx, filter.Start, filter.End, max(covered, from), end, work, func(ordinal uint64, row store.Row) error {
+			return visit(watchSourceRow(ordinal, row))
+		})
+	}
+	return nil
+}
+
+func (c *timelineWatchCapture) Neighbors(ctx context.Context, filter httpapi.PageFilter, through uint64, anchor httpapi.TimelineWatchPosition, work *store.QueryWork) (httpapi.TimelineWatchNeighbors, error) {
+	if through > c.NextOrdinal() {
+		return httpapi.TimelineWatchNeighbors{}, errors.New("invalid Watch ordinal boundary")
+	}
+	if c.view.original == nil {
+		return c.view.watchNeighbors(ctx, filter, through, anchor, work)
+	}
+	result, err := c.view.original.watchNeighbors(ctx, filter, min(through, c.view.offset), anchor, work)
+	if err != nil || through <= c.view.offset {
+		return result, err
+	}
+	local := additionalPosition(history.Position{Time: anchor.Time, Ordinal: anchor.Ordinal}, c.view.offset)
+	// A synthetic boundary at the preceding nanosecond excludes the
+	// impossible local MaxUint64 ordinal and includes all preceding rows.
+	b, err := c.view.watchNeighbors(ctx, filter, through-c.view.offset,
+		httpapi.TimelineWatchPosition{Time: local.Time, Ordinal: local.Ordinal}, work)
+	if err != nil {
+		return result, err
+	}
+	if err := work.Charge(2); err != nil {
+		return result, err
+	}
+	if b.HasPrevious {
+		b.Previous.Position.Ordinal += c.view.offset
+		if !result.HasPrevious || result.Previous.Position.Compare(b.Previous.Position) < 0 {
+			result.Previous, result.HasPrevious = b.Previous, true
+		}
+	}
+	if b.HasNext {
+		b.Next.Position.Ordinal += c.view.offset
+		if !result.HasNext || b.Next.Position.Compare(result.Next.Position) < 0 {
+			result.Next, result.HasNext = b.Next, true
+		}
+	}
+	return result, nil
+}
+
+func (v *retainedView) watchNeighbors(ctx context.Context, filter httpapi.PageFilter, through uint64, anchor httpapi.TimelineWatchPosition, work *store.QueryWork) (httpapi.TimelineWatchNeighbors, error) {
+	var result httpapi.TimelineWatchNeighbors
 	add := func(ordinal uint64, row store.Row) error {
 		p := watchSourceRow(ordinal, row)
 		switch p.Position.Compare(anchor) {
@@ -130,12 +195,12 @@ func (c *timelineWatchCapture) Neighbors(ctx context.Context, filter httpapi.Pag
 
 	q := history.Query{Start: filter.Start, End: filter.End}
 	p := history.Position{Time: anchor.Time, Ordinal: anchor.Ordinal}
-	if err := c.view.reader.WatchNeighbors(ctx, q, through, p, work, func(row checkpoint.BlockRow) error {
+	if err := v.reader.WatchNeighbors(ctx, q, through, p, work, func(row checkpoint.BlockRow) error {
 		return add(row.Ordinal, row.Row)
 	}); err != nil {
 		return result, err
 	}
-	if through <= c.view.point.NextOrdinal {
+	if through <= v.point.NextOrdinal {
 		return result, nil
 	}
 	needed := func(f wal.Frame) bool {
@@ -148,7 +213,7 @@ func (c *timelineWatchCapture) Neighbors(ctx context.Context, filter httpapi.Pag
 		next := hi.Compare(anchor) > 0 && (!result.HasNext || lo.Compare(result.Next.Position) < 0)
 		return previous || next
 	}
-	err := c.view.tail.ScanWatchNeighbors(ctx, anchor.Time, through, work, needed, func(ordinal uint64, row store.Row) error {
+	err := v.tail.ScanWatchNeighbors(ctx, anchor.Time, through, work, needed, func(ordinal uint64, row store.Row) error {
 		if row.TS.Before(filter.Start) || !row.TS.Before(filter.End) {
 			return nil
 		}

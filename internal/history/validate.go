@@ -15,7 +15,9 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	var localBits []byte
 	var source bytes.Reader
 	var total uint64
-	builder := segmentIndexBuilder{dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector}
+	builder := segmentIndexBuilder{
+		dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector, cache: options.eventCache,
+	}
 	// Each admitted generation keeps at most 4 MiB of filter bits. Divide
 	// the allowance among its segments, keeping retired generations independent.
 	var searchBudget int

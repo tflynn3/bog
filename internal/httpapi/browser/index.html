@@ -19,6 +19,7 @@
       <dl class="database-status">
         <dt>Database health</dt><dd id="database-health">{{.Status.Health}}</dd>
         <dt>Write status</dt><dd id="write-status"{{if .Status.DiskFull}} data-warning=""{{end}}>{{.Status.Write}}</dd>
+        {{if .Status.ActiveDirectory}}<dt>Active write directory</dt><dd id="active-write-directory">{{.Status.ActiveDirectory}}</dd>{{end}}
         <dt>Event search</dt><dd id="event-search-status">{{.Status.EventSearch}}</dd>
         <dt>Checkpoint compression ratio</dt><dd id="checkpoint-compression-ratio">{{.Status.Compression}}</dd>
         <dt>Resident memory (bytes)</dt><dd id="resident-memory-bytes">{{.Status.RSS}}</dd>

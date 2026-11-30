@@ -42,9 +42,17 @@ type retainedView struct {
 	refs     int
 	released bool
 	id       string
+	original *retainedView
+	offset   uint64 // Original member's frozen ordinal boundary.
 }
 
-func (v *retainedView) close() error { return errors.Join(v.reader.Close(), v.tail.Release()) }
+func (v *retainedView) close() error {
+	err := errors.Join(v.reader.Close(), v.tail.Release())
+	if v.original != nil {
+		err = errors.Join(err, v.original.close())
+	}
+	return err
+}
 
 func (s *retained) pinLocked(ctx context.Context) (view *retainedView, err error) {
 	err = s.wal.WithCapture(ctx, func(tail *wal.Capture, a wal.Authority) error {
@@ -82,17 +90,33 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 		}
 		return scanBound(req.Limit, 0, 0)
 	}
+	return s.pageScanBytesLocked(req.Limit)
+}
+
+func (s *retained) pageScanBytesLocked(limit int) uint64 {
 	frame, line := s.wal.ScanBounds()
-	return scanBound(req.Limit, frame, max(line, s.current.MaxLineBytes)) + s.current.RestartBytes
+	return scanBound(limit, frame, max(line, s.current.MaxLineBytes)) + s.current.RestartBytes
 }
 
 func (v *retainedView) scanBound(limit int) uint64 {
+	n := v.localScanBound(limit)
+	if v.original != nil {
+		return pairedPageScanBytes(limit, n, v.original.localScanBound(limit))
+	}
+	return n
+}
+
+func (v *retainedView) localScanBound(limit int) uint64 {
 	frame, line := v.tail.ScanBounds()
 	g := v.reader.Generation()
 	return scanBound(limit, frame, max(line, g.MaxLineBytes)) + g.RestartBytes
 }
 
 func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (result httpapi.PageResult, err error) {
+	return s.pageWithPin(ctx, req, work, s.pinLocked)
+}
+
+func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork, pin func(context.Context) (*retainedView, error)) (result httpapi.PageResult, err error) {
 	if err := work.Charge(1); err != nil {
 		return result, err
 	}
@@ -103,7 +127,7 @@ func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *stor
 	s.mu.Lock()
 	var v *retainedView
 	if req.Capture == "" {
-		v, err = s.pinLocked(ctx)
+		v, err = pin(ctx)
 	} else {
 		v = s.views[req.Capture]
 		if v == nil || v.released {
@@ -200,6 +224,11 @@ func parsePagePosition(raw httpapi.PagePosition) (*history.Position, error) {
 	return &history.Position{Time: t, Ordinal: n}, nil
 }
 
+func pagePosition(t time.Time, ordinal uint64) httpapi.PagePosition {
+	stamp := t.AppendFormat(make([]byte, 0, 52), time.RFC3339Nano)
+	return httpapi.PagePosition(strconv.AppendUint(append(stamp, '/'), ordinal, 10))
+}
+
 func compareRows(a, b checkpoint.BlockRow) int {
 	return cmp.Or(a.Row.TS.Compare(b.Row.TS), cmp.Compare(a.Ordinal, b.Ordinal))
 }
@@ -252,6 +281,13 @@ func (t *tailPrefix) add(row checkpoint.BlockRow, limit int) {
 }
 
 func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (httpapi.PageResult, error) {
+	if v.original != nil {
+		return v.mergedPage(ctx, req, after, work)
+	}
+	return v.localPage(ctx, req, after, work)
+}
+
+func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (httpapi.PageResult, error) {
 	q := req.Filter
 	if !q.Start.Before(q.End) {
 		return httpapi.PageResult{}, nil
@@ -334,8 +370,7 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 		if err := work.Charge(1); err != nil {
 			return err
 		}
-		stamp := row.Row.TS.AppendFormat(make([]byte, 0, 52), time.RFC3339Nano)
-		position := httpapi.PagePosition(strconv.AppendUint(append(stamp, '/'), row.Ordinal, 10))
+		position := pagePosition(row.Row.TS, row.Ordinal)
 		result.Rows = append(result.Rows, httpapi.PageRow{Row: row.Row, Position: position})
 		bytes += len(row.Row.Line)
 		return nil

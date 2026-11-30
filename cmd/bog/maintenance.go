@@ -30,6 +30,9 @@ func (s *retained) Append(payload []byte, rows []store.Row) error {
 }
 
 func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []store.Row) error {
+	if s.historical {
+		return errors.New("historical data directory is frozen")
+	}
 	if !s.EventIndexReady() {
 		return syscall.ENOSPC
 	}
@@ -109,7 +112,7 @@ func (s *retained) startMaintenance(manual bool) {
 			if !tick && (s.startupPin || recovering) {
 				continue
 			}
-			if recovering {
+			if recovering && !s.historical {
 				var fs syscall.Statfs_t
 				// Storage keeps dir open until the maintenance worker drains.
 				if err := syscall.Fstatfs(int(s.dir.Fd()), &fs); err != nil {
@@ -130,12 +133,12 @@ func (s *retained) startMaintenance(manual bool) {
 					}
 					return
 				}
-				if !promoted {
+				if !promoted && !s.historical {
 					continue
 				}
-				s.startupPin = false
+				s.startupPin = !promoted
 			}
-			if len(s.startupRetired) != 0 {
+			if !s.startupPin && len(s.startupRetired) != 0 {
 				if err := s.reclaimStartup(ctx); err != nil {
 					if errors.Is(err, syscall.EWOULDBLOCK) {
 						continue
@@ -146,7 +149,7 @@ func (s *retained) startMaintenance(manual bool) {
 					return
 				}
 			}
-			if err := s.reclaim(ctx); err != nil && ctx.Err() == nil {
+			if err := s.reclaim(ctx); err != nil && ctx.Err() == nil && !(s.historical && errors.Is(err, syscall.EWOULDBLOCK)) {
 				log.Printf("reclaim retained history: %v", err)
 			}
 			if recovering {
@@ -196,7 +199,7 @@ func (s *retained) startMaintenance(manual bool) {
 func (s *retained) nextCompaction(ctx context.Context, manual bool) compactionJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.EventIndexReady() || s.stopping.Load() {
+	if s.historical || !s.EventIndexReady() || s.stopping.Load() {
 		return compactionJob{}
 	}
 	if s.pending.cutoff != 0 {
@@ -472,6 +475,13 @@ func (s *retained) stopMaintenance() {
 // close waits for maintenance before releasing the owner lock. A timed-out
 // caller retains the storage and owner handles until process exit.
 func (s *retained) close(ctx context.Context) error {
+	if err := s.drain(ctx); err != nil {
+		return err
+	}
+	return s.wal.Close()
+}
+
+func (s *retained) drain(ctx context.Context) error {
 	if s.cancel != nil {
 		select {
 		case <-s.done:
@@ -506,5 +516,5 @@ func (s *retained) close(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	return s.wal.Close()
+	return s.closeHistoricalEventCache()
 }

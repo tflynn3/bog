@@ -49,10 +49,17 @@ func (u upgradeFlags) validate(fs *flag.FlagSet, checkStorage bool) error {
 }
 
 func exportStopped(ctx context.Context, path string, out io.Writer) error {
+	return exportStoppedWithVolumes(ctx, path, "", out)
+}
+
+func exportStoppedWithVolumes(ctx context.Context, path, additional string, out io.Writer) error {
 	output := bufio.NewWriterSize(out, 64<<10)
 	enc := json.NewEncoder(output)
 	enc.SetEscapeHTML(false)
 	err := wal.WithStoppedDirectory(path, func(d wal.StoppedDirectory) error {
+		if err := fenceVolumeOperation(d.Root(), path, additional, "stopped export"); err != nil {
+			return err
+		}
 		err := walkStopped(ctx, d, func(row backup.Row) error {
 			return enc.Encode(row.Row)
 		})

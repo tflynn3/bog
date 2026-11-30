@@ -20,7 +20,7 @@ import (
 )
 
 type config struct {
-	dir, addr                          string
+	dir, additionalDir, addr           string
 	maxResponseBytes, queryConcurrency int
 	queryWorkBudget                    uint64
 	checkStorage                       bool
@@ -43,6 +43,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs := flag.NewFlagSet("bog", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&c.dir, "data-dir", ".", "existing data directory")
+	fs.StringVar(&c.additionalDir, "additional-data-dir", "", "additional local data directory for new writes (empty on first registration)")
 	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
 	c.upgrade.register(fs)
 	registerFollowFlags(fs, &c.follow)
@@ -113,7 +114,7 @@ func run(c config) (result error) {
 	process, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	if c.upgrade.exportStopped {
-		return exportStopped(process, c.dir, os.Stdout)
+		return exportStoppedWithVolumes(process, c.dir, c.additionalDir, os.Stdout)
 	}
 	var verified uint64
 	var verify func(*retained) error
@@ -124,20 +125,28 @@ func run(c config) (result error) {
 			return err
 		}
 	}
-	storage, err := openRetainedWithProjector(process, c.dir, verify, c.eventProjector)
+	storage, err := openServingStorage(process, c, verify)
 	if err != nil {
+		var startup *startupStorageError
+		if errors.As(err, &startup) {
+			return err
+		}
 		return &startupStorageError{dir: c.dir, err: err}
 	}
+	return serveStorage(process, c, storage, verify != nil, verified)
+}
+
+func serveStorage(process context.Context, c config, storage *servingStorage, verifiedUpgrade bool, verified uint64) (result error) {
 	closeStartup := func(cause error) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		return errors.Join(cause, storage.close(ctx))
 	}
-	probe, err := storage.root.Open(".")
+	probe, err := storage.active.root.Open(".")
 	if err != nil {
 		return closeStartup(fmt.Errorf("open readiness directory: %w", err))
 	}
-	ownerInfo, ownerErr := storage.dir.Stat()
+	ownerInfo, ownerErr := storage.active.dir.Stat()
 	probeInfo, probeErr := probe.Stat()
 	if err := errors.Join(ownerErr, probeErr); err != nil {
 		return closeStartup(errors.Join(fmt.Errorf("stat readiness directory: %w", err), probe.Close()))
@@ -146,14 +155,9 @@ func run(c config) (result error) {
 		return closeStartup(errors.Join(errors.New("readiness directory differs from WAL directory"), probe.Close()))
 	}
 
-	followers, err := prepareFollowers(c.follow, c.dir, storage.AppendContext)
+	followers, err := storage.prepareFollowers(c)
 	if err != nil {
 		return closeStartup(errors.Join(err, probe.Close()))
-	}
-	if c.followJournal {
-		if err := followers.addJournal(c.journalFile, c.dir, storage.AppendContext); err != nil {
-			return closeStartup(errors.Join(err, followers.close(), probe.Close()))
-		}
 	}
 	defer func() { result = errors.Join(result, followers.workerError(), followers.close()) }()
 
@@ -164,7 +168,7 @@ func run(c config) (result error) {
 	if err := process.Err(); err != nil {
 		return closeStartup(errors.Join(err, probe.Close()))
 	}
-	if verify != nil {
+	if verifiedUpgrade {
 		if err := writeUpgradeResult(os.Stdout, verified); err != nil {
 			return closeStartup(errors.Join(err, probe.Close()))
 		}
@@ -176,7 +180,7 @@ func run(c config) (result error) {
 	capacity := capacityEnabled(listener)
 	background, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
-	handler, api := newReadyHandler(background, c, storage, probe, capacity)
+	handler, api := newStorageHandler(background, c, storage, probe, capacity)
 	storage.startMaintenance(capacity)
 	followers.start()
 	server := &http.Server{
@@ -190,10 +194,15 @@ func run(c config) (result error) {
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	var serveErr, storageErr error
+	var originalFatal <-chan error
+	if storage.original != nil {
+		originalFatal = storage.original.fatal
+	}
 	select {
 	case <-process.Done():
 	case serveErr = <-served:
-	case storageErr = <-storage.fatal:
+	case storageErr = <-storage.active.fatal:
+	case storageErr = <-originalFatal:
 	case <-followers.failed:
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)

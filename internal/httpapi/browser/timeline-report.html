@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Incident report</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, sans-serif;
+      color: #1d2933;
+      background: #f5f7f8;
+    }
+    body { margin: 0; }
+    main { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; }
+    h1 { margin: 0 0 1.25rem; line-height: 1.2; }
+    article {
+      background: #fff;
+      border: 1px solid #d6dee3;
+      border-radius: .5rem;
+      padding: 1.25rem;
+      margin-bottom: 1rem;
+      overflow-wrap: anywhere;
+    }
+    h2 { margin: 0 0 1rem; font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+    h3 { margin: 1.25rem 0 .5rem; font-size: 1rem; }
+    table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; }
+    th, td { padding: .65rem .5rem; border-bottom: 1px solid #d6dee3; vertical-align: top; }
+    th { width: 5rem; white-space: nowrap; }
+    tr:last-child th, tr:last-child td { border-bottom: 0; }
+    .report-match { background: #eef5f7; }
+    pre, dl { font: .875rem/1.5 ui-monospace, monospace; margin: 0; }
+    pre, dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+    dl { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: .3rem 1rem; }
+    dd { margin: 0; }
+    @media (max-width: 40rem) {
+      main { margin-block: 1.25rem; }
+      article { padding: .875rem; }
+      th { width: 4.25rem; font-size: .875rem; }
+      dl { grid-template-columns: minmax(0, 1fr); }
+      dd { margin-bottom: .5rem; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Incident report</h1>
+    {{range .Rows}}
+    <article data-row-id="{{reportRowID .Position}}">
+      {{$ts := .Row.TS.Format "2006-01-02T15:04:05.999999999Z07:00"}}
+      <h2><time datetime="{{$ts}}">{{$ts}}</time></h2>
+      <table aria-label="Raw lines">
+        <tbody>
+          {{if .HasPrevious}}<tr><th scope="row">Previous</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
+          <tr class="report-match"><th scope="row">Match</th><td>{{template "rawLine" .Row.Line}}</td></tr>
+          {{if .HasNext}}<tr><th scope="row">Next</th><td>{{template "rawLine" .Next}}</td></tr>{{end}}
+        </tbody>
+      </table>
+      {{if .Event.ClassUID}}{{template "ocsfFields" .Event}}{{end}}
+    </article>
+    {{end}}
+  </main>
+</body>
+</html>

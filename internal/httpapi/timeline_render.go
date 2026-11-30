@@ -15,9 +15,14 @@ import (
 	"bog/internal/store"
 )
 
-var timelineTemplate = template.Must(template.New("timeline.html").
-	Funcs(template.FuncMap{"pivot": timelinePivot, "rawChunks": timelineRawChunks}).
-	ParseFS(browserAssets, "browser/timeline.html"))
+var timelineTemplate = parseTimelineTemplate("timeline.html")
+
+func parseTimelineTemplate(name string) *template.Template {
+	return template.Must(template.New(name).
+		Funcs(template.FuncMap{"pivot": timelinePivot, "rawChunks": timelineRawChunks, "reportRowID": timelineReportRowID}).
+		ParseFS(browserAssets, "browser/"+name, "browser/timeline-fields.html"))
+}
+
 var timelineWatchEnabled = func() bool { _, err := browserAssets.ReadFile("browser/timeline-watch.js"); return err == nil }()
 
 type timelineView struct {
@@ -62,14 +67,23 @@ func timelineRawChunks(line string) iter.Seq[template.HTML] {
 }
 
 func (a *API) renderTimeline(w http.ResponseWriter, v timelineView, memory *queryReservation, work *store.QueryWork) {
+	body, err := a.prepareTimelineHTML(timelineTemplate, v, memory, work)
+	if err != nil {
+		writeTimelineRenderError(w, err)
+		return
+	}
+	writeTimelineHTML(w, body)
+}
+
+func (a *API) prepareTimelineHTML(page *template.Template, v timelineView, memory *queryReservation, work *store.QueryWork) ([]byte, error) {
 	// Raw text reaches the template one chunk at a time. Other expressions
 	// can hold escaped fields, percent-encoded pivots, and formatter copies.
 	largestText := max(timelineEscapedTextBytes(v.Value), timelineEscapedTextBytes(v.Start), timelineEscapedTextBytes(v.End))
 	var largestRawChunk, largestID uint64
 	for _, row := range v.Rows {
-		if err := work.Charge(queryDeliveryWork(len(row.Row.Line) + len(row.Previous) + len(row.Next))); err != nil {
-			writeQueryError(w, err)
-			return
+		if err := work.Charge(queryDeliveryWork(len(row.Row.Line)+len(row.Previous)+len(row.Next)),
+			1+cursorBlockWork(len(row.Position))); err != nil {
+			return nil, err
 		}
 		largestRawChunk = max(largestRawChunk, uint64(min(timelineRawChunkBytes,
 			max(len(row.Row.Line), len(row.Previous), len(row.Next)))))
@@ -78,9 +92,11 @@ func (a *API) renderTimeline(w http.ResponseWriter, v timelineView, memory *quer
 			timelineEscapedTextBytes(event.User), timelineEscapedTextBytes(event.SourceIP),
 			timelineEscapedTextBytes(event.ActorUID), timelineEscapedTextBytes(event.UserUID),
 			timelineEscapedTextBytes(event.CommandLine), timelineEscapedTextBytes(event.Method), timelineEscapedTextBytes(event.Path))
-		for _, ids := range row.IDs {
-			for _, id := range ids {
-				largestID = max(largestID, uint64(len(id)))
+		if page == timelineTemplate {
+			for _, ids := range row.IDs {
+				for _, id := range ids {
+					largestID = max(largestID, uint64(len(id)))
+				}
 			}
 		}
 	}
@@ -91,31 +107,36 @@ func (a *API) renderTimeline(w http.ResponseWriter, v timelineView, memory *quer
 	// replacer's buffer and string, plus template formatting and write copies.
 	rawScratch := 4 * 5 * largestRawChunk
 	if err := scratch.grow(2048 + max(rawScratch, 8*largestText, pivotBytes)); err != nil {
-		writeQueryError(w, err)
-		return
+		return nil, err
 	}
 	body := timelineBuffer{limit: a.maxResponseBytes, memory: memory, work: work}
-	if err := timelineTemplate.Execute(&body, v); err != nil {
-		if errors.Is(err, ErrQueryResponseCapacityExhausted) || errors.Is(err, store.ErrQueryWorkExhausted) ||
-			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			writeQueryError(w, err)
-			return
-		}
-		log.Printf("render timeline: %v", err)
-		http.Error(w, "timeline unavailable", 500)
-		return
+	if err := page.Execute(&body, v); err != nil {
+		return nil, err
 	}
 	scratch.release()
 	if err := work.Charge(queryDeliveryWork(len(body.data))); err != nil {
+		return nil, err
+	}
+	return body.data, nil
+}
+
+func writeTimelineRenderError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrQueryResponseCapacityExhausted) || errors.Is(err, store.ErrQueryWorkExhausted) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		writeQueryError(w, err)
 		return
 	}
+	log.Printf("render timeline: %v", err)
+	http.Error(w, "timeline unavailable", http.StatusInternalServerError)
+}
+
+func writeTimelineHTML(w http.ResponseWriter, body []byte) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body.data)))
-	n, err := w.Write(body.data)
-	if err == nil && n != len(body.data) {
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	n, err := w.Write(body)
+	if err == nil && n != len(body) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {

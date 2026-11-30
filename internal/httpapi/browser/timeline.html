@@ -10,6 +10,26 @@
   <style>
     form { align-items: end; margin-bottom: 1.25rem; }
     #timeline-results > h2 { margin-top: 0; }
+    #timeline-report-form { display: block; }
+    .timeline-report-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: .75rem 1rem;
+      margin-bottom: 1rem;
+    }
+    .timeline-report-actions h2 { margin: 0; }
+    .timeline-select {
+      display: flex;
+      width: fit-content;
+      align-items: center;
+      gap: .45rem;
+      margin-bottom: .4rem;
+      font-size: .875rem;
+      cursor: pointer;
+    }
+    .timeline-select input { margin: 0; inline-size: 1rem; block-size: 1rem; }
     .timeline-match {
       border-top: 1px solid #d6dee3;
       padding: .75rem .25rem;
@@ -68,14 +88,32 @@
     </div>
     <button type="submit">Search timeline</button>
   </form>
+  {{if .Searched}}
+  <form id="timeline-report-form" method="post" action="/timeline/report">
+    {{if .Watch}}<noscript>{{end}}
+      <input type="hidden" name="start" value="{{.Start}}">
+      <input type="hidden" name="end" value="{{.End}}">
+      <input type="hidden" name="key" value="{{.Key}}">
+      <input type="hidden" name="value" value="{{.Value}}">
+    {{if .Watch}}</noscript>{{end}}
+  {{end}}
   <section id="timeline-results" aria-label="Timeline results">
+    {{if .Searched}}
+    <header class="timeline-report-actions">
+      <h2>Results</h2>
+      <button type="submit" {{if not .Rows}}disabled{{end}}>Download incident report</button>
+    </header>
+    {{else}}
     <h2>Results</h2>
+    {{end}}
     {{if .Searched}}
       {{if .Omitted}}<p>Older matches omitted. Showing the newest 100 results.</p>{{end}}
       {{if not .Rows}}<p>No matches</p>{{end}}
       {{$showOCSF := and .Watch (not .End)}}
       {{range .Rows}}
       <article data-row-id="{{.Position}}" class="timeline-match">
+        {{/* Keep the checkbox outside the raw preview so context repair can reuse both. */}}
+        <label class="timeline-select"><input type="checkbox" name="row" value="{{reportRowID .Position}}"> Include in report</label>
         <table class="timeline-raw" aria-label="Raw lines">
           <tbody>
             {{if .HasPrevious}}<tr class="timeline-context"><th scope="row">Context</th><td>{{template "rawLine" .Previous}}</td></tr>{{end}}
@@ -107,23 +145,7 @@
       <p>Choose an identifier and time range to search.</p>
     {{end}}
   </section>
+  {{if .Searched}}</form>{{end}}
 </main>
 </body>
 </html>
-{{define "rawLine"}}<pre>{{range rawChunks .}}{{.}}{{end}}</pre>{{end}}
-{{define "ocsfFields"}}
-  <h3>OCSF fields</h3>
-  <dl>
-    <dt>class_uid</dt> <dd>{{.ClassUID}}</dd>
-    {{with .ActivityID}}<dt>activity_id</dt> <dd>{{.}}</dd>{{end}}
-    {{with .ActorUID}}<dt>actor.user.uid</dt> <dd>{{.}}</dd>{{end}}
-    {{with .User}}<dt>user.name</dt> <dd>{{.}}</dd>{{end}}
-    {{with .UserUID}}<dt>user.uid</dt> <dd>{{.}}</dd>{{end}}
-    {{with .SourceIP}}<dt>src_endpoint.ip</dt> <dd>{{.}}</dd>{{end}}
-    {{with .Status}}<dt>status_id</dt> <dd>{{.}}</dd>{{end}}
-    {{with .CommandLine}}<dt>process.cmd_line</dt> <dd>{{.}}</dd>{{end}}
-    {{with .Method}}<dt>http_request.http_method</dt> <dd>{{.}}</dd>{{end}}
-    {{with .Path}}<dt>http_request.url.path</dt> <dd>{{.}}</dd>{{end}}
-    {{with .Code}}<dt>http_response.code</dt> <dd>{{.}}</dd>{{end}}
-  </dl>
-{{end}}

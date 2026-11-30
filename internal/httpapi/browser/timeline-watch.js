@@ -3,6 +3,13 @@
   const params = new URLSearchParams(location.search);
   if (!results || !params.get('start') || !params.get('key') || !params.get('value')) return;
 
+  // Bind the report to the displayed search even while the search inputs are edited.
+  document.getElementById('timeline-report-form')?.addEventListener('formdata', event => {
+    for (const name of ['start', 'end', 'key', 'value']) {
+      event.formData.set(name, params.get(name) ?? '');
+    }
+  });
+
   const url = location.pathname + location.search;
   const watchURL = '/timeline/watch' + location.search;
   const tokenHeader = 'Bog-Timeline-Watch';
@@ -122,6 +129,9 @@
       const old = rows.get(child.dataset.rowId);
       if (!old) return child;
       child.querySelector('details').open = old.querySelector('details').open;
+      const selection = child.querySelector('input[name="row"]');
+      const oldSelection = old.querySelector('input[name="row"]');
+      if (selection && oldSelection) selection.checked = oldSelection.checked;
       return old.isEqualNode(child) || updateContext(old, child) ? old : child;
     });
 

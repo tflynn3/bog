@@ -1,0 +1,17 @@
+{{define "rawLine"}}<pre>{{range rawChunks .}}{{.}}{{end}}</pre>{{end}}
+{{define "ocsfFields"}}
+  <h3>OCSF fields</h3>
+  <dl>
+    <dt>class_uid</dt> <dd>{{.ClassUID}}</dd>
+    {{with .ActivityID}}<dt>activity_id</dt> <dd>{{.}}</dd>{{end}}
+    {{with .ActorUID}}<dt>actor.user.uid</dt> <dd>{{.}}</dd>{{end}}
+    {{with .User}}<dt>user.name</dt> <dd>{{.}}</dd>{{end}}
+    {{with .UserUID}}<dt>user.uid</dt> <dd>{{.}}</dd>{{end}}
+    {{with .SourceIP}}<dt>src_endpoint.ip</dt> <dd>{{.}}</dd>{{end}}
+    {{with .Status}}<dt>status_id</dt> <dd>{{.}}</dd>{{end}}
+    {{with .CommandLine}}<dt>process.cmd_line</dt> <dd>{{.}}</dd>{{end}}
+    {{with .Method}}<dt>http_request.http_method</dt> <dd>{{.}}</dd>{{end}}
+    {{with .Path}}<dt>http_request.url.path</dt> <dd>{{.}}</dd>{{end}}
+    {{with .Code}}<dt>http_response.code</dt> <dd>{{.}}</dd>{{end}}
+  </dl>
+{{end}}

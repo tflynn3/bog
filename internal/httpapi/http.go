@@ -113,6 +113,7 @@ func (a *API) handler(concurrency int) http.Handler {
 	mux.HandleFunc("/ingest", a.ingest)
 	queryRoutes := http.NewServeMux()
 	queryRoutes.HandleFunc("/query", a.query)
+	queryRoutes.HandleFunc("/timeline/report", a.timelineReport)
 	admitted := queryAdmission(concurrency, queryRoutes)
 	if source, ok := a.captures.source.(TimelineWatchSource); ok && timelineWatchEnabled {
 		queryRoutes.HandleFunc("/timeline", func(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +135,14 @@ func (a *API) handler(concurrency int) http.Handler {
 		queryRoutes.HandleFunc("/timeline", a.timeline)
 	}
 	mux.Handle("/timeline", queryGET(admitted))
+	mux.HandleFunc("/timeline/report", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		admitted.ServeHTTP(w, r)
+	})
 	query := a.observeSearch(searchRouteQuery, admitted)
 	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

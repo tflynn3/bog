@@ -6,10 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"net/url"
 	"strconv"
-	"time"
-	"unicode/utf8"
 
 	"bog/internal/store"
 )
@@ -24,43 +21,8 @@ const (
 
 var errTimelineWatchToken = store.ErrInvalidQueryCursor
 
-func timelineWatchFilter(r *http.Request) (timelineView, PageFilter, error) {
-	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return timelineView{}, PageFilter{}, errors.New("invalid query")
-	}
-	if err := checkQueryFields(q, "start", "end", "key", "value"); err != nil {
-		return timelineView{}, PageFilter{}, err
-	}
-	v := timelineView{
-		Start: q.Get("start"), End: q.Get("end"), Key: q.Get("key"), Value: q.Get("value"),
-		Searched: len(q) != 0, Watch: timelineWatchEnabled,
-	}
-	if !v.Searched {
-		return v, PageFilter{}, nil
-	}
-	if (v.Key != "user" && v.Key != "host" && v.Key != "request") || v.Value == "" || !utf8.ValidString(v.Value) {
-		return v, PageFilter{}, errors.New("invalid filter")
-	}
-	start, err := store.ParseTime(v.Start)
-	if err != nil {
-		return v, PageFilter{}, errors.New("invalid start")
-	}
-	end := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
-	if v.End != "" {
-		end, err = store.ParseTime(v.End)
-		if err != nil {
-			return v, PageFilter{}, errors.New("invalid end")
-		}
-	}
-	if end.Before(start) {
-		return v, PageFilter{}, errors.New("invalid range")
-	}
-	return v, PageFilter{Start: start, End: end}, nil
-}
-
 func (a *API) timelineWithWatch(w http.ResponseWriter, r *http.Request, source TimelineWatchSource) {
-	view, filter, err := timelineWatchFilter(r)
+	view, filter, err := parseTimelineQuery(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -79,7 +41,7 @@ func (a *API) timelineWithWatch(w http.ResponseWriter, r *http.Request, source T
 }
 
 func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source TimelineWatchSource) {
-	view, filter, err := timelineWatchFilter(r)
+	view, filter, err := parseTimelineQuery(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -165,17 +127,8 @@ func (a *API) openTimelineWatch(w http.ResponseWriter, r *http.Request, source T
 			session.close()
 		}
 	}()
-	err := a.withTimelineWatchCapture(r.Context(), source, work, func(capture TimelineWatchCapture) error {
-		session.next = capture.NextOrdinal()
-		scan := queryReservation{budget: &resources.scan}
-		if err := scan.grow(capture.ScanBytes(true)); err != nil {
-			return err
-		}
-		err := window.baseline(r.Context(), capture, filter, view, work)
-		scan.release()
-		if err != nil {
-			return err
-		}
+	err := a.withTimelineWatchBaseline(r.Context(), source, view, filter, window, work, func(next uint64) error {
+		session.next = next
 		a.renderTimelineWatch(w, r, view, window, work, func() error {
 			if err := a.parkTimelineWatch(session); err != nil {
 				// Static results can still be delivered if the Watch cache is
@@ -192,6 +145,21 @@ func (a *API) openTimelineWatch(w http.ResponseWriter, r *http.Request, source T
 	if err != nil {
 		writeQueryError(w, err)
 	}
+}
+
+func (a *API) withTimelineWatchBaseline(ctx context.Context, source TimelineWatchSource, view timelineView, filter PageFilter, window *timelineWatchWindow, work *store.QueryWork, use func(uint64) error) error {
+	return a.withTimelineWatchCapture(ctx, source, work, func(capture TimelineWatchCapture) error {
+		scan := queryReservation{budget: &a.initResources().scan}
+		if err := scan.grow(capture.ScanBytes(true)); err != nil {
+			return err
+		}
+		err := window.baseline(ctx, capture, filter, view, work)
+		scan.release()
+		if err != nil {
+			return err
+		}
+		return use(capture.NextOrdinal())
+	})
 }
 
 // Rebuild a missing baseline using the same bounded ordinal scans as a live
@@ -259,34 +227,18 @@ func setWatchHeaders(w http.ResponseWriter, session *timelineWatchSession) {
 func (a *API) renderTimelineWatch(w http.ResponseWriter, r *http.Request, v timelineView, window *timelineWatchWindow, work *store.QueryWork, commit func() error) {
 	memory := queryReservation{budget: &a.initResources().response}
 	defer memory.release()
-	a.renderTimeline(&timelineWatchWriter{ResponseWriter: w, beforeBody: func() error {
-		if err := r.Context().Err(); err != nil {
-			return err
-		}
-		return commit()
-	}}, window.view(v), &memory, work)
-}
-
-// The shared renderer writes successful HTML once, after preparing and
-// admitting the full body. Couple publication to that boundary.
-type timelineWatchWriter struct {
-	http.ResponseWriter
-	explicit   bool
-	beforeBody func() error
-}
-
-func (w *timelineWatchWriter) WriteHeader(code int) {
-	w.explicit = true
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *timelineWatchWriter) Write(data []byte) (int, error) {
-	if !w.explicit {
-		if err := w.beforeBody(); err != nil {
-			w.Header().Del("Content-Length")
-			writeQueryError(w.ResponseWriter, err)
-			return 0, err
-		}
+	body, err := a.prepareTimelineHTML(timelineTemplate, window.view(v), &memory, work)
+	if err != nil {
+		writeTimelineRenderError(w, err)
+		return
 	}
-	return w.ResponseWriter.Write(data)
+	if err := r.Context().Err(); err != nil {
+		writeQueryError(w, err)
+		return
+	}
+	if err := commit(); err != nil {
+		writeQueryError(w, err)
+		return
+	}
+	writeTimelineHTML(w, body)
 }

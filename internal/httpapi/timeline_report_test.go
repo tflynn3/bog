@@ -1,0 +1,320 @@
+package httpapi
+
+import (
+	"context"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"bog/internal/store"
+)
+
+const reportTestStart = "2026-01-02T00:00:00Z"
+
+var reportTestCheckbox = regexp.MustCompile(`type="checkbox" name="row" value="([^"]+)"`)
+
+func reportTestForm(rows ...string) url.Values {
+	return url.Values{"start": {reportTestStart}, "end": {""}, "key": {"user"}, "value": {"ana"}, "row": rows}
+}
+
+func reportTestRequest(ctx context.Context, form url.Values) *http.Request {
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/timeline/report", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return r
+}
+
+func reportTestIDs(t *testing.T, a *API, filter url.Values, want int) []string {
+	t.Helper()
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/timeline?"+filter.Encode(), nil))
+	inputs := reportTestCheckbox.FindAllStringSubmatch(w.Body.String(), -1)
+	if w.Code != http.StatusOK || len(inputs) != want {
+		t.Fatalf("timeline status %d with %d checkboxes, want %d: %s", w.Code, len(inputs), want, w.Body.String())
+	}
+	ids := make([]string, len(inputs))
+	for i, input := range inputs {
+		ids[i] = html.UnescapeString(input[1])
+	}
+	return ids
+}
+
+func assertReportTestError(t *testing.T, w *httptest.ResponseRecorder, status int, message string) {
+	t.Helper()
+	if w.Code != status || !strings.Contains(w.Body.String(), message) ||
+		w.Header().Get("Content-Disposition") != "" || strings.Contains(w.Body.String(), "<!doctype html>") {
+		t.Fatalf("report failure = %d %v %q, want %d with %q and no attachment", w.Code, w.Header(), w.Body.String(), status, message)
+	}
+}
+
+func TestTimelineReportSnapshotOrderAndContext(t *testing.T) {
+	start := watchTestStart
+	for _, watch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("watch=%t", watch), func(t *testing.T) {
+			s := &store.Store{}
+			source := &watchTestSource{}
+			var a *API
+			if watch {
+				a = NewWithPageSource(source, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget)
+			} else {
+				a = NewWithQueryResources(s, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+			}
+			closeRetirementTestAPI(t, a)
+			appendRow := func(second int, line string) {
+				if watch {
+					source.append(second, line)
+				} else {
+					s.Publish([]store.Row{{TS: start.Add(time.Duration(second) * time.Second), Line: line}})
+				}
+			}
+			last := "  user=ana <script>\"a&b\"</script>\r\n"
+			first := "Jan 2 00:00:00 edge sshd[42]: Accepted password for ana from 192.0.2.7 port 4022 ssh2"
+			appendRow(1, last)
+			appendRow(-1, "outside-start")
+			appendRow(0, first)
+			appendRow(0, "unfiltered\tneighbor")
+			appendRow(2, "outside-end")
+			filter := reportTestForm()
+			filter.Set("end", start.Add(2*time.Second).Format(time.RFC3339))
+			ids := reportTestIDs(t, a, filter, 2)
+			appendRow(0, "\nnew <neighbor>") // A new row between displayed matches.
+			fresh := reportTestIDs(t, a, filter, 2)
+			if ids[0] != fresh[0] || ids[1] != fresh[1] || ids[0] == ids[1] {
+				t.Fatalf("row IDs changed on backfill or were reused: %v, %v", ids, fresh)
+			}
+
+			filter["row"] = []string{ids[1], ids[0], ids[1]}
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, reportTestRequest(t.Context(), filter))
+			body := w.Body.String()
+			headers := w.Header()
+			if w.Code != http.StatusOK || headers.Get("Content-Type") != "text/html; charset=utf-8" ||
+				headers.Get("Content-Disposition") != `attachment; filename="incident-report.html"` ||
+				headers.Get("Content-Length") != strconv.Itoa(len(body)) {
+				t.Fatalf("report = %d %v: %s", w.Code, headers, body)
+			}
+			articles := strings.Split(body, "<article ")[1:]
+			if len(articles) != 2 {
+				t.Fatalf("want two distinct matches: %s", body)
+			}
+			for i, fragments := range [][]string{
+				{`<time datetime="2026-01-02T00:00:00Z">2026-01-02T00:00:00Z</time>`,
+					"<th scope=\"row\">Match</th><td><pre>" + first + "</pre>",
+					"<th scope=\"row\">Next</th><td><pre>unfiltered\tneighbor</pre>",
+					"src_endpoint.ip</dt> <dd>192.0.2.7</dd>", "class_uid</dt> <dd>3002</dd>"},
+				{`<time datetime="2026-01-02T00:00:01Z">2026-01-02T00:00:01Z</time>`,
+					"<th scope=\"row\">Previous</th><td><pre>\n\nnew &lt;neighbor&gt;</pre>",
+					"<th scope=\"row\">Match</th><td><pre>  user=ana &lt;script&gt;&#34;a&amp;b&#34;&lt;/script&gt;&#13;\n</pre>"},
+			} {
+				for _, want := range fragments {
+					if !strings.Contains(articles[i], want) {
+						t.Errorf("article %d missing %q: %s", i, want, articles[i])
+					}
+				}
+			}
+			for _, excluded := range []string{"outside-start", "outside-end", "<script", "<link", "src=", "href="} {
+				if strings.Contains(body, excluded) {
+					t.Errorf("unexpected %q in offline report", excluded)
+				}
+			}
+			if strings.Contains(articles[0], ">Previous</th>") || strings.Contains(articles[1], ">Next</th>") {
+				t.Fatal("report includes a neighbor beyond the search bounds")
+			}
+			if source.pinned() != 0 || len(a.captures.live) != 0 {
+				t.Fatal("report retained a source capture")
+			}
+		})
+	}
+}
+
+func TestTimelineReportStaleWindow(t *testing.T) {
+	s := &store.Store{}
+	for i := range timelineMatchLimit {
+		s.Publish([]store.Row{{TS: watchTestStart, Line: fmt.Sprintf("user=ana row=%03d", i)}})
+	}
+	a := NewWithQueryResources(s, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+	closeRetirementTestAPI(t, a)
+	ids := reportTestIDs(t, a, reportTestForm(), timelineMatchLimit)
+
+	w := httptest.NewRecorder()
+	selected := slices.Clone(ids)
+	slices.Reverse(selected)
+	a.ServeHTTP(w, reportTestRequest(t.Context(), reportTestForm(selected...)))
+	matches := strings.Split(w.Body.String(), `<th scope="row">Match</th><td><pre>`)[1:]
+	if w.Code != http.StatusOK || len(matches) != timelineMatchLimit {
+		t.Fatalf("selecting the whole window returned %d with %d matches: %s", w.Code, len(matches), w.Body.String())
+	}
+	for i, match := range matches {
+		if !strings.HasPrefix(match, fmt.Sprintf("user=ana row=%03d</pre>", i)) {
+			t.Fatalf("tied timestamp, report match %d out of append order: %s", i, match)
+		}
+	}
+
+	s.Publish([]store.Row{{TS: watchTestStart, Line: "user=ana row=100"}})
+	for _, missing := range []string{ids[0], "unknown-id"} {
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, reportTestRequest(t.Context(), reportTestForm(ids[1], missing)))
+		assertReportTestError(t, w, http.StatusConflict, "fresh selection")
+		assertReportTestDrained(t, a)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, reportTestRequest(t.Context(), reportTestForm(ids[1])))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "<pre>user=ana row=001</pre>") {
+		t.Fatalf("surviving row = %d: %s", w.Code, w.Body.String())
+	}
+	assertReportTestDrained(t, a)
+}
+
+func TestTimelineReportFormValidation(t *testing.T) {
+	const formType = "application/x-www-form-urlencoded"
+	valid := reportTestForm("a").Encode()
+	tooMany := reportTestForm()
+	tooMany["row"] = make([]string, timelineMatchLimit+1)
+	delete(tooMany, "end")
+	a := NewWithQueryResources(&store.Store{}, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, QueryResourceLimits{})
+	closeRetirementTestAPI(t, a) // No storage resources are needed to reject any of these forms.
+	for _, tc := range []struct {
+		name, body, contentType string
+		status                  int
+		message                 string
+	}{
+		{"empty body", "", "", 400, "select at least one"},
+		{"empty selection", reportTestForm().Encode(), formType, 400, "select at least one"},
+		{"empty token", reportTestForm("").Encode(), formType, 400, "invalid selected row"},
+		{"token size", reportTestForm(strings.Repeat("a", timelineReportMaxID+1)).Encode(), formType, 400, "invalid selected row"},
+		{"token encoding", valid + "&row=%ff", formType, 400, "invalid selected row"},
+		{"row count", tooMany.Encode(), formType, 400, "too many selected timeline entries"},
+		{"total field count", tooMany.Encode() + "&end=&unexpected=1", formType, 400, "too many report form fields"},
+		{"malformed escape", valid + "&row=%q0", formType, 400, "invalid report form"},
+		{"unknown field", valid + "&unexpected=1", formType, 400, "invalid parameter"},
+		{"no filter", "row=a", formType, 400, "invalid filter"},
+		{"no start", "key=user&value=ana&row=a", formType, 400, "invalid start"},
+		{"bad end", "start=" + reportTestStart + "&end=bad&key=user&value=ana&row=a", formType, 400, "invalid end"},
+		{"inverted bounds", "start=" + reportTestStart + "&end=2026-01-01T00:00:00Z&key=user&value=ana&row=a", formType, 400, "invalid range"},
+		{"unknown key", "start=" + reportTestStart + "&key=other&value=ana&row=a", formType, 400, "invalid filter"},
+		{"non-UTF-8 value", "start=" + reportTestStart + "&key=user&value=%ff&row=a", formType, 400, "invalid filter"},
+		{"wrong media type", valid, "application/json", 415, "URL-encoded"},
+		{"body size", strings.Repeat("x", timelineReportMaxBody+1), formType, 413, "report form too large"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/timeline/report?"+valid, strings.NewReader(tc.body))
+			r.ContentLength = -1 // The body cap applies even to streamed requests.
+			r.Header.Set("Content-Type", tc.contentType)
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, r)
+			assertReportTestError(t, w, tc.status, tc.message)
+			assertReportTestDrained(t, a)
+		})
+	}
+	for _, field := range []string{"start", "end", "key", "value"} {
+		t.Run("repeated "+field, func(t *testing.T) {
+			filter := reportTestForm("a")
+			filter.Add(field, filter.Get(field))
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, reportTestRequest(t.Context(), filter))
+			assertReportTestError(t, w, http.StatusBadRequest, "invalid "+field+": must appear only once")
+		})
+	}
+}
+
+func TestTimelineReportBudgetCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		responseCap   int
+		work          uint64
+		limit         func(*QueryResourceLimits)
+	}{
+		{"work", store.ErrQueryWorkExhausted.Error(), DefaultQueryMaxResponseBytes, 1, nil},
+		{"encoding", ErrQueryResponseCapacityExhausted.Error(), 512, DefaultQueryWorkBudget, nil},
+		{"response reservation", ErrQueryResponseCapacityExhausted.Error(), DefaultQueryMaxResponseBytes, DefaultQueryWorkBudget,
+			func(l *QueryResourceLimits) { l.ResponseBytes = 1024 }},
+		{"scan reservation", ErrQueryScanCapacityExhausted.Error(), DefaultQueryMaxResponseBytes, DefaultQueryWorkBudget,
+			func(l *QueryResourceLimits) { l.ScanBytes = 1 }},
+		{"capture reservation", ErrQueryCaptureCapacityExhausted.Error(), DefaultQueryMaxResponseBytes, DefaultQueryWorkBudget,
+			func(l *QueryResourceLimits) { l.Captures = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &store.Store{}
+			s.Publish([]store.Row{{TS: watchTestStart, Line: "user=ana"}})
+			limits := DefaultQueryResourceLimits()
+			if tc.limit != nil {
+				tc.limit(&limits)
+			}
+			a := NewWithQueryResources(s, nil, tc.responseCap, 1, tc.work, limits)
+			closeRetirementTestAPI(t, a)
+			form := reportTestForm(timelineReportRowID(legacyPosition(store.TailPosition{Time: watchTestStart, Ordinal: 0})))
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, reportTestRequest(t.Context(), form))
+			assertReportTestError(t, w, http.StatusServiceUnavailable, tc.message)
+			assertReportTestDrained(t, a)
+		})
+	}
+}
+
+func TestTimelineReportDeliveryHoldsQueryAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := &watchTestSource{}
+		source.append(0, "user=ana")
+		a := NewWithPageSource(source, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget)
+		closeRetirementTestAPI(t, a)
+		id := timelineReportRowID(PagePosition(reportTestStart + "/0"))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		gate := newResourceTestGate(t)
+		w := &resourceBodyWriter{ResponseRecorder: httptest.NewRecorder(), ctx: ctx, gate: gate}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.ServeHTTP(w, reportTestRequest(ctx, reportTestForm(id)))
+		}()
+		<-gate.entered
+		if source.pinned() != 1 || w.Header().Get("Content-Disposition") == "" {
+			t.Error("report did not hold its capture and attachment metadata through delivery")
+		}
+		busy := httptest.NewRecorder()
+		a.ServeHTTP(busy, httptest.NewRequest(http.MethodGet, "/timeline", nil))
+		assertReportTestError(t, busy, http.StatusServiceUnavailable, "query capacity exhausted")
+		cancel()
+		<-done
+		if source.pinned() != 0 {
+			t.Fatal("cancelled delivery retained its source capture")
+		}
+		assertReportTestDrained(t, a)
+		retry := httptest.NewRecorder()
+		a.ServeHTTP(retry, reportTestRequest(t.Context(), reportTestForm(id)))
+		if retry.Code != http.StatusOK {
+			t.Fatalf("retry: %d %s", retry.Code, retry.Body.String())
+		}
+		assertReportTestDrained(t, a)
+	})
+}
+
+func assertReportTestDrained(t *testing.T, a *API) {
+	t.Helper()
+	resources := a.initResources()
+	if resources.response.used != 0 || resources.scan.used != 0 || len(a.captures.live) != 0 ||
+		a.captures.queries != 0 || a.legacy != nil && len(a.legacy.views) != 0 {
+		t.Fatal("report retained a capture or byte reservation")
+	}
+}
+
+type reportFailingReader struct{}
+
+func (reportFailingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestTimelineReportBodyReadFailure(t *testing.T) {
+	a := New(&store.Store{}, nil)
+	r := httptest.NewRequest(http.MethodPost, "/timeline/report", reportFailingReader{})
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	assertReportTestError(t, w, http.StatusBadRequest, "incomplete report form")
+}

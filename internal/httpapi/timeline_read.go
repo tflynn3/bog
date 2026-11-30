@@ -41,6 +41,20 @@ func timelineProjectionBound(line string) uint64 {
 	return bound
 }
 
+// Keep the capture pinned while the caller prepares and delivers the view.
+func (a *API) withTimelinePages(ctx context.Context, view timelineView, filter PageFilter, work *store.QueryWork, memory *queryReservation, use func(timelineView) error) error {
+	slot, err := a.captures.reserve(a.initResources().captures)
+	if err != nil {
+		return err
+	}
+	defer a.captures.done(slot, true)
+	view.Rows, view.Omitted, err = a.readTimeline(ctx, filter, view.Key, view.Value, work, slot, memory)
+	if err != nil {
+		return err
+	}
+	return use(view)
+}
+
 func (a *API) readTimeline(ctx context.Context, filter PageFilter, key, value string, work *store.QueryWork, slot *queryCapture, memory *queryReservation) ([]timelineRow, bool, error) {
 	req := PageRequest{Filter: filter, Limit: 128, Snapshot: true}
 	var results []timelineRow

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"bog/internal/store"
+	"bog/internal/streampolicy"
 )
 
 const reportTestStart = "2026-01-02T00:00:00Z"
@@ -155,6 +156,68 @@ func TestTimelineReportSnapshotOrderAndContext(t *testing.T) {
 			}
 			if source.pinned() != 0 || len(a.captures.live) != 0 {
 				t.Fatal("report retained a source capture")
+			}
+		})
+	}
+}
+
+func TestBoundedProjectTimelineSeparatesMatchesFromContext(t *testing.T) {
+	source := &watchTestSource{}
+	const first, second = "user=ana first", "user=ana second"
+	source.append(0, "previous <script>")
+	source.append(1, first)
+	source.append(1, second)
+	source.append(2, "next <script>")
+	source.append(3, "excluded")
+	a := NewWithPageSource(source, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget)
+	closeRetirementTestAPI(t, a)
+
+	for _, canExport := range []bool{false, true} {
+		t.Run(fmt.Sprintf("export=%t", canExport), func(t *testing.T) {
+			ctx := context.WithValue(t.Context(), projectCursorScopeKey{}, projectCursorScope{account: "analyst", project: "a"})
+			if canExport {
+				ctx = context.WithValue(ctx, projectExportAccessKey{}, projectExportAccess{policy: &streampolicy.Engine{}})
+			}
+			filter := reportTestForm()
+			filter.Set("end", watchTestStart.Add(3*time.Second).Format(time.RFC3339))
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/timeline?"+filter.Encode(), nil)
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, req)
+			body := w.Body.String()
+			results := strings.Split(body, "<article ")[1:]
+			if w.Code != http.StatusOK || len(results) != 2 || strings.Contains(body, "<script>") || strings.Contains(body, "excluded") {
+				t.Fatalf("unexpected bounded timeline: %d %s", w.Code, body)
+			}
+			for i, want := range []struct {
+				line, previous, next string
+			}{
+				{first, "previous &lt;script&gt;", second},
+				{second, first, "next &lt;script&gt;"},
+			} {
+				article, adjacent, found := strings.Cut(results[i], "</article>")
+				if !found || strings.Count(article, "<pre>") != 1 ||
+					!strings.Contains(article, `<th scope="row">Match</th><td><pre>`+want.line+`</pre></td>`) {
+					t.Fatalf("article %d does not identify one exact match: %s", i, article)
+				}
+				pos := PagePosition("2026-01-02T00:00:01Z/" + strconv.Itoa(i+1))
+				if !strings.HasPrefix(article, `data-row-id="`+string(pos)+`"`) {
+					t.Fatalf("article %d has an unexpected stable ID: %s", i, article)
+				}
+				var ids, wantIDs []string
+				for _, input := range reportTestCheckbox.FindAllStringSubmatch(article, -1) {
+					ids = append(ids, input[1])
+				}
+				if canExport {
+					wantIDs = []string{timelineReportRowID(pos)}
+				}
+				if !slices.Equal(ids, wantIDs) {
+					t.Fatalf("article %d has unexpected selection IDs: %v", i, ids)
+				}
+				previous := strings.Index(adjacent, `<th scope="row">Previous</th><td><pre>`+want.previous+`</pre>`)
+				next := strings.Index(adjacent, `<th scope="row">Next</th><td><pre>`+want.next+`</pre>`)
+				if previous < 0 || next <= previous {
+					t.Fatalf("article %d has incorrect adjacent context: %s", i, adjacent)
+				}
 			}
 		})
 	}

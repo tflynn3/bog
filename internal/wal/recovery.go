@@ -60,16 +60,16 @@ func openOwner(dir string, s *store.Store, projector *ingest.EventProjector, rec
 	if err != nil {
 		return nil, err
 	}
+	return recoverOwner(locked, s, projector, recover)
+}
+
+func recoverOwner(locked lockedDirectory, s *store.Store, projector *ingest.EventProjector, recover func(*Log) error) (_ *Log, err error) {
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, locked.close())
 		}
 	}()
-	parent, err := openDataDirectoryParent(locked.dir)
-	if err != nil {
-		return nil, err
-	}
-	if err := errors.Join(syncDataDirectoryParent(parent), closeDataDirectoryParent(parent)); err != nil {
+	if err := syncOwnerParent(locked.dir); err != nil {
 		return nil, err
 	}
 	l := &Log{s: s, root: locked.root, dir: locked.dir, syncDir: locked.dir.Sync, projector: projector}
@@ -81,6 +81,14 @@ func openOwner(dir string, s *store.Store, projector *ingest.EventProjector, rec
 	}
 	// Transfer both directory handles and the lock to the recovered Log.
 	return l, nil
+}
+
+func syncOwnerParent(dir *os.File) error {
+	parent, err := openDataDirectoryParent(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(syncDataDirectoryParent(parent), closeDataDirectoryParent(parent))
 }
 
 type lockedDirectory struct {

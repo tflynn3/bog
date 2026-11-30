@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -31,13 +30,17 @@ const (
 )
 
 type retained struct {
-	wal       *wal.Log
-	root      *os.Root
-	dir       *os.File
-	publisher *checkpoint.Publisher
-	catalog   *history.Catalog
-	budget    *checkpoint.Budget
-	projector *ingest.EventProjector
+	wal                  *wal.Log
+	root                 *os.Root
+	dir                  *os.File
+	publisher            *checkpoint.Publisher
+	catalog              *history.Catalog
+	budget               *checkpoint.Budget
+	projector            *ingest.EventProjector
+	historical           bool
+	eventSpoolRoot       *os.Root
+	eventSpoolDir        *os.File
+	historicalEventCache *os.File
 
 	// Opens after the WAL publishes its derived postings. Event search, append,
 	// and compaction share this gate. Raw captures are available independently.
@@ -96,19 +99,60 @@ func openRetainedChecked(ctx context.Context, path string, verify func(*retained
 }
 
 func openRetainedWithProjector(ctx context.Context, path string, verify func(*retained) error, projector *ingest.EventProjector) (_ *retained, err error) {
-	budget := checkpoint.NewBudget(checkpoint.Limits{
+	return recoverRetained(ctx, retainedBudget(false), verify, projector, false, nil, nil, func(recover func(*wal.Log) error) error {
+		_, err := wal.OpenRuntimeWithProjector(path, projector, func(w *wal.Log) error {
+			root, _ := w.Directory()
+			if verify != nil {
+				if err := fenceVolumeOperation(root, path, "", "upgrade verification"); err != nil {
+					return err
+				}
+			}
+			if err := requireSingleVolume(root); err != nil {
+				return err
+			}
+			return recover(w)
+		})
+		return err
+	})
+}
+
+func retainedBudget(expanded bool) *checkpoint.Budget {
+	limits := checkpoint.Limits{
 		checkpoint.StagingBytes:      4 << 30,
 		checkpoint.ReplayTailBytes:   wal.MaxTailBytes,
 		checkpoint.PinnedGenerations: 4,
 		checkpoint.LiveCaptures:      73, // 64 paginated captures + 8 concurrent queries + 1 maintenance reader.
-	})
+	}
+	if expanded {
+		limits[checkpoint.PinnedGenerations]++ // One immutable historical generation.
+		limits[checkpoint.LiveCaptures] *= 2   // One reader per member of a paired capture.
+	}
+	return checkpoint.NewBudget(limits)
+}
+
+func recoverRetained(ctx context.Context, budget *checkpoint.Budget, verify func(*retained) error, projector *ingest.EventProjector,
+	historical bool, historicalSpoolRoot *os.Root, historicalSpoolDir *os.File, open func(func(*wal.Log) error) error,
+) (_ *retained, err error) {
 	s := &retained{
 		catalog: history.NewEventCatalogWithProjector(budget, projector), budget: budget, projector: projector,
+		historical: historical, eventSpoolRoot: historicalSpoolRoot, eventSpoolDir: historicalSpoolDir,
 		views: make(map[string]*retainedView),
 		wake:  make(chan struct{}, 1), done: make(chan struct{}), fatal: make(chan error, 1),
 		progress: make(chan struct{}),
 	}
-	_, err = wal.OpenRuntimeWithProjector(path, projector, func(w *wal.Log) error {
+	if historicalSpoolRoot != nil {
+		s.catalog = history.NewHistoricalEventCatalog(budget, projector, s.openHistoricalEventCache)
+	} else if historical {
+		// First expansion validates A's raw authority before registering B.
+		// Derived indexes can be installed once B is durably registered.
+		s.catalog = history.NewCatalog(budget)
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.closeHistoricalEventCache())
+		}
+	}()
+	err = open(func(w *wal.Log) error {
 		s.wal = w
 		s.root, s.dir = w.Directory()
 		s.publisher = checkpoint.NewDictionaryPublisher(s.root, s.dir, budget)
@@ -123,11 +167,10 @@ func openRetainedWithProjector(ctx context.Context, path string, verify func(*re
 		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
 			return errors.Join(err, s.catalog.Close())
 		}
-		if err := s.rebuildEventIndex(ctx); err != nil {
-			if !errors.Is(err, wal.ErrEventIndexNoSpace) {
+		if !historical || historicalSpoolRoot != nil {
+			if err := s.recoverEventIndex(ctx); err != nil {
 				return errors.Join(err, s.catalog.Close())
 			}
-			log.Printf("event index unavailable: %v", err)
 		}
 		return nil
 	})
@@ -420,6 +463,12 @@ func (s *retained) recoverOrdinary(ctx context.Context) (err error) {
 	}
 	defer func() { err = errors.Join(err, c.Release()) }()
 	end, ordinal := c.CommittedEnd(), c.NextOrdinal()
+	if s.historical && previous != nil && end-previous.CoveredOffset <= wal.MaxTailBytes && c.FrameCount() <= wal.MaxLiveFrames {
+		if err := s.installStartup(ctx, id, true); err != nil {
+			return err
+		}
+		return s.checkBoundary(previous.CoveredOffset, previous.NextOrdinal)
+	}
 	migrate := checkpointDue(c, 8) || previous != nil && previous.NextOrdinal != 0
 	if migrate && previous != nil && end-previous.CoveredOffset <= wal.MaxTailBytes && c.FrameCount() <= wal.MaxLiveFrames {
 		var fs syscall.Statfs_t

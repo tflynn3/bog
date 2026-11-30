@@ -166,9 +166,10 @@ func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation,
 }
 
 type validationOptions struct {
-	search    bool
-	events    bool
-	projector *ingest.EventProjector
+	eventCache func() (*os.File, error)
+	search     bool
+	events     bool
+	projector  *ingest.EventProjector
 }
 
 func loadGeneration(ctx context.Context, dir *os.File, name string, options validationOptions) (*generation, *checkpoint.Manifest, error) {

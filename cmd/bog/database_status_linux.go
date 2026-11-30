@@ -20,6 +20,10 @@ import (
 const residentMemoryBudget = 256 << 20
 
 func newBrowserStatusProvider(ctx context.Context, snapshot func() (readiness.Snapshot, error), allocated func(context.Context) (uint64, error), rss func() (uint64, error), checkpoint func() checkpointStatus) httpapi.BrowserStatusProvider {
+	return browserStatusProvider(ctx, snapshot, allocated, rss, checkpoint, "")
+}
+
+func browserStatusProvider(ctx context.Context, snapshot func() (readiness.Snapshot, error), allocated func(context.Context) (uint64, error), rss func() (uint64, error), checkpoint func() checkpointStatus, activePath string) httpapi.BrowserStatusProvider {
 	scan := make(chan struct{}, 1)
 	readAllocation := func(ctx context.Context) *uint64 {
 		select {
@@ -53,6 +57,7 @@ func newBrowserStatusProvider(ctx context.Context, snapshot func() (readiness.Sn
 		status := httpapi.DatabaseStatus{
 			Health: "online", WriteStatus: httpapi.WriteNotReady, ResidentMemoryBudgetBytes: residentMemoryBudget,
 			EventSearchStatus: httpapi.EventSearchReady, DataDirectoryAllocatedBytes: readAllocation(requestCtx),
+			ActiveWriteDirectory: activePath,
 		}
 		if err := requestCtx.Err(); err != nil {
 			return httpapi.BrowserStatus{}, err
@@ -85,6 +90,34 @@ func newBrowserStatusProvider(ctx context.Context, snapshot func() (readiness.Sn
 			Database: status, CheckpointDecodedBytes: selected.DecodedBytes, CheckpointStoredBytes: selected.StoredBytes,
 		}, nil
 	}
+}
+
+func (s *servingStorage) allocatedBytes(ctx context.Context, probe *os.File) (uint64, error) {
+	if s.original == nil {
+		return dataDirectoryAllocation(ctx, probe)
+	}
+	// The additional filesystem can be mounted inside the original
+	// directory. Count each pinned member once, even after a path move.
+	originalID, err := allocationInode(s.original.dir)
+	if err != nil {
+		return 0, err
+	}
+	activeID, err := allocationInode(probe)
+	if err != nil {
+		return 0, err
+	}
+	active, err := directoryAllocationExcept(ctx, probe, originalID)
+	if err != nil {
+		return 0, err
+	}
+	original, err := directoryAllocationExcept(ctx, s.original.dir, activeID)
+	if err != nil {
+		return 0, err
+	}
+	if active > math.MaxUint64-original {
+		return 0, errors.New("combined directory allocation overflow")
+	}
+	return active + original, nil
 }
 
 func processRSS() (uint64, error) {
@@ -129,17 +162,34 @@ type inode struct {
 	number uint64
 }
 
+func allocationInode(dir *os.File) (inode, error) {
+	info, err := dir.Stat()
+	if err != nil {
+		return inode{}, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return inode{}, errors.New("directory inode unavailable")
+	}
+	return inode{uint64(stat.Dev), stat.Ino}, nil
+}
+
 type allocationScan struct {
 	bytes uint64
 	links map[inode]struct{}
+	skip  inode
 }
 
 // dataDirectoryAllocation traverses the pinned directory using independent
 // directory opens. Each child is inspected without following symlinks, even
 // if an entry changes type during the scan.
 func dataDirectoryAllocation(ctx context.Context, dir *os.File) (uint64, error) {
+	return directoryAllocationExcept(ctx, dir, inode{})
+}
+
+func directoryAllocationExcept(ctx context.Context, dir *os.File, skip inode) (uint64, error) {
 	return retryDirectoryAllocation(ctx, func(ctx context.Context) (uint64, error) {
-		return scanDirectoryAllocation(ctx, dir)
+		return scanDirectoryAllocation(ctx, dir, skip)
 	})
 }
 
@@ -176,7 +226,7 @@ func missingAllocationEntry(err error) bool {
 	return errors.Is(err, syscall.ENOENT)
 }
 
-func scanDirectoryAllocation(ctx context.Context, dir *os.File) (uint64, error) {
+func scanDirectoryAllocation(ctx context.Context, dir *os.File, skip inode) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -194,7 +244,7 @@ func scanDirectoryAllocation(ctx context.Context, dir *os.File) (uint64, error) 
 	if openErr != nil {
 		return 0, openErr
 	}
-	scan := allocationScan{links: make(map[inode]struct{})}
+	scan := allocationScan{links: make(map[inode]struct{}), skip: skip}
 	if err := errors.Join(scan.count(ctx, fd), syscall.Close(fd)); err != nil {
 		return 0, err
 	}
@@ -210,8 +260,11 @@ func (s *allocationScan) count(ctx context.Context, fd int) error {
 		return err
 	}
 	isDir := stat.Mode&syscall.S_IFMT == syscall.S_IFDIR
+	key := inode{uint64(stat.Dev), stat.Ino}
+	if isDir && key == s.skip {
+		return nil
+	}
 	if !isDir && stat.Nlink > 1 {
-		key := inode{uint64(stat.Dev), stat.Ino}
 		if _, seen := s.links[key]; seen {
 			return nil
 		}

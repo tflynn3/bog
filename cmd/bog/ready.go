@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 
+	"bog/internal/backup"
 	"bog/internal/httpapi"
 	"bog/internal/readiness"
 )
@@ -16,17 +17,29 @@ func capacityEnabled(listener net.Listener) bool {
 }
 
 func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File, capacity bool) (http.Handler, *httpapi.API) {
+	return newStorageHandler(ctx, c, &servingStorage{active: s, source: s}, probe, capacity)
+}
+
+func newStorageHandler(ctx context.Context, c config, storage *servingStorage, probe *os.File, capacity bool) (http.Handler, *httpapi.API) {
+	s := storage.active
 	var api *httpapi.API
 	mux := http.NewServeMux()
 	// Readiness observes the retained appender's WAL outcome and index state.
 	handler := readiness.NewHandlerForDirectory(ctx, probe, s, func(appender readiness.Appender) http.Handler {
-		api = httpapi.NewWithPageSourceAndQueryResources(s, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
+		api = httpapi.NewWithPageSourceAndQueryResources(storage.source, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
 			httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: 64})
 		return mux
 	})
-	status := newBrowserStatusProvider(ctx, handler.Snapshot, func(ctx context.Context) (uint64, error) {
-		return dataDirectoryAllocation(ctx, probe)
-	}, processRSS, s.checkpointStatus)
+	snapshot := func() (readiness.Snapshot, error) {
+		current, err := handler.Snapshot()
+		if storage.original != nil && !storage.original.EventIndexReady() {
+			current.EventIndexRecovering = true
+		}
+		return current, err
+	}
+	status := browserStatusProvider(ctx, snapshot, func(ctx context.Context) (uint64, error) {
+		return storage.allocatedBytes(ctx, probe)
+	}, processRSS, s.checkpointStatus, storage.activePath)
 	browser := httpapi.NewBrowserHandler(status)
 	mux.Handle("/{$}", browser)
 	mux.Handle("/statusz", browser)
@@ -34,7 +47,13 @@ func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File,
 	mux.Handle("/tail", liveHandler(ctx, s.wal))
 	mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
 	if c.upgrade.backupDir != "" {
-		mux.HandleFunc("/backups", newBackupHandler(ctx, c.upgrade.backupDir, s.exportBackup))
+		export := s.exportBackup
+		if storage.original != nil {
+			export = func(context.Context, string) (backup.Receipt, error) {
+				return backup.Receipt{}, &multiVolumeRefusal{operation: "live backup", path: storage.activePath}
+			}
+		}
+		mux.HandleFunc("/backups", newBackupHandler(ctx, c.upgrade.backupDir, export))
 	}
 	if capacity {
 		mux.HandleFunc("/_capacity/compaction", s.compactionHandler(api))

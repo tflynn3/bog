@@ -29,6 +29,7 @@ const (
 // and final SHA-256 form a disposable sidecar. The original manifest and
 // segments remain the only retained authority and backup inputs.
 type segmentEvents struct {
+	dir   *os.File
 	stat  os.FileInfo
 	count int
 }
@@ -39,6 +40,7 @@ type segmentIndexBuilder struct {
 	nextOrdinal uint64
 	events      bool
 	projector   *ingest.EventProjector
+	cache       func() (*os.File, error)
 	scratch     checkpoint.BlockScratch
 	postings    []ingest.Posting
 }
@@ -52,11 +54,22 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 	}
 	var header [eventHeaderSize]byte
 	var rebuildEvents bool
+	eventDir := b.dir
 	if b.events {
 		header = s.eventHeader(b.projector.MappingIdentity())
 		valid, err := s.loadEvents(ctx, b.dir, b.nextOrdinal, header)
 		if err != nil {
 			return segmentError(s.name, err)
+		}
+		if !valid && b.cache != nil {
+			eventDir, err = b.cache()
+			if err != nil {
+				return segmentError(s.name, err)
+			}
+			valid, err = s.loadEvents(ctx, eventDir, b.nextOrdinal, header)
+			if err != nil {
+				return segmentError(s.name, err)
+			}
 		}
 		rebuildEvents = !valid
 	}
@@ -66,7 +79,7 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 		}
 	}
 	if rebuildEvents {
-		if err := s.writeEvents(ctx, b.dir, header, b.postings); err != nil {
+		if err := s.writeEvents(ctx, eventDir, header, b.postings); err != nil {
 			return segmentError(s.name, err)
 		}
 	}
@@ -136,7 +149,7 @@ func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint
 	if !bytes.Equal(sum[:], h.Sum(nil)) {
 		return false, nil
 	}
-	s.events = segmentEvents{stat: stat, count: int(payload / ingest.PostingSize)}
+	s.events = segmentEvents{dir: dir, stat: stat, count: int(payload / ingest.PostingSize)}
 	return true, nil
 }
 
@@ -205,7 +218,7 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHe
 	if err != nil {
 		return err
 	}
-	s.events = segmentEvents{stat: stat, count: len(rows)}
+	s.events = segmentEvents{dir: dir, stat: stat, count: len(rows)}
 	return f.Close()
 }
 
@@ -286,7 +299,7 @@ type eventSegmentSource struct {
 }
 
 func (s eventSegmentSource) ReadAt(b []byte, off int64) (n int, err error) {
-	f, stat, err := openRegular(s.dir, s.seg.name+eventIndexSuffix)
+	f, stat, err := openRegular(s.seg.events.dir, s.seg.name+eventIndexSuffix)
 	if err != nil {
 		return 0, err
 	}

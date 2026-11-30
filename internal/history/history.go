@@ -59,14 +59,15 @@ type Generation struct {
 // Catalog owns the current generation. Its zero value is ready for use. It
 // must not be copied after first use.
 type Catalog struct {
-	replace   sync.Mutex
-	mu        sync.Mutex
-	current   *generation
-	closed    bool
-	retired   []retiredDirectory
-	budget    *checkpoint.Budget
-	events    bool
-	projector *ingest.EventProjector
+	replace    sync.Mutex
+	mu         sync.Mutex
+	current    *generation
+	closed     bool
+	retired    []retiredDirectory
+	budget     *checkpoint.Budget
+	events     bool
+	projector  *ingest.EventProjector
+	eventCache func() (*os.File, error)
 }
 
 type generation struct {
@@ -108,6 +109,13 @@ func NewEventCatalog(budget *checkpoint.Budget) *Catalog {
 // NewEventCatalogWithProjector binds the event policy to installed generations.
 func NewEventCatalogWithProjector(budget *checkpoint.Budget, projector *ingest.EventProjector) *Catalog {
 	return &Catalog{budget: budget, events: true, projector: projector}
+}
+
+// NewHistoricalEventCatalog uses a pinned cache for absent or stale derived
+// sidecars. The caller keeps the cache directory open until readers drain.
+// The catalog is for a frozen generation with no successor publication.
+func NewHistoricalEventCatalog(budget *checkpoint.Budget, projector *ingest.EventProjector, cache func() (*os.File, error)) *Catalog {
+	return &Catalog{budget: budget, events: true, projector: projector, eventCache: cache}
 }
 
 // Replace validates and installs the manifest in path for new captures.

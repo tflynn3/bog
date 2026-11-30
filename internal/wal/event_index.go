@@ -40,22 +40,26 @@ type eventTail struct {
 }
 
 func (l *Log) openEventTail() (*eventTail, error) {
+	return openEventTail(l.dir, l.root)
+}
+
+func openEventTail(dir *os.File, root *os.Root) (*eventTail, error) {
 	var nonce [stageIDSize]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
 	name := walStagePrefix + hex.EncodeToString(nonce[:])
-	f, err := openRegular(l.dir, name, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	f, err := openRegular(dir, name, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
 		if pathErr, ok := err.(*os.PathError); !ok || pathErr.Op != "openat" {
 			// Validation after exclusive creation closed the descriptor.
-			return nil, errors.Join(err, l.removeStage(name))
+			return nil, errors.Join(err, removeStage(root, name))
 		}
 		return nil, eventSpoolCreateError(err)
 	}
 	// A process exit releases the spool. Normal WAL staging recovery also
 	// recognizes the name if the process dies before unlink.
-	if err := errors.Join(f.Chmod(0600), l.removeStage(name)); err != nil {
+	if err := errors.Join(f.Chmod(0600), removeStage(root, name)); err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
 	return &eventTail{file: f}, nil
@@ -84,6 +88,12 @@ func (t *eventTail) close() error {
 // space refusal. Clean cancellation returns ctx.Err() directly.
 func (l *Log) EnableEventSearch(ctx context.Context) error {
 	return l.enableEventSearch(ctx, l.openEventTail)
+}
+
+// EnableEventSearchIn rebuilds private derived postings on a different
+// pinned filesystem. The caller holds that directory's owner lock.
+func (l *Log) EnableEventSearchIn(ctx context.Context, root *os.Root, dir *os.File) error {
+	return l.enableEventSearch(ctx, func() (*eventTail, error) { return openEventTail(dir, root) })
 }
 
 func (l *Log) enableEventSearch(ctx context.Context, openTail func() (*eventTail, error)) (err error) {

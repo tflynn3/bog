@@ -256,6 +256,86 @@ func TestExportRestoreAndOrderedQueryWalk(t *testing.T) {
 	checkWalk(t, r, f.rows)
 }
 
+func TestBundleReceipts(t *testing.T) {
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			f := newFixture(t)
+			root := t.TempDir()
+			bundle, target := filepath.Join(root, "bundle"), filepath.Join(root, "restore")
+			if version == "v1" {
+				must(t, Export(ctx, f, bundle))
+			} else {
+				tail := f.wal[f.point.CoveredOffset:f.point.CommittedEnd]
+				view := memoryRecoveryView{fixture: f, tail: tail, point: RecoveryPoint{
+					Generation: f.point.Generation, CoveredOffset: f.point.CoveredOffset,
+					NextOrdinal: f.point.NextOrdinal, CommittedEnd: f.point.CommittedEnd,
+					CommittedOrdinal: uint64(len(f.rows)), SuffixSHA256: sha256.Sum256(tail),
+				}}
+				must(t, ExportRecoveryView(ctx, view, bundle, uint64(len(tail))))
+			}
+			metadata, err := os.ReadFile(filepath.Join(bundle, metadataName))
+			must(t, err)
+			want := Receipt{Rows: uint64(len(f.rows)), RecoveryPoint: digest(metadata)}
+			check := func(op string, got Receipt, err error) {
+				t.Helper()
+				if err != nil || got != want {
+					t.Fatalf("%s receipt = %+v, %v; want %+v", op, got, err, want)
+				}
+			}
+			got, err := VerifyWithReceipt(ctx, bundle)
+			check("verify", got, err)
+			got, err = RestoreWithReceipt(ctx, bundle, target)
+			check("restore", got, err)
+			got, err = VerifyWithReceipt(ctx, target)
+			check("verify destination", got, err)
+			got, err = VerifyWithReceipt(ctx, bundle)
+			check("verify source after restore", got, err)
+		})
+	}
+}
+
+func TestRestoreReceiptRequiresDurablePublication(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	bundle, target := filepath.Join(root, "bundle"), filepath.Join(root, "restore")
+	must(t, Export(ctx, newFixture(t), bundle))
+	want, err := VerifyWithReceipt(ctx, bundle)
+	must(t, err)
+	syncErr := errors.New("injected parent sync failure")
+	got, err := restoreBackupWithReceipt(ctx, bundle, target, func(ctx context.Context, dest string, fill func(*os.Root) error) error {
+		return publishWithOps(ctx, dest, fill, publicationOps{
+			rename:     renameStage,
+			syncParent: func(*os.File) error { return syncErr },
+		})
+	})
+	if got != (Receipt{}) || !errors.Is(err, ErrPublicationUncertain) || !errors.Is(err, syncErr) {
+		t.Fatalf("uncertain restore = %+v, %v", got, err)
+	}
+	reopened, err := VerifyWithReceipt(ctx, target)
+	if err != nil || reopened != want {
+		t.Fatalf("reopen published destination = %+v, %v; want %+v", reopened, err, want)
+	}
+}
+
+func TestRestoreRejectsDestinationInsideBundle(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	bundle := filepath.Join(root, "bundle")
+	must(t, Export(ctx, newFixture(t), bundle))
+	alias := filepath.Join(root, "alias")
+	must(t, os.Symlink(bundle, alias))
+	for _, parent := range []string{bundle, alias} {
+		got, err := RestoreWithReceipt(ctx, bundle, filepath.Join(parent, "restore"))
+		if got != (Receipt{}) || err == nil || !strings.Contains(err.Error(), "outside the backup bundle") {
+			t.Fatalf("restore into %s = %+v, %v", parent, got, err)
+		}
+		_, err = VerifyWithReceipt(ctx, bundle)
+		must(t, err)
+	}
+}
+
 func rewrite(t *testing.T, path string, edit func([]byte) []byte) {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -365,6 +445,16 @@ func TestBadBundlesAndRestoreRetry(t *testing.T) {
 			must(t, Restore(ctx, good, bad))
 			must(t, os.Mkdir(target, 0700))
 			tt.edit(t, bad)
+			if receipt, err := VerifyWithReceipt(ctx, bad); receipt != (Receipt{}) || !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("verification receipt = %+v, %v", receipt, err)
+			}
+			absent := filepath.Join(root, "absent")
+			if receipt, err := RestoreWithReceipt(ctx, bad, absent); receipt != (Receipt{}) || !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("restore receipt = %+v, %v", receipt, err)
+			}
+			if _, err := os.Lstat(absent); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failed restore changed absent destination: %v", err)
+			}
 			if _, err := Verify(ctx, bad); !errors.Is(err, ErrIntegrity) {
 				t.Fatalf("verification error = %v", err)
 			}

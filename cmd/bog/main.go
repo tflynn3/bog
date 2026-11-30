@@ -227,7 +227,20 @@ func run(c config) (result error) {
 }
 
 func main() {
-	c, err := parseFlags(os.Args[1:], os.Stderr)
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "backup", "verify-backup", "restore-backup":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			code, err := runBackupCommand(ctx, args[0], args[1:], os.Stdout, os.Stderr)
+			stop()
+			if err != nil {
+				log.Printf("%s: %v", args[0], err)
+			}
+			os.Exit(code)
+		}
+	}
+	c, err := parseFlags(args, os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return
 	}

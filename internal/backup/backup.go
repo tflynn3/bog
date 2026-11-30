@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -103,7 +104,19 @@ func exportWAL(ctx context.Context, snapshot Snapshot, stage *os.Root, p Point, 
 type image struct {
 	metadata
 	manifest
+	metadataDigest   [sha256.Size]byte
 	recoveredOrdinal uint64
+}
+
+// Receipt identifies a verified bundle by its committed row count and the
+// lowercase hexadecimal SHA-256 of its complete bog.backup metadata file.
+type Receipt struct {
+	Rows          uint64 `json:"rows"`
+	RecoveryPoint string `json:"recovery_point"`
+}
+
+func (i image) receipt() Receipt {
+	return Receipt{Rows: i.recoveredOrdinal, RecoveryPoint: hex.EncodeToString(i.metadataDigest[:])}
 }
 
 func inspect(root *os.Root) (image, error) {
@@ -120,6 +133,7 @@ func inspect(root *os.Root) (image, error) {
 	if err != nil {
 		return img, err
 	}
+	img.metadataDigest = sha256.Sum256(b)
 	f, _, err = openRegular(root, manifestName)
 	if err != nil {
 		return img, err
@@ -157,14 +171,28 @@ func unexpectedDirRead(err error) error {
 }
 
 // Verify validates the complete bundle and reports the exact recovery point.
-func Verify(ctx context.Context, bundle string) (_ Point, err error) {
+func Verify(ctx context.Context, bundle string) (Point, error) {
+	img, err := verifyBundle(ctx, bundle)
+	return img.Point, err
+}
+
+// VerifyWithReceipt validates the complete bundle and reports its receipt.
+func VerifyWithReceipt(ctx context.Context, bundle string) (Receipt, error) {
+	img, err := verifyBundle(ctx, bundle)
+	if err != nil {
+		return Receipt{}, err
+	}
+	return img.receipt(), nil
+}
+
+func verifyBundle(ctx context.Context, bundle string) (_ image, err error) {
 	root, err := os.OpenRoot(bundle)
 	if err != nil {
-		return Point{}, err
+		return image{}, err
 	}
 	defer func() { err = errors.Join(err, root.Close()) }()
 	img, _, err := verifyImage(ctx, root)
-	return img.Point, err
+	return img, err
 }
 
 // Restore verifies a private staged copy before installing it. A destination
@@ -176,7 +204,35 @@ func Restore(ctx context.Context, bundle, destination string) error {
 }
 
 func restoreBackup(ctx context.Context, bundle, destination string, publish publisher) error {
-	return publish(ctx, destination, func(stage *os.Root) (err error) {
+	_, err := restoreBackupWithReceipt(ctx, bundle, destination, publish)
+	return err
+}
+
+// RestoreWithReceipt has the same publication semantics as Restore. It
+// reports the staged copy's verified receipt after successful publication.
+func RestoreWithReceipt(ctx context.Context, bundle, destination string) (Receipt, error) {
+	return restoreBackupWithReceipt(ctx, bundle, destination, publish)
+}
+
+func restoreBackupWithReceipt(ctx context.Context, bundle, destination string, publish publisher) (Receipt, error) {
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, err
+	}
+	// A valid bundle contains only files. Refuse to create staging entries
+	// inside it, including when the destination parent aliases the bundle.
+	source, err := os.Stat(bundle)
+	if err != nil {
+		return Receipt{}, err
+	}
+	parent, err := os.Stat(filepath.Dir(filepath.Clean(destination)))
+	if err != nil {
+		return Receipt{}, err
+	}
+	if os.SameFile(source, parent) {
+		return Receipt{}, errors.New("restore destination must be outside the backup bundle")
+	}
+	var receipt Receipt
+	err = publish(ctx, destination, func(stage *os.Root) (err error) {
 		src, err := os.OpenRoot(bundle)
 		if err != nil {
 			return err
@@ -206,11 +262,19 @@ func restoreBackup(ctx context.Context, bundle, destination string, publish publ
 			}
 		}
 		verified, _, err := verifyImage(ctx, stage)
-		if err == nil && verified.metadata != img.metadata {
+		if err != nil {
+			return err
+		}
+		if verified.metadata != img.metadata {
 			return corrupt("bundle recovery point changed during restore")
 		}
-		return err
+		receipt = verified.receipt()
+		return nil
 	})
+	if err != nil {
+		return Receipt{}, err
+	}
+	return receipt, nil
 }
 
 func verifyImage(ctx context.Context, root *os.Root) (image, []bounds, error) {

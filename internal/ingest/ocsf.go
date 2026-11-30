@@ -15,7 +15,7 @@ const (
 	DeleteAccount = 6
 
 	// AuditProjectionVersion versions the audit mapping and its posting keys.
-	AuditProjectionVersion = "AUDIT001"
+	AuditProjectionVersion = "AUDIT002"
 )
 
 // OCSFEvent combines the existing SSH and HTTP fields with the audit fields.

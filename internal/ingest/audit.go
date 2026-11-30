@@ -31,7 +31,7 @@ func projectAudit(line string) (OCSFEvent, bool) {
 		return OCSFEvent{}, false
 	}
 	var values auditValues
-	if fields == "" || !values.read(fields, false) {
+	if fields == "" || !values.read(fields, event.ClassUID, false) {
 		return OCSFEvent{}, false
 	}
 	if event.ClassUID == ProcessActivity {
@@ -67,7 +67,7 @@ type auditValues struct {
 
 // read scans key/value tokens in the record and its optional single-quoted
 // msg payload. Text inside double quotes belongs entirely to its field.
-func (a *auditValues) read(line string, nested bool) bool {
+func (a *auditValues) read(line string, classUID int, nested bool) bool {
 	for {
 		line = strings.TrimLeft(line, " \t")
 		if line == "" {
@@ -95,16 +95,23 @@ func (a *auditValues) read(line string, nested bool) bool {
 				return false
 			}
 			end := strings.LastIndexByte(line, '\'')
-			if end == 0 || !a.read(line[1:end], true) {
+			if end == 0 || !a.read(line[1:end], classUID, true) {
 				return false
 			}
 			line = line[end+1:]
 		default:
-			value.text, line = auditToken(line)
-			if value.text == "" {
+			token, rest := auditToken(line)
+			if nested && classUID == AccountChange && key == "op" && (token == "adding" || token == "deleting") {
+				// Auditd emits these two operations with an unquoted space.
+				if tail, ok := strings.CutPrefix(rest, " user"); ok && (tail == "" || tail[0] == ' ' || tail[0] == '\t') {
+					token, rest = line[:len(line)-len(tail)], tail
+				}
+			}
+			if token == "" {
 				return false
 			}
-			value.kind = '='
+			value = auditValue{text: token, kind: '='}
+			line = rest
 		}
 		if line != "" && line[0] != ' ' && line[0] != '\t' {
 			return false

@@ -61,8 +61,15 @@ type PageSourceScanBound interface {
 // NewWithPageSourceAndQueryResources configures aggregate resources for one
 // issuer. The source must implement PageSourceScanBound for Page calls to
 // be admitted. NewWithPageSource also uses the bound when implemented.
-func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes, concurrency int, workBudget uint64, limits QueryResourceLimits) *API {
+// The issuer accepts at most one optional search observer.
+func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes, concurrency int, workBudget uint64, limits QueryResourceLimits, observer ...SearchObserver) *API {
+	if len(observer) > 1 {
+		panic("expected at most one search observer")
+	}
 	a := newAPIForSource(source, w, maxBytes, workBudget)
+	if len(observer) == 1 {
+		a.observeSearch = observer[0]
+	}
 	a.captures.resources = newQueryResources(limits)
 	a.captures.resources.requireScanBound = true
 	a.ingestBytes = &queryByteBudget{limit: 12 << 20, err: errors.New("ingest capacity exhausted")}

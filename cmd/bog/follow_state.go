@@ -74,6 +74,10 @@ func openFollowFile(path, dir string) (sourceDescriptor, error) {
 	return sourceDescriptor{path: absolute, file: file, info: info, statePath: statePath, position: pos}, nil
 }
 func writeFollowPosition(path string, p followPosition) (err error) {
+	return writeFollowCheckpoint(path, p)
+}
+
+func writeFollowCheckpoint(path string, p any) (err error) {
 	b, err := json.Marshal(p)
 	if err != nil {
 		return err

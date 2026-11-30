@@ -27,6 +27,8 @@ type config struct {
 	startupErrorJSON                   bool
 	upgrade                            upgradeFlags
 	follow                             *followFlags
+	followJournal                      bool
+	journalFile                        string
 }
 
 const defaultRetainedQueryWork = 1 << 30
@@ -42,6 +44,8 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
 	c.upgrade.register(fs)
 	registerFollowFlags(fs, &c.follow)
+	fs.BoolVar(&c.followJournal, "follow-journal", false, "follow the local journal")
+	fs.StringVar(&c.journalFile, "journal-file", "", "follow an explicit journal file")
 	storageCheckFormat := fs.String("storage-check-format", "text", "storage check output format (text or json)")
 	startupErrorFormat := fs.String("startup-error-format", "text", "startup storage error format (text or json)")
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "HTTP listen address")
@@ -54,6 +58,9 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 			fs.Usage()
 		}
 		return c, err
+	}
+	if c.journalFile != "" && !c.followJournal {
+		return c, errors.New("journal-file requires follow-journal")
 	}
 	if fs.NArg() != 0 {
 		fs.SetOutput(output)
@@ -133,6 +140,11 @@ func run(c config) (result error) {
 	if err != nil {
 		return closeStartup(errors.Join(err, probe.Close()))
 	}
+	if c.followJournal {
+		if err := followers.addJournal(c.journalFile, c.dir, storage.AppendContext); err != nil {
+			return closeStartup(errors.Join(err, followers.close(), probe.Close()))
+		}
+	}
 	defer func() { result = errors.Join(result, followers.workerError(), followers.close()) }()
 
 	addr := c.addr
@@ -172,6 +184,7 @@ func run(c config) (result error) {
 	case <-process.Done():
 	case serveErr = <-served:
 	case storageErr = <-storage.fatal:
+	case <-followers.failed:
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()

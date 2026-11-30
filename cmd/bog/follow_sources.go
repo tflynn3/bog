@@ -56,12 +56,13 @@ type followers struct {
 	workers []sourceWorker
 	cancel  context.CancelFunc
 	done    chan struct{}
+	failed  chan struct{}
 	mu      sync.Mutex
 	err     error
 }
 
 func prepareFollowers(paths *followFlags, dir string, commit sourceCommit) (*followers, error) {
-	f := &followers{done: make(chan struct{})}
+	f := &followers{done: make(chan struct{}), failed: make(chan struct{})}
 	if paths == nil {
 		return f, nil
 	}
@@ -71,7 +72,7 @@ func prepareFollowers(paths *followFlags, dir string, commit sourceCommit) (*fol
 			return nil, errors.Join(err, f.close())
 		}
 		for _, w := range f.workers {
-			if os.SameFile(d.info, w.(*fileFollower).source.info) {
+			if file, ok := w.(*fileFollower); ok && os.SameFile(d.info, file.source.info) {
 				return nil, errors.Join(fmt.Errorf("duplicate follow-file %q", p), d.file.Close(), f.close())
 			}
 		}
@@ -89,7 +90,12 @@ func (f *followers) start() {
 			defer wg.Done()
 			if err := w.run(ctx); err != nil {
 				f.mu.Lock()
-				f.err = errors.Join(f.err, err)
+				if f.err == nil {
+					f.err = err
+					close(f.failed)
+				} else {
+					f.err = errors.Join(f.err, err)
+				}
 				f.mu.Unlock()
 			}
 		}(w)

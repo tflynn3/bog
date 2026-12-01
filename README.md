@@ -7,7 +7,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 ## Highlights
 
 - Share a private installation across projects with independent send, search, and export permissions, and optional per-project write and search concurrency limits.
-- Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart. Packed checkpoints compress repeated message templates while preserving exact raw lines; derived OCSF projections support indexed event search.
+- Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart. Concurrent ingest requests can share a durable commit, while each success still acknowledges its whole batch. Packed checkpoints compress repeated message templates while preserving exact raw lines; derived OCSF projections support indexed event search.
 - Import and follow timestamped application log files, including rename-and-replace rotation, and Linux journal entries; assign local sources to projects in shared mode.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
 - Find selective request IDs and error phrases in retained history and newly committed logs. Search summaries can skip irrelevant checkpoint ranges and WAL frames; exact matching still checks the original lines. Performance depends on the data and available summaries.
@@ -96,7 +96,7 @@ The routes below describe standalone mode. Shared mode exposes project operation
 | `POST /backups` | Create a named live backup for a single-directory database when `-backup-dir` is configured |
 | `GET /` | Browser UI |
 
-Send UTF-8 NDJSON to `/ingest`; a 204 confirms the entire batch was committed. Search with RFC3339 `start` and `end` bounds and an optional case-sensitive `contains` filter. Use `page=1` and continuation cursors for a complete snapshot walk, and retire the capture when finished. An ordinary query can return a single short page. `/events` searches indexed OCSF projections while raw search retains every line. A successful empty result is a miss within the requested range and snapshot; an error is not a miss.
+Send UTF-8 NDJSON to `/ingest`; a 204 confirms the entire batch was committed. Concurrent requests can share a commit; clients must handle each response independently and a lost response has an unknown outcome. Search with RFC3339 `start` and `end` bounds and an optional case-sensitive `contains` filter. Use `page=1` and continuation cursors for a complete snapshot walk, and retire the capture when finished. An ordinary query can return a single short page. `/events` searches indexed OCSF projections while raw search retains every line. A successful empty result is a miss within the requested range and snapshot; an error is not a miss.
 
 ```sh
 curl 'http://127.0.0.1:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z&class_uid=3002&user.name=ana&status_id=2&limit=10'
@@ -130,6 +130,6 @@ For checkpoint compression, counters, and recovery behavior, see [packed checkpo
 - [Packed checkpoints and event projections](docs/guides/packed-checkpoints.md) for storage and observability
 - [Query captures and retirement](docs/guides/query-captures.md)
 - [Searching raw logs for incident markers](docs/guides/raw-search.md)
-- [Ingest retry contract](docs/ingest-retries.md)
+- [Ingest and retries](docs/guides/ingest.md) for durable acknowledgments, concurrent writes, and ambiguous outcomes; [staged keyed retry design](docs/ingest-retries.md)
 - [Exporter](cmd/bog-export/README.md) and [backup verifier](cmd/bog-verify/README.md)
 - [System architecture](docs/architecture/SYSTEM.md) and [architecture decisions](docs/adr/0001-single-writer-retained-history.md)

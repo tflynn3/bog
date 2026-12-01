@@ -1,4 +1,6 @@
-# Ingest retry contract
+# Staged keyed ingest retry contract
+
+**Not a shipped HTTP guarantee.** Production ingest does not provide the keyed retry behavior described below. For current client guidance, see [ingest and retries](guides/ingest.md).
 
 Issue #8 remains open until the production WAL passes the cases below across a
 real process restart. This change provides the transaction coordinator and

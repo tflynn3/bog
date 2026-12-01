@@ -17,6 +17,7 @@ var (
 	_ httpapi.EventSource             = (*retained)(nil)
 	_ httpapi.EventSourceAvailability = (*retained)(nil)
 	_ httpapi.EventSourceScanBound    = (*retained)(nil)
+	_ httpapi.ProjectedEventCapture   = (*eventCapture)(nil)
 )
 
 // Event scans hold one candidate per overlapping run and retrieve one row at
@@ -88,6 +89,13 @@ func (c *eventCapture) Close() error {
 	err := c.view.close()
 	c.owner.signalMaintenance()
 	return err
+}
+
+// ScanProjected derives the projection from the existing retained row scan.
+func (c *eventCapture) ScanProjected(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(time.Time, ingest.OCSFEvent) error) error {
+	return c.Scan(ctx, req, work, func(row httpapi.EventRow) error {
+		return visit(row.Raw.TS, row.Event)
+	})
 }
 
 func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(httpapi.EventRow) error) error {

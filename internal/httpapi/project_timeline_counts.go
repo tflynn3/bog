@@ -147,17 +147,17 @@ func (a *timelineCountAccumulator) seriesFor(value timelineCountValue) (*timelin
 	return s, nil
 }
 
-func (a *timelineCountAccumulator) visitor(q timelineCountRequest, project *timelineCountSeries) func(EventRow) error {
-	return func(row EventRow) error {
+func (a *timelineCountAccumulator) visitor(q timelineCountRequest, project *timelineCountSeries) func(time.Time, ingest.OCSFEvent) error {
+	return func(ts time.Time, event ingest.OCSFEvent) error {
 		if err := a.work.Charge(1); err != nil {
 			return err
 		}
-		if row.Raw.TS.Before(q.events.Start) || !row.Raw.TS.Before(q.events.End) {
+		if ts.Before(q.events.Start) || !ts.Before(q.events.End) {
 			return errPageSourceContract
 		}
 		s := project
 		if s == nil {
-			value := timelineCountField(row.Event, q.group)
+			value := timelineCountField(event, q.group)
 			if value == (timelineCountValue{}) {
 				return nil
 			}
@@ -167,7 +167,7 @@ func (a *timelineCountAccumulator) visitor(q timelineCountRequest, project *time
 				return err
 			}
 		}
-		i := q.bucketIndex(row.Raw.TS)
+		i := q.bucketIndex(ts)
 		if s.Counts[i] == math.MaxUint64 {
 			return errors.New("event count overflow")
 		}

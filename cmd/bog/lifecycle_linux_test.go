@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -23,8 +25,25 @@ import (
 type child struct {
 	cmd    *exec.Cmd
 	done   chan error
-	logs   bytes.Buffer
+	logs   childLogs
 	reaped bool
+}
+
+type childLogs struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *childLogs) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *childLogs) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }
 
 func startChild(t *testing.T, binary, dir, addr, cwd string, flags ...string) *child {
@@ -37,12 +56,25 @@ func startChildWithReapTimeout(t *testing.T, reapTimeout time.Duration, binary, 
 	args := append([]string{"-data-dir", dir, "-addr", addr}, flags...)
 	p := &child{cmd: exec.Command(binary, args...), done: make(chan error, 1)}
 	p.cmd.Dir = cwd
+	p.cmd.WaitDelay = reapTimeout
 	p.cmd.Stdout = &p.logs
 	p.cmd.Stderr = &p.logs
-	if err := p.cmd.Start(); err != nil {
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	started := make(chan error, 1)
+	go func() {
+		// Keep the thread that starts the child alive until it is reaped.
+		// Linux delivers the parent-death signal when that thread exits.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		err := p.cmd.Start()
+		started <- err
+		if err == nil {
+			p.done <- p.cmd.Wait()
+		}
+	}()
+	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
-	go func() { p.done <- p.cmd.Wait() }()
 	t.Cleanup(func() {
 		if !p.reaped {
 			if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
@@ -77,7 +109,7 @@ func (p *child) signalAndWait(t *testing.T, signal syscall.Signal, timeout time.
 		p.reaped = true
 		return err
 	case <-timer.C:
-		t.Fatalf("reap after %s timed out after %s", signal, timeout)
+		t.Fatalf("reap after %s timed out after %s: %s", signal, timeout, p.logs.String())
 		return nil
 	}
 }

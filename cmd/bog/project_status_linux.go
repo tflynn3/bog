@@ -10,13 +10,28 @@ import (
 )
 
 func (s *projectStorage) statusProvider(writes, searches map[string]*projectAdmissionGate) httpapi.InstallationStatusProvider {
-	_, dir := s.parent.Directory()
-	return newInstallationStatusProvider(s.owners, writes, searches, func() (readiness.FilesystemObservation, error) {
+	dir := s.primary.dir
+	if s.additional != nil {
+		dir = s.additional.dir
+	}
+	owners := make([]*retained, 0, len(s.projects))
+	for _, project := range s.projects {
+		owners = append(owners, project.active)
+	}
+	return installationStatusProvider(owners, writes, searches, func() (readiness.FilesystemObservation, error) {
 		return readiness.ObserveFilesystem(dir)
-	}, processRSS)
+	}, processRSS, func(i int) bool {
+		return s.projects[i].source.EventAvailability() == nil
+	})
 }
 
 func newInstallationStatusProvider(owners []*retained, writes, searches map[string]*projectAdmissionGate, filesystem func() (readiness.FilesystemObservation, error), rss func() (uint64, error)) httpapi.InstallationStatusProvider {
+	return installationStatusProvider(owners, writes, searches, filesystem, rss, func(i int) bool {
+		return owners[i].EventIndexReady()
+	})
+}
+
+func installationStatusProvider(owners []*retained, writes, searches map[string]*projectAdmissionGate, filesystem func() (readiness.FilesystemObservation, error), rss func() (uint64, error), eventReadyFor func(int) bool) httpapi.InstallationStatusProvider {
 	return func(ctx context.Context) (httpapi.InstallationStatus, error) {
 		if err := ctx.Err(); err != nil {
 			return httpapi.InstallationStatus{}, err
@@ -31,7 +46,7 @@ func newInstallationStatusProvider(owners []*retained, writes, searches map[stri
 			ResidentMemoryBudgetBytes: residentMemoryBudget,
 		}
 		var eventReady int
-		for _, owner := range owners {
+		for i, owner := range owners {
 			commit := owner.LastCommitOutcome()
 			current := fs.ProjectSnapshot(commit, owner.EventIndexReady())
 			switch {
@@ -44,7 +59,7 @@ func newInstallationStatusProvider(owners []*retained, writes, searches map[stri
 			// An uncertain WAL outcome fences new captures on that owner.
 			if commit.State == wal.CommitUncertain {
 				status.RawSearchStatus = httpapi.RawSearchNotReady
-			} else if !current.EventIndexRecovering {
+			} else if eventReadyFor(i) {
 				eventReady++
 			}
 		}

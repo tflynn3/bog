@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,6 +31,10 @@ func (s *retained) Append(payload []byte, rows []store.Row) error {
 }
 
 func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []store.Row) error {
+	return s.appendContext(ctx, payload, rows, nil)
+}
+
+func (s *retained) appendContext(ctx context.Context, payload []byte, rows []store.Row, capture *sync.RWMutex) error {
 	if s.historical {
 		return errors.New("historical data directory is frozen")
 	}
@@ -50,7 +55,16 @@ func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []sto
 		s.progressMu.Lock()
 		progress := s.progress
 		s.progressMu.Unlock()
-		err := s.wal.Append(payload, rows)
+		if capture != nil {
+			capture.RLock()
+		}
+		err := ctx.Err()
+		if err == nil {
+			err = s.wal.Append(payload, rows)
+		}
+		if capture != nil {
+			capture.RUnlock()
+		}
 		if err == nil {
 			s.signalMaintenance()
 			return nil

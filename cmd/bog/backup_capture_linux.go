@@ -33,19 +33,27 @@ func (s *retained) exportBackup(ctx context.Context, destination string) (receip
 		s.signalMaintenance()
 	}()
 
+	if err := prepareBackupCapture(ctx, view); err != nil {
+		return backup.Receipt{}, err
+	}
+	return backup.ExportRecoveryViewWithReceipt(ctx, backupRecoveryView{&view.recoveryView}, destination, wal.MaxTailBytes)
+}
+
+func prepareBackupCapture(ctx context.Context, view *retainedView) error {
 	size := view.point.CommittedEnd - view.point.CoveredOffset
 	if size < 0 || size > wal.MaxTailBytes {
-		return backup.Receipt{}, fmt.Errorf("backup suffix size %d outside WAL limit: %w", size, checkpoint.ErrExhausted)
+		return fmt.Errorf("backup suffix size %d outside WAL limit: %w", size, checkpoint.ErrExhausted)
 	}
 	// Retained captures already carry the exact digest from the selector.
 	// The ordinary WAL needs one streaming pass over its pinned suffix.
 	if view.name == ordinaryManifest {
-		view.point.SuffixSHA256, err = digestBackupSuffix(ctx, &view.recoveryView, size)
+		sum, err := digestBackupSuffix(ctx, &view.recoveryView, size)
 		if err != nil {
-			return backup.Receipt{}, fmt.Errorf("hash ordinary backup suffix: %w", err)
+			return fmt.Errorf("hash ordinary backup suffix: %w", err)
 		}
+		view.point.SuffixSHA256 = sum
 	}
-	return backup.ExportRecoveryViewWithReceipt(ctx, backupRecoveryView{&view.recoveryView}, destination, wal.MaxTailBytes)
+	return nil
 }
 
 func digestBackupSuffix(ctx context.Context, view *recoveryView, size int64) (_ [sha256.Size]byte, err error) {

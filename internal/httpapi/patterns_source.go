@@ -37,7 +37,8 @@ type PatternQueryObserver struct {
 	rawRows, fullBlocks uint64
 }
 
-// RawRowReconstructed records a successful read of one original line.
+// RawRowReconstructed records a successful read of one original line,
+// including lines later discarded by the scan or exact matcher.
 func (o *PatternQueryObserver) RawRowReconstructed() {
 	if o != nil {
 		o.rawRows++
@@ -45,7 +46,8 @@ func (o *PatternQueryObserver) RawRowReconstructed() {
 }
 
 // FullBlockUnpacked records materialization of an entire raw block payload.
-// Decoding compact restart data does not materialize a raw block.
+// Reading a WAL frame, reading a raw checkpoint directly, and decoding compact
+// restart data do not unpack full blocks into original lines.
 func (o *PatternQueryObserver) FullBlockUnpacked() {
 	if o != nil {
 		o.fullBlocks++

@@ -85,6 +85,7 @@ type WatchScanOptions struct {
 	// It must admit inconclusive rows and charge its work to the scan budget.
 	Select func(*checkpoint.BlockCursor, checkpoint.BlockRecord) (bool, error)
 	// LineRead runs once per successful ReadLine, before visiting the row.
+	// The cursor reads one line at a time, including for legacy block formats.
 	LineRead func()
 }
 
@@ -158,6 +159,9 @@ func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, 
 			cur = s.block.Cursor(&source, r.start)
 		}
 		for !cur.AtEnd() && (i+1 == len(ranges) || cur.Position() != ranges[i+1].start) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := work.Charge(1); err != nil {
 				return err
 			}

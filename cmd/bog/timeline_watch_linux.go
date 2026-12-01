@@ -167,14 +167,66 @@ func (v *retainedView) watchDelta(ctx context.Context, filter httpapi.PageFilter
 		}
 	}
 	if end > covered {
-		return v.tail.ScanWatchDelta(ctx, filter.Start, filter.End, max(covered, from), end, work, func(ordinal uint64, row store.Row) error {
-			if options.LineRead != nil {
-				options.LineRead()
-			}
-			return visit(watchSourceRow(ordinal, row))
-		})
+		from = max(covered, from)
+		deliver := func(ordinal uint64, row store.Row) error { return visit(watchSourceRow(ordinal, row)) }
+		if options.LineRead != nil {
+			return v.scanObservedWatchTail(ctx, filter, from, end, work, options.LineRead, deliver)
+		}
+		return v.tail.ScanWatchDelta(ctx, filter.Start, filter.End, from, end, work, deliver)
 	}
 	return nil
+}
+
+func (v *retainedView) scanObservedWatchTail(ctx context.Context, filter httpapi.PageFilter, from, end uint64, work *store.QueryWork, lineRead func(), visit func(uint64, store.Row) error) error {
+	if !filter.Start.Before(filter.End) {
+		return work.Charge()
+	}
+	if err := work.Charge(v.tail.SeekWork()); err != nil {
+		return err
+	}
+	// Scan streams decoded rows of overlapping, committed WAL frames. The
+	// observer runs before time/ordinal filtering and before the visitor's
+	// work or cancellation checks, so it also counts discarded rows.
+	var next, frameEnd uint64
+	err := v.tail.Scan(filter.Start, filter.End, func(frame wal.Frame) (bool, error) {
+		if next != frameEnd {
+			return false, errors.New("WAL Watch frame ordinal mismatch")
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if err := work.Charge(1); err != nil {
+			return false, err
+		}
+		if frame.NextOrdinal <= from || frame.FirstOrdinal >= end || frame.MaxTime.Before(filter.Start) || !frame.MinTime.Before(filter.End) {
+			return false, nil
+		}
+		next, frameEnd = frame.FirstOrdinal, frame.NextOrdinal
+		return true, work.Charge(uint64(frame.End-frame.Start+4095) / 4096)
+	}, func(ordinal uint64, row store.Row) error {
+		lineRead()
+		if ordinal >= frameEnd {
+			return errors.New("WAL Watch frame ordinal mismatch")
+		}
+		next = ordinal + 1
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := work.Charge(1, (uint64(len(row.Line))+15)/16); err != nil {
+			return err
+		}
+		if ordinal < from || ordinal >= end || row.TS.Before(filter.Start) || !row.TS.Before(filter.End) {
+			return nil
+		}
+		return visit(ordinal, row)
+	})
+	if err != nil {
+		return err
+	}
+	if next != frameEnd {
+		return errors.New("WAL Watch frame ordinal mismatch")
+	}
+	return ctx.Err()
 }
 
 func (c *timelineWatchCapture) Neighbors(ctx context.Context, filter httpapi.PageFilter, through uint64, anchor httpapi.TimelineWatchPosition, work *store.QueryWork) (httpapi.TimelineWatchNeighbors, error) {

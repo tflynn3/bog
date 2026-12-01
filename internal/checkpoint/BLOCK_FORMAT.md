@@ -102,6 +102,58 @@ inside it. A live cursor owns its decoded columns and value state.
 Concurrent scans use separate scratch. Walk checks every row and exact
 column exhaustion before the block becomes a validated segment.
 
+## Version 4, typed packed
+
+V4 uses the common header, equivalent v1 size, dictionary lengths and
+restart framing from v3. The dictionary contains up to 512 length-prefixed
+templates totaling at most 24 KiB. Equal encoded and decoded lengths
+identify literal dictionary bytes. A shorter payload is a Zstd frame.
+Two zero lengths identify an empty dictionary.
+
+Template IDs start at one. Each slot is an `ff` byte followed by a
+type code. The following table describes the original text of a slot.
+
+| Code | Text |
+| --- | --- |
+| 0 | Unsigned decimal in its shortest spelling |
+| 2–20 | Unsigned decimal with at least one leading zero and exactly that width |
+| 32 | Canonical dotted IPv4, stored as an unsigned 32-bit value in network byte order |
+| 64–79 | Hexadecimal with `code - 63` digits, preserving leading zeros and letter case |
+
+Template zero identifies literal lines. Literal fragments are UTF-8 and
+may be empty. The writer splits long hex identifiers into adjacent
+eight-digit slots when possible. Unsupported spellings can stay in template
+fragments or in the literal lane. A v4 block keeps the 32-slot template,
+512-lane, 32 KiB restart and 2,048-row bounds.
+
+Restarts retain the v3 metadata and group layout. Literal rows still use
+length-prefixed lines. Every typed lane starts with a predictor byte, a
+width byte, and an unsigned varint base. The lower seven bits of the width
+byte give the number of bits per residual, in [0, 64]. The high bit signals
+a case stream and is valid for hex slots. Bits are packed least significant
+bit first. Unused bits at the end of each stream must be zero. The lane
+adds the base to each residual before applying the prediction.
+
+| Predictor | Reconstruct the value from the rebased residual |
+| --- | --- |
+| 0 | Use the residual directly |
+| 1 | Add the ZigZag-decoded delta to the prior value modulo 2^64. An unsigned varint after the base gives the first value and takes the place of its residual. |
+| 2–33 | XOR with earlier slot `predictor - 2` in the same row |
+| 34–65 | Add earlier slot `predictor - 34` in the same row modulo 2^64 |
+| 66–97 | XOR with the high 32 bits of earlier slot `predictor - 66` |
+| 98–129 | XOR with the low 32 bits of earlier slot `predictor - 98` |
+
+A lane with case bits length-prefixes its residual stream and follows
+it with a mask per value. Each mask has one bit per digit starting from
+the rightmost digit. A set bit renders a hex letter uppercase. A digit
+can never have its bit set. An omitted case stream renders lowercase.
+
+Readers check typed value ranges, predictors, masks, bit padding and
+exact column exhaustion. Each nonempty lane must serve at least one row.
+Seek positions, metadata, pruning and query work use the v3 contracts.
+The writer stages raw v1 when a packed restart cannot fit or the complete
+packed block reaches the size of the equivalent raw block.
+
 ## Validation
 
 Readers verify both CRCs, timestamp bounds, exact row and byte counts, UTF-8,

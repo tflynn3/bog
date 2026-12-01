@@ -12,6 +12,11 @@ import (
 
 const blockPayload = MaxBlockSize - blockHeaderSize
 
+// Packed blocks target a smaller decoded working set for publication and
+// index building. Oversized lines and capacity-driven merges still use the
+// full block limit.
+const packedBlockTarget = 2 << 20
+
 type segmentBuilder struct {
 	attempt       *publicationAttempt
 	old           []Segment
@@ -25,6 +30,10 @@ func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(
 	builder := segmentBuilder{attempt: a, old: m.Segments, oldOrdinal: m.NextOrdinal}
 	var run []BlockRow
 	var payload int
+	target := blockPayload
+	if a.pub.packed && len(m.Segments) < MaxSegments/2 {
+		target = packedBlockTarget
+	}
 	flush := func() error {
 		if len(run) == 0 {
 			return nil
@@ -51,7 +60,7 @@ func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(
 				return errors.New("row exceeds block limit")
 			}
 			size := blockRowSize + len(row.Line)
-			if size > blockPayload-payload {
+			if len(run) != 0 && size > target-payload {
 				if err := flush(); err != nil {
 					return err
 				}

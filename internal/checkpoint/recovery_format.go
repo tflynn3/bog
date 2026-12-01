@@ -150,7 +150,7 @@ func validateManifestBlocks(ctx context.Context, m Manifest, open func(string) (
 		if digest(b) != s.SHA256 {
 			return fmt.Errorf("%w: segment digest mismatch for %s", ErrIntegrity, s.Name)
 		}
-		block, err := OpenBlock(b)
+		block, err := openBlock(b, &scratch)
 		if err == nil {
 			err = s.CheckBlock(block.Info)
 		}

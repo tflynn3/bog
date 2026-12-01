@@ -3,9 +3,7 @@ package checkpoint
 import (
 	"encoding/binary"
 	"strconv"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -33,16 +31,20 @@ type packedLane struct {
 }
 
 type packedReadColumns struct {
-	meta   []byte
-	start  [packedTemplateLimit + 1]uint16
-	lanes  []packedLane
-	active int
+	meta    []byte
+	start   [packedTemplateLimit + 1]uint16
+	lanes   []packedLane
+	typed   []typedReadLane
+	literal packedLane
+	active  int
 }
 
-func (c *packedReadColumns) reset(data []byte, templates []packedTemplate) error {
+func (c *packedReadColumns) reset(restart []byte, templates []packedTemplate, typed bool) error {
 	clear(c.start[:])
 	c.active = 0
-	meta, rest, ok := takePackedBytes(data)
+	c.literal = packedLane{}
+	clear(c.typed)
+	meta, rest, ok := takePackedBytes(restart)
 	if !ok {
 		return errBlock
 	}
@@ -72,11 +74,28 @@ func (c *packedReadColumns) reset(data []byte, templates []packedTemplate) error
 				return errBlock
 			}
 			rest = tail
-			lane := packedLane{data: data}
-			if c.active == len(c.lanes) {
-				c.lanes = append(c.lanes, lane)
+			if typed {
+				if c.active == len(c.typed) {
+					if c.active == cap(c.typed) {
+						lanes := make([]typedReadLane, c.active, min(packedLaneLimit, max(4, 2*c.active)))
+						copy(lanes, c.typed)
+						c.typed = lanes
+					}
+					c.typed = c.typed[:c.active+1]
+				}
+				if id == 0 {
+					c.literal = packedLane{data: data}
+				} else {
+					t := &templates[id]
+					offset := len(restart) - len(tail) - len(data)
+					if !c.typed[c.active].open(data, offset, j, t.shape[t.slots[j]+1]) {
+						return errBlock
+					}
+				}
+			} else if c.active >= len(c.lanes) {
+				c.lanes = append(c.lanes, packedLane{data: data})
 			} else {
-				c.lanes[c.active] = lane
+				c.lanes[c.active] = packedLane{data: data}
 			}
 			c.active++
 		}
@@ -84,7 +103,7 @@ func (c *packedReadColumns) reset(data []byte, templates []packedTemplate) error
 	if len(rest) != 0 {
 		return errBlock
 	}
-	clear(c.lanes[c.active:])
+	clear(c.lanes[min(len(c.lanes), c.active):])
 	return nil
 }
 
@@ -103,7 +122,7 @@ type packedTemplate struct {
 	size  int
 }
 
-func openPacked(b []byte, scratch *BlockScratch) ([]packedTemplate, []uint64, int64, error) {
+func openPacked(b []byte, typed bool, scratch *BlockScratch) ([]packedTemplate, []uint64, int64, error) {
 	if len(b) < packedPrefix {
 		return nil, nil, 0, errBlock
 	}
@@ -116,22 +135,32 @@ func openPacked(b []byte, scratch *BlockScratch) ([]packedTemplate, []uint64, in
 	if n == 0 {
 		return templates, nil, start, nil
 	}
-	data, err := scratch.inflatePacked(b[packedPrefix:start], make([]byte, 0, size), size)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	count, n := binary.Uvarint(data)
-	if n <= 0 || count > packedLongLimit || count > uint64((len(data)-n)/8) {
+	if typed && (size > packedTemplateBytes || n > size) {
 		return nil, nil, 0, errBlock
 	}
-	data = data[n:]
-	numbers := make([]uint64, count)
-	for i := range numbers {
-		numbers[i] = binary.LittleEndian.Uint64(data)
-		if numbers[i] < 1e9 {
+	data := b[packedPrefix:start]
+	if !typed || n != size {
+		var err error
+		data, err = scratch.inflatePacked(data, make([]byte, 0, size), size)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	var numbers []uint64
+	if !typed {
+		count, n := binary.Uvarint(data)
+		if n <= 0 || count > packedLongLimit || count > uint64((len(data)-n)/8) {
 			return nil, nil, 0, errBlock
 		}
-		data = data[8:]
+		data = data[n:]
+		numbers = make([]uint64, count)
+		for i := range numbers {
+			numbers[i] = binary.LittleEndian.Uint64(data)
+			if numbers[i] < 1e9 {
+				return nil, nil, 0, errBlock
+			}
+			data = data[8:]
+		}
 	}
 	if len(data) > packedTemplateBytes {
 		return nil, nil, 0, errBlock
@@ -144,26 +173,9 @@ func openPacked(b []byte, scratch *BlockScratch) ([]packedTemplate, []uint64, in
 		data = data[used:]
 		shape := string(data[:length])
 		data = data[length:]
-		t := packedTemplate{shape: shape, size: len(shape)}
-		for offset := 0; ; {
-			part := shape[offset:]
-			i := strings.IndexByte(part, packedMarker)
-			if i < 0 {
-				if !utf8.ValidString(part) {
-					return nil, nil, 0, errBlock
-				}
-				break
-			}
-			if i+1 == len(part) || len(t.slots) == packedSlots || !utf8.ValidString(part[:i]) {
-				return nil, nil, 0, errBlock
-			}
-			w := part[i+1] &^ packedLongFlag
-			if w != 0 && (w&1 == 0 || w>>1 < 2 || w>>1 > 20) {
-				return nil, nil, 0, errBlock
-			}
-			t.slots = append(t.slots, uint16(offset+i))
-			t.size -= 2
-			offset += i + 2
+		t, ok := parsePackedTemplate(shape, typed)
+		if !ok {
+			return nil, nil, 0, errBlock
 		}
 		templates = append(templates, t)
 	}
@@ -258,7 +270,7 @@ func (c *BlockCursor) loadPackedRestart(s *BlockScratch) error {
 	if c.columns == nil {
 		c.columns = new(packedReadColumns)
 	}
-	return c.columns.reset(data, c.reader.templates)
+	return c.columns.reset(data, c.reader.templates, c.reader.version == typedBlockVersion)
 }
 
 func (c *BlockCursor) packedRow() (BlockRecord, error) {
@@ -289,11 +301,15 @@ func (c *BlockCursor) packedRow() (BlockRecord, error) {
 	tpl := &c.reader.templates[id]
 	base := int(c.columns.start[id]) - 1
 	length := tpl.size
+	typed := c.reader.version == typedBlockVersion
 	if id == 0 {
 		if base < 0 {
 			return BlockRecord{}, errBlock
 		}
-		lane := &c.columns.lanes[base]
+		lane := &c.columns.literal
+		if !typed {
+			lane = &c.columns.lanes[base]
+		}
 		data, rest, ok := takePackedBytes(lane.data)
 		if !ok {
 			return BlockRecord{}, errBlock
@@ -304,6 +320,15 @@ func (c *BlockCursor) packedRow() (BlockRecord, error) {
 			return BlockRecord{}, errBlock
 		}
 		for i, slot := range tpl.slots {
+			if typed {
+				field, n, ok := c.columns.typed[base+i].next(r.plain, tpl.shape[slot+1], c.typedFields[:i])
+				if !ok {
+					return BlockRecord{}, errBlock
+				}
+				c.typedFields[i] = field
+				length += n
+				continue
+			}
 			flags := tpl.shape[slot+1]
 			width := (flags &^ packedLongFlag) >> 1
 			lane := &c.columns.lanes[base+i]
@@ -348,7 +373,16 @@ func (c *BlockCursor) packedRow() (BlockRecord, error) {
 	if !validBlockTime(t) || (r.rows == 0) != (len(p) == 0) {
 		return BlockRecord{}, errBlock
 	}
-	if r.rows == 0 {
+	if r.rows == 0 && typed {
+		if len(c.columns.literal.data) != 0 {
+			return BlockRecord{}, errBlock
+		}
+		for _, lane := range c.columns.typed {
+			if lane.unread || !lane.bits.done(r.plain) || !lane.cases.done(r.plain) {
+				return BlockRecord{}, errBlock
+			}
+		}
+	} else if r.rows == 0 {
 		for _, lane := range c.columns.lanes[:c.columns.active] {
 			if len(lane.data) != 0 {
 				return BlockRecord{}, errBlock
@@ -370,6 +404,10 @@ func decimalDigits(v uint64) int {
 func (c *BlockCursor) readPackedLine(dst []byte) {
 	if c.packedID == 0 {
 		copy(dst, c.packedLiteral)
+		return
+	}
+	if c.reader.version == typedBlockVersion {
+		c.readTypedLine(dst)
 		return
 	}
 	t := &c.reader.templates[c.packedID]

@@ -10,7 +10,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Independent reader for the v3 format in checkpoint/BLOCK_FORMAT.md.
+// Independent reader for the v3 and v4 formats in checkpoint/BLOCK_FORMAT.md.
 const (
 	packedVersion      = 3
 	packedPrefix       = blockHeader + 8
@@ -25,6 +25,7 @@ type packedBlock struct {
 	templates []packedShape
 	numbers   []uint64
 	start     int64
+	typed     bool
 }
 
 type packedShape struct {
@@ -41,26 +42,35 @@ func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) 
 	if size > (24<<10)+(8*4096)+2 || start > len(b) || (n == 0) != (size == 0) {
 		return packedBlock{}, corrupt("invalid packed template lengths")
 	}
-	p := packedBlock{templates: []packedShape{{slots: 1}}, start: int64(start)}
+	p := packedBlock{templates: []packedShape{{slots: 1}}, start: int64(start), typed: little.Uint32(b[:4]) == typedPackedVersion}
 	if n == 0 {
 		return p, nil
 	}
-	plain, err := scratch.inflatePacked(b[packedPrefix:start], make([]byte, 0, size), size)
-	if err != nil {
-		return packedBlock{}, err
+	if p.typed && (size > 24<<10 || n > size) {
+		return packedBlock{}, corrupt("invalid typed template lengths")
 	}
-	count, used := binary.Uvarint(plain)
-	if used <= 0 || count > 4096 || count > uint64((len(plain)-used)/8) {
-		return packedBlock{}, corrupt("invalid packed number dictionary")
-	}
-	plain = plain[used:]
-	p.numbers = make([]uint64, count)
-	for i := range p.numbers {
-		p.numbers[i] = little.Uint64(plain)
-		if p.numbers[i] < 1e9 {
-			return packedBlock{}, corrupt("invalid packed number")
+	plain := b[packedPrefix:start]
+	if !p.typed || n != size {
+		var err error
+		plain, err = scratch.inflatePacked(plain, make([]byte, 0, size), size)
+		if err != nil {
+			return packedBlock{}, err
 		}
-		plain = plain[8:]
+	}
+	if !p.typed {
+		count, used := binary.Uvarint(plain)
+		if used <= 0 || count > 4096 || count > uint64((len(plain)-used)/8) {
+			return packedBlock{}, corrupt("invalid packed number dictionary")
+		}
+		plain = plain[used:]
+		p.numbers = make([]uint64, count)
+		for i := range p.numbers {
+			p.numbers[i] = little.Uint64(plain)
+			if p.numbers[i] < 1e9 {
+				return packedBlock{}, corrupt("invalid packed number")
+			}
+			plain = plain[8:]
+		}
 	}
 	if len(plain) > 24<<10 {
 		return packedBlock{}, corrupt("packed template bytes exceed limit")
@@ -83,9 +93,16 @@ func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) 
 			if slots == packedSlotLimit || at+1 >= len(remaining) || !utf8.ValidString(remaining[:at]) {
 				return packedBlock{}, corrupt("invalid packed template marker")
 			}
-			width := remaining[at+1] &^ packedLargeSlot
-			if width != 0 && (width&1 == 0 || width>>1 < 2 || width>>1 > 20) {
-				return packedBlock{}, corrupt("invalid packed template width")
+			code := remaining[at+1]
+			if p.typed {
+				if !typedSlotCode(code) {
+					return packedBlock{}, corrupt("invalid typed slot")
+				}
+			} else {
+				width := code &^ packedLargeSlot
+				if width != 0 && (width&1 == 0 || width>>1 < 2 || width>>1 > 20) {
+					return packedBlock{}, corrupt("invalid packed template width")
+				}
 			}
 			remaining = remaining[at+2:]
 		}
@@ -113,15 +130,16 @@ func (s *dictionaryScratch) inflatePacked(src, dst []byte, size int) ([]byte, er
 
 type packedCursor struct {
 	packedBlock
-	offset  int64
-	plain   []byte
-	meta    []byte
-	starts  [513]uint16
-	lanes   []packedColumn
-	rows    int
-	sec, ns int64
-	ordinal uint64
-	line    []byte
+	offset     int64
+	plain      []byte
+	meta       []byte
+	starts     [513]uint16
+	lanes      []packedColumn
+	typedLanes []typedPackedColumn
+	rows       int
+	sec, ns    int64
+	ordinal    uint64
+	line       []byte
 }
 
 type packedColumn struct {
@@ -169,6 +187,8 @@ func (c *packedCursor) load(end int64, read func([]byte, int64) error, scratch *
 	clear(c.starts[:])
 	clear(c.lanes)
 	c.lanes = c.lanes[:0]
+	clear(c.typedLanes)
+	c.typedLanes = c.typedLanes[:0]
 	meta, rest, ok := packedTake(c.plain)
 	if !ok {
 		return corrupt("invalid packed metadata lane")
@@ -190,12 +210,28 @@ func (c *packedCursor) load(end int64, read func([]byte, int64) error, scratch *
 			return corrupt("invalid packed lane count")
 		}
 		c.starts[id] = uint16(len(c.lanes) + 1)
+		shape := c.templates[id].text
 		for j := 0; j < slots; j++ {
 			lane, tail, ok := packedTake(rest)
 			if !ok || len(lane) == 0 {
 				return corrupt("invalid packed lane data")
 			}
 			rest = tail
+			if c.typed {
+				var col typedPackedColumn
+				if id != 0 {
+					at := strings.IndexByte(shape, 0xff)
+					code := shape[at+1]
+					shape = shape[at+2:]
+					var ok bool
+					col, ok = unpackColumn(lane, j, code)
+					if !ok {
+						return corrupt("invalid typed column")
+					}
+					lane = nil
+				}
+				c.typedLanes = append(c.typedLanes, col)
+			}
 			c.lanes = append(c.lanes, packedColumn{bytes: lane})
 		}
 	}
@@ -255,6 +291,7 @@ func (c *packedCursor) record(dst []byte) (Position, []byte, error) {
 			return Position{}, nil, corrupt("missing packed values")
 		}
 		shape := t.text
+		var values [packedSlotLimit]uint64
 		for i := 0; ; i++ {
 			at := strings.IndexByte(shape, 0xff)
 			if at < 0 {
@@ -263,8 +300,16 @@ func (c *packedCursor) record(dst []byte) (Position, []byte, error) {
 			}
 			line = append(line, shape[:at]...)
 			flags := shape[at+1]
-			width := int((flags &^ packedLargeSlot) >> 1)
 			shape = shape[at+2:]
+			if c.typed {
+				var ok bool
+				line, values[i], ok = c.typedLanes[base+i].appendValue(line, flags, values[:i])
+				if !ok {
+					return Position{}, nil, corrupt("invalid typed value")
+				}
+				continue
+			}
+			width := int((flags &^ packedLargeSlot) >> 1)
 			lane := &c.lanes[base+i]
 			delta, n := binary.Varint(lane.bytes)
 			if n <= 0 {
@@ -309,6 +354,11 @@ func (c *packedCursor) record(dst []byte) (Position, []byte, error) {
 		return Position{}, nil, corrupt("invalid packed timestamp or row count")
 	}
 	if c.rows == 0 {
+		for _, lane := range c.typedLanes {
+			if lane.needsRow || !lane.data.exhausted() || !lane.cases.exhausted() {
+				return Position{}, nil, corrupt("trailing typed column values")
+			}
+		}
 		for _, lane := range c.lanes {
 			if len(lane.bytes) != 0 {
 				return Position{}, nil, corrupt("trailing packed column values")

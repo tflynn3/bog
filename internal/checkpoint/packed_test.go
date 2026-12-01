@@ -6,12 +6,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"bog/internal/store"
+	"github.com/klauspost/compress/zstd"
 )
 
 func packedTestRows(n int) []BlockRow {
@@ -152,7 +154,7 @@ func TestPackedBlockRejectsCorruption(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := tc.edit(bytes.Clone(good))
-			sealBlock(b, packedBlockVersion, r.Info.Rows, r.Info.MinTime, r.Info.MaxTime)
+			sealBlock(b, typedBlockVersion, r.Info.Rows, r.Info.MinTime, r.Info.MaxTime)
 			if out, err := DecodeBlock(b); err == nil || out != nil {
 				t.Fatalf("accepted corruption: rows=%d err=%v", len(out), err)
 			}
@@ -178,4 +180,208 @@ func TestPackedOversizedLiteralFallsBackToRaw(t *testing.T) {
 	if err != nil || data != nil {
 		t.Fatalf("expected raw fallback, got %d packed bytes and %v", len(data), err)
 	}
+}
+
+func TestTypedPackedFields(t *testing.T) {
+	rows := make([]BlockRow, 2200)
+	for i := range rows {
+		a := uint32(0xb8ea00ff) + uint32(i)
+		line := fmt.Sprintf("λ\x00 ip=%d.%d.%d.%d id=0x%08X%08x n=%010d n2=%d padded-ip=001.2.003.4 overflow=18446744073709551616\r\n",
+			byte(a>>24), byte(a>>16), byte(a>>8), byte(a), a, ^a, i, a)
+		rows[i] = BlockRow{Row: store.Row{TS: minBlockTime.Add(time.Duration(i/3) * time.Millisecond), Line: line}, Ordinal: uint64(i)}
+	}
+	rows[17].Row.Line = "literal \x00 \n\r \u00ff"
+	data := encodePackedTest(t, rows)
+	r, err := OpenBlock(data)
+	requirePublicationOK(t, err)
+	cursor := r.Cursor(bytes.NewReader(data), r.Start())
+	var scratch BlockScratch
+	if _, ok := cursor.PackedFields(); ok {
+		t.Fatal("view before advancing")
+	}
+	for i, want := range rows {
+		record, err := cursor.Next(&scratch)
+		requirePublicationOK(t, err)
+		view, ok := cursor.PackedFields()
+		if i == 17 {
+			if ok {
+				t.Fatal("literal row exposed a view")
+			}
+			continue
+		}
+		if !ok || view.SlotCount() != 10 {
+			t.Fatalf("row %d slot count %d, available %v", i, view.SlotCount(), ok)
+		}
+		ip, _ := view.Slot(0)
+		firstHex, _ := view.Slot(1)
+		decimal, _ := view.Slot(3)
+		if ip.Kind != PackedIPv4 || firstHex.Kind != PackedHex || firstHex.Value != ip.Value ||
+			firstHex.Uppercase == 0 || firstHex.Width != 8 || decimal.Kind != PackedDecimal || decimal.Width != 10 {
+			t.Fatalf("unexpected typed values: ip=%+v hex=%+v decimal=%+v", ip, firstHex, decimal)
+		}
+		if x, ok := view.Literal(2); !ok || x != "" {
+			t.Fatalf("adjacent field boundary = %q, %v", x, ok)
+		}
+		line := make([]byte, 0, record.LineBytes)
+		for j := 0; j <= view.SlotCount(); j++ {
+			part, ok := view.Literal(j)
+			if !ok {
+				t.Fatalf("missing literal %d", j)
+			}
+			line = append(line, part...)
+			if field, ok := view.Slot(j); ok {
+				line = field.AppendText(line)
+			}
+		}
+		if string(line) != want.Row.Line {
+			t.Fatalf("view reconstructed row %d as %q, want %q", i, line, want.Row.Line)
+		}
+	}
+	if _, err := cursor.Next(&scratch); !errors.Is(err, io.EOF) {
+		t.Fatalf("end = %v", err)
+	}
+	if _, ok := cursor.PackedFields(); ok {
+		t.Fatal("end of block exposed a view")
+	}
+}
+
+func TestTypedColumnChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code byte
+		lane []byte
+		open bool
+		next bool
+		done bool
+	}{
+		{"earlier-column reference required", 0, []byte{2, 0, 0}, false, false, false},
+		{"invalid predictor", 0, []byte{130, 0, 0}, false, false, false},
+		{"invalid width", 0, []byte{0, 65, 0}, false, false, false},
+		{"decimal with case bits", 0, []byte{0, 128, 0, 0, 1}, false, false, false},
+		{"uppercase digit", 64, []byte{0, 128, 1, 0, 1}, true, false, false},
+		{"uppercase letter", 64, []byte{0, 128, 10, 0, 1}, true, true, true},
+		{"trailing data", 0, []byte{0, 0, 0, 0}, true, true, false},
+		{"nonzero bit padding", 0, []byte{0, 1, 0, 0x81}, true, true, false},
+		{"short data", 0, []byte{0, 1, 0}, true, false, false},
+		{"invalid decimal padding", 2, []byte{0, 0, 10}, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lane typedReadLane
+			if got := lane.open(tc.lane, 0, 0, tc.code); got != tc.open {
+				t.Fatalf("open = %v, want %v", got, tc.open)
+			}
+			if !tc.open {
+				return
+			}
+			_, _, ok := lane.next(tc.lane, tc.code, nil)
+			if ok != tc.next {
+				t.Fatalf("advance = %v, want %v", ok, tc.next)
+			}
+			if ok && (lane.bits.done(tc.lane) && lane.cases.done(tc.lane)) != tc.done {
+				t.Fatalf("column exhaustion = %v, want %v", !tc.done, tc.done)
+			}
+		})
+	}
+}
+
+func TestMixedBlockVersionsValidateGeneration(t *testing.T) {
+	stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	var m Manifest
+	files := make(map[string][]byte)
+	var expected []BlockRow
+	for version := uint32(1); version <= typedBlockVersion; version++ {
+		const count = 48
+		prefix := strings.Repeat("café ", 10)
+		rows := make([]BlockRow, count)
+		for i := range rows {
+			rows[i] = BlockRow{Row: store.Row{TS: stamp, Line: fmt.Sprintf("%s%04d", prefix, i+1)}, Ordinal: m.NextOrdinal + uint64(i)}
+		}
+		raw, err := EncodeBlock(rows)
+		requirePublicationOK(t, err)
+		b := raw
+		var decoded int64
+		switch version {
+		case dictionaryBlockVersion:
+			var enc dictionaryEncoder
+			n, err := enc.measure(t.Context(), rows, len(raw))
+			requirePublicationOK(t, err)
+			b = make([]byte, n)
+			requirePublicationOK(t, enc.write(t.Context(), rows, len(raw), stamp, stamp, b))
+		case packedBlockVersion:
+			b = legacyPackedFixture(t, rows, prefix, len(raw))
+		case typedBlockVersion:
+			b = encodePackedTest(t, rows)
+		}
+		if version != rawBlockVersion {
+			decoded = int64(len(raw))
+		}
+		if v := binary.LittleEndian.Uint32(b); v != version {
+			t.Fatalf("version = %d, want %d", v, version)
+		}
+		block, err := OpenBlock(b)
+		requirePublicationOK(t, err)
+		cursor := block.Cursor(bytes.NewReader(b), block.Start())
+		var scratch BlockScratch
+		_, err = cursor.Next(&scratch)
+		requirePublicationOK(t, err)
+		if _, ok := cursor.PackedFields(); ok != (version == typedBlockVersion) {
+			t.Fatalf("version %d field availability = %v", version, ok)
+		}
+		name := fmt.Sprintf("bog-segment-%032x", version)
+		files[name] = b
+		m.Segments = append(m.Segments, Segment{Name: name, Size: int64(len(b)), DecodedSize: decoded, SHA256: digest(b)})
+		m.NextOrdinal += count
+		expected = append(expected, rows...)
+	}
+	open := func(name string) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(files[name])), nil
+	}
+	var got []BlockRow
+	err := validateManifestBlocks(t.Context(), m, open, func(rows []BlockRow) { got = append(got, rows...) })
+	requirePublicationOK(t, err)
+	if !slices.Equal(got, expected) {
+		t.Fatalf("mixed generation returned %d rows, want exact %d rows", len(got), len(expected))
+	}
+	name := m.Segments[len(m.Segments)-1].Name
+	files[name][len(files[name])-1] ^= 1
+	if err := validateManifestBlocks(t.Context(), m, open, nil); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("mixed generation accepted damaged segment: %v", err)
+	}
+}
+
+func legacyPackedFixture(t *testing.T, rows []BlockRow, prefix string, rawSize int) []byte {
+	t.Helper()
+	stamp := rows[0].Row.TS
+	shape := append([]byte(prefix), packedMarker, 9)
+	plain := appendPackedBytes([]byte{0}, shape)
+	z, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(packedWindowBytes))
+	requirePublicationOK(t, err)
+	dict := z.EncodeAll(plain, nil)
+	requirePublicationOK(t, z.Close())
+	var meta, column []byte
+	for i, row := range rows {
+		if i == 0 {
+			meta = binary.AppendVarint(meta, stamp.Unix())
+			meta = binary.AppendVarint(meta, int64(stamp.Nanosecond()))
+			meta = binary.AppendVarint(meta, int64(row.Ordinal))
+		} else {
+			meta = append(meta, 0, 0, 2)
+		}
+		meta = append(meta, 1)
+		column = append(column, 2)
+	}
+	restart := appendPackedBytes(nil, meta)
+	restart = append(restart, 1, 1)
+	restart = appendPackedBytes(restart, column)
+	b := make([]byte, blockHeaderSize)
+	b = binary.LittleEndian.AppendUint32(b, uint32(rawSize))
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(dict)))
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(plain)))
+	b = append(b, dict...)
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(restart)))
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(restart)))
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(rows)))
+	b = append(b, restart...)
+	sealBlock(b, packedBlockVersion, len(rows), stamp, stamp)
+	return b
 }

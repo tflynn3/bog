@@ -7,7 +7,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 ## Highlights
 
 - Share a private installation across projects with independent send, search, and export permissions, and optional per-project write and search concurrency limits.
-- Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart.
+- Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart. Packed checkpoints compress repeated message templates while preserving exact raw lines; derived OCSF projections support indexed event search.
 - Import and follow timestamped application log files, including rename-and-replace rotation, and Linux journal entries; assign local sources to projects in shared mode.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
 - Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, longer incident codes, and newly acknowledged logs. Eight-byte probes can distinguish longer codes even when their seven-byte fragments are common.
@@ -115,7 +115,7 @@ Use a trusted, service-owned local filesystem and parent directory supporting ad
 
 To expand onto a second local directory, follow the [local volume expansion guide](docs/guides/local-volumes.md). Both registered directories are required at startup. Shared live backups cover both; standalone multi-volume live backup, stopped export, and upgrade verification are unavailable.
 
-For live backup, scheduled verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For a same-host shared upgrade from v5.4.0, see the [v6.0.0 upgrade guide](docs/guides/upgrade-v6.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
+For checkpoint compression, counters, and recovery behavior, see [packed checkpoints](docs/guides/packed-checkpoints.md). For live backup, scheduled verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For a same-host shared upgrade from v5.4.0, see the [v6.0.0 upgrade guide](docs/guides/upgrade-v6.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
 
 ## Documentation Index
 
@@ -127,6 +127,7 @@ For live backup, scheduled verification, and restore on another host, follow the
 - [Local volume expansion](docs/guides/local-volumes.md) for two-directory setup and limitations
 - [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), [shared v6.0.0 upgrade](docs/guides/upgrade-v6.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
+- [Packed checkpoints and event projections](docs/guides/packed-checkpoints.md) for v6.1 storage and observability
 - [Query captures and retirement](docs/guides/query-captures.md)
 - [Searching raw logs for incident markers](docs/guides/raw-search.md)
 - [Ingest retry contract](docs/ingest-retries.md)

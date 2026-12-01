@@ -51,9 +51,13 @@ A confirmed disk-full append rolls back and returns 503 `disk full`; health and 
 
 An uncertain commit or rollback fences the owner and terminates the process; the affected request's outcome is unknown. Do not assume a retry is deduplicated. See [ingest retries](../ingest-retries.md).
 
+## Checkpoint storage
+
+Bog automatically packs eligible checkpoint blocks while preserving the original lines. Inspect `/checkpointz` and see [packed checkpoints](packed-checkpoints.md) for the counters, fallback behavior, and derived event indexes.
+
 ## Upgrade
 
-For a same-host upgrade from v1.23.0, pause intake and verify a separate stopped copy before switching service. Follow the [v2.0.0 upgrade guide](upgrade-v2.md).
+For a same-host shared upgrade from v5.4.0, follow the [v6.0.0 upgrade guide](upgrade-v6.md). For an upgrade from v1.23.0, pause intake and verify a separate stopped copy before switching service; follow the [v2.0.0 upgrade guide](upgrade-v2.md).
 
 ## Restart and restore
 

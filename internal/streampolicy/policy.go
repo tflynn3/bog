@@ -60,11 +60,12 @@ func (s Scope) valid() bool {
 // Grant assigns independent permissions to a stable authenticated principal
 // for exactly one scope. Omitted grants and permissions are denied.
 type Grant struct {
-	Principal string
-	Scope     Scope
-	Ingest    bool
-	Query     bool
-	Export    bool
+	Principal      string
+	Scope          Scope
+	Ingest         bool
+	Query          bool
+	Export         bool
+	ManageMappings bool
 }
 
 // Redactor transforms one validated line before durability. A redactor must
@@ -159,6 +160,7 @@ const (
 	ingest permission = iota
 	query
 	export
+	manageMappings
 )
 
 func (g Grant) permits(needed permission) bool {
@@ -169,6 +171,8 @@ func (g Grant) permits(needed permission) bool {
 		return g.Query
 	case export:
 		return g.Export
+	case manageMappings:
+		return g.Query && g.ManageMappings
 	default:
 		return false
 	}

@@ -275,6 +275,8 @@ func compileProjectGrant(name string, scope streampolicy.Scope, permissions []st
 			enabled = &grant.Query
 		case "export":
 			enabled = &grant.Export
+		case "manage_mappings":
+			enabled = &grant.ManageMappings
 		default:
 			return grant, errors.New("unknown project permission")
 		}

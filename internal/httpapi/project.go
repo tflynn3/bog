@@ -67,10 +67,11 @@ type ProjectAccount struct {
 
 // ProjectHandlers serves one retained project's API and live subscriptions.
 type ProjectHandlers struct {
-	API             *API
-	Tail            http.Handler
-	WriteAdmission  ProjectWriteAdmission
-	SearchAdmission ProjectAdmission
+	API               *API
+	Tail              http.Handler
+	WriteAdmission    ProjectWriteAdmission
+	SearchAdmission   ProjectAdmission
+	MappingController MappingController
 }
 
 // NewProjectHandler exposes the exact shared-mode routes. The engine's
@@ -120,18 +121,22 @@ const (
 	projectSearch
 	projectExport
 	projectReport
+	projectManageMappings
 )
 
 var projectRoutes = map[string]projectPermission{
-	"/":                projectSearch,
-	"/ingest":          projectSend,
-	"/query":           projectSearch,
-	"/events":          projectSearch,
-	"/tail":            projectSearch,
-	"/timeline":        projectSearch,
-	"/timeline/watch":  projectSearch,
-	"/export":          projectExport,
-	"/timeline/report": projectReport,
+	"/":                       projectSearch,
+	"/ingest":                 projectSend,
+	"/query":                  projectSearch,
+	"/events":                 projectSearch,
+	"/tail":                   projectSearch,
+	"/timeline":               projectSearch,
+	"/timeline/watch":         projectSearch,
+	"/export":                 projectExport,
+	"/timeline/report":        projectReport,
+	projectMappingPath:        projectManageMappings,
+	projectMappingStatusPath:  projectManageMappings,
+	projectMappingPreviewPath: projectSearch,
 }
 
 func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -205,6 +210,8 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		admission, err = h.policy.AdmitIngest(name, scope)
 	case projectSearch, projectReport:
 		_, err = h.policy.AdmitQuery(name, scope)
+	case projectManageMappings:
+		err = h.policy.AuthorizeMappingControl(name, scope)
 	}
 	if err != nil || project.API == nil {
 		projectError(w, r, "forbidden", http.StatusForbidden)
@@ -244,7 +251,14 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		project.Tail.ServeHTTP(w, r)
+	case projectMappingPath:
+		serveProjectMappingApply(w, r, project.MappingController)
+	case projectMappingStatusPath:
+		serveProjectMappingStatus(w, r, project.MappingController)
 	default:
+		if route == projectMappingPreviewPath && !requireProjectMappingMethod(w, r, http.MethodPost) {
+			return
+		}
 		if project.SearchAdmission != nil {
 			r = r.WithContext(context.WithValue(ctx, projectSearchAdmissionKey{}, project.SearchAdmission))
 		}

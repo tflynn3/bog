@@ -5,11 +5,14 @@ package main
 import (
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	"bog/internal/store"
 )
 
 const validProjectFixture = `{"projects":["a","b"],"accounts":{
@@ -134,6 +137,8 @@ func TestProjectConfigValidation(t *testing.T) {
 		{"unknown project grant", `"a":["send"]`, `"missing":["send"]`},
 		{"duplicate decoded grant", `"a":["send"]`, `"a":["send"],"\u0061":["search"]`},
 		{"duplicate permission", `["send"]`, `["send","send"]`},
+		{"duplicate mapping grant", `["send"]`, `["manage_mappings","manage_mappings"]`},
+		{"mapping grant wrong case", `["send"]`, `["Manage_Mappings"]`},
 		{"unknown permission", `["send"]`, `["fixture-secret"]`},
 		{"empty permission list", `["send"]`, `[]`},
 		{"null permission list", `["send"]`, `null`},
@@ -173,6 +178,41 @@ func TestProjectConfigValidation(t *testing.T) {
 			t.Errorf("accepted nonregular project config %s", filepath.Base(path))
 		}
 	}
+}
+
+func TestProjectMappingPermissionReachesListener(t *testing.T) {
+	const mappings = `{"mappings":[{"class_uid":3002,"pattern":"^app login user=(?P<name>[a-z]+)$","fields":{"user.name":"${name}","status_id":1}}]}`
+	rules := filepath.Join(t.TempDir(), "rules.json")
+	if err := os.WriteFile(rules, []byte(mappings), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture := fmt.Sprintf(`{"projects":["a","b"],"accounts":{
+		"operator":{"password":"operator","grants":{"a":["send","search","manage_mappings"],"b":["search"]}},
+		"reader":{"password":"reader","grants":{"a":["search"]}}
+	},"project_options":{"a":{"ocsf_mappings":%q}}}`, rules)
+	client, child := startSharedTimelineFixtureServer(t, fixture)
+	t.Cleanup(func() { stopTimelineTestServer(t, child) })
+
+	row := store.Row{TS: eventEpoch, Line: "app login user=ana"}
+	raw := volumePayload(t, row)
+	const project = "/projects/a"
+	const apply = project + "/ocsf-mappings"
+	sharedTimelineResponse(t, client, http.MethodPost, project+"/ingest", "operator", raw, http.StatusNoContent)
+	invalid := strings.Replace(mappings, `"status_id":1`, `"status_id":9`, 1)
+	sharedTimelineResponse(t, client, http.MethodPut, apply, "reader", invalid, http.StatusForbidden)
+	sharedTimelineResponse(t, client, http.MethodGet, apply+"/status", "reader", "", http.StatusForbidden)
+	sharedTimelineResponse(t, client, http.MethodPut, "/projects/b/ocsf-mappings", "operator", invalid, http.StatusForbidden)
+	sharedTimelineResponse(t, client, http.MethodPut, apply, "operator", invalid, http.StatusBadRequest)
+
+	got := sharedTimelineResponse(t, client, http.MethodGet, project+"/query?"+volumeBounds, "reader", "", http.StatusOK)
+	if got != raw {
+		t.Fatalf("raw query after rejected apply = %q, want %q", got, raw)
+	}
+	events := sharedTimelineResponse(t, client, http.MethodGet,
+		project+"/events?"+volumeBounds+"&class_uid=3002&status_id=1", "reader", "", http.StatusOK)
+	requireLocalEvents(t, []byte(events), []wantLocalEvent{{
+		row: row, json: `{"class_uid":3002,"user":{"name":"ana"},"status_id":1}`,
+	}})
 }
 
 func TestProjectConfigExplicitFalseMonitor(t *testing.T) {

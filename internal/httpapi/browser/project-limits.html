@@ -1,0 +1,12 @@
+{{define "projectLimits"}}
+<section aria-labelledby="project-limits-heading">
+  <h2 id="project-limits-heading">Project limits</h2>
+  <table>
+    <thead><tr><th scope="col">Project</th><th scope="col">Writes</th><th scope="col">Searches</th></tr></thead>
+    <tbody>{{range $project, $limits := .}}
+      <tr><th scope="row" style="overflow-wrap: anywhere">{{$project}}</th><td>{{template "projectLimitUsage" $limits.Writes}}</td><td>{{template "projectLimitUsage" $limits.Searches}}</td></tr>{{end}}
+    </tbody>
+  </table>
+</section>
+{{end}}
+{{define "projectLimitUsage"}}{{.InFlight}} / {{if .Limit}}{{.Limit}}{{else}}uncapped{{end}}{{if .AtLimit}}, At limit{{end}}, {{.Refused}} refused{{end}}

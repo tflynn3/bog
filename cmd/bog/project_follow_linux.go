@@ -41,11 +41,13 @@ func prepareProjectFollowers(cfg projectConfig, storage *projectStorage) (_ *fol
 			if e := all.addJournal(path, pinnedFollowerDirectory(owner.dir), owner.AppendContext); e != nil {
 				return nil, fmt.Errorf("project %q: %w", id, e)
 			}
+			all.workers[len(all.workers)-1].(*journalFollower).project = id
 		}
 		if bool(options.FollowJournal) {
 			if e := all.addJournal("", pinnedFollowerDirectory(owner.dir), owner.AppendContext); e != nil {
 				return nil, fmt.Errorf("project %q: %w", id, e)
 			}
+			all.workers[len(all.workers)-1].(*journalFollower).project = id
 		}
 	}
 	return all, nil

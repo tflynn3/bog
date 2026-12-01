@@ -32,6 +32,7 @@ type journalPosition struct {
 }
 type journalFollower struct {
 	selection string
+	project   string
 	statePath string
 	position  journalPosition
 	commit    sourceCommit
@@ -133,7 +134,18 @@ func decodeJournalRecord(b []byte) (store.Row, string, error) {
 	return row, cursor, nil
 }
 
-func (j *journalFollower) run(ctx context.Context) error {
+func (j *journalFollower) run(ctx context.Context) (result error) {
+	if j.project != "" {
+		defer func() {
+			if result != nil {
+				selection := "default local journal"
+				if j.selection != "" {
+					selection = fmt.Sprintf("journal file %q", j.selection)
+				}
+				result = fmt.Errorf("project %q, %s: %w", j.project, selection, result)
+			}
+		}()
+	}
 	args := []string{"--no-pager", "--output=json", "--all", "--follow", "--lines=all"}
 	if j.selection != "" {
 		args = append(args, "--file", j.selection)
@@ -162,10 +174,19 @@ func (j *journalFollower) run(ctx context.Context) error {
 	if ctx.Err() != nil && err == nil {
 		return nil
 	}
-	if err != nil {
-		return errors.Join(err, waitErr)
+	if err == nil {
+		if waitErr == nil {
+			err = errors.New("journalctl exited unexpectedly")
+		} else {
+			err = fmt.Errorf("journalctl exited: %w", waitErr)
+		}
+	} else {
+		err = errors.Join(err, waitErr)
 	}
-	return fmt.Errorf("journalctl exited: %w: %s", waitErr, strings.TrimSpace(string(stderr.b)))
+	if detail := strings.TrimSpace(string(stderr.b)); detail != "" {
+		err = fmt.Errorf("%w; journalctl stderr: %s", err, detail)
+	}
+	return err
 }
 func (j *journalFollower) consume(ctx context.Context, out io.Reader) error {
 	scanner := bufio.NewScanner(out)

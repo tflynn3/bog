@@ -151,3 +151,47 @@ func TestJournalFailureStopsServerWithActiveFileFollower(t *testing.T) {
 		t.Fatalf("want failure from journal worker, got %v\n%s", err, out)
 	}
 }
+
+func TestJournalFailureDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, cursor, selection, primary string
+	}{
+		{"exit", "exit 7", "", "", "journalctl exited"},
+		{"decode", "printf '%s\\n' '{}'", "", "/tmp/fixture.journal", "decode journal entry"},
+		{"resume", "printf '%s\\n' '{\"__CURSOR\":\"other\",\"__REALTIME_TIMESTAMP\":\"1\",\"MESSAGE\":\"x\"}'", "anchor", "", "journal resume anchor unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := "#!/bin/sh\nprintf 'native diagnostic\\n' >&2\n" + tc.script + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "journalctl"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			j := journalFollower{project: "alpha", selection: tc.selection, position: journalPosition{Cursor: tc.cursor}}
+			err := j.run(t.Context())
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			for _, want := range []string{tc.primary, "native diagnostic", `project "alpha"`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("missing %q in %v", want, err)
+				}
+			}
+			selection := "default local journal"
+			if tc.selection != "" {
+				selection = tc.selection
+			}
+			if !strings.Contains(err.Error(), selection) {
+				t.Fatalf("missing selection in %v", err)
+			}
+		})
+	}
+}
+
+func TestBoundedJournalError(t *testing.T) {
+	var w boundedJournalError
+	input := strings.Repeat("x", 9000)
+	if n, err := w.Write([]byte(input)); err != nil || n != len(input) || len(w.b) != 8192 {
+		t.Fatalf("n=%d len=%d err=%v", n, len(w.b), err)
+	}
+}

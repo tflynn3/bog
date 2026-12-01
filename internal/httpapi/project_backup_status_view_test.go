@@ -16,23 +16,18 @@ import (
 )
 
 func TestProjectBackupStatusTemplate(t *testing.T) {
-	tmpl, err := template.ParseFS(browserAssets, "browser/project-backup-status.html")
+	tmpl, err := template.New("backup").Funcs(template.FuncMap{"backupTime": formatBackupTime}).ParseFS(browserAssets, "browser/project-backup-status.html")
 	if err != nil {
 		t.Fatal(err)
 	}
-	type verified struct {
-		Name, RecoveryPoint, VerifiedAt string
-		Rows                            uint64
-	}
-	type failure struct{ Name, FailedAt, Reason string }
 	type snapshot struct {
-		LatestVerified *verified
-		LatestFailure  *failure
+		LatestVerified *VerifiedBackupStatus
+		LatestFailure  *FailedBackupStatus
 	}
-	v := &verified{Name: "verified<&", Rows: 42, RecoveryPoint: "digest<&", VerifiedAt: "2026-01-02T03:04:05Z"}
-	f := &failure{Name: "failed<&", FailedAt: "2026-01-02T04:05:06Z", Reason: "full <script>alert(&#39;x&#39;)</script>"}
-	verifiedText := []string{"Latest verified recovery point", "verified&lt;&amp;", ">42</dd>", "digest&lt;&amp;", v.VerifiedAt, `aria-labelledby="latest-verified-heading"`}
-	failureText := []string{"Latest failed backup", "failed&lt;&amp;", f.FailedAt, "full &lt;script&gt;alert(&amp;#39;x&amp;#39;)&lt;/script&gt;", `aria-labelledby="latest-failure-heading"`}
+	v := &VerifiedBackupStatus{Name: "verified<&", Rows: 42, RecoveryPoint: "digest<&", VerifiedAt: time.Date(2026, 1, 2, 4, 4, 5, 123456789, time.FixedZone("offset", 3600))}
+	f := &FailedBackupStatus{Name: "failed<&", FailedAt: time.Date(2026, 1, 2, 4, 5, 6, 987654321, time.UTC), Reason: "full <script>alert(&#39;x&#39;)</script>"}
+	verifiedText := []string{"Latest verified recovery point", "verified&lt;&amp;", ">42</dd>", "digest&lt;&amp;", "2026-01-02T03:04:05.123456789Z", `aria-labelledby="latest-verified-heading"`}
+	failureText := []string{"Latest failed backup", "failed&lt;&amp;", "2026-01-02T04:05:06.987654321Z", "full &lt;script&gt;alert(&amp;#39;x&amp;#39;)&lt;/script&gt;", `aria-labelledby="latest-failure-heading"`}
 	for _, tc := range []struct {
 		name         string
 		data         snapshot
@@ -81,8 +76,8 @@ func TestProjectBackupStatusAccess(t *testing.T) {
 		"backup":  {PasswordDigest: digest, Backup: true},
 		"monitor": {PasswordDigest: digest, Monitor: true},
 	}
-	verifiedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	failedAt := verifiedAt.Add(time.Minute)
+	verifiedAt := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)
+	failedAt := time.Date(2026, 1, 2, 3, 5, 5, 987654321, time.UTC)
 	schedule := &BackupScheduleStatus{
 		LatestVerified: &VerifiedBackupStatus{
 			Name: "scheduled-good", Rows: 42, RecoveryPoint: strings.Repeat("a", 64), VerifiedAt: verifiedAt,
@@ -92,8 +87,8 @@ func TestProjectBackupStatusAccess(t *testing.T) {
 		},
 	}
 	homeOutcomes := []string{
-		`id="latest-verified-heading"`, schedule.LatestVerified.Name, ">42</dd>", schedule.LatestVerified.RecoveryPoint, verifiedAt.String(),
-		`id="latest-failure-heading"`, schedule.LatestFailure.Name, failedAt.String(), schedule.LatestFailure.Reason,
+		`id="latest-verified-heading"`, schedule.LatestVerified.Name, ">42</dd>", schedule.LatestVerified.RecoveryPoint,
+		`id="latest-failure-heading"`, schedule.LatestFailure.Name, schedule.LatestFailure.Reason,
 	}
 	statusCalls := 0
 	status := func(context.Context) (InstallationStatus, error) {
@@ -105,6 +100,29 @@ func TestProjectBackupStatusAccess(t *testing.T) {
 	})
 	h := NewProjectHandlerWithBackup(projects.policy, accounts, projects.projects, status,
 		resources, DefaultQueryMaxResponseBytes, DefaultQueryWorkBudget, backup)
+	statusRequest := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/statusz", nil)
+	statusRequest.SetBasicAuth("monitor", "fixture")
+	statusResponse := httptest.NewRecorder()
+	h.ServeHTTP(statusResponse, statusRequest)
+	if statusResponse.Code != http.StatusOK {
+		t.Fatalf("monitor status = %d: %s", statusResponse.Code, statusResponse.Body)
+	}
+	var timestamps struct {
+		BackupSchedule struct {
+			LatestVerified struct {
+				VerifiedAt string `json:"verified_at"`
+			} `json:"latest_verified"`
+			LatestFailure struct {
+				FailedAt string `json:"failed_at"`
+			} `json:"latest_failure"`
+		} `json:"backup_schedule"`
+	}
+	if err := json.Unmarshal(statusResponse.Body.Bytes(), &timestamps); err != nil {
+		t.Fatal(err)
+	}
+	if timestamps.BackupSchedule.LatestVerified.VerifiedAt == "" || timestamps.BackupSchedule.LatestFailure.FailedAt == "" {
+		t.Fatal("missing timestamps in status response")
+	}
 	for _, tc := range []struct {
 		name, method, path, account string
 		code, calls                 int
@@ -136,6 +154,22 @@ func TestProjectBackupStatusAccess(t *testing.T) {
 				for _, outcome := range homeOutcomes {
 					if strings.Contains(body, outcome) != (tc.account == "monitor") {
 						t.Errorf("unexpected visibility of %q for %s", outcome, tc.account)
+					}
+				}
+				if tc.account == "monitor" {
+					for heading, timestamp := range map[string]string{
+						"latest-verified-heading": timestamps.BackupSchedule.LatestVerified.VerifiedAt,
+						"latest-failure-heading":  timestamps.BackupSchedule.LatestFailure.FailedAt,
+					} {
+						start := strings.Index(body, `<section aria-labelledby="`+heading+`">`)
+						if start < 0 {
+							t.Errorf("missing section %s", heading)
+							continue
+						}
+						end := strings.Index(body[start:], "</section>")
+						if end < 0 || !strings.Contains(body[start:start+end], ">"+timestamp+"</dd>") {
+							t.Errorf("section %s does not display status timestamp %q", heading, timestamp)
+						}
 					}
 				}
 			}

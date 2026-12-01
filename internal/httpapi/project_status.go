@@ -103,8 +103,12 @@ func (h *projectHandler) serveInstallationStatus(w http.ResponseWriter, r *http.
 
 var projectListPage = parseProjectListPage()
 
+func formatBackupTime(value time.Time) string {
+	return value.UTC().Format(time.RFC3339Nano)
+}
+
 func parseProjectListPage() *template.Template {
-	page := template.Must(template.New("projects").Parse(`<!doctype html>
+	page := template.Must(template.New("projects").Funcs(template.FuncMap{"backupTime": formatBackupTime}).Parse(`<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">

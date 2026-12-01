@@ -17,7 +17,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Inspect database status, search history, and follow newly committed rows in the browser. Shared-mode monitors can view installation status and project admission counters without project access.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
 - Expand a searchable history onto a second local directory while retaining access to older rows.
-- Create verified backups of a shared installation on a schedule, and restore its directories, project settings and mappings on another host; standalone live backup supports one directory.
+- Create verified backups of a shared installation on a schedule, restore it on another host, and rehearse a same-host upgrade before a brief interruption; standalone live backup supports one directory.
 
 ## Quickstart
 
@@ -62,6 +62,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-follow-journal` | `false` | Import and follow the local Linux journal using `journalctl` |
 | `-journal-file` | empty | Follow an explicit journal file; requires `-follow-journal` |
 | `-ocsf-mappings` | empty | Load local OCSF projection rules from a JSON file at startup |
+| `-upgrade-receipt` | empty | Validate a rehearsed shared upgrade before recovery and listening |
 | `-export-stopped` | `false` | Export committed history from a stopped database as NDJSON and exit |
 | `-verify-upgrade-from` | empty | Compare recovered history with an NDJSON reference before listening |
 | `-storage-check-format` | `text` | Preflight output: `text` or `json` |
@@ -114,7 +115,7 @@ Use a trusted, service-owned local filesystem and parent directory supporting ad
 
 To expand onto a second local directory, follow the [local volume expansion guide](docs/guides/local-volumes.md). Both registered directories are required at startup. Shared live backups cover both; standalone multi-volume live backup, stopped export, and upgrade verification are unavailable.
 
-For live backup, scheduled verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
+For live backup, scheduled verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For a same-host shared upgrade from v5.4.0, see the [v6.0.0 upgrade guide](docs/guides/upgrade-v6.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
 
 ## Documentation Index
 
@@ -124,7 +125,7 @@ For live backup, scheduled verification, and restore on another host, follow the
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
 - [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters; [local mappings](docs/guides/ocsf-mappings.md) for custom formats and live shared-project updates
 - [Local volume expansion](docs/guides/local-volumes.md) for two-directory setup and limitations
-- [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
+- [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), [shared v6.0.0 upgrade](docs/guides/upgrade-v6.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Query captures and retirement](docs/guides/query-captures.md)
 - [Searching raw logs for incident markers](docs/guides/raw-search.md)

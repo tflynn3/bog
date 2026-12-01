@@ -88,4 +88,4 @@ Use both restored paths in the same roles on subsequent starts. After an interru
 
 Compare the verification and restore receipts with the source receipt. Use a trusted bundle and verify it on the destination host. Ensure the restored directories and their parents are accessible to the service user. Arrange separately for logs that arrived after the recovery point. Start a fresh paginated query after restart or restore because cursors belong to the issuing process.
 
-For startup diagnostics and disk-full recovery, see [storage operations](storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [upgrade guide](upgrade-v2.md).
+For a same-host shared upgrade using a verified backup, see the [v6.0.0 upgrade guide](upgrade-v6.md). For startup diagnostics and disk-full recovery, see [storage operations](storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [upgrade guide](upgrade-v2.md).

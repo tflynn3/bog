@@ -83,10 +83,8 @@ func (s *retained) appendContext(ctx context.Context, payload []byte, rows []sto
 		if capture != nil {
 			capture.RUnlock()
 		}
-		if err == nil {
-			s.signalMaintenance()
-			return nil
-		}
+		// The maintenance tick handles normal threshold and idle checkpoints.
+		// Wake immediately when an append is blocked on capacity.
 		if !errors.Is(err, wal.ErrCapacity) || !s.auto || s.stopping.Load() {
 			return err
 		}

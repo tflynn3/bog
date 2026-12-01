@@ -650,6 +650,18 @@ func (f *groupFile) Sync() error {
 	return f.File.Sync()
 }
 
+func prepareTestRequest(t *testing.T, l *Log, payload []byte, rows []store.Row) *appendRequest {
+	t.Helper()
+	l.mu.Lock()
+	opts := l.prepareOptions()
+	l.mu.Unlock()
+	batch, err := l.prepareBatch(payload, rows, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &appendRequest{preparedBatch: batch, done: make(chan error, 1)}
+}
+
 func TestGroupFramesAndRollback(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint(fail), func(t *testing.T) {
@@ -667,7 +679,7 @@ func TestGroupFramesAndRollback(t *testing.T) {
 			b := []byte(`{"ts":"2025-01-01T00:00:00Z","line":"second"}`)
 			ar, _ := store.Decode(a)
 			br, _ := store.Decode(b)
-			_, err = l.appendGroup([]*appendRequest{{payload: a, rows: ar}, {payload: b, rows: br}})
+			_, err = l.appendGroup([]*appendRequest{prepareTestRequest(t, l, a, ar), prepareTestRequest(t, l, b, br)})
 			if fail {
 				if err == nil || errors.Is(err, ErrUncertain) {
 					t.Fatalf("failure: %v", err)

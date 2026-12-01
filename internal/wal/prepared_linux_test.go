@@ -1,0 +1,237 @@
+package wal
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"bog/internal/ingest"
+	"bog/internal/store"
+)
+
+func TestPreparedBatchCrossesTailReplacement(t *testing.T) {
+	baseline := frameSearchBytes.Load()
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	if err := l.EnableEventSearch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	payload, rows := testBatch(t, "Jan 2 00:00:00 host sshd[42]: Failed password for ana from 192.0.2.10 port 4242 ssh2")
+	if err := l.Append(payload, rows); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := mustCapture(t, l)
+	if err := l.Append(payload, rows); err != nil {
+		t.Fatal(err)
+	}
+	predecessor := mustCapture(t, l)
+	batchPayload := []byte("\n" + string(payload) + "\r\n \t\n" + string(payload))
+	opts, err := l.beginPreparation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, prepErr := l.prepareBatch(batchPayload, append(slices.Clone(rows), rows...), opts)
+	pending := true
+	defer func() {
+		if pending {
+			_ = l.finishPreparation(batch, errors.New("test abandoned preparation"))
+		}
+	}()
+	if prepErr != nil || len(batch.postings) == 0 || batch.frame.search == nil {
+		t.Fatalf("incomplete preparation: %v", prepErr)
+	}
+	if batch.frame.Start != 0 || batch.frame.FirstOrdinal != 0 || batch.frame.NextOrdinal != 2 {
+		t.Fatalf("unexpected relative frame: %+v", batch.frame)
+	}
+	before := frameSearchBytes.Load()
+	a := Authority{Generation: strings.Repeat("a", 64),
+		CoveredOffset: checkpoint.CommittedEnd(), NextOrdinal: checkpoint.NextOrdinal(),
+		CommittedEnd: checkpoint.CommittedEnd(), CommittedOrdinal: checkpoint.NextOrdinal(),
+		SuffixSHA256: fmt.Sprintf("%x", sha256.Sum256(nil)),
+	}
+	selectTail := func() (RetiredTail, error) {
+		r := l.BeginReplacement()
+		defer r.Close()
+		return r.Select(t.Context(), a, "")
+	}
+	// Replace an acknowledged record with a different well-formed record and
+	// valid CRCs. Even the portion appended after the cutoff's capture must
+	// match what produced the frame metadata and posting spool.
+	f := l.f.(*os.File)
+	altered := []byte(strings.Replace(string(payload), "ana", "bob", 1))
+	if n, err := f.WriteAt(replayTestFrame(altered), a.CoveredOffset); err != nil || n != len(payload)+frameHeader {
+		t.Fatalf("corrupt late frame: %d bytes, %v", n, err)
+	}
+	if _, err := selectTail(); err == nil || !strings.Contains(err.Error(), "differs from committed frame") {
+		t.Fatalf("selection accepted a modified late frame: %v", err)
+	}
+	if n, err := f.WriteAt(replayTestFrame(payload), a.CoveredOffset); err != nil || n != len(payload)+frameHeader {
+		t.Fatalf("restore late frame: %d bytes, %v", n, err)
+	}
+	retired, err := selectTail()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := frameSearchBytes.Load(); got != before {
+		t.Fatalf("replacement changed bitmap charge from %d to %d", before, got)
+	}
+	pending = false
+	if err := l.finishPreparation(batch, prepErr); err != nil {
+		t.Fatal(err)
+	}
+	current := mustCapture(t, l)
+	frames := current.lease.frames
+	if len(frames) != 2 || current.Identity() == predecessor.Identity() ||
+		frames[0].search != predecessor.lease.frames[1].search || frames[1].search != batch.frame.search ||
+		frames[0].eventBase != 0 || frames[1].FirstOrdinal != 2 || current.NextOrdinal() != 4 {
+		t.Fatalf("unexpected replacement frames: %+v", frames)
+	}
+	key := (ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: ingest.Failure}).IndexKey()
+	start, end := rows[0].TS, rows[0].TS.Add(time.Second)
+	check := func(c *Capture, want []uint64) {
+		t.Helper()
+		var got []uint64
+		err := c.EventRuns(start, end, nil, func(run ingest.EventRun) error {
+			for i := 0; i < run.Count; i++ {
+				p, err := run.Read(i, nil)
+				if err != nil {
+					return err
+				}
+				if p.Key == key {
+					row, err := run.Load(p, nil)
+					if err != nil {
+						return err
+					}
+					if row != rows[0] {
+						t.Errorf("indexed row = %+v, want %+v", row, rows[0])
+					}
+					got = append(got, p.Ordinal)
+				}
+			}
+			return nil
+		})
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("event ordinals = %v, want %v: %v", got, want, err)
+		}
+	}
+	check(predecessor, []uint64{0, 1})
+	check(current, []uint64{1, 2, 3})
+	probes := store.PrepareRetainedByteGramProbes(nil, "missing-needle")
+	if err := errors.Join(checkpoint.Release(), predecessor.Release()); err != nil {
+		t.Fatal(err)
+	}
+	await(t, retired.Drained)
+	if frames[0].MayContain(probes) || frames[1].MayContain(probes) {
+		t.Fatal("retired tail drain dropped a live filter")
+	}
+	if err := errors.Join(l.Close(), current.Release()); err != nil {
+		t.Fatal(err)
+	}
+	if !frames[0].MayContain(probes) || !frames[1].MayContain(probes) || frameSearchBytes.Load() != baseline {
+		t.Fatal("final drain retained search backing")
+	}
+}
+
+func TestPreparedBatchRefusalRefundsSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"capacity", ErrCapacity},
+		{"fence", ErrUncertain},
+		{"shutdown", os.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+			baseline := frameSearchBytes.Load()
+			payload, rows := testBatch(t, "private until selected")
+			opts, err := l.beginPreparation()
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch, prepErr := l.prepareBatch(payload, rows, opts)
+			pending := true
+			defer func() {
+				if pending {
+					_ = l.finishPreparation(batch, errors.New("test abandoned preparation"))
+				}
+			}()
+			if prepErr != nil || batch.frame.search == nil || frameSearchBytes.Load() <= baseline {
+				t.Fatalf("batch holds no private summary: %v", prepErr)
+			}
+			closed := make(chan error, 1)
+			switch tc.name {
+			case "capacity":
+				l.offset += MaxTailBytes
+			case "fence":
+				l.Fence(errors.New("test fence"))
+			case "shutdown":
+				go func() { closed <- l.Close() }()
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					l.mu.Lock()
+					stopping := l.closed
+					l.mu.Unlock()
+					if stopping {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("shutdown did not close admission")
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			pending = false
+			if err := l.finishPreparation(batch, prepErr); !errors.Is(err, tc.want) {
+				t.Fatalf("append = %v, want %v", err, tc.want)
+			}
+			if tc.name == "shutdown" {
+				if err := await(t, closed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if frameSearchBytes.Load() != baseline || len(l.frames) != 0 {
+				t.Fatal("refused batch leaked a summary or published a frame")
+			}
+		})
+	}
+}
+
+func TestPreparedPostingLimitFallsBackToOwner(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	if err := l.EnableEventSearch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	raw, row := testBatch(t, "Jan 2 00:00:00 host sshd[42]: Failed password for ana from 192.0.2.10 port 4242 ssh2")
+	event, ok := l.projector.Project(row[0].Line)
+	if !ok {
+		t.Fatal("fixture did not project")
+	}
+	perRow := len(event.AppendPostings(nil, row[0].TS, 0, 0, 0, 0))
+	if perRow == 0 {
+		t.Fatal("fixture has no postings")
+	}
+	count := maxPreparedPostings/perRow + 1
+	payload := []byte(strings.Repeat(string(raw)+"\n", count))
+	rows := slices.Repeat(row, count)
+	opts, err := l.beginPreparation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, prepErr := l.prepareBatch(payload, rows, opts)
+	if batch.options.events || batch.postings != nil {
+		err := l.finishPreparation(batch, errors.New("test abandoned preparation"))
+		t.Fatalf("preparation exceeded the posting limit: %v", err)
+	}
+	if err := l.finishPreparation(batch, prepErr); err != nil {
+		t.Fatal(err)
+	}
+	capture := mustCapture(t, l)
+	if capture.NextOrdinal() != uint64(count) || capture.FrameCount() != 1 || capture.lease.frames[0].eventCount != count*perRow {
+		t.Fatal("owner omitted rows or postings from a dense batch")
+	}
+}

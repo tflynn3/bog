@@ -2,6 +2,7 @@ package wal
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -76,6 +77,25 @@ func TestEventMappingCatchesUpWholeFramesOnSameInode(t *testing.T) {
 		t.Fatalf("catch up outside the fence: %v, %v", ok, err)
 	}
 	last := appendRow("at cutover")
+	final := store.Row{TS: ts, Line: "lab login prepared before cutover"}
+	payload, err := json.Marshal(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := l.beginPreparation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, prepErr := l.prepareBatch(payload, []store.Row{final}, opts)
+	pending := true
+	defer func() {
+		if pending {
+			_ = l.finishPreparation(prepared, errors.New("test abandoned preparation"))
+		}
+	}()
+	if prepErr != nil || len(prepared.postings) == 0 {
+		t.Fatalf("preparation with old mapping = %d postings, %v", len(prepared.postings), prepErr)
+	}
 	replacement := l.BeginReplacement()
 	cutover := mustCapture(t, l)
 	if ok, err := b.CatchUp(ctx, cutover, true); err != nil || !ok {
@@ -87,7 +107,10 @@ func TestEventMappingCatchesUpWholeFramesOnSameInode(t *testing.T) {
 	if err := release(); err != nil {
 		t.Fatal(err)
 	}
-	final := appendRow("after cutover")
+	pending = false
+	if err := l.finishPreparation(prepared, prepErr); err != nil {
+		t.Fatal(err)
+	}
 	after := mustCapture(t, l)
 	if before.Identity() != after.Identity() {
 		t.Fatal("mapping publication changed raw WAL inode")

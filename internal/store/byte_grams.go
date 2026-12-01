@@ -1,5 +1,7 @@
 package store
 
+import "encoding/binary"
+
 const (
 	// ByteGramSize is the minimum literal length for probing, in bytes.
 	ByteGramSize  = 1
@@ -70,12 +72,17 @@ func gramBit(hash, i, offset, width uint64) uint64 {
 	return offset + (hash+i*(hash>>32|1))%width
 }
 
-func (b *ByteGramFilter) addGram(gram, offset, width uint64) {
-	hash := gramHash(gram)
-	for j := range uint64(gramHashes) {
-		bit := gramBit(hash, j, offset, width)
-		b.bits[bit/64] |= uint64(1) << (bit % 64)
-	}
+func (b *ByteGramFilter) set(bit uint64) {
+	b.bits[bit/64] |= uint64(1) << (bit % 64)
+}
+
+// Keep the fixed widths visible to the compiler so each modulo can use
+// constant arithmetic. Unroll the three probes to share their hash stride.
+func (b *ByteGramFilter) addHash(hash, offset, width uint64) {
+	step := hash>>32 | 1
+	b.set(offset + hash%width)
+	b.set(offset + (hash+step)%width)
+	b.set(offset + (hash+step+step)%width)
 }
 
 // AddLine records every window within line. It does not retain the input.
@@ -83,20 +90,22 @@ func (b *ByteGramFilter) AddLine(line []byte) {
 	for _, c := range line {
 		b.bits[c/64] |= uint64(1) << (c % 64)
 	}
-	for i := 0; i+pairGramSize <= len(line); i++ {
-		b.addGram(pairGram(line[i:]), pairOffset, pairBits)
+	for i := range len(line) - (pairGramSize - 1) {
+		b.addHash(gramHash(uint64(binary.LittleEndian.Uint16(line[i:]))), pairOffset, pairBits)
 	}
-	for i := 0; i+threeGramSize <= len(line); i++ {
-		b.addGram(threeByteGram(line[i:]), threeOffset, threeGramBits)
+	for i := range len(line) - (threeGramSize - 1) {
+		b.addHash(gramHash(threeByteGram(line[i:])), threeOffset, threeGramBits)
 	}
-	for i := 0; i+fourGramSize <= len(line); i++ {
-		b.addGram(fourByteGram(line[i:]), fourOffset, fourGramBits)
+	for i := range len(line) - (fourGramSize - 1) {
+		b.addHash(gramHash(uint64(binary.LittleEndian.Uint32(line[i:]))), fourOffset, fourGramBits)
 	}
-	for i := 0; i+fiveGramSize <= len(line); i++ {
-		b.addGram(fiveByteGram(line[i:]), fiveOffset, fiveGramBits)
+	for i := range len(line) - (fiveGramSize - 1) {
+		gram := uint64(binary.LittleEndian.Uint32(line[i:])) | uint64(line[i+4])<<32
+		b.addHash(gramHash(gram), fiveOffset, fiveGramBits)
 	}
-	for i := 0; i+sixGramSize <= len(line); i++ {
-		b.addGram(sixByteGram(line[i:]), sixOffset, sixGramBits)
+	for i := range len(line) - (sixGramSize - 1) {
+		gram := uint64(binary.LittleEndian.Uint32(line[i:])) | uint64(binary.LittleEndian.Uint16(line[i+4:]))<<32
+		b.addHash(gramHash(gram), sixOffset, sixGramBits)
 	}
 }
 

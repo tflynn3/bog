@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 	"syscall"
-	"time"
 
 	"bog/internal/ingest"
 	"bog/internal/store"
@@ -354,7 +353,6 @@ func (l *Log) scanRecovery(f io.ReaderAt, start, end int64, ordinal uint64, buil
 	err := scanFrames(context.Background(), f, start, end, ordinal, visit, func(frame Frame) error {
 		next = frame.NextOrdinal
 		if l.s == nil && len(l.frames) <= MaxLiveFrames {
-			frame.last = time.Time{}
 			l.addFrame(frame)
 		}
 		return nil

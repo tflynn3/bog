@@ -325,7 +325,7 @@ func TestFrameSearchBudgetFallbackAndAppendRollback(t *testing.T) {
 	}
 	rollback(before)
 	var pressure frameSearch
-	defer pressure.discardUntil(nil)
+	defer pressure.release()
 	const releaseFrames = 128 // 12,288 rows in batches of 96.
 	fullBytes := store.RetainedByteGramsThroughNine.BitmapBytes()
 	for i := range releaseFrames {

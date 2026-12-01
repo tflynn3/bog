@@ -20,16 +20,15 @@ const (
 
 var frameSearchBytes atomic.Int64
 
-// frameSearch owns a tail's optional summaries. Only the tail writer
-// changes head before publication. The last reader clears the backing.
+// frameSearch owns a tail's optional summaries. The tail writer adds
+// references, and the last tail or capture releases them.
 type frameSearch struct {
-	mu   sync.RWMutex
-	head *frameSearchSummary
+	summaries []*frameSearchSummary
 }
 
 type frameSearchSummary struct {
-	tail   *frameSearch
-	next   *frameSearchSummary
+	mu     sync.RWMutex
+	refs   int
 	filter store.RetainedByteGramFilter
 }
 
@@ -37,6 +36,13 @@ func (s *frameSearch) prepare() *frameSearchSummary {
 	if s == nil {
 		return nil
 	}
+	summary := reserveFrameSearch()
+	s.attach(summary)
+	return summary
+}
+
+// Reserve private backing without pinning the tail being written or replaced.
+func reserveFrameSearch() *frameSearchSummary {
 	for {
 		used := frameSearchBytes.Load()
 		tier := frameSearchTier(used)
@@ -44,9 +50,36 @@ func (s *frameSearch) prepare() *frameSearchSummary {
 			return nil
 		}
 		if frameSearchBytes.CompareAndSwap(used, used+int64(tier.BitmapBytes())) {
-			s.head = &frameSearchSummary{tail: s, next: s.head, filter: store.NewRetainedByteGramFilter(tier)}
-			return s.head
+			return &frameSearchSummary{refs: 1, filter: store.NewRetainedByteGramFilter(tier)}
 		}
+	}
+}
+
+func (s *frameSearch) attach(summary *frameSearchSummary) {
+	if summary != nil {
+		s.summaries = append(s.summaries, summary)
+	}
+}
+
+func (s *frameSearch) retain(summary *frameSearchSummary) {
+	if summary != nil {
+		summary.mu.Lock()
+		summary.refs++
+		summary.mu.Unlock()
+		s.attach(summary)
+	}
+}
+
+func (s *frameSearchSummary) release() {
+	if s != nil {
+		s.mu.Lock()
+		s.refs--
+		if s.refs == 0 {
+			size := s.filter.BitmapBytes()
+			s.filter = store.RetainedByteGramFilter{}
+			frameSearchBytes.Add(-int64(size))
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -75,22 +108,13 @@ func (s *frameSearchSummary) addLine(line string) {
 	}
 }
 
-// discardUntil unwinds a failed append or releases a drained tail. Frame
-// values can outlive their capture, so clear references to the backing before
-// refunding it. A previously copied Frame then falls back to an exact scan.
-func (s *frameSearch) discardUntil(keep *frameSearchSummary) {
-	s.mu.Lock()
-	var released int64
-	for s.head != keep {
-		summary := s.head
-		s.head = summary.next
-		released += int64(summary.filter.BitmapBytes())
-		summary.next, summary.filter = nil, store.RetainedByteGramFilter{}
+// release unwinds staging or releases a drained tail. Frame values can
+// outlive their capture and fall back to an exact scan after the last owner.
+func (s *frameSearch) release() {
+	for _, summary := range s.summaries {
+		summary.release()
 	}
-	s.mu.Unlock()
-	if released != 0 {
-		frameSearchBytes.Add(-released)
-	}
+	s.summaries = nil
 }
 
 // MayContain tests positions prepared by store.PrepareRetainedByteGramProbes. False
@@ -100,7 +124,7 @@ func (f Frame) MayContain(probes store.RetainedByteGramProbes) bool {
 		return true
 	}
 	s := f.search
-	s.tail.mu.RLock()
-	defer s.tail.mu.RUnlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.filter.MayContain(probes)
 }

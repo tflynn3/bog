@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,6 +42,7 @@ type Log struct {
 	mu        sync.Mutex
 	cond      *sync.Cond
 	queue     []*appendRequest
+	preparing int
 	running   bool
 	f         file
 	s         *store.Store
@@ -67,9 +67,8 @@ type Log struct {
 const maxGroup = 16
 
 type appendRequest struct {
-	payload []byte
-	rows    []store.Row
-	done    chan error
+	preparedBatch
+	done chan error
 }
 
 func writeAll(w io.Writer, p []byte) error {
@@ -97,27 +96,43 @@ func (l *Log) initCond() {
 // Append waits for admission and for its entire batch to become durable and visible.
 // Callers must keep payload and rows unmodified until Append returns.
 func (l *Log) Append(payload []byte, rows []store.Row) error {
-	l.mu.Lock()
-	err := l.admissionError()
-	l.mu.Unlock()
+	opts, err := l.beginPreparation()
 	if err != nil {
 		return err
 	}
-	decoded, err := l.matchBatch(payload, rows)
-	if err != nil {
-		return err
-	}
+	batch, err := l.prepareBatch(payload, rows, opts)
+	return l.finishPreparation(batch, err)
+}
 
+// Reserve one slot before constructing artifacts. The owner has at most
+// maxGroup prepared or preparing requests behind a group of at most maxGroup.
+func (l *Log) beginPreparation() (prepareOptions, error) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.initCond()
-	for len(l.queue) >= maxGroup && l.admissionError() == nil {
+	for l.preparing+len(l.queue) >= maxGroup && l.admissionError() == nil {
 		l.cond.Wait()
 	}
 	if err := l.admissionError(); err != nil {
+		return prepareOptions{}, err
+	}
+	l.preparing++
+	return l.prepareOptions(), nil
+}
+
+func (l *Log) finishPreparation(batch preparedBatch, err error) error {
+	l.mu.Lock()
+	l.preparing--
+	if err == nil {
+		err = l.admissionError()
+	}
+	if err != nil {
+		batch.release()
+		l.cond.Broadcast()
 		l.mu.Unlock()
 		return err
 	}
-	req := &appendRequest{payload: payload, rows: decoded, done: make(chan error, 1)}
+	req := &appendRequest{preparedBatch: batch, done: make(chan error, 1)}
 	l.queue = append(l.queue, req)
 	if !l.running {
 		l.running = true
@@ -125,35 +140,6 @@ func (l *Log) Append(payload []byte, rows []store.Row) error {
 	}
 	l.mu.Unlock()
 	return <-req.done
-}
-
-// Use the same canonical rows for live publication and recovery.
-func (l *Log) matchBatch(payload []byte, rows []store.Row) ([]store.Row, error) {
-	i := 0
-	var decoded []store.Row
-	err := store.VisitDecoded(payload, func(row store.Row) error {
-		if i >= len(rows) {
-			return errors.New("WAL batch row count differs from payload")
-		}
-		if !row.TS.Equal(rows[i].TS) || row.Line != rows[i].Line {
-			return fmt.Errorf("WAL batch row %d differs from payload", i)
-		}
-		i++
-		if l.s != nil {
-			decoded = append(decoded, row)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("invalid WAL batch: %w", err)
-	}
-	if i != len(rows) {
-		return nil, errors.New("WAL batch row count differs from payload")
-	}
-	if l.s == nil {
-		return rows, nil
-	}
-	return decoded, nil
 }
 
 // admissionError is called under mu. Preserve the uncertainty cause for queued
@@ -170,11 +156,15 @@ func (l *Log) admissionError() error {
 
 func (l *Log) run() {
 	for {
+		// Leave prepared requests available for grouping while a checkpoint
+		// or mapping publication holds the I/O fence.
+		l.ioMu.Lock()
 		l.mu.Lock()
 		if len(l.queue) == 0 {
 			l.running = false
 			l.cond.Broadcast()
 			l.mu.Unlock()
+			l.ioMu.Unlock()
 			return
 		}
 		group := l.queue
@@ -182,7 +172,6 @@ func (l *Log) run() {
 		l.cond.Broadcast()
 		l.mu.Unlock()
 
-		l.ioMu.Lock()
 		operation, err := l.appendGroup(group)
 		outcome := newCommitOutcome(operation, err)
 		l.mu.Lock()
@@ -193,6 +182,7 @@ func (l *Log) run() {
 			l.poisoned = err
 			l.closeLive(err)
 			for _, req := range l.queue {
+				req.release()
 				req.done <- err
 			}
 			l.queue = nil
@@ -202,6 +192,7 @@ func (l *Log) run() {
 			l.diagnoseRollback(outcome)
 		}
 		for _, req := range group {
+			req.release()
 			req.done <- err
 		}
 		l.mu.Unlock()
@@ -220,17 +211,12 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	next, ordinal := l.offset+a.TailBase, l.committed.nextOrdinal
 	var prepared [maxGroup]Frame
 	for i, req := range group {
-		length := int64(frameHeader + len(req.payload))
-		if next > math.MaxInt64-length || uint64(len(req.rows)) > math.MaxUint64-ordinal {
+		f := req.frame
+		if next > math.MaxInt64-f.End || f.NextOrdinal > math.MaxUint64-ordinal {
 			return "admission", ErrCapacity
 		}
-		f := Frame{Start: next, End: next + length, FirstOrdinal: ordinal, NextOrdinal: ordinal}
-		for _, row := range req.rows {
-			if err := f.add(row); err != nil {
-				return "admission", err
-			}
-		}
-		f.last = time.Time{}
+		f.Start, f.End = next, next+f.End
+		f.FirstOrdinal, f.NextOrdinal = ordinal, ordinal+f.NextOrdinal
 		prepared[i] = f
 		next, ordinal = f.End, f.NextOrdinal
 	}
@@ -238,25 +224,14 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		len(l.frames)+len(group) > MaxLiveFrames) {
 		return "admission", ErrCapacity
 	}
-	if tail := l.captures; tail != nil && tail.search != nil {
-		keep := tail.search.head
-		defer func() {
-			if err != nil {
-				tail.search.discardUntil(keep)
-			}
-		}()
-		for i, req := range group {
-			summary := tail.search.prepare()
-			if summary != nil {
-				for _, row := range req.rows {
-					summary.addLine(row.Line)
-				}
-				prepared[i].search = summary
-			}
+	tail := l.captures
+	if tail == nil || tail.search == nil {
+		for i := range group {
+			prepared[i].search = nil
 		}
 	}
 	var events *eventTailWriter
-	if tail := l.captures; tail != nil && tail.events != nil {
+	if tail != nil && tail.events != nil {
 		events = &eventTailWriter{tail: tail.events, next: tail.events.end, projector: l.projector}
 		defer func() {
 			if err != nil && events.dirty {
@@ -266,7 +241,14 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 			}
 		}()
 		for i, req := range group {
-			if err := events.index(&prepared[i], req.payload, req.rows); err != nil {
+			f := &prepared[i]
+			var err error
+			if req.options.events && req.options.projector.MappingIdentity() == events.projector.MappingIdentity() {
+				err = events.write(f, req.postings)
+			} else {
+				err = events.index(f, req.payload, req.rows)
+			}
+			if err != nil {
 				return "event_index", err
 			}
 		}
@@ -280,20 +262,15 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		}
 	}
 	for _, req := range group {
-		var h [frameHeader]byte
-		n := uint32(len(req.payload))
-		binary.LittleEndian.PutUint32(h[:], n)
-		binary.LittleEndian.PutUint32(h[4:], ^n)
-		binary.LittleEndian.PutUint32(h[8:], crc32.Checksum(req.payload, table))
-		binary.LittleEndian.PutUint32(h[12:], crc32.Checksum(h[:12], table))
-		if err := writeAll(l.f, h[:]); err != nil {
+		h := req.header[:]
+		if err := writeAll(l.f, h); err != nil {
 			return "wal_write", l.rollback(err)
 		}
 		if err := writeAll(l.f, req.payload); err != nil {
 			return "wal_write", l.rollback(err)
 		}
 		if digest != nil {
-			if err := errors.Join(writeAll(digest, h[:]), writeAll(digest, req.payload)); err != nil {
+			if err := errors.Join(writeAll(digest, h), writeAll(digest, req.payload)); err != nil {
 				return "authority_preparation", l.rollback(err)
 			}
 		}
@@ -327,7 +304,11 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	l.offset, l.suffix, l.authority = next-a.TailBase, digest, a
 	l.committed = captureBoundary{next, ordinal}
 	if l.s == nil {
-		for _, frame := range prepared[:len(group)] {
+		for i, frame := range prepared[:len(group)] {
+			if frame.search != nil {
+				tail.search.attach(frame.search)
+				group[i].frame.search = nil
+			}
 			l.addFrame(frame)
 		}
 	}
@@ -366,7 +347,7 @@ func (l *Log) Close() error {
 	l.closed = true
 	l.closeLive(io.EOF)
 	l.cond.Broadcast()
-	for l.running {
+	for l.running || l.preparing != 0 {
 		l.cond.Wait()
 	}
 	l.mu.Unlock()

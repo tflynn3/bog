@@ -135,10 +135,12 @@ func (b *retainedGramBitmap) addLine(line []byte, width int) {
 }
 
 func (b *retainedGramBitmap) addHash(hash uint64) {
-	for j := range uint64(gramHashes) {
-		bit := gramBit(hash, j, 0, retainedGramBits)
-		b[bit/64] |= uint64(1) << (bit % 64)
-	}
+	const mask = retainedGramBits - 1
+	step := hash>>32 | 1
+	a, c, d := hash&mask, (hash+step)&mask, (hash+step+step)&mask
+	b[a/64] |= uint64(1) << (a % 64)
+	b[c/64] |= uint64(1) << (c % 64)
+	b[d/64] |= uint64(1) << (d % 64)
 }
 
 // RetainedByteGramProbes holds positions for all bitmap regions. Its zero

@@ -77,7 +77,7 @@ func (f *captureFile) releaseLocked() error {
 	f.mu.Unlock()
 	if last {
 		if f.search != nil {
-			f.search.discardUntil(nil)
+			f.search.release()
 		}
 		err := errors.Join(f.events.close(), f.f.Close())
 		close(f.drained)

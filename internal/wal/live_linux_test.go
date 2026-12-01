@@ -85,8 +85,8 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	}
 	want := append(slices.Clone(ar), br...)
 	group := []*appendRequest{
-		{payload: a, rows: ar, done: make(chan error, 1)},
-		{payload: b, rows: br, done: make(chan error, 1)},
+		prepareTestRequest(t, l, a, ar),
+		prepareTestRequest(t, l, b, br),
 	}
 	l.mu.Lock()
 	l.initCond()

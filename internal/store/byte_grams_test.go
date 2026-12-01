@@ -1,11 +1,47 @@
 package store
 
 import (
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
 	"unsafe"
 )
+
+func TestRetainedByteGramBuilderMatchesWindowProbes(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	for _, length := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 31, 257} {
+		filter := NewRetainedByteGramFilter(RetainedByteGramsThroughNine)
+		var short ByteGramFilter
+		var long [3]retainedGramBitmap
+		var scratch [MaxRetainedByteGramProbes]uint64
+		for range 3 {
+			line := make([]byte, length)
+			for i := range line {
+				line[i] = byte(random.Uint32())
+			}
+			filter.AddLine(line)
+			for width := ByteGramSize; width <= nineGramSize; width++ {
+				for i := 0; i+width <= len(line); i++ {
+					p := PrepareRetainedByteGramProbes(scratch[:], string(line[i:i+width]))
+					if width <= sixGramSize {
+						for _, bit := range p.short {
+							short.bits[bit/64] |= uint64(1) << (bit % 64)
+						}
+						continue
+					}
+					probes := [3][]uint64{p.seven, p.eight, p.nine}
+					for _, bit := range probes[width-sevenGramSize] {
+						long[width-sevenGramSize][bit/64] |= uint64(1) << (bit % 64)
+					}
+				}
+			}
+		}
+		if short != *filter.short || long != [3]retainedGramBitmap{*filter.seven, *filter.eight, *filter.nine} {
+			t.Fatalf("summary bitmap differs from complete window probes for line length %d", length)
+		}
+	}
+}
 
 func TestByteGramFilter(t *testing.T) {
 	const line = "prefix café/blue [.*] suffix €"

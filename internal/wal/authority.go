@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"time"
 )
 
 const (
@@ -298,7 +297,7 @@ type RetiredTail struct {
 // Activate installs the first retained selection for either an ordinary WAL
 // or a verified restore. Recovery holds the owner lock and has no live users.
 func (l *Log) Activate(ctx context.Context, a Authority, input io.ReaderAt) (RetiredTail, error) {
-	return l.replaceTail(ctx, a, input, a.CommittedEnd)
+	return l.replaceTail(ctx, a, input, a.CommittedEnd, nil)
 }
 
 // Replacement serializes writable selection and catalog activation with
@@ -330,11 +329,11 @@ func (r *Replacement) Select(ctx context.Context, a Authority, predecessor strin
 	}
 	verifiedEnd := a.CommittedEnd
 	a.CommittedEnd, a.CommittedOrdinal = c.CommittedEnd(), c.NextOrdinal()
-	retired, err := l.replaceTail(ctx, a, c, verifiedEnd)
+	retired, err := l.replaceTail(ctx, a, c, verifiedEnd, c.lease)
 	return retired, errors.Join(err, c.Release())
 }
 
-func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, verifiedEnd int64) (_ RetiredTail, err error) {
+func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, verifiedEnd int64, source *captureLease) (_ RetiredTail, err error) {
 	if a.CoveredOffset < int64(len(magic)) || a.CommittedEnd < a.CoveredOffset || a.CommittedEnd-a.CoveredOffset > MaxTailBytes {
 		return RetiredTail{}, ErrCapacity
 	}
@@ -357,7 +356,7 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		if installed {
 			return
 		}
-		search.discardUntil(nil)
+		search.release()
 		err = errors.Join(err, f.Close())
 		if reader != nil {
 			err = errors.Join(err, reader.release())
@@ -415,27 +414,31 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		events = &eventTailWriter{tail: tail, projector: l.projector}
 	}
 	var frames []Frame
-	var bounds frameBounds
-	next := a.NextOrdinal
-	err = scanFrames(ctx, logicalReader{f, a.TailBase}, a.CoveredOffset, a.CommittedEnd, next, nil, func(frame Frame) error {
-		if len(frames) == MaxLiveFrames {
-			return ErrCapacity
+	staged := logicalReader{f, a.TailBase}
+	if source != nil {
+		frames, err = reuseSuffix(ctx, staged, a, source, search, events, buffer)
+	} else {
+		next := a.NextOrdinal
+		err = scanFrames(ctx, staged, a.CoveredOffset, a.CommittedEnd, next, nil, func(frame Frame) error {
+			if len(frames) == MaxLiveFrames {
+				return ErrCapacity
+			}
+			frames = append(frames, frame)
+			next = frame.NextOrdinal
+			return nil
+		}, events, search)
+		if err == nil && next != a.CommittedOrdinal {
+			err = errors.New("copied WAL suffix ordinal mismatch")
 		}
-		var previous *Frame
-		if len(frames) != 0 {
-			previous = &frames[len(frames)-1]
-		}
-		bounds.add(frame, previous)
-		frame.last = time.Time{}
-		frames = append(frames, frame)
-		next = frame.NextOrdinal
-		return nil
-	}, events, search)
+	}
 	if err != nil {
 		return RetiredTail{}, fmt.Errorf("validate copied WAL suffix: %w", err)
 	}
-	if next != a.CommittedOrdinal {
-		return RetiredTail{}, errors.New("copied WAL suffix ordinal mismatch")
+	var bounds frameBounds
+	var previous *Frame
+	for i := range frames {
+		bounds.add(frames[i], previous)
+		previous = &frames[i]
 	}
 	if err := errors.Join(f.Chmod(0600), f.Sync()); err != nil {
 		return RetiredTail{}, err
@@ -510,6 +513,9 @@ func (l *Log) Fence(cause error) {
 		l.poisoned = errors.Join(ErrUncertain, cause)
 		outcome := newCommitOutcome("authority", l.poisoned)
 		l.lastOutcome.Store(&outcome)
+		if l.cond != nil {
+			l.cond.Broadcast()
+		}
 	}
 }
 

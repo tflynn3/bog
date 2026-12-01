@@ -3,6 +3,7 @@ package wal
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,14 +25,15 @@ type Frame struct {
 	MinTime, MaxTime          time.Time
 	MaxLineBytes              int
 	Ordered                   bool
-	last                      time.Time
-	eventBase                 int64
-	eventCount                int
-	eventRowBytes             int
-	search                    *frameSearchSummary
+	// Bind cached metadata to the exact bytes checked during replacement.
+	payloadDigest [sha256.Size]byte
+	eventBase     int64
+	eventCount    int
+	eventRowBytes int
+	search        *frameSearchSummary
 }
 
-func (f *Frame) add(row store.Row) error {
+func (f *Frame) add(row store.Row, last *time.Time) error {
 	ts := row.TS.UTC()
 	if f.NextOrdinal == ^uint64(0) {
 		return errors.New("WAL ordinal overflow")
@@ -42,8 +44,8 @@ func (f *Frame) add(row store.Row) error {
 	if f.FirstOrdinal == f.NextOrdinal || ts.After(f.MaxTime) {
 		f.MaxTime = ts
 	}
-	f.Ordered = f.FirstOrdinal == f.NextOrdinal || f.Ordered && !ts.Before(f.last)
-	f.last = ts
+	f.Ordered = f.FirstOrdinal == f.NextOrdinal || f.Ordered && !ts.Before(*last)
+	*last = ts
 	f.MaxLineBytes = max(f.MaxLineBytes, len(row.Line))
 	f.NextOrdinal++
 	return nil
@@ -83,15 +85,16 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 	visit func([]byte) error, index func(Frame) error, events *eventTailWriter, search *frameSearch,
 ) error {
 	return walkFramePayloads(ctx, input, start, end, func(i int, pos, end int64, payload []byte) error {
-		frame := Frame{Start: pos, End: end, FirstOrdinal: ordinal, NextOrdinal: ordinal}
+		frame := Frame{Start: pos, End: end, FirstOrdinal: ordinal, NextOrdinal: ordinal, payloadDigest: sha256.Sum256(payload)}
 		if i < MaxLiveFrames {
 			frame.search = search.prepare()
 		}
 		// VisitDecoded supplies validated rows. Keep the summary private
 		// until the complete frame passes validation.
+		var last time.Time
 		if err := store.VisitDecoded(payload, func(row store.Row) error {
 			frame.search.addLine(row.Line)
-			return frame.add(row)
+			return frame.add(row, &last)
 		}); err != nil {
 			return fmt.Errorf("invalid WAL payload at %d: %w", pos, err)
 		}

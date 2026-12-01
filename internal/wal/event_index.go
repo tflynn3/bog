@@ -187,8 +187,34 @@ type eventTailWriter struct {
 }
 
 func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) error {
-	w.rows = w.rows[:0]
-	ordinal := f.FirstOrdinal
+	var err error
+	w.rows, f.eventRowBytes, err = collectFramePostings(w.ctx, w.projector, w.rows[:0], payload, rows, f.NextOrdinal-f.FirstOrdinal, 0)
+	if err != nil {
+		return err
+	}
+	return w.write(f, w.rows)
+}
+
+// collectFramePostings stores ordinals relative to the start of the frame.
+// A zero limit is used for the owner's single-frame indexing scratch.
+func collectFramePostings(ctx context.Context, projector *ingest.EventProjector, postings []ingest.Posting,
+	payload []byte, rows []store.Row, count uint64, limit int,
+) ([]ingest.Posting, int, error) {
+	var ordinal uint64
+	var rowBytes int
+	add := func(row store.Row, off int, line []byte) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if event, ok := projector.Project(row.Line); ok {
+			rowBytes = max(rowBytes, len(line))
+			postings = event.AppendPostings(postings, row.TS, ordinal,
+				uint32(off), uint32(len(line)), crc32.Checksum(line, table))
+		}
+		return nil
+	}
 	for remaining := payload; len(remaining) > 0; {
 		off := len(payload) - len(remaining)
 		var line []byte
@@ -196,41 +222,41 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		add := func(row store.Row) error {
-			if w.ctx != nil {
-				if err := w.ctx.Err(); err != nil {
-					return err
-				}
-			}
-			if event, ok := w.projector.Project(row.Line); ok {
-				f.eventRowBytes = max(f.eventRowBytes, len(line))
-				w.rows = event.AppendPostings(w.rows, row.TS, ordinal,
-					uint32(off), uint32(len(line)), crc32.Checksum(line, table))
-			}
-			return nil
-		}
 		if rows == nil {
-			if err := store.VisitDecoded(line, add); err != nil {
-				return err
+			if err := store.VisitDecoded(line, func(row store.Row) error { return add(row, off, line) }); err != nil {
+				return postings, 0, err
 			}
 		} else {
 			// Append already checked exact row/payload parity.
-			if err := add(rows[ordinal-f.FirstOrdinal]); err != nil {
-				return err
+			if ordinal >= uint64(len(rows)) {
+				return postings, 0, errors.New("event index frame ordinal mismatch")
 			}
+			if err := add(rows[ordinal], off, line); err != nil {
+				return postings, 0, err
+			}
+		}
+		if limit != 0 && len(postings) > limit {
+			return nil, 0, errPreparedPostingsLimit
 		}
 		ordinal++
 	}
-	if ordinal != f.NextOrdinal {
-		return errors.New("event index frame ordinal mismatch")
+	if ordinal != count {
+		return postings, 0, errors.New("event index frame ordinal mismatch")
 	}
-	if len(w.rows) == 0 {
+	ingest.SortPostings(postings)
+	return postings, rowBytes, nil
+}
+
+func (w *eventTailWriter) write(f *Frame, postings []ingest.Posting) error {
+	if len(postings) == 0 {
 		return nil
 	}
-	ingest.SortPostings(w.rows)
+	for i := range postings {
+		postings[i].Ordinal += f.FirstOrdinal
+	}
 	offset := &eventTailOffset{file: w.tail.file, next: w.next}
 	w.dirty = true
-	if err := ingest.WritePostings(offset, w.rows); err != nil {
+	if err := ingest.WritePostings(offset, postings); err != nil {
 		cause := fmt.Errorf("write WAL event postings: %w", err)
 		pathErr, _ := err.(*os.PathError)
 		if err == syscall.ENOSPC || pathErr != nil && pathErr.Err == syscall.ENOSPC {
@@ -238,7 +264,7 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 		}
 		return cause
 	}
-	f.eventBase, f.eventCount = w.next, len(w.rows)
+	f.eventBase, f.eventCount = w.next, len(postings)
 	w.next = offset.next
 	return nil
 }

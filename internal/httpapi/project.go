@@ -129,6 +129,8 @@ var projectRoutes = map[string]projectPermission{
 	"/ingest":                 projectSend,
 	"/query":                  projectSearch,
 	"/events":                 projectSearch,
+	patternsPath:              projectSearch,
+	patternsRowsPath:          projectSearch,
 	"/tail":                   projectSearch,
 	"/timeline":               projectSearch,
 	"/timeline/watch":         projectSearch,
@@ -250,6 +252,9 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch route {
 	case "/":
+		if project.API.hasPatternsPage() {
+			r = r.WithContext(context.WithValue(ctx, browserPatternsKey{}, true))
+		}
 		h.browser.ServeHTTP(w, r)
 	case "/ingest":
 		project.API.ingestBatch(w, r, project.WriteAdmission, func(ctx context.Context, rows []store.Row) error {

@@ -13,7 +13,7 @@ import (
 //go:embed browser/*
 var browserAssets embed.FS
 
-var browserPage = template.Must(template.ParseFS(browserAssets, "browser/index.html"))
+var browserPage = template.Must(template.New("index.html").Funcs(patternTemplateFuncs).ParseFS(browserAssets, "browser/index.html"))
 
 var browserLiveEnabled = func() bool {
 	_, err := browserAssets.ReadFile("browser/live.js")
@@ -21,13 +21,21 @@ var browserLiveEnabled = func() bool {
 }()
 
 type browserHandler struct {
-	status BrowserStatusProvider
+	status   BrowserStatusProvider
+	patterns bool
 }
 
 // NewBrowserHandler serves the browser UI and its database status JSON.
 func NewBrowserHandler(status BrowserStatusProvider) http.Handler {
 	return browserHandler{status: status}
 }
+
+// BrowserHandler serves the homepage for this API's available routes.
+func (a *API) BrowserHandler(status BrowserStatusProvider) http.Handler {
+	return browserHandler{status: status, patterns: a.hasPatternsPage()}
+}
+
+type browserPatternsKey struct{}
 
 func browserProjectPrefix(ctx context.Context) string {
 	project := projectCursorScopeFor(ctx).project
@@ -109,6 +117,7 @@ func (h browserHandler) servePage(w http.ResponseWriter, r *http.Request) {
 	}
 	var status *BrowserStatus
 	prefix := browserProjectPrefix(r.Context())
+	projectPatterns, _ := r.Context().Value(browserPatternsKey{}).(bool)
 	if h.status != nil && prefix == "" {
 		snapshot, err := h.status(r.Context())
 		if err != nil {
@@ -118,10 +127,11 @@ func (h browserHandler) servePage(w http.ResponseWriter, r *http.Request) {
 		status = &snapshot
 	}
 	page := struct {
-		Live   bool
-		Status browserStatusView
-		Prefix string
-	}{browserLiveEnabled, renderBrowserStatus(status), prefix}
+		Live     bool
+		Patterns bool
+		Status   browserStatusView
+		Prefix   string
+	}{browserLiveEnabled, h.patterns || projectPatterns, renderBrowserStatus(status), prefix}
 	var body bytes.Buffer
 	if err := browserPage.Execute(&body, page); err != nil {
 		log.Printf("render browser page: %v", err)

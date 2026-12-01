@@ -127,9 +127,13 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 	defer stopLive()
 	apis := make([]*httpapi.API, 0, len(storage.projects))
 	projects := make(map[string]httpapi.ProjectHandlers, len(storage.projects))
+	patternSources := make([]*patternRuntime, 0, len(storage.projects))
+	patternSlots := make(chan struct{}, 1)
 	for i, project := range storage.projects {
 		id := cfg.ids[i]
-		api := httpapi.NewWithPageSourceAndQueryResources(project.source, project, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget, limits, shared)
+		source := startPatterns(live, project.source, patternSlots)
+		patternSources = append(patternSources, source)
+		api := httpapi.NewWithPageSourceAndQueryResources(source, project, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget, limits, shared)
 		apis = append(apis, api)
 		projects[id] = httpapi.ProjectHandlers{
 			API: api, Tail: liveHandler(live, project.active.wal),
@@ -154,6 +158,7 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 		shared, c.maxResponseBytes, c.queryWorkBudget, backups)
 	var scheduleDone <-chan struct{}
 	closeAll := func(ctx context.Context) error {
+		stopLive()
 		if scheduleDone != nil {
 			select {
 			case <-scheduleDone:
@@ -162,8 +167,8 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 			}
 		}
 		var err error
-		for _, api := range apis {
-			err = errors.Join(err, api.Close(ctx))
+		for i, api := range apis {
+			err = errors.Join(err, patternSources[i].learner.Wait(ctx), api.Close(ctx))
 		}
 		if err != nil {
 			return err

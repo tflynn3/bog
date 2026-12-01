@@ -1,0 +1,179 @@
+package patterns
+
+import (
+	"fmt"
+	"math"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestTypedPatternsKeepExactValues(t *testing.T) {
+	lines := []string{
+		"2026-01-01 01:00:00,024 INFO [worker-1] log.dispatch: dispatch job=Alpha attempt=-9223372036854775808 peer=/192.0.2.10:1000",
+		"2026-01-01 01:00:01,540 INFO [worker-2] log.dispatch: dispatch job=beta attempt=+010 peer=/192.0.2.11:1000",
+		"2026-01-01 01:00:02,123 INFO [worker-3] log.dispatch: dispatch job=gamma attempt=9223372036854775807 peer=/192.0.2.12:1000",
+	}
+	edit := newModel().edit(uint64(len(lines)))
+	for _, line := range lines {
+		edit.observe(line)
+	}
+	model := edit.model
+	catalog := model.Catalog()
+	if len(catalog) != 1 || len(catalog[0].Fields) != 3 {
+		t.Fatalf("unexpected catalog: %+v", catalog)
+	}
+	gotPattern := catalog[0]
+	job, attempt, peer := gotPattern.Fields[0], gotPattern.Fields[1], gotPattern.Fields[2]
+	if job.Label != "job" || job.Type != String || attempt.Label != "attempt" || attempt.Type != Integer || peer.Type != IPv4 {
+		t.Fatalf("unexpected field types: %+v", gotPattern.Fields)
+	}
+	id, fields, ok := model.Match(lines[0], Predicate{})
+	if !ok || id != gotPattern.ID || !reflect.DeepEqual(fields, []Value{
+		{job.ID, String, "Alpha", job.Label}, {attempt.ID, Integer, int64(math.MinInt64), attempt.Label}, {peer.ID, IPv4, "192.0.2.10", peer.Label},
+	}) {
+		t.Fatalf("first row gives %q, %+v, %v", id, fields, ok)
+	}
+
+	for _, tc := range []struct {
+		name, id, op, value string
+		indices             []int
+		invalid             bool
+	}{
+		{name: "numeric equality", id: attempt.ID, op: "eq", value: "10", indices: []int{1}},
+		{name: "inclusive lower bound", id: attempt.ID, op: "gte", value: "+010", indices: []int{1, 2}},
+		{name: "max int64 exact", id: attempt.ID, op: "eq", value: "9223372036854775807", indices: []int{2}},
+		{name: "IPv4", id: peer.ID, op: "eq", value: "192.0.2.11", indices: []int{1}},
+		{name: "case sensitive", id: job.ID, op: "eq", value: "alpha"},
+		{name: "string", id: job.ID, op: "eq", value: "Alpha", indices: []int{0}},
+		{name: "overflow", id: attempt.ID, op: "eq", value: "9223372036854775808", invalid: true},
+		{name: "non integer bound", id: job.ID, op: "gte", value: "1", invalid: true},
+		{name: "bad address", id: peer.ID, op: "eq", value: "192.0.2.256", invalid: true},
+		{name: "unknown slot", id: "f999", op: "eq", value: "0", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			predicate, err := model.Predicate(gotPattern.ID, tc.id, tc.op, tc.value)
+			if tc.invalid {
+				if err == nil {
+					t.Fatal("accepted an invalid predicate")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var matched []int
+			for i, line := range lines {
+				if _, _, ok := model.Match(line, predicate); ok {
+					matched = append(matched, i)
+				}
+			}
+			if !reflect.DeepEqual(matched, tc.indices) {
+				t.Fatalf("matched %v, want %v", matched, tc.indices)
+			}
+		})
+	}
+
+	reversed := newModel().edit(uint64(len(lines)))
+	for i := len(lines) - 1; i >= 0; i-- {
+		reversed.observe(lines[i])
+	}
+	if got := reversed.model.Catalog(); !reflect.DeepEqual(got, catalog) {
+		t.Fatalf("different catalog after rebuilding in reverse: %+v", got)
+	}
+}
+
+func TestModelWideningDoesNotModifyReaders(t *testing.T) {
+	initial := newModel().edit(2)
+	initial.observe("task completed value=1.2 attempt=1")
+	initial.observe("task completed value=2.3 attempt=2")
+	old := initial.model.Catalog()[0]
+	newer := initial.model.edit(3)
+	newer.observe("task completed value=unknown attempt=9223372036854775808")
+	updated := newer.model.Catalog()[0]
+	if old.ID != updated.ID || len(old.Fields) != 4 || len(updated.Fields) != 2 || updated.Fields[1].Type != String {
+		t.Fatalf("old: %+v; updated: %+v", old, updated)
+	}
+	if got := initial.model.Catalog()[0]; !reflect.DeepEqual(old, got) || initial.model.Through() != 2 {
+		t.Fatalf("old snapshot changed: %+v", got)
+	}
+	_, got, ok := newer.model.Match("task completed value=1.2 attempt=1", Predicate{})
+	if !ok || got[1].Value != "1" {
+		t.Fatalf("old value was lost at type widening: %+v", got)
+	}
+}
+
+func TestPositionalWordsBecomeStringFields(t *testing.T) {
+	for _, lines := range [][2]string{
+		{"login user alice", "login user bob"},
+		{"login alice succeeded attempt=1", "login bob succeeded attempt=2"},
+		{"alice logged in", "bob logged in"},
+	} {
+		t.Run(lines[0], func(t *testing.T) {
+			first := newModel().edit(1)
+			first.observe(lines[0])
+			if catalog := first.model.Catalog(); len(catalog) != 0 {
+				t.Fatalf("singleton produced a pattern: %+v", catalog)
+			}
+			second := first.model.edit(2)
+			second.observe(lines[1])
+			catalog := second.model.Catalog()
+			if len(catalog) != 1 || len(catalog[0].Fields) == 0 || catalog[0].Fields[0].Type != String {
+				t.Fatalf("expected one learned pattern with a string field: %+v", catalog)
+			}
+			pattern, field := catalog[0].ID, catalog[0].Fields[0].ID
+			pred, err := second.model.Predicate(pattern, field, "eq", "bob")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, ok := second.model.Match(lines[0], pred); ok {
+				t.Fatal("string equality matched alice")
+			}
+			id, values, ok := second.model.Match(lines[1], pred)
+			if !ok || id != pattern || values[0].Value != "bob" {
+				t.Fatalf("matching bob returned %q, %+v, %v", id, values, ok)
+			}
+			if _, _, ok := second.model.Match("logout guest carol", Predicate{}); ok {
+				t.Fatal("matched a line with different anchors")
+			}
+
+			rebuilt := newModel().edit(3)
+			rebuilt.observe(lines[1])
+			rebuilt.observe(lines[1])
+			rebuilt.observe(lines[0])
+			if got := rebuilt.model.Catalog(); !reflect.DeepEqual(got, catalog) {
+				t.Fatalf("different catalog after learning in reverse: %+v", got)
+			}
+			if _, _, ok := rebuilt.model.Match(lines[1], pred); !ok {
+				t.Fatal("the earlier repeated value did not move into the generalized pattern")
+			}
+		})
+	}
+}
+
+func TestBoundedModelKeepsLearningAfterSingletonFlood(t *testing.T) {
+	edit := newModel().edit(1)
+	edit.observe("existing pattern x=1")
+	edit.observe("existing pattern x=2")
+	for i := range 2 * maxCandidates {
+		edit.observe("singleton " + string(rune(0x4e00+i)))
+	}
+	edit.observe("new pattern x=3")
+	edit.observe("new pattern x=4")
+	edit.observe(strings.Repeat("x", maxLine+1))
+	edit.observe(strings.Repeat(" x", maxTokens+1))
+	if got := len(edit.model.candidates); got > maxCandidates {
+		t.Fatalf("candidate count %d exceeds bound", got)
+	}
+	if got := len(edit.model.Catalog()); got != 2 {
+		t.Fatalf("catalog has %d patterns, want 2", got)
+	}
+	for i := range maxPatterns + 1 {
+		line := fmt.Sprintf("recurring %c x=", 0x4e00+i)
+		edit.observe(line + "1")
+		edit.observe(line + "2")
+	}
+	if got := len(edit.model.Catalog()); got != maxPatterns {
+		t.Fatalf("catalog has %d patterns, want %d", got, maxPatterns)
+	}
+}

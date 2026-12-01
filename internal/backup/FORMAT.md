@@ -128,3 +128,35 @@ Verify, Restore, and the offline query readers accept both versions.
 offset reader for either version. For v1 it derives the committed ordinal
 by replay. Its admission hook runs before any suffix reads. Both versions
 share the destination-scoped staging protocol and its recovery semantics.
+
+# Shared installation bundle version 1
+
+A shared bundle uses a private directory containing `bog.shared-backup`,
+`projects.json`, `mappings-<project>.json` for each configured mapping,
+and one v2 image directory named `image-<volume index>-<project>` for
+each project and volume. Volume zero is the original or only data
+directory. Volume one, when present, serves new appends. Each image
+uses its own local ordinals. The original image's committed ordinal
+is the offset for the additional image's ordinals when serving a pair.
+
+The manifest is canonical compact JSON with an ordered volume list and a
+project list sorted by ID. It records each source volume's canonical path,
+filesystem ID and directory inode, the SHA-256 digest of the private
+startup configuration and each exact startup mapping, and a v2 receipt
+for every image. Verification checks each image against that receipt,
+including its committed cutoff, manifest identity and WAL suffix.
+The manifest's row count is the checked sum of the child counts. Its
+SHA-256 is the installation recovery point. Checksums detect corruption
+under the same trusted-filesystem assumptions as v1 and v2.
+
+The shared server pins every committed boundary under one append barrier
+and releases the barrier before copying and validating images. The
+destination-scoped publisher installs the complete bundle as a unit.
+Shared restore uses one caller-specified root per volume. The command
+locks both roots and binds an interrupted attempt to the bundle receipt
+and replacement directory identities. It stages and syncs each member on
+its destination filesystem, installs the images and private settings,
+and registers paired roots with the replacement directory identities.
+Startup stays fenced until the primary restore marker is removed after
+both roots are synced. A retry with the same bundle and destinations
+can finish a marked restore. A completed restore occupies its destinations.

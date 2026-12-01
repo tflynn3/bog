@@ -36,6 +36,7 @@ type volumePair struct {
 	Original   volumeMember `json:"original"`
 	Additional volumeMember `json:"additional"`
 	Cutoff     uint64       `json:"original_next_ordinal"`
+	Projects   string       `json:"shared_projects,omitempty"`
 }
 
 type volumeMembership struct {
@@ -66,7 +67,11 @@ func canonicalVolumePath(path string) (string, error) {
 }
 
 func lockVolume(path string) (_ *lockedVolume, err error) {
-	owner, err := wal.LockDirectory(path)
+	return lockVolumeAt(path, path)
+}
+
+func lockVolumeAt(path, pinned string) (_ *lockedVolume, err error) {
+	owner, err := wal.LockDirectory(pinned)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +157,8 @@ func readMembershipRecord(root *os.Root, name string) (_ *volumeMembership, err 
 		m.Version != 1 || m.Role != originalVolume && m.Role != additionalVolume || m.Role == additionalVolume && !m.Complete ||
 		info.IsDir() && (m.Role != originalVolume || m.Complete) ||
 		!validVolumeMember(m.Original) || !validVolumeMember(m.Additional) ||
-		m.Original.Identity == m.Additional.Identity || m.Original.Path == m.Additional.Path {
+		m.Original.Identity == m.Additional.Identity || m.Original.Path == m.Additional.Path ||
+		m.Projects != "" && m.Cutoff != 0 {
 		return nil, errors.New("invalid volume membership record")
 	}
 	return &m, nil
@@ -319,10 +325,13 @@ func fenceVolumeOperation(root *os.Root, path, additional, operation string) err
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return nil
+	return checkProjectRestore(root)
 }
 
 func requireSingleVolume(root *os.Root) error {
+	if err := checkProjectRestore(root); err != nil {
+		return err
+	}
 	m, err := readMembership(root)
 	if err != nil {
 		return err
@@ -330,6 +339,11 @@ func requireSingleVolume(root *os.Root) error {
 	if m != nil {
 		return fmt.Errorf("multi-volume registered data directories %q and %q must be supplied together as -data-dir and -additional-data-dir, respectively",
 			m.Original.Path, m.Additional.Path)
+	}
+	if _, err := root.Lstat(projectDirectory); err == nil {
+		return errors.New("shared data directory requires -project-config")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	// A stage without a final record is an interrupted registration. Fence
 	// single-volume writes until an explicit retry resolves the membership.

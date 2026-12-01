@@ -25,7 +25,7 @@ var backupDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 func runBackupCommand(ctx context.Context, command string, args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("bog "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var baseURL, name, bundle, destination string
+	var baseURL, name, bundle, destination, additional string
 	if command == "backup" {
 		fs.StringVar(&baseURL, "url", "", "Bog server base URL")
 		fs.StringVar(&name, "name", "", "backup name on the server")
@@ -33,6 +33,7 @@ func runBackupCommand(ctx context.Context, command string, args []string, stdout
 		fs.StringVar(&bundle, "backup", "", "backup bundle directory")
 		if command == "restore-backup" {
 			fs.StringVar(&destination, "dest", "", "destination data directory")
+			fs.StringVar(&additional, "additional-data-dir", "", "additional destination for a paired backup")
 		}
 	}
 	if err := fs.Parse(args); err != nil {
@@ -59,12 +60,12 @@ func runBackupCommand(ctx context.Context, command string, args []string, stdout
 		if bundle == "" {
 			return 2, errors.New("-backup is required")
 		}
-		receipt, err = backup.VerifyWithReceipt(ctx, bundle)
+		receipt, err = verifyBackupCommand(ctx, bundle)
 	case "restore-backup":
 		if bundle == "" || destination == "" {
 			return 2, errors.New("-backup and -dest are required")
 		}
-		receipt, err = backup.RestoreWithReceipt(ctx, bundle, destination)
+		receipt, err = restoreBackupCommand(ctx, bundle, destination, additional)
 	}
 	if err != nil {
 		return 1, err

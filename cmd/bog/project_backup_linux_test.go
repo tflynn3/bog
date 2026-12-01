@@ -1,0 +1,495 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"bog/internal/backup"
+	"bog/internal/store"
+)
+
+const (
+	recoveryAccounts = `"accounts":{
+		"op":{"password":"private-op","backup":true,"grants":{}},
+		"sender":{"password":"private-sender","grants":{"a":["send"],"b":["send"]}},
+		"ana":{"password":"private-ana","grants":{"a":["search","export"],"b":["search"]}}
+	}`
+	recoveryBounds = "start=2026-01-01T00:00:00Z&end=2026-01-01T00:01:00Z"
+)
+
+var recoveryStart = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func startRecoveryServer(t *testing.T, binary, dir, extra, config, backups string) (*child, serviceClient) {
+	t.Helper()
+	address, client := startupTestAddress(t)
+	client.http.Timeout = 3 * time.Second
+	t.Cleanup(client.http.CloseIdleConnections)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	p := startChild(t, binary, dir, address.String(), "", "-project-config", config, "-additional-data-dir", extra, "-backup-dir", backups)
+	waitForCrashTestHealth(t, ctx, client, p, address.Port)
+	return p, client
+}
+
+func stopRecoveryServer(t *testing.T, p *child) {
+	t.Helper()
+	if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+		t.Fatalf("stop shared listener: %v: %s", err, p.logs.String())
+	}
+}
+
+func recoveryRequest(ctx context.Context, client serviceClient, method, path, account, data string) (result recoveryResponse, err error) {
+	req, err := http.NewRequestWithContext(ctx, method, client.base+path, strings.NewReader(data))
+	if err != nil {
+		return result, err
+	}
+	if account == "wrong" {
+		req.SetBasicAuth("op", "wrong")
+	} else if account != "" {
+		req.SetBasicAuth(account, "private-"+account)
+	}
+	transport := client.http
+	if method == http.MethodPost && path == "/backups" {
+		transport = &http.Client{Transport: client.http.Transport, Timeout: 25 * time.Second}
+	}
+	resp, err := transport.Do(req)
+	if err != nil {
+		return result, err
+	}
+	defer func() { err = errors.Join(err, resp.Body.Close()) }()
+	content, err := io.ReadAll(resp.Body)
+	return recoveryResponse{resp.StatusCode, resp.Header, string(content)}, err
+}
+
+type recoveryResponse struct {
+	status int
+	header http.Header
+	body   string
+}
+
+func requireRecoveryResponse(t *testing.T, client serviceClient, method, path, account, data string, want int) recoveryResponse {
+	t.Helper()
+	res, err := recoveryRequest(t.Context(), client, method, path, account, data)
+	if err != nil || res.status != want {
+		t.Fatalf("%s %s as %q: got %d %q, error %v, want %d", method, path, account, res.status, res.body, err, want)
+	}
+	return res
+}
+
+func runRecoveryCLI(t *testing.T, binary string, args []string, want backup.Receipt) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%s: %v: %s", args[0], err, stderr.String())
+	}
+	if receipt := decodeRecoveryReceipt(t, out); receipt != want {
+		t.Fatalf("%s receipt = %+v, want %+v", args[0], receipt, want)
+	}
+}
+
+func decodeRecoveryReceipt(t *testing.T, data []byte) backup.Receipt {
+	t.Helper()
+	var result backup.Receipt
+	if err := json.Unmarshal(data, &result); err != nil || !backupDigestPattern.MatchString(result.RecoveryPoint) {
+		t.Fatalf("bad recovery receipt %q: %v", data, err)
+	}
+	return result
+}
+
+func TestSharedBackupPermissionAndRestoredSettings(t *testing.T) {
+	bin := buildVolumeTestBinary(t)
+	p, d, backups := privateDataDir(t), privateDataDir(t), privateDataDir(t)
+	mapping := ` { "mappings":[{"class_uid":3002,"pattern":"^LOGIN (?P<u>[^ ]+)$","fields":{"user.name":"${u}","status_id":1}}] } ` + "\n"
+	rules := writeProjectFixture(t, mapping, 0600)
+	cfg := writeProjectFixture(t, fmt.Sprintf(`{"projects":["b","a"],%s,"project_options":{"a":{"ocsf_mappings":%q,"write_concurrency":2,"search_concurrency":2}}}`, recoveryAccounts, rules), 0600)
+	server, client := startRecoveryServer(t, bin, p, "", cfg, backups)
+	first := store.Row{TS: recoveryStart, Line: "LOGIN ana"}
+	for _, id := range []string{"a", "b"} {
+		requireRecoveryResponse(t, client, "POST", "/projects/"+id+"/ingest", "sender", volumePayload(t, first), 204)
+	}
+	for _, tc := range []struct {
+		method, account, body string
+		status                int
+	}{
+		{"POST", "", `{"name":"s"}`, 401},
+		{"POST", "wrong", `{"name":"s"}`, 401},
+		{"POST", "ana", `{"name":"s"}`, 403},
+		{"GET", "op", "", 405},
+		{"POST", "op", `{"name":"../escape"}`, 400},
+		{"POST", "op", strings.Repeat(" ", maxBackupRequestBytes+1), 413},
+	} {
+		res := requireRecoveryResponse(t, client, tc.method, "/backups", tc.account, tc.body, tc.status)
+		if tc.status == 401 && res.header.Get("WWW-Authenticate") == "" || tc.status == 405 && res.header.Get("Allow") != "POST" {
+			t.Fatalf("wrong backup response headers: %v", res.header)
+		}
+	}
+	// A path replacement after startup must never change the backed up rules.
+	if err := os.WriteFile(rules, []byte("bad replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	res := requireRecoveryResponse(t, client, "POST", "/backups", "op", `{"name":"s"}`, 201)
+	want := decodeRecoveryReceipt(t, []byte(res.body))
+	if want.Rows != 2 {
+		t.Fatalf("backup rows = %d", want.Rows)
+	}
+	stopRecoveryServer(t, server)
+	if err := errors.Join(os.Remove(cfg), os.Remove(rules)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(backups, "s")
+	runRecoveryCLI(t, bin, []string{"verify-backup", "-backup", path}, want)
+	runRecoveryCLI(t, bin, []string{"restore-backup", "-backup", path, "-dest", d}, want)
+	rules = filepath.Join(d, restoredMappings, "a.json")
+	cfg = filepath.Join(d, restoredConfig)
+	for _, path := range []string{rules, cfg} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode() != 0600 {
+			t.Fatalf("restored settings must be private: %v %v", info, err)
+		}
+	}
+	if data, err := os.ReadFile(rules); err != nil || string(data) != mapping {
+		t.Fatalf("mapping bytes differ: %q %v", data, err)
+	}
+	restored, err := loadProjectConfig(cfg)
+	if err != nil || restored.options["a"].WriteConcurrency != 2 || restored.options["a"].SearchConcurrency != 2 {
+		t.Fatalf("restored options differ: %v", err)
+	}
+
+	server, client = startRecoveryServer(t, bin, d, "", cfg, "")
+	events := func(id string, want ...store.Row) {
+		t.Helper()
+		res := requireRecoveryResponse(t, client, "GET", "/projects/"+id+"/events?"+recoveryBounds+"&class_uid=3002&user.name=ana", "ana", "", 200)
+		var expected []wantLocalEvent
+		for _, row := range want {
+			expected = append(expected, wantLocalEvent{row, `{"class_uid":3002,"user":{"name":"ana"},"status_id":1}`})
+		}
+		requireLocalEvents(t, []byte(res.body), expected)
+	}
+	events("a", first)
+	events("b")
+	for _, tc := range []struct {
+		path, account string
+		status        int
+	}{
+		{"/projects/a/export", "ana", 200},
+		{"/projects/b/query", "ana", 200},
+		{"/projects/b/export", "ana", 403},
+		{"/projects/a/query", "sender", 403},
+		{"/projects/a/query", "op", 403},
+		{"/projects/a/query", "wrong", 401},
+	} {
+		res := requireRecoveryResponse(t, client, "GET", tc.path+"?"+recoveryBounds, tc.account, "", tc.status)
+		if tc.status == 200 && res.body != volumePayload(t, first) {
+			t.Fatalf("unexpected restored row: %s", res.body)
+		}
+	}
+	second := store.Row{TS: recoveryStart.Add(time.Second), Line: first.Line}
+	requireRecoveryResponse(t, client, "POST", "/projects/a/ingest", "sender", volumePayload(t, second), 204)
+	stopRecoveryServer(t, server)
+	server, client = startRecoveryServer(t, bin, d, "", cfg, "")
+	events("a", first, second)
+	stopRecoveryServer(t, server)
+}
+
+func TestPairedProjectBackupCommittedCut(t *testing.T) {
+	bin := buildVolumeTestBinary(t)
+	p, x, d, y, backups := privateDataDir(t), privateDataDir(t), privateDataDir(t), privateDataDir(t), privateDataDir(t)
+	cfg := writeProjectFixture(t, `{"projects":["a","b"],`+recoveryAccounts+`}`, 0600)
+	server, client := startRecoveryServer(t, bin, p, "", cfg, backups)
+	want := make([][]store.Row, 2)
+	const seedSize = 4096
+	index := 0
+	seed := func() {
+		t.Helper()
+		for j, id := range []string{"a", "b"} {
+			for i := 0; i < seedSize; i += 512 {
+				rows := make([]store.Row, 0, 512)
+				for range 512 {
+					rows = append(rows, recoverySeedRow(index))
+					index++
+				}
+				data := volumePayload(t, rows...)
+				if len(data) != 512*1024 {
+					t.Fatalf("unexpected seed batch size %d", len(data))
+				}
+				requireRecoveryResponse(t, client, "POST", "/projects/"+id+"/ingest", "sender", data, 204)
+				want[j] = append(want[j], rows...)
+			}
+		}
+	}
+	seed()
+	stopRecoveryServer(t, server)
+	server, client = startRecoveryServer(t, bin, p, x, cfg, backups)
+	before := allocatedRecoveryBytes(t, x)
+	seed()
+	if grown := allocatedRecoveryBytes(t, x) - before; grown < 1<<20 {
+		t.Fatalf("additional source directory grew by only %d bytes", grown)
+	}
+
+	live := make([][]store.Row, 64)
+	payloads := make([]string, len(live))
+	for i := range live {
+		live[i] = []store.Row{recoverySeedRow(index + 2*i), recoverySeedRow(index + 2*i + 1)}
+		payloads[i] = volumePayload(t, live[i]...)
+	}
+	first := make(chan struct{}, 1)
+	continueIntake := make(chan struct{})
+	events := make(chan string, len(live)+1)
+	var workers sync.WaitGroup
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+	workers.Go(func() {
+		for i, data := range payloads {
+			id := []string{"a", "b"}[i%2]
+			res, err := recoveryRequest(ctx, client, "POST", "/projects/"+id+"/ingest", "sender", data)
+			if err != nil || res.status != 204 {
+				events <- fmt.Sprintf("append %d: %d %s %v", i, res.status, res.body, err)
+				close(first)
+				return
+			}
+			events <- "ack"
+			if i == 0 {
+				first <- struct{}{}
+				select {
+				case <-continueIntake:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	})
+	select {
+	case _, ok := <-first:
+		if !ok {
+			t.Fatal(<-events)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first live batch timed out")
+	}
+	var receiptResponse recoveryResponse
+	var receiptErr error
+	workers.Go(func() {
+		receiptResponse, receiptErr = recoveryRequest(ctx, client, "POST", "/backups", "op", `{"name":"s"}`)
+		events <- "backup"
+	})
+	close(continueIntake)
+	acked, atReceipt := 0, 0
+	for range len(live) + 1 {
+		select {
+		case event := <-events:
+			switch event {
+			case "ack":
+				acked++
+			case "backup":
+				atReceipt = acked
+			default:
+				t.Fatal(event)
+			}
+		case <-time.After(25 * time.Second):
+			t.Fatal("concurrent backup and intake timed out")
+		}
+	}
+	workers.Wait()
+	if receiptErr != nil || receiptResponse.status != 201 || atReceipt < 2 {
+		t.Fatalf("backup = %v %v, %d batches acknowledged before receipt", receiptResponse, receiptErr, atReceipt)
+	}
+	receipt := decodeRecoveryReceipt(t, []byte(receiptResponse.body))
+	if receipt.Rows < seedSize*4+2 || receipt.Rows > seedSize*4+2*uint64(len(live)) || receipt.Rows%2 != 0 {
+		t.Fatalf("invalid committed cut: %+v", receipt)
+	}
+	for i, rows := range live[:(receipt.Rows-seedSize*4)/2] {
+		want[i%2] = append(want[i%2], rows...)
+	}
+	requireRecoveryResponse(t, client, "POST", "/projects/a/ingest", "sender", volumePayload(t, recoverySeedRow(index+128), recoverySeedRow(index+129)), 204)
+	stopRecoveryServer(t, server)
+
+	path := filepath.Join(backups, "s")
+	runRecoveryCLI(t, bin, []string{"verify-backup", "-backup", path}, receipt)
+	before = allocatedRecoveryBytes(t, y)
+	runRecoveryCLI(t, bin, []string{"restore-backup", "-backup", path, "-dest", d, "-additional-data-dir", y}, receipt)
+	if grown := allocatedRecoveryBytes(t, y) - before; grown < 1<<20 {
+		t.Fatalf("additional restore directory grew by only %d bytes", grown)
+	}
+	server, client = startRecoveryServer(t, bin, d, y, filepath.Join(d, restoredConfig), "")
+	for j, id := range []string{"a", "b"} {
+		query := "/projects/" + id + "/query?" + recoveryBounds
+		var rows []store.Row
+		for next := query + "&page=1"; next != ""; {
+			res := requireRecoveryResponse(t, client, "GET", next, "ana", "", 200)
+			decoder := json.NewDecoder(strings.NewReader(res.body))
+			for decoder.More() {
+				var row store.Row
+				if err := decoder.Decode(&row); err != nil {
+					t.Fatal(err)
+				}
+				rows = append(rows, row)
+			}
+			next = ""
+			if cursor := res.header.Get("Bog-Next-Cursor"); cursor != "" {
+				if len(rows) >= len(want[j]) {
+					t.Fatal("cursor continues past the captured history")
+				}
+				next = query + "&cursor=" + url.QueryEscape(cursor)
+			}
+		}
+		if !slices.Equal(rows, want[j]) {
+			t.Fatalf("project %s: received %d rows, wanted %d exact timestamps and raw lines", id, len(rows), len(want[j]))
+		}
+	}
+	stopRecoveryServer(t, server)
+}
+
+func recoverySeedRow(index int) store.Row {
+	prefix := []string{
+		fmt.Sprintf("api INFO deployed job=%d", index),
+		fmt.Sprintf("192.0.2.%d GET /jobs/%d 200", 1+index%254, index),
+		fmt.Sprintf("edge sshd[%d]: session opened", index),
+	}[index%3]
+	row := store.Row{TS: recoveryStart.Add(time.Duration(index) * time.Millisecond), Line: prefix + " req="}
+	b, err := json.Marshal(row)
+	if err != nil {
+		panic(err) // The fixture has a fixed valid timestamp and JSON schema.
+	}
+	length := len(row.Line) + 1023 - len(b)
+	for part := 0; len(row.Line) < length; part++ {
+		digest := sha256.Sum256(fmt.Appendf(nil, "%d:%d", index, part))
+		row.Line += hex.EncodeToString(digest[:])
+	}
+	row.Line = row.Line[:length]
+	return row
+}
+
+func allocatedRecoveryBytes(t *testing.T, root string) int64 {
+	t.Helper()
+	var used int64
+	err := filepath.WalkDir(root, func(path string, _ os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		var stat syscall.Stat_t
+		if err := syscall.Lstat(path, &stat); err != nil {
+			return err
+		}
+		used += stat.Blocks * 512
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return used
+}
+
+func TestSharedRestoreRetryAndMembershipFence(t *testing.T) {
+	cfgPath := writeProjectFixture(t, `{"projects":["a","b"],`+recoveryAccounts+`}`, 0600)
+	cfg, err := loadProjectConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, x, d, y := privateDataDir(t), privateDataDir(t), privateDataDir(t), privateDataDir(t)
+	s, err := openProjectVolumes(t.Context(), p, x, cfg.ids, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(privateDataDir(t), "paired")
+	receipt, err := s.backupExporter(cfg, nil)(t.Context(), path)
+	if err := errors.Join(err, boundedShutdown(s.close)); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := backup.OpenShared(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := validateSharedSettings(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupt := errors.New("interrupted before restore commit")
+	err = restoreShared(t.Context(), bundle, file, path, d, y, func() error { return interrupt })
+	if err := bundle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(err, interrupt) {
+		t.Fatalf("expected interrupted restore, got %v", err)
+	}
+	for _, pair := range [][2]string{{d, ""}, {d, y}, {y, ""}, {y, d}} {
+		if s, err := openProjectVolumes(t.Context(), pair[0], pair[1], cfg.ids, nil); err == nil {
+			t.Fatal(errors.Join(errors.New("interrupted restore allowed startup"), boundedShutdown(s.close)))
+		}
+	}
+	// Simulate interruption after finalizing the additional filesystem
+	// and before the primary marker could be removed.
+	if err := os.Remove(filepath.Join(y, sharedRestoreMarker)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := restoreBackupCommand(t.Context(), path, d, y)
+	if err != nil || got != receipt {
+		t.Fatalf("retry restore: %+v %v", got, err)
+	}
+	if _, err := restoreBackupCommand(t.Context(), path, d, y); err == nil {
+		t.Fatal("completed restore was overwritten")
+	}
+	unrelated := privateDataDir(t)
+	sentinel := filepath.Join(unrelated, "unrelated")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fresh := privateDataDir(t)
+	if _, err := restoreBackupCommand(t.Context(), path, fresh, unrelated); err == nil {
+		t.Fatal("restore attempted to replace unrelated data")
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "keep" {
+		t.Fatalf("restore modified unrelated data: %q %v", b, err)
+	}
+	if entries, err := os.ReadDir(fresh); err != nil || len(entries) != 0 {
+		t.Fatalf("failed restore wrote to primary: %v %v", entries, err)
+	}
+	s, err = openProjectVolumes(t.Context(), d, y, cfg.ids, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := boundedShutdown(s.close); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{d, ""}, {d, x}, {y, d}} {
+		if s, err := openProjectVolumes(t.Context(), pair[0], pair[1], cfg.ids, nil); err == nil {
+			t.Fatal(errors.Join(errors.New("missing or swapped member allowed startup"), boundedShutdown(s.close)))
+		}
+	}
+	child := filepath.Join(y, projectDirectory, "b")
+	if err := os.Rename(child, filepath.Join(y, "moved-project")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := openProjectVolumes(t.Context(), d, y, cfg.ids, nil); err == nil {
+		t.Fatal(errors.Join(errors.New("swapped child allowed startup"), boundedShutdown(s.close)))
+	}
+}

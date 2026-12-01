@@ -47,14 +47,15 @@ func ProjectScope(id string) streampolicy.Scope {
 }
 
 type projectHandler struct {
-	policy   *streampolicy.Engine
-	accounts map[string]ProjectAccount
-	projects map[string]ProjectHandlers
-	ids      []string
-	browser  http.Handler
-	status   InstallationStatusProvider
-	backup   http.Handler
-	timeline *projectTimeline
+	policy                *streampolicy.Engine
+	accounts              map[string]ProjectAccount
+	projects              map[string]ProjectHandlers
+	ids                   []string
+	browser               http.Handler
+	status                InstallationStatusProvider
+	backup                http.Handler
+	timeline              *projectTimeline
+	patternChangeEvidence PatternChangeEvidenceFactory
 }
 
 // ProjectAccount holds the startup credential and installation-wide permission.
@@ -101,9 +102,19 @@ func NewProjectHandlerWithTimeline(policy *streampolicy.Engine, accounts map[str
 func NewProjectHandlerWithBackup(policy *streampolicy.Engine, accounts map[string]ProjectAccount, projects map[string]ProjectHandlers,
 	status InstallationStatusProvider, resources *ProjectResources, maxResponseBytes int, workBudget uint64, backup http.Handler,
 ) http.Handler {
+	return NewProjectHandlerWithPatternChangeEvidence(policy, accounts, projects, status, resources, maxResponseBytes, workBudget, backup, nil)
+}
+
+// NewProjectHandlerWithPatternChangeEvidence configures optional evidence for
+// shared pattern comparisons alongside the other shared timeline routes.
+func NewProjectHandlerWithPatternChangeEvidence(policy *streampolicy.Engine, accounts map[string]ProjectAccount, projects map[string]ProjectHandlers,
+	status InstallationStatusProvider, resources *ProjectResources, maxResponseBytes int, workBudget uint64, backup http.Handler,
+	evidence PatternChangeEvidenceFactory,
+) http.Handler {
 	h := newProjectHandler(policy, accounts, projects, status)
 	h.backup = backup
 	h.timeline = &projectTimeline{resources: resources, maxResponseBytes: maxResponseBytes, workBudget: workBudget}
+	h.patternChangeEvidence = evidence
 	return h
 }
 
@@ -188,6 +199,11 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case projectTimelineCountsPath:
 		if h.timeline != nil {
 			h.serveProjectTimelineCounts(w, r, name)
+			return
+		}
+	case projectTimelineChangesPath:
+		if h.timeline != nil {
+			h.serveProjectTimelineChanges(w, r, name)
 			return
 		}
 	case projectTimelineCountLinesPath:

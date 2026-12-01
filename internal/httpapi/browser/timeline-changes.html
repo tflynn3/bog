@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pattern changes</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+  <style>
+    #pattern-changes-form { align-items: end; margin-bottom: 1.25rem; }
+    #pattern-changes-form input { width: 15rem; }
+    #pattern-change-results > h2 { margin-top: 0; }
+    .pattern-change { padding: 1rem 0; border-top: 1px solid #d6dee3; overflow-wrap: anywhere; }
+    .pattern-change h3 { margin: 0 0 .5rem; }
+    .pattern-change h3 code { font-size: 1rem; }
+    .pattern-change-totals { display: flex; flex-wrap: wrap; gap: .4rem 1.25rem; margin: .5rem 0; }
+    .pattern-change-totals div { display: flex; gap: .4rem; }
+    .pattern-change-totals dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+    .pattern-change table { table-layout: fixed; margin-bottom: 0; font-size: .875rem; }
+    .pattern-change table th { overflow-wrap: anywhere; }
+    .pattern-change .first-sighting { width: 42%; }
+    @media (max-width: 40rem) {
+      #pattern-changes-form .event-filters, #pattern-changes-form label { width: 100%; }
+      #pattern-change-results { padding: 1rem; }
+      .pattern-change table { table-layout: auto; font-size: .8125rem; }
+      .pattern-change thead th:not(.first-sighting) { white-space: nowrap; }
+      .pattern-change .first-sighting { width: auto; }
+      .pattern-change th, .pattern-change td { padding: .4rem .25rem; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <nav><a href="/">Bog home</a> · <a href="/projects/timeline">Incident timeline</a></nav>
+  <h1>Pattern changes</h1>
+  <p>Compare adjacent, equal-length windows. The split marks the start of the incident.</p>
+  <form id="pattern-changes-form" method="get" action="/projects/timeline/changes">
+    <div class="event-filters">
+      <label>Start (RFC3339) <input name="start" placeholder="2026-01-02T00:00:00Z" value="{{.Start}}" required></label>
+      <label>Split (RFC3339) <input name="split" placeholder="2026-01-02T00:01:00Z" value="{{.Split}}" required></label>
+      <label>End (RFC3339) <input name="end" placeholder="2026-01-02T00:02:00Z" value="{{.End}}" required></label>
+    </div>
+    <button type="submit">Compare</button>
+  </form>
+  {{if .Searched}}
+  <section id="pattern-change-results" aria-labelledby="pattern-change-results-heading">
+    <h2 id="pattern-change-results-heading">Results</h2>
+    {{if not .Changes}}<p>No new or rising patterns</p>{{end}}
+    {{range .Changes}}
+    <article class="pattern-change" data-kind="{{.Kind}}">
+      <h3><span>{{.Kind}}</span> · <code>{{.Label}}</code></h3>
+      <dl class="pattern-change-totals">
+        <div><dt>Baseline</dt><dd>{{.Baseline}}</dd></div>
+        <div><dt>Incident</dt><dd>{{.Incident}}</dd></div>
+      </dl>
+      <table aria-label="Project contributions">
+        <thead>
+          <tr><th scope="col">Project</th><th scope="col">Baseline</th><th scope="col">Incident</th><th scope="col" class="first-sighting">First incident match</th></tr>
+        </thead>
+        <tbody>
+          {{range .Projects}}
+          <tr data-project="{{.ID}}">
+            <th scope="row">{{.ID}}</th><td>{{.Baseline}}</td><td>{{.Incident}}</td>
+            <td>{{if .Incident}}{{$ts := .First.Time.Format "2006-01-02T15:04:05.999999999Z07:00"}}<time datetime="{{$ts}}">{{$ts}}</time>{{else}}—{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{block "patternChangeEvidence" .}}{{end}}
+    </article>
+    {{end}}
+  </section>
+  {{end}}
+</main>
+</body>
+</html>

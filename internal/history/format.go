@@ -203,15 +203,9 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 	if err := g.validate(ctx, m, data, options); err != nil {
 		return nil, nil, err
 	}
-	var watchScratch checkpoint.BlockScratch
 	var packed bool
 	for i := range g.segments {
 		segment := &g.segments[i]
-		if options.search && segment.block.Info.Rows > 1 {
-			if err := segment.indexWatchOrdinals(ctx, dir, data[:segment.stat.Size()], &watchScratch); err != nil {
-				return nil, nil, err
-			}
-		}
 		if segment.events.count != 0 {
 			g.info.EventSegments++
 		}

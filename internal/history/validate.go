@@ -34,9 +34,12 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 		if err := builder.prepare(ctx, s, meta, b, true, searchBudget); err != nil {
 			return err
 		}
+		// The sidecar owns its encoded data by now. Drop references to
+		// projected strings before the remaining validation passes.
+		builder.reset()
 		count := s.block.Info.Rows
 		total += uint64(count)
-		if s.last-s.first+1 == uint64(count) {
+		if !s.dense && s.last-s.first == uint64(count-1) {
 			size := (count + 7) / 8
 			if cap(localBits) < size {
 				localBits = make([]byte, size)
@@ -49,10 +52,19 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 			}
 			s.dense = true
 		}
+		if options.search && count > 1 {
+			if err := s.indexWatchOrdinals(ctx, g.dir, b, &builder.scratch); err != nil {
+				return err
+			}
+		}
 	}
 	if total != m.NextOrdinal {
 		return fmt.Errorf("%w: checkpoint row count differs from manifest", ErrIntegrity)
 	}
+	// Keep only the block decoder for sparse ordinal validation.
+	builder.postings = nil
+	builder.projections = nil
+	builder.codec = projectionCodec{}
 	return g.validateOrdinals(ctx, buf, total, &builder.scratch)
 }
 
@@ -80,12 +92,14 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	search := newSearchRangeBuilder(block.Info, searchBudget)
 	b.reset()
 	var prev Position
+	orderedOrdinals := true
 	i := 0
 	err := block.Walk(ctx, data, &b.scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
 		key := Position{row.Time, row.Ordinal}
 		if key.Ordinal >= b.nextOrdinal || (i != 0 && !prev.less(key)) {
 			return corrupt(s.name, "invalid row order or ordinal")
 		}
+		orderedOrdinals = orderedOrdinals && (i == 0 || prev.Ordinal < key.Ordinal)
 		s.maxLineBytes = max(s.maxLineBytes, row.LineBytes)
 		if i%step == 0 {
 			s.points = append(s.points, seekPoint{key: key, position: pos})
@@ -108,6 +122,9 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	}
 	s.lo, s.hi = block.Info.MinTime, block.Info.MaxTime
 	s.search = search.ranges
+	// A strictly increasing run whose span equals its count already proves
+	// local uniqueness. Backfilled runs still use the exact bitmap checks.
+	s.dense = orderedOrdinals && s.last-s.first == uint64(count-1)
 	return nil
 }
 

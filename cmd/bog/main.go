@@ -247,9 +247,10 @@ func main() {
 		log.Print(err)
 		os.Exit(2)
 	}
-	// Leave resident headroom for sockets, stacks and filesystem activity.
+	// Leave headroom under the 64 MiB RSS target for executable mappings and
+	// for allocations made while the garbage collector catches up.
 	// An operator-supplied lower Go heap target still takes precedence.
-	const heapTarget = 72 << 20
+	const heapTarget = 40 << 20
 	if debug.SetMemoryLimit(-1) > heapTarget {
 		debug.SetMemoryLimit(heapTarget)
 	}

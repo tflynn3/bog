@@ -143,7 +143,11 @@ func (s *volumeSource) EventAvailability() error {
 }
 
 func (s *volumeSource) EventScanBytes(req httpapi.EventRequest) uint64 {
-	return s.original.EventScanBytes(req) + s.active.EventScanBytes(req)
+	// Match the lock order used to capture and update the paired mapping,
+	// so both bounds observe the same mapping revision.
+	s.active.mu.Lock()
+	defer s.active.mu.Unlock()
+	return s.original.EventScanBytes(req) + s.active.eventScanBytesLocked()
 }
 
 func (s *volumeSource) OpenEvents(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork) (httpapi.EventCapture, error) {

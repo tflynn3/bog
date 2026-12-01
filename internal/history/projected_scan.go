@@ -37,14 +37,24 @@ type EventPosition struct {
 func (r *Reader) ProjectedScanBytes() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.gen == nil {
+	return projectedScanBytes(r.gen, r.mapping)
+}
+
+// ProjectedScanBytes observes the current generation's scan bound without
+// acquiring a pin. Recheck it against the reader used for the scan.
+func (c *Catalog) ProjectedScanBytes() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return projectedScanBytes(c.current, c.mapping)
+}
+
+func projectedScanBytes(g *generation, mapping mappingEvents) uint64 {
+	if g == nil {
 		return 0
 	}
-	g := r.gen
 	var size int
 	for i := range g.segments {
-		s := &g.segments[i]
-		size = max(size, r.mapping.segment(s, i).projection.maxRecordBytes)
+		size = max(size, mapping.segment(&g.segments[i], i).projection.maxRecordBytes)
 	}
 	return checkpoint.PackedScratchBytes + 2*projectedPageBytes + uint64(len(g.segments))*512 + 3*uint64(size)
 }
@@ -55,10 +65,30 @@ func (r *Reader) ProjectedScanBytes() uint64 {
 // may stop the scan by returning an error and may retain the values it receives.
 func (r *Reader) ScanProjectedEvents(ctx context.Context, start, end time.Time, filter ingest.OCSFFilter,
 	work *store.QueryWork, visit func(ProjectedEvent) error,
-) (err error) {
+) error {
 	if visit == nil {
 		return errors.New("nil projected event visitor")
 	}
+	return r.scanProjectedEvents(ctx, start, end, filter, work, true, visit)
+}
+
+// VisitProjectedEvents visits all exact typed matches in [start,end) in
+// segment order. Each relevant page is decoded once, without opening raw
+// segments. The visitor borrows the fields for one call.
+func (r *Reader) VisitProjectedEvents(ctx context.Context, start, end time.Time, filter ingest.OCSFFilter,
+	work *store.QueryWork, visit func(time.Time, ingest.OCSFEvent) error,
+) error {
+	if visit == nil {
+		return errors.New("nil projected event visitor")
+	}
+	return r.scanProjectedEvents(ctx, start, end, filter, work, false, func(e ProjectedEvent) error {
+		return visit(e.Time, e.Event)
+	})
+}
+
+func (r *Reader) scanProjectedEvents(ctx context.Context, start, end time.Time, filter ingest.OCSFFilter,
+	work *store.QueryWork, ordered bool, visit func(ProjectedEvent) error,
+) (err error) {
 	r.mu.Lock()
 	if r.gen == nil {
 		r.mu.Unlock()
@@ -91,6 +121,11 @@ func (r *Reader) ScanProjectedEvents(ctx context.Context, start, end time.Time, 
 		return work.Charge()
 	}
 	scan := projectionScan{start: start, end: end, filter: filter, work: work, next: g.info.Boundary.NextOrdinal}
+	defer func() {
+		if scan.codec.decoder != nil {
+			scan.codec.decoder.Close()
+		}
+	}()
 	if err := work.Charge(uint64(len(filter.User)), uint64(len(filter.Path)), uint64(len(filter.SourceIP)),
 		uint64(len(filter.ActorUID)), uint64(len(filter.UserUID)), uint64(len(filter.CommandLine))); err != nil {
 		return err
@@ -116,7 +151,13 @@ func (r *Reader) ScanProjectedEvents(ctx context.Context, start, end time.Time, 
 		}
 		run := &projectionRun{index: p, segment: s, segmentID: i}
 		run.next.page = sort.Search(len(p.pages), func(i int) bool { return !p.pages[i].lastTime.Before(start) })
-		ok, err := scan.advance(ctx, run)
+		if !ordered {
+			if err := scan.visitRun(ctx, run, g.info.ID, visit); err != nil {
+				return err
+			}
+			continue
+		}
+		_, ok, err := scan.advance(ctx, run)
 		if err != nil {
 			return err
 		}
@@ -124,7 +165,19 @@ func (r *Reader) ScanProjectedEvents(ctx context.Context, start, end time.Time, 
 			runs = append(runs, run)
 		}
 	}
-	if err := work.Charge(2 * uint64(len(runs))); err != nil {
+	if ordered {
+		if err := scan.visitOrdered(ctx, runs, g.info.ID, visit); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return work.Charge()
+}
+
+func (s *projectionScan) visitOrdered(ctx context.Context, runs projectedHeap, id GenerationID, visit func(ProjectedEvent) error) error {
+	if err := s.work.Charge(2 * uint64(len(runs))); err != nil {
 		return err
 	}
 	heap.Init(&runs)
@@ -133,19 +186,18 @@ func (r *Reader) ScanProjectedEvents(ctx context.Context, start, end time.Time, 
 			return err
 		}
 		run := runs[0]
-		row, _, err := scan.decode(run, run.match)
+		row, _, err := s.decode(run, run.match)
 		if err != nil {
 			return err
 		}
-		position := EventPosition{g.info.ID, run.segmentID, row.at, row.key}
-		if err := visit(ProjectedEvent{row.key.Time, row.key.Ordinal, row.event, position}); err != nil {
+		if err := visit(run.event(id, row)); err != nil {
 			return err
 		}
-		ok, err := scan.advance(ctx, run)
+		_, ok, err := s.advance(ctx, run)
 		if err != nil {
 			return err
 		}
-		if err := work.Charge(1 + 2*uint64(bits.Len(uint(len(runs))))); err != nil {
+		if err := s.work.Charge(1 + 2*uint64(bits.Len(uint(len(runs))))); err != nil {
 			return err
 		}
 		if ok {
@@ -154,7 +206,19 @@ func (r *Reader) ScanProjectedEvents(ctx context.Context, start, end time.Time, 
 			heap.Pop(&runs)
 		}
 	}
-	return work.Charge()
+	return nil
+}
+
+func (s *projectionScan) visitRun(ctx context.Context, run *projectionRun, id GenerationID, visit func(ProjectedEvent) error) error {
+	for {
+		row, ok, err := s.advance(ctx, run)
+		if err != nil || !ok {
+			return err
+		}
+		if err := visit(run.event(id, row)); err != nil {
+			return err
+		}
+	}
 }
 
 type projectionLocation struct {
@@ -168,6 +232,11 @@ type projectionRun struct {
 	segmentID   int
 	key         Position
 	next, match projectionLocation
+}
+
+func (r *projectionRun) event(id GenerationID, row projectedRow) ProjectedEvent {
+	position := EventPosition{id, r.segmentID, row.at, row.key}
+	return ProjectedEvent{row.key.Time, row.key.Ordinal, row.event, position}
 }
 
 type projectedHeap []*projectionRun
@@ -229,26 +298,26 @@ func (s *projectionScan) decode(r *projectionRun, at projectionLocation) (projec
 	return row, at, nil
 }
 
-func (s *projectionScan) advance(ctx context.Context, r *projectionRun) (bool, error) {
+func (s *projectionScan) advance(ctx context.Context, r *projectionRun) (projectedRow, bool, error) {
 	for r.next.page < len(r.index.pages) {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return projectedRow{}, false, err
 		}
 		at := r.next
 		row, next, err := s.decode(r, at)
 		if err != nil {
-			return false, err
+			return projectedRow{}, false, err
 		}
 		r.next = next
 		if !row.key.Time.Before(s.end) {
-			return false, nil
+			break
 		}
 		if !row.key.Time.Before(s.start) && s.filter.Matches(row.event) {
 			r.key, r.match = row.key, at
-			return true, nil
+			return row, true, nil
 		}
 	}
-	return false, nil
+	return projectedRow{}, false, nil
 }
 
 // ReadProjectedLine resolves a position from ScanProjectedEvents through the

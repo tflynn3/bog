@@ -29,11 +29,16 @@ func eventScanBound(projector *ingest.EventProjector, frames, segments, rowBytes
 		projector.ScanScratchBytes()
 }
 
-func (s *retained) EventScanBytes(req httpapi.EventRequest) uint64 {
+func (s *retained) EventScanBytes(httpapi.EventRequest) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.eventScanBytesLocked()
+}
+
+func (s *retained) eventScanBytesLocked() uint64 {
 	frames, rowBytes := s.wal.EventScanStats()
-	return eventScanBound(s.projector, frames, s.current.EventSegments, rowBytes, s.current.MaxLineBytes)
+	return max(eventScanBound(s.projector, frames, s.current.EventSegments, rowBytes, s.current.MaxLineBytes),
+		s.catalog.ProjectedScanBytes())
 }
 
 func (s *retained) EventAvailability() error {
@@ -73,7 +78,9 @@ func openRetainedEvents(ctx context.Context, req httpapi.EventRequest, work *sto
 func (v *retainedView) eventScanBytes() uint64 {
 	frames, rowBytes := v.tail.EventScanStats()
 	g := v.reader.Generation()
-	n := eventScanBound(v.projector, frames, g.EventSegments, rowBytes, g.MaxLineBytes)
+	// The ordered scan bound also covers WAL projection. The typed scan
+	// uses sidecar and WAL scratch in separate phases.
+	n := max(eventScanBound(v.projector, frames, g.EventSegments, rowBytes, g.MaxLineBytes), v.reader.ProjectedScanBytes())
 	if v.original != nil {
 		n += v.original.eventScanBytes()
 	}
@@ -91,11 +98,80 @@ func (c *eventCapture) Close() error {
 	return err
 }
 
-// ScanProjected derives the projection from the existing retained row scan.
+// ScanProjected reduces each member's retained history and committed suffix
+// independently. The capture already separates covered rows from the suffix.
 func (c *eventCapture) ScanProjected(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(time.Time, ingest.OCSFEvent) error) error {
-	return c.Scan(ctx, req, work, func(row httpapi.EventRow) error {
-		return visit(row.Raw.TS, row.Event)
+	if visit == nil {
+		return errors.New("nil projected event visitor")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if req.Start.Before(req.End) {
+		if c.view.original != nil {
+			if err := c.view.original.scanProjected(ctx, req, work, visit); err != nil {
+				return err
+			}
+		}
+		if err := c.view.scanProjected(ctx, req, work, visit); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return work.Charge()
+}
+
+func (v *retainedView) scanProjected(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(time.Time, ingest.OCSFEvent) error) error {
+	if err := v.reader.VisitProjectedEvents(ctx, req.Start, req.End, req.Filter, work, visit); err != nil {
+		return err
+	}
+	return v.scanProjectedTail(ctx, req, work, visit)
+}
+
+func (v *retainedView) scanProjectedTail(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(time.Time, ingest.OCSFEvent) error) error {
+	filter := req.Filter
+	if err := chargeEventFilter(work, filter); err != nil {
+		return err
+	}
+	key := filter.IndexKey()
+	return v.tail.EventRuns(req.Start, req.End, work, func(run ingest.EventRun) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		i, err := run.Seek(key, req.Start, work)
+		if err != nil {
+			return err
+		}
+		for cursor := (eventCursor{run: run, i: i}); ; cursor.i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ok, err := cursor.read(key, req.End, work)
+			if err != nil || !ok {
+				return err
+			}
+			row, err := run.Load(cursor.posting, work)
+			if err != nil {
+				return err
+			}
+			event, ok, err := v.projector.ProjectWithWork(row.Line, work)
+			if err != nil {
+				return err
+			}
+			if ok && filter.Matches(event) {
+				if err := visit(row.TS, event); err != nil {
+					return err
+				}
+			}
+		}
 	})
+}
+
+func chargeEventFilter(work *store.QueryWork, filter ingest.OCSFFilter) error {
+	return work.Charge(1, uint64(len(filter.User)+len(filter.Path)+len(filter.SourceIP)+
+		len(filter.ActorUID)+len(filter.UserUID)+len(filter.CommandLine)))
 }
 
 func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(httpapi.EventRow) error) error {
@@ -103,8 +179,7 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		return err
 	}
 	filter := req.Filter
-	if err := work.Charge(1, uint64(len(filter.User)+len(filter.Path)+len(filter.SourceIP)+
-		len(filter.ActorUID)+len(filter.UserUID)+len(filter.CommandLine))); err != nil {
+	if err := chargeEventFilter(work, filter); err != nil {
 		return err
 	}
 	if !req.Start.Before(req.End) {

@@ -18,6 +18,7 @@ func (h *projectHandler) scanProjectEvents(ctx context.Context, id string, req E
 }
 
 func (h *projectHandler) scanProjectEventValues(ctx context.Context, id string, req EventRequest, work *store.QueryWork, visit func(time.Time, ingest.OCSFEvent) error) error {
+	req.Limit = 0
 	return h.withProjectEventCapture(ctx, id, req, work, func(capture EventCapture, req EventRequest) error {
 		if projected, ok := capture.(ProjectedEventCapture); ok {
 			return projected.ScanProjected(ctx, req, work, visit)

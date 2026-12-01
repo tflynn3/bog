@@ -287,7 +287,7 @@ func TestSharedTimelineCountsProjectedAndFallback(t *testing.T) {
 	a := &projectedCountTestSource{
 		countTestSource: &countTestSource{bound: 512, events: []EventRow{original, original}},
 		values: []countTestProjection{
-			value(-1, 2, "outside"), value(0, 2, ""), dup, dup, value(60, 1, "0007"), value(180, 2, "outside"),
+			dup, value(180, 2, "outside"), value(60, 1, "0007"), value(-1, 2, "outside"), dup, value(0, 2, ""),
 		},
 	}
 	b := &countTestSource{bound: 1024, events: []EventRow{row(value(59, 2, "0007"), "b first"), row(value(119, 2, "7"), "b second")}}
@@ -358,6 +358,69 @@ func TestSharedTimelineCountsProjectedAndFallback(t *testing.T) {
 		t.Fatal("drill-down did not use exactly one raw capture for project a")
 	}
 	assertSharedTimelineDrained(t, h)
+}
+
+func TestTimelineCountAggregationAndRenderingWork(t *testing.T) {
+	params, err := url.ParseQuery(strings.Replace(countsQuery[1:], "group=project", "group=http_response.code", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := parseTimelineCounts(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newSharedTimelineTestHandler(t, QueryResourceLimits{ResponseBytes: 1 << 20},
+		1<<20, 1<<20, &countTestSource{}, &countTestSource{}, &countTestSource{})
+	memory := queryReservation{budget: &h.timeline.resources.queries.response}
+	defer memory.release()
+	const available = 1 << 16
+	used := func(work *store.QueryWork) uint64 {
+		t.Helper()
+		remaining := uint64(0)
+		for n := uint64(available); n > 0; n >>= 1 {
+			if err := work.Charge(n); err == nil {
+				remaining += n
+			} else if !errors.Is(err, store.ErrQueryWorkExhausted) {
+				t.Fatal(err)
+			}
+		}
+		return available - remaining
+	}
+	buckets := req.buckets()
+	aggregation := store.NewQueryWork(t.Context(), available)
+	counts := timelineCountAccumulator{buckets: len(buckets), byValue: make(map[timelineCountValue]*timelineCountSeries),
+		memory: &memory, work: aggregation}
+	visit := counts.visitor(req, nil)
+	for _, row := range []EventRow{countRequestTestRow(60, 503, "/a"), countRequestTestRow(0, 200, "/b")} {
+		if err := visit(row.Raw.TS, row.Event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := counts.sort(); err != nil {
+		t.Fatal(err)
+	}
+	if units := used(aggregation); units != 11 {
+		t.Fatalf("aggregation used %d units, want 11", units)
+	}
+	t.Log("aggregation used 11 units")
+
+	view := timelineCountView{Class: req.events.Filter.ClassUID, Searched: true, Group: req.group,
+		Filters: params, Buckets: buckets, Series: counts.series}
+	out := httptest.NewRecorder()
+	rendering := store.NewQueryWork(t.Context(), available)
+	if err := h.writeTimelineCounts(out, view, &memory, rendering, 0); err != nil {
+		t.Fatal(err)
+	}
+	units := used(rendering)
+	if units <= queryDeliveryWork(out.Body.Len()) {
+		t.Fatalf("render and delivery used %d units for %d bytes", units, out.Body.Len())
+	}
+	t.Logf("render and delivery used %d units for %d bytes", units, out.Body.Len())
+	out = httptest.NewRecorder()
+	err = h.writeTimelineCounts(out, view, &memory, store.NewQueryWork(t.Context(), units-1), 0)
+	if !errors.Is(err, store.ErrQueryWorkExhausted) || out.Body.Len() != 0 {
+		t.Fatalf("underfunded render returned %v and wrote %d bytes", err, out.Body.Len())
+	}
 }
 
 func TestSharedTimelineCountRefusesAtomically(t *testing.T) {

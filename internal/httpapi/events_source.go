@@ -54,10 +54,12 @@ type EventCapture interface {
 }
 
 // ProjectedEventCapture optionally serves consumers that only need the ingest
-// timestamp and typed OCSF fields. ScanProjected visits the same matches as
-// Scan using the capture's active mapping, with the same ordering, limits,
-// work accounting and error semantics. The visitor borrows the projection
-// for one call.
+// timestamp and typed OCSF fields. ScanProjected exhaustively visits exact
+// Filter matches in [Start, End) under the capture's active mapping. It
+// ignores Limit and makes no ordering guarantee. Each matching committed
+// row is visited once, including identical appends. The visitor borrows the
+// values for one call. The scan charges the supplied request budget and
+// stops on cancellation, scan failure, or a visitor error.
 type ProjectedEventCapture interface {
 	EventCapture
 	ScanProjected(context.Context, EventRequest, *store.QueryWork, func(time.Time, ingest.OCSFEvent) error) error

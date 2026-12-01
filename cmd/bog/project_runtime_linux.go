@@ -83,6 +83,10 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, boundedShutdown(storage.close))
 	}
+	scheduleState, err := loadBackupSchedule(storage.primary)
+	if err != nil {
+		return errors.Join(err, boundedShutdown(storage.close))
+	}
 	writes, searches := newProjectGates(cfg)
 	follow, err := prepareProjectFollowers(cfg, storage, writes)
 	if err != nil {
@@ -120,14 +124,28 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 		}
 	}
 	var backups http.Handler
+	var service *backupService
 	backupCtx, stopBackups := context.WithCancel(ctx)
 	defer stopBackups()
 	if c.upgrade.backupDir != "" {
-		backups = newBackupHandler(backupCtx, c.upgrade.backupDir, storage.backupExporter(cfg, mappings))
+		service = newBackupService(c.upgrade.backupDir, storage.backupExporter(cfg, mappings))
+		backups = service.handler(backupCtx)
 	}
-	handler := httpapi.NewProjectHandlerWithBackup(cfg.policy, cfg.accounts, projects, storage.statusProvider(writes, searches),
+	var scheduleSnapshot func() *httpapi.BackupScheduleStatus
+	if c.backupInterval > 0 {
+		scheduleSnapshot = scheduleState.snapshot
+	}
+	handler := httpapi.NewProjectHandlerWithBackup(cfg.policy, cfg.accounts, projects, storage.statusProvider(writes, searches, scheduleSnapshot),
 		shared, c.maxResponseBytes, c.queryWorkBudget, backups)
+	var scheduleDone <-chan struct{}
 	closeAll := func(ctx context.Context) error {
+		if scheduleDone != nil {
+			select {
+			case <-scheduleDone:
+			case <-ctx.Done():
+				return fmt.Errorf("join backup scheduler (WAL remains open until exit): %w", ctx.Err())
+			}
+		}
 		var err error
 		for _, api := range apis {
 			err = errors.Join(err, api.Close(ctx))
@@ -149,6 +167,15 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 	server := newHTTPServer(handler)
 	server.MaxHeaderBytes = 16 << 10
 	server.DisableGeneralOptionsHandler = true
+	if c.backupInterval > 0 {
+		scheduler := backupScheduler{service: service, state: scheduleState, verify: verifyBackupCommand}
+		done := make(chan struct{})
+		scheduleDone = done
+		go func() {
+			defer close(done)
+			scheduler.run(backupCtx, c.backupInterval)
+		}()
+	}
 	return serveHTTP(ctx, limitHTTPConnections(listener, maxProjectConnections), server, httpLifecycle{
 		fatal: storage.fatal, workerFailed: follow.failed,
 		wait:        follow.wait,

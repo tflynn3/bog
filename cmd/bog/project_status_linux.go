@@ -9,7 +9,7 @@ import (
 	"bog/internal/wal"
 )
 
-func (s *projectStorage) statusProvider(writes, searches map[string]*projectAdmissionGate) httpapi.InstallationStatusProvider {
+func (s *projectStorage) statusProvider(writes, searches map[string]*projectAdmissionGate, schedule func() *httpapi.BackupScheduleStatus) httpapi.InstallationStatusProvider {
 	dir := s.primary.dir
 	if s.additional != nil {
 		dir = s.additional.dir
@@ -18,11 +18,18 @@ func (s *projectStorage) statusProvider(writes, searches map[string]*projectAdmi
 	for _, project := range s.projects {
 		owners = append(owners, project.active)
 	}
-	return installationStatusProvider(owners, writes, searches, func() (readiness.FilesystemObservation, error) {
+	provide := installationStatusProvider(owners, writes, searches, func() (readiness.FilesystemObservation, error) {
 		return readiness.ObserveFilesystem(dir)
 	}, processRSS, func(i int) bool {
 		return s.projects[i].source.EventAvailability() == nil
 	})
+	return func(ctx context.Context) (httpapi.InstallationStatus, error) {
+		status, err := provide(ctx)
+		if err == nil && schedule != nil {
+			status.BackupSchedule = schedule()
+		}
+		return status, err
+	}
 }
 
 func newInstallationStatusProvider(owners []*retained, writes, searches map[string]*projectAdmissionGate, filesystem func() (readiness.FilesystemObservation, error), rss func() (uint64, error)) httpapi.InstallationStatusProvider {

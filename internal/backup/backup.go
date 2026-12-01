@@ -500,14 +500,21 @@ func writeBytes(root *os.Root, name string, b []byte) error {
 func writeFile(root *os.Root, name string, write func(io.Writer) error) (err error) {
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return err
+		return destinationError(err)
 	}
-	defer func() { err = errors.Join(err, f.Close()) }()
+	defer func() { err = errors.Join(err, destinationError(f.Close())) }()
 	if err := f.Chmod(0600); err != nil {
-		return err
+		return destinationError(err)
 	}
-	if err := write(f); err != nil {
+	if err := write(backupDestinationWriter{f}); err != nil {
 		return fmt.Errorf("write %s: %w", name, err)
 	}
-	return f.Sync()
+	return destinationError(f.Sync())
+}
+
+type backupDestinationWriter struct{ file *os.File }
+
+func (w backupDestinationWriter) Write(data []byte) (int, error) {
+	n, err := w.file.Write(data)
+	return n, destinationError(err)
 }

@@ -24,21 +24,32 @@ type upgradeFlags struct {
 	exportStopped bool
 	reference     string
 	backupDir     string
+	receipt       string
 }
 
 func (u *upgradeFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&u.receipt, "upgrade-receipt", "", "shared upgrade receipt")
 	fs.BoolVar(&u.exportStopped, "export-stopped", false, "export committed history from a stopped database as NDJSON and exit")
 	fs.StringVar(&u.reference, "verify-upgrade-from", "", "verify a stopped database copy against an NDJSON file before listening")
 	fs.StringVar(&u.backupDir, "backup-dir", "", "existing directory for live backup publication on a trusted HTTP listener")
 }
 
 func (u upgradeFlags) validate(fs *flag.FlagSet, checkStorage bool) error {
-	var verifySet bool
+	var verifySet, receiptSet bool
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "upgrade-receipt" {
+			receiptSet = true
+		}
 		if f.Name == "verify-upgrade-from" {
 			verifySet = true
 		}
 	})
+	if receiptSet && u.receipt == "" {
+		return errors.New("upgrade-receipt requires a receipt file")
+	}
+	if receiptSet && (checkStorage || u.exportStopped || verifySet) {
+		return errors.New("upgrade-receipt is incompatible with stopped operations")
+	}
 	if verifySet && u.reference == "" {
 		return errors.New("verify-upgrade-from requires a reference file")
 	}

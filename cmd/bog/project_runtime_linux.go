@@ -61,7 +61,17 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 		return err
 	}
 	var mappings map[string][]byte
-	storage, err := openProjectVolumesWithMappings(ctx, c.dir, c.additionalDir, cfg.ids, func(ids []string) (map[string]*ingest.EventProjector, error) {
+	var preflight projectPreflight
+	if c.upgrade.receipt != "" {
+		receipt, err := readStartupReceipt(c.upgrade.receipt)
+		if err != nil {
+			return err
+		}
+		preflight = func(s *projectStorage, projectors map[string]*ingest.EventProjector) error {
+			return receipt.check(s, cfg, projectors)
+		}
+	}
+	storage, err := openProjectVolumesPreflight(ctx, c.dir, c.additionalDir, cfg.ids, func(ids []string) (map[string]*ingest.EventProjector, error) {
 		if load == nil {
 			for _, id := range ids {
 				if cfg.options[id].OCSFMappings != "" {
@@ -75,7 +85,7 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 		projectors, data, err := load(defaults)
 		mappings = data
 		return projectors, err
-	})
+	}, preflight)
 	if err != nil {
 		return err
 	}

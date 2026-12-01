@@ -183,9 +183,33 @@ func TestProjectConfigExplicitFalseMonitor(t *testing.T) {
 	}
 }
 
+func TestProjectBackupPermissionConfig(t *testing.T) {
+	for _, tc := range []struct {
+		fields         string
+		valid, allowed bool
+	}{
+		{"", true, false},
+		{`"backup":true,`, true, true},
+		{`"backup":false,`, true, false},
+		{`"backup":null,`, false, false},
+		{`"backup":"true",`, false, false},
+		{`"backup":1,`, false, false},
+		{`"Backup":true,`, false, false},
+		{`"backup":true,"backu\u0070":false,`, false, false},
+	} {
+		t.Run(tc.fields, func(t *testing.T) {
+			data := `{"projects":["a"],"accounts":{"op":{` + tc.fields + `"password":"secret","grants":{}}}}`
+			cfg, err := loadProjectConfig(writeProjectFixture(t, data, 0600))
+			if (err == nil) != tc.valid || err == nil && cfg.accounts["op"].Backup != tc.allowed {
+				t.Fatalf("backup permission = %v, error %v", cfg.accounts["op"].Backup, err)
+			}
+		})
+	}
+}
+
 func TestProjectFlags(t *testing.T) {
 	for _, address := range []string{"127.0.0.1:0", "127.8.0.1:8080", "[::1]:8080"} {
-		if _, err := parseFlags([]string{"-project-config=private.json", "-addr=" + address}, io.Discard); err != nil {
+		if _, err := parseFlags([]string{"-project-config=private.json", "-addr=" + address, "-backup-dir=backup", "-additional-data-dir=extra"}, io.Discard); err != nil {
 			t.Errorf("loopback %q: %v", address, err)
 		}
 	}
@@ -195,8 +219,8 @@ func TestProjectFlags(t *testing.T) {
 		}
 	}
 	for _, arg := range []string{
-		"-additional-data-dir=b", "-check-storage", "-storage-check-format=json", "-export-stopped",
-		"-verify-upgrade-from=reference", "-backup-dir=backup", "-follow-file=app.log",
+		"-check-storage", "-storage-check-format=json", "-export-stopped",
+		"-verify-upgrade-from=reference", "-follow-file=app.log",
 		"-follow-journal", "-journal-file=journal", "-ocsf-mappings=mappings",
 	} {
 		_, err := parseFlags([]string{"-project-config=private.json", arg}, io.Discard)

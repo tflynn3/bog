@@ -86,7 +86,7 @@
 </head>
 <body data-project-prefix="{{.Prefix}}"{{if .Shared}} data-shared-timeline{{end}}>
 <main>
-  <nav><a href="{{if not .Shared}}{{.Prefix}}{{end}}/">Bog home</a></nav>
+  <nav><a href="{{if not .Shared}}{{.Prefix}}{{end}}/">Bog home</a>{{if .Shared}} · <a href="/projects/timeline/counts">Event counts</a>{{end}}</nav>
   <h1>Incident timeline</h1>
   <form id="timeline-search-form" method="get" action="{{.Prefix}}/timeline">
     <div class="event-filters">

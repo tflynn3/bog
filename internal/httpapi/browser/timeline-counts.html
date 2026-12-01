@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Event counts · Incident timeline</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+  <style>
+    nav { display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
+    form { display: grid; justify-items: start; gap: 1rem; margin-bottom: 1rem; }
+    .event-filters { max-width: 100%; }
+    details { max-width: 100%; }
+    details .event-filters { margin-top: .75rem; }
+    summary { cursor: pointer; }
+    .event-filters label[hidden] { display: none; }
+    #event-counts-scroll { overflow-x: auto; }
+    #event-counts table { margin: 0; }
+    #event-counts-heading { font-size: 1rem; font-weight: 500; margin: 0 0 .5rem; }
+    #event-counts th, #event-counts td { font-variant-numeric: tabular-nums; }
+    #event-counts th:not(:first-child) { white-space: nowrap; }
+    #event-counts th:first-child {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      background: white;
+      min-width: 5rem;
+      max-width: 15rem;
+      overflow-wrap: anywhere;
+    }
+    #event-counts th[scope="row"] { white-space: pre-wrap; }
+    #event-counts th:not(:first-child), #event-counts td { text-align: right; }
+    @media (max-width: 40rem) {
+      main { margin-top: 1rem; }
+      section { padding: 1rem; }
+      .event-filters label { width: 100%; }
+      #event-counts th:first-child { max-width: 7.5rem; }
+      #event-counts th:not(:first-child) { min-width: 7rem; white-space: normal; }
+    }
+  </style>
+</head>
+<body data-shared-timeline-counts>
+<main>
+  <nav><a href="/">Bog home</a><a href="/projects/timeline">Incident timeline</a></nav>
+  <h1>Event counts</h1>
+  <form id="event-counts-form" method="get" action="/projects/timeline/counts">
+    <div class="event-filters">
+      <label>Event class
+        <select name="class_uid">
+          {{range .Classes}}<option value="{{.ID}}"{{if eq .ID $.Class}} selected{{end}}>{{.Name}} ({{.ID}})</option>{{end}}
+        </select>
+      </label>
+      <label>Start (RFC3339) <input name="start" value="{{.Start}}" placeholder="2026-01-02T00:00:00Z" required></label>
+      <label>End (RFC3339) <input name="end" value="{{.End}}" placeholder="2026-01-02T01:00:00Z" required></label>
+      <label>Bucket width (seconds) <input name="step" type="number" min="1" step="1" value="{{.Step}}" required></label>
+      <label>Group by
+        <select name="group">
+          <option value="project"{{if eq .Group "project"}} selected{{end}}>Project</option>
+          {{range .Fields}}<option value="{{.Name}}" data-classes="{{.Classes}}"{{if eq .Name $.Group}} selected{{end}}>{{.Name}}</option>{{end}}
+        </select>
+      </label>
+    </div>
+    <details id="event-counts-filters" hidden{{if gt (len .Filters) 5}} open{{end}}>
+      <summary>Exact filters</summary>
+      <div class="event-filters">
+        {{range .Fields}}{{if .Filter}}
+        <label data-classes="{{.Classes}}">{{.Name}}
+          <input name="{{.Name}}" value="{{$.Filters.Get .Name}}" disabled>
+        </label>
+        {{end}}{{end}}
+      </div>
+    </details>
+    <button type="submit">Count events</button>
+  </form>
+  {{if .Searched}}
+  <section id="event-counts" aria-label="Count results">
+    <h2 id="event-counts-heading">Counts by {{.Group}} and bucket start (UTC)</h2>
+    <div id="event-counts-scroll" role="region" aria-label="Event count table" tabindex="0">
+      <table id="event-counts-table" aria-labelledby="event-counts-heading">
+        <thead>
+          <tr>
+            <th scope="col">{{if eq .Group "project"}}Project{{else}}{{.Group}}{{end}}</th>
+            {{range .Buckets}}
+            {{$start := .Start.Format "2006-01-02T15:04:05.999999999Z07:00"}}
+            <th scope="col" data-bucket-start="{{$start}}" data-bucket-end="{{.End.Format "2006-01-02T15:04:05.999999999Z07:00"}}"><time datetime="{{$start}}">{{.Start.Format "2006-01-02"}}<wbr>{{.Start.Format "T15:04:05.999999999Z07:00"}}</time></th>
+            {{end}}
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Series}}
+          <tr data-series="{{.Value.String}}">
+            <th scope="row">{{.Value.String}}</th>
+            {{range .Counts}}<td data-count="{{.}}">{{.}}</td>{{end}}
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{if not .Series}}<p>No matching field values.</p>{{end}}
+  </section>
+  {{end}}
+</main>
+<script>
+  const countForm = document.getElementById("event-counts-form");
+  const eventClass = countForm.elements.class_uid;
+  const groupBy = countForm.elements.group;
+  const filters = document.getElementById("event-counts-filters");
+
+  function updateCountFields() {
+    for (const option of groupBy.options) {
+      option.disabled = option.hidden =
+        !!option.dataset.classes && !option.dataset.classes.trim().split(" ").includes(eventClass.value);
+    }
+    if (groupBy.selectedOptions[0]?.disabled) groupBy.value = "project";
+    for (const label of filters.querySelectorAll("label[data-classes]")) {
+      label.hidden = !label.dataset.classes.trim().split(" ").includes(eventClass.value);
+      label.querySelector("input").disabled = label.hidden;
+    }
+  }
+
+  countForm.addEventListener("formdata", ({formData}) => {
+    for (const input of filters.querySelectorAll("input")) {
+      if (input.value === "") formData.delete(input.name);
+    }
+  });
+  eventClass.addEventListener("change", updateCountFields);
+  window.addEventListener("pageshow", updateCountFields);
+  updateCountFields();
+  filters.hidden = false;
+</script>
+</body>
+</html>

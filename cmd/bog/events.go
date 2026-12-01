@@ -91,6 +91,9 @@ func (c *eventCapture) Close() error {
 }
 
 func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(httpapi.EventRow) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	filter := req.Filter
 	if err := work.Charge(1, uint64(len(filter.User)+len(filter.Path)+len(filter.SourceIP)+
 		len(filter.ActorUID)+len(filter.UserUID)+len(filter.CommandLine))); err != nil {
@@ -133,6 +136,9 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 	}
 	heap.Init(&runs)
 	for n := 0; len(runs) != 0; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		first := &runs[0]
 		row, err := first.run.Load(first.posting, work)
 		if err != nil {
@@ -147,7 +153,7 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 				return err
 			}
 			n++
-			if n == req.Limit {
+			if req.Limit > 0 && n == req.Limit {
 				return nil
 			}
 		}
@@ -164,6 +170,9 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		} else {
 			heap.Pop(&runs)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return work.Charge()
 }

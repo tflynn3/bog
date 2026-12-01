@@ -21,7 +21,15 @@ printf '%s\n' '2026-01-02T03:04:06Z request completed' >> ./app.log
 curl 'http://127.0.0.1:8080/query?start=2026-01-02T03:04:00Z&end=2026-01-02T03:05:00Z&contains=request'
 ```
 
-Repeat `-follow-file` for different files. Bog reads from the beginning on first use and resumes at its saved LF byte offset on restart. The configured path is resolved to an absolute path; the checkpoint also binds the device and inode. Supplying the same file twice, replacing it, or truncating it below the saved offset is an error. Plan log rotation with operator intervention rather than assuming Bog follows a replacement file automatically.
+Repeat `-follow-file` for different files. Bog reads from the beginning on first use and resumes at its saved LF byte offset on restart. The configured path is resolved to an absolute path; the checkpoint also binds the device and inode. Supplying the same file twice or truncating it below the saved offset is an error.
+
+## File rotation
+
+For rename-and-replace rotation, keep the old file available until Bog has drained it. While running, Bog keeps its old descriptor open across a gap where the configured path is missing. It reads complete lines from that descriptor, then validates the regular replacement at the configured path, saves its identity at offset zero, and follows it. A partial line on the old file is not committed before the handoff; finish lines with LF before rotation. Avoid copy-truncate rotation: truncation below the committed offset requires intervention. A replacement that duplicates another followed file is an error.
+
+On restart, Bog looks for the checkpointed device and inode at the configured path or among regular sibling files. Keep the renamed file in that directory until its complete lines have been consumed and the replacement selected. If the checkpointed file is missing, Bog pauses that source instead of consuming the replacement. Other ingestion and committed-history searches remain available. `GET /statusz` reports it in `file_follow_errors` with `reason` `previous_file_missing`, the configured `path`, and `committed_offset_bytes`; shared status also identifies the `project` and requires a monitor account.
+
+To recover a paused source, preserve the checkpoint and locate the original file with its identity and contents intact. Restore it to the configured path or a regular sibling in the same directory, then restart Bog so it can resolve and drain the saved position before switching to the replacement. If the original cannot be recovered, reconcile the missing data and saved position against committed history before deciding how to resume; resetting a checkpoint blindly can skip or duplicate lines.
 
 ## Linux journal
 
@@ -55,6 +63,6 @@ Source checkpoints are stored with the corresponding project owner beneath `bog.
 
 Standalone source checkpoints live in the data directory (`bog-follow-*.json` for files and `bog-journal-*.json` for journals); keep them with the database. Bog publishes a pending checkpoint before appending and the completed position after a successful append. A confirmed capacity or disk-full refusal restores the old position and retries after a delay. Source workers start after recovery and upgrade verification, and stop before storage closes. Offline storage checks and stopped exports do not open sources.
 
-An uncertain append or failure to publish a completed checkpoint can leave a pending position. Bog stops on a source worker failure, and a pending checkpoint prevents automatic resumption: the line may already have been committed. Preserve the data directory and source, inspect the error and reconcile the source position against committed history before resuming. Blindly deleting or resetting a checkpoint can duplicate data or skip it. Likewise, investigate an unavailable journal anchor, changed file identity, truncation, malformed timestamp, invalid UTF-8, or an oversized line before restarting.
+An uncertain append or failure to publish a completed checkpoint can leave a pending position. Bog stops on a source worker failure, and a pending checkpoint prevents automatic resumption: the line may already have been committed. Preserve the data directory and source, inspect the error and reconcile the source position against committed history before resuming. Blindly deleting or resetting a checkpoint can duplicate data or skip it. Likewise, investigate an unavailable journal anchor, truncation, malformed timestamp, invalid UTF-8, or an oversized line before restarting. For a missing checkpointed file, follow the rotation recovery steps above.
 
 See [storage operations](storage-operations.md) for storage diagnostics and [ingest retries](../ingest-retries.md) for ambiguous append outcomes.

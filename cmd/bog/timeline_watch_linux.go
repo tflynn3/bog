@@ -9,11 +9,15 @@ import (
 	"bog/internal/checkpoint"
 	"bog/internal/history"
 	"bog/internal/httpapi"
+	"bog/internal/ingest"
 	"bog/internal/store"
 	"bog/internal/wal"
 )
 
-var _ httpapi.TimelineWatchSource = (*retained)(nil)
+var (
+	_ httpapi.TimelineWatchSource       = (*retained)(nil)
+	_ httpapi.PatternChangeRowProjector = (*timelineWatchCapture)(nil)
+)
 
 type timelineWatchCapture struct {
 	owner   *retained
@@ -47,6 +51,31 @@ func (c *timelineWatchCapture) Close() error {
 
 func (c *timelineWatchCapture) NextOrdinal() uint64 {
 	return c.view.offset + c.view.point.CommittedOrdinal
+}
+
+func (c *timelineWatchCapture) ProjectPatternChangeRow(row httpapi.TimelineWatchRow, work *store.QueryWork, memory store.QueryMemory, visit func(ingest.OCSFEvent) error) error {
+	if row.Position.Ordinal >= c.NextOrdinal() {
+		return errors.New("pattern change row is outside the timeline capture")
+	}
+	view := c.view
+	if view.original != nil && row.Position.Ordinal < view.offset {
+		view = view.original
+	}
+	// Include the built-in regexps' fixed working space and line-dependent
+	// temporaries such as decoded audit commands and numeric parser copies.
+	scratch := view.projector.ScanScratchBytes() + (256 << 10) + 4*uint64(len(row.Line))
+	if err := memory.ReserveQueryBytes(scratch); err != nil {
+		return err
+	}
+	defer memory.ReleaseQueryBytes(scratch)
+	event, ok, err := view.projector.ProjectWithWork(row.Line, work)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		event = ingest.OCSFEvent{}
+	}
+	return visit(event)
 }
 
 func (c *timelineWatchCapture) ScanBytes(baseline bool) uint64 {

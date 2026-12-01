@@ -30,13 +30,13 @@ func (k ShapeKey) Compare(other ShapeKey) int {
 // MaxShapeLabelBytes bounds the display labels returned by DescribeShape.
 const MaxShapeLabelBytes = maxLabel + len("…")
 
-// IdentifyShape uses the same literal and capture slots as the pattern learner.
+// IdentifyShape uses the bounded pattern lexer with stable HTTP route prefixes.
 func IdentifyShape(line string, work *store.QueryWork) (ShapeKey, error) {
 	if err := chargeShape(line, work); err != nil {
 		return ShapeKey{}, err
 	}
 	var scratch [maxTokens]token
-	if tokens, ok := tokenize(line, &scratch); ok {
+	if tokens, ok := lex(line, &scratch, true); ok {
 		return ShapeKey{id: shapeID(tokens)}, nil
 	}
 	// Hash the exact line in chunks to avoid a line-sized conversion buffer.
@@ -61,7 +61,7 @@ func DescribeShape(line string, work *store.QueryWork) (string, error) {
 		return "", err
 	}
 	var scratch [maxTokens]token
-	if tokens, ok := tokenize(line, &scratch); ok {
+	if tokens, ok := lex(line, &scratch, true); ok {
 		return label(tokens, nil), nil
 	}
 	if line == "" {

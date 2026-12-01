@@ -342,6 +342,22 @@ func (b *SharedBundle) Settings() SharedSettings { return b.settings }
 func (b *SharedBundle) VolumeCount() int         { return len(b.record.Volumes) }
 func (b *SharedBundle) Receipt() Receipt         { return b.receipt }
 
+// SourceVolumes returns a copy of the source identities in manifest order.
+func (b *SharedBundle) SourceVolumes() []SharedVolume { return slices.Clone(b.record.Volumes) }
+
+// ProjectRows returns the manifest's local committed ordinal for an image.
+// Verify or materialize the image before relying on this count.
+func (b *SharedBundle) ProjectRows(id string, volume int) (uint64, bool) {
+	if volume >= 0 && volume < b.VolumeCount() {
+		for _, p := range b.record.Projects {
+			if p.ID == id {
+				return p.Images[volume].Rows, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func (b *SharedBundle) Projects() []string {
 	ids := make([]string, 0, len(b.record.Projects))
 	for _, p := range b.record.Projects {
@@ -377,7 +393,7 @@ func (b *SharedBundle) MaterializeVolume(ctx context.Context, volume int, namesp
 			return err
 		})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("materialize project %q volume %d: %w", p.ID, volume, err)
 		}
 	}
 	return cutoffs, nil

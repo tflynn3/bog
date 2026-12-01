@@ -219,9 +219,15 @@ func main() {
 	args := os.Args[1:]
 	if len(args) > 0 {
 		switch args[0] {
-		case "backup", "verify-backup", "restore-backup":
+		case "backup", "verify-backup", "restore-backup", "prepare-upgrade":
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			code, err := runBackupCommand(ctx, args[0], args[1:], os.Stdout, os.Stderr)
+			var code int
+			var err error
+			if args[0] == "prepare-upgrade" {
+				code, err = runPrepareUpgrade(ctx, args[1:], os.Stdout, os.Stderr)
+			} else {
+				code, err = runBackupCommand(ctx, args[0], args[1:], os.Stdout, os.Stderr)
+			}
 			stop()
 			if err != nil {
 				log.Printf("%s: %v", args[0], err)

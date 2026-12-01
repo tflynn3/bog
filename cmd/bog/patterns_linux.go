@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"bog/internal/history"
 	"bog/internal/httpapi"
 	"bog/internal/patterns"
 	"bog/internal/store"
@@ -21,20 +22,34 @@ var _ httpapi.PatternSource = (*patternRuntime)(nil)
 
 func startPatterns(ctx context.Context, source servingSearchSource, slots chan struct{}) *patternRuntime {
 	p := &patternRuntime{servingSearchSource: source}
+	var scratch history.WatchScanScratch
 	p.learner = patterns.Start(ctx, func(ctx context.Context, work *store.QueryWork) (patterns.CommittedRows, error) {
-		return p.OpenPatternRows(ctx, work)
+		return p.openPatternRows(ctx, work, &scratch)
 	}, slots)
 	return p
 }
 
-func (p *patternRuntime) PatternModel() *patterns.Model { return p.learner.Model() }
+func (p *patternRuntime) PatternModel() *patterns.Model {
+	// Keep interactive reads responsive while allowing an idle learner to
+	// see commits that arrived since its last poll.
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	return p.learner.Refresh(ctx)
+}
 
 func (p *patternRuntime) PatternLag() uint64 { return p.learner.Lag() }
 
 func (p *patternRuntime) OpenPatternRows(ctx context.Context, work *store.QueryWork) (httpapi.PatternRows, error) {
+	return p.openPatternRows(ctx, work, nil)
+}
+
+func (p *patternRuntime) openPatternRows(ctx context.Context, work *store.QueryWork, scratch *history.WatchScanScratch) (httpapi.PatternRows, error) {
 	capture, err := p.OpenTimelineWatch(ctx, work)
 	if err != nil {
 		return nil, err
+	}
+	if watch, ok := capture.(*timelineWatchCapture); ok {
+		watch.scratch = scratch
 	}
 	return patternRows{capture}, nil
 }

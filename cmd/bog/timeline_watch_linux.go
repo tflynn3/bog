@@ -16,8 +16,9 @@ import (
 var _ httpapi.TimelineWatchSource = (*retained)(nil)
 
 type timelineWatchCapture struct {
-	owner *retained
-	view  *retainedView
+	owner   *retained
+	view    *retainedView
+	scratch *history.WatchScanScratch // Owned by the replay worker when set.
 }
 
 func (s *retained) OpenTimelineWatch(ctx context.Context, work *store.QueryWork) (httpapi.TimelineWatchCapture, error) {
@@ -101,12 +102,12 @@ func (c *timelineWatchCapture) Delta(ctx context.Context, filter httpapi.PageFil
 	end := from + min(through-from, limit)
 	if original := c.view.original; original != nil {
 		if from < c.view.offset {
-			if err := original.watchDelta(ctx, filter, from, min(end, c.view.offset), work, visit); err != nil {
+			if err := original.watchDelta(ctx, filter, from, min(end, c.view.offset), work, c.scratch, visit); err != nil {
 				return from, err
 			}
 		}
 		if end > c.view.offset {
-			err := c.view.watchDelta(ctx, filter, max(from, c.view.offset)-c.view.offset, end-c.view.offset, work, func(row httpapi.TimelineWatchRow) error {
+			err := c.view.watchDelta(ctx, filter, max(from, c.view.offset)-c.view.offset, end-c.view.offset, work, c.scratch, func(row httpapi.TimelineWatchRow) error {
 				row.Position.Ordinal += c.view.offset
 				return visit(row)
 			})
@@ -114,17 +115,17 @@ func (c *timelineWatchCapture) Delta(ctx context.Context, filter httpapi.PageFil
 				return from, err
 			}
 		}
-	} else if err := c.view.watchDelta(ctx, filter, from, end, work, visit); err != nil {
+	} else if err := c.view.watchDelta(ctx, filter, from, end, work, c.scratch, visit); err != nil {
 		return from, err
 	}
 	return end, nil
 }
 
-func (v *retainedView) watchDelta(ctx context.Context, filter httpapi.PageFilter, from, end uint64, work *store.QueryWork, visit func(httpapi.TimelineWatchRow) error) error {
+func (v *retainedView) watchDelta(ctx context.Context, filter httpapi.PageFilter, from, end uint64, work *store.QueryWork, scratch *history.WatchScanScratch, visit func(httpapi.TimelineWatchRow) error) error {
 	covered := v.point.NextOrdinal
 	if from < covered {
 		q := history.Query{Start: filter.Start, End: filter.End}
-		err := v.reader.ScanWatchDelta(ctx, q, from, min(covered, end), work, func(row checkpoint.BlockRow) error {
+		err := v.reader.ScanWatchDeltaWithScratch(ctx, q, from, min(covered, end), work, scratch, func(row checkpoint.BlockRow) error {
 			return visit(watchSourceRow(row.Ordinal, row.Row))
 		})
 		if err != nil {

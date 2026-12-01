@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,19 +28,45 @@ type Learner struct {
 	observed atomic.Uint64
 	cancel   context.CancelFunc
 	done     chan struct{}
+
+	wake     chan struct{}
+	mu       sync.Mutex
+	pollDone chan struct{} // Waiters share the next capture attempt.
 }
 
 // Start starts one worker with at most one storage capture at a time. Shared
 // installations can limit aggregate learner captures by supplying one pool.
 func Start(ctx context.Context, open OpenRows, slots chan struct{}) *Learner {
 	ctx, cancel := context.WithCancel(ctx)
-	l := &Learner{open: open, slots: slots, cancel: cancel, done: make(chan struct{})}
+	l := &Learner{open: open, slots: slots, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1)}
 	l.model.Store(newModel())
 	go l.run(ctx)
 	return l
 }
 
 func (l *Learner) Model() *Model { return l.model.Load() }
+
+// Refresh lets an interactive read request one fresh poll without waiting for
+// idle polling. During catch-up, readers can use the last published prefix.
+// The caller's deadline bounds the wait. Only the worker acquires captures.
+func (l *Learner) Refresh(ctx context.Context) *Model {
+	if ctx.Err() != nil || l.Lag() > learnSliceRows {
+		return l.Model()
+	}
+	l.mu.Lock()
+	if l.pollDone == nil {
+		l.pollDone = make(chan struct{})
+		l.wake <- struct{}{}
+	}
+	pollDone := l.pollDone
+	l.mu.Unlock()
+	select {
+	case <-pollDone:
+	case <-ctx.Done():
+	case <-l.done:
+	}
+	return l.Model()
+}
 
 // Lag is in committed rows as of the most recent learner poll.
 func (l *Learner) Lag() uint64 {
@@ -62,14 +89,28 @@ func (l *Learner) run(ctx context.Context) {
 	defer close(l.done)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	var wake <-chan struct{} = l.wake
 	var reported string
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+		case <-wake:
 		}
+		l.mu.Lock()
+		pollDone := l.pollDone
+		l.pollDone = nil
+		// A scheduled poll can satisfy a request before its wake is read.
+		select {
+		case <-l.wake:
+		default:
+		}
+		l.mu.Unlock()
 		more, err := l.learn(ctx)
+		if pollDone != nil {
+			close(pollDone)
+		}
 		if err != nil && ctx.Err() == nil && err.Error() != reported {
 			reported = err.Error()
 			log.Printf("learn patterns: %v", err)
@@ -79,8 +120,10 @@ func (l *Learner) run(ctx context.Context) {
 		if more {
 			// Yield the capture between slices while catching up, even if the
 			// WAL stays busy. Idle installations poll at a lower rate.
+			wake = nil
 			timer.Reset(time.Millisecond)
 		} else {
+			wake = l.wake
 			timer.Reset(pollInterval)
 		}
 	}

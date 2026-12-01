@@ -17,6 +17,10 @@ import (
 
 const readPageSize = 4 << 10
 
+// Cache one idle decoder across paged scans. A concurrent scan with no
+// decoder available owns a separate instance under its scan reservation.
+var scanBlockScratch = make(chan *checkpoint.BlockScratch, 1)
+
 // Position is a row's timestamp and zero-based append ordinal.
 type Position struct {
 	Time    time.Time
@@ -119,7 +123,27 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	var probes searchProbes
 	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
 	longWork := store.LongByteGramPreparationWork(q.Contains)
-	scratch := checkpoint.BlockScratch{Work: work}
+	var scratch *checkpoint.BlockScratch
+	decodeScratch := func(s *segment) *checkpoint.BlockScratch {
+		if scratch == nil && s.block.Info.DictionaryRows != 0 {
+			select {
+			case scratch = <-scanBlockScratch:
+			default:
+				scratch = new(checkpoint.BlockScratch)
+			}
+			scratch.Work = work
+		}
+		return scratch
+	}
+	defer func() {
+		if scratch != nil {
+			scratch.Work = nil
+			select {
+			case scanBlockScratch <- scratch:
+			default:
+			}
+		}
+	}()
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -140,6 +164,17 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		c := &cursor{source: segmentSource{seg: s, dir: g.dir}}
 		point := s.points[max(j-1, 0)]
 		c.decoder = s.block.Cursor(&c.source, point.position)
+		if q.Contains == "" && s.lo.After(lower.Time) {
+			if err := s.checkIdentity(g.dir); err != nil {
+				return err
+			}
+			// The earliest possible key is enough to merge this segment until
+			// it reaches the front. A short page often ends before that.
+			c.key = Position{Time: s.lo}
+			c.pending = true
+			h = append(h, c)
+			continue
+		}
 		if probeCount != 0 && len(s.search) != 0 {
 			if probes.short.Count() == 0 {
 				if err := work.Charge(probeCount); err != nil {
@@ -167,7 +202,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				continue
 			}
 		}
-		if err := c.seek(ctx, lower, strict, end, probes, work, &scratch); err != nil {
+		if err := c.seek(ctx, lower, strict, end, probes, work, decodeScratch(s)); err != nil {
 			return err
 		}
 		if c.ready {
@@ -182,24 +217,33 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			return err
 		}
 		c := h[0]
-		if err := work.Charge(uint64(c.lineLen)); err != nil {
-			return err
-		}
-		if cap(overflow) < c.lineLen {
-			overflow = make([]byte, c.lineLen)
-		}
-		line := overflow[:c.lineLen]
-		if err := c.decoder.ReadLine(line); err != nil {
-			return segmentError(c.source.seg.name, err)
-		}
-		if bytes.Contains(line, needle) {
-			row := checkpoint.BlockRow{Row: store.Row{TS: c.key.Time, Line: string(line)}, Ordinal: c.key.Ordinal}
-			if err := visit(row); err != nil {
+		if c.pending {
+			c.pending = false
+			// The first row is already above the lower bound. Reorder the
+			// heap by its exact key before emitting any equal-time rows.
+			if err := c.advance(ctx, end, probes, work, decodeScratch(c.source.seg)); err != nil {
 				return err
 			}
-		}
-		if err := c.advance(ctx, end, probes, work, &scratch); err != nil {
-			return err
+		} else {
+			if err := work.Charge(uint64(c.lineLen)); err != nil {
+				return err
+			}
+			if cap(overflow) < c.lineLen {
+				overflow = make([]byte, c.lineLen)
+			}
+			line := overflow[:c.lineLen]
+			if err := c.decoder.ReadLine(line); err != nil {
+				return segmentError(c.source.seg.name, err)
+			}
+			if bytes.Contains(line, needle) {
+				row := checkpoint.BlockRow{Row: store.Row{TS: c.key.Time, Line: string(line)}, Ordinal: c.key.Ordinal}
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
+			if err := c.advance(ctx, end, probes, work, scratch); err != nil {
+				return err
+			}
 		}
 		if c.ready {
 			heap.Fix(&h, 0)
@@ -220,6 +264,7 @@ type cursor struct {
 	lineLen   int
 	nextRange int
 	ready     bool
+	pending   bool
 }
 
 func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time.Time, probes searchProbes, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {

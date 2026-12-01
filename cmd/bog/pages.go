@@ -228,7 +228,8 @@ func parsePagePosition(raw httpapi.PagePosition) (*history.Position, error) {
 }
 
 func pagePosition(t time.Time, ordinal uint64) httpapi.PagePosition {
-	stamp := t.AppendFormat(make([]byte, 0, 52), time.RFC3339Nano)
+	var buf [52]byte
+	stamp := t.AppendFormat(buf[:0], time.RFC3339Nano)
 	return httpapi.PagePosition(strconv.AppendUint(append(stamp, '/'), ordinal, 10))
 }
 
@@ -283,6 +284,18 @@ func (t *tailPrefix) add(row checkpoint.BlockRow, limit int) {
 	}
 }
 
+// addOrdered appends the in-order prefix directly. The first omitted row is
+// the lookahead the merge needs to know where to stop.
+func (t *tailPrefix) addOrdered(row checkpoint.BlockRow, limit int) error {
+	if len(t.rows) == limit || (len(t.rows) > 0 && len(row.Row.Line) > pageLineBytes-t.bytes) {
+		t.omit(row)
+		return io.EOF
+	}
+	t.rows = append(t.rows, row)
+	t.bytes += len(row.Row.Line)
+	return nil
+}
+
 func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (httpapi.PageResult, error) {
 	if v.original != nil {
 		return v.mergedPage(ctx, req, after, work)
@@ -303,6 +316,7 @@ func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, a
 		lower = after.Time
 	}
 	var tail tailPrefix
+	orderedTail := v.tail.Ordered()
 	// Charge for the byte-gram probes before building or testing
 	// them. A frame without a summary still needs the exact scan below.
 	var probeBuffer [store.MaxRetainedByteGramProbes]uint64
@@ -354,16 +368,19 @@ func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, a
 				return nil
 			}
 		}
-		tail.add(checkpoint.BlockRow{Row: row, Ordinal: ordinal}, req.Limit)
-		if tail.more && v.tail.Ordered() {
-			return io.EOF
+		candidate := checkpoint.BlockRow{Row: row, Ordinal: ordinal}
+		if orderedTail {
+			return tail.addOrdered(candidate, req.Limit)
 		}
+		tail.add(candidate, req.Limit)
 		return nil
 	})
 	if err != nil && err != io.EOF {
 		return httpapi.PageResult{}, err
 	}
-	slices.SortFunc(tail.rows, compareRows)
+	if !orderedTail {
+		slices.SortFunc(tail.rows, compareRows)
+	}
 	result := httpapi.PageResult{Rows: make([]httpapi.PageRow, 0, req.Limit)}
 	bytes, i := 0, 0
 	add := func(row checkpoint.BlockRow) error {

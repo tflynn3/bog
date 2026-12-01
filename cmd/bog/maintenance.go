@@ -251,7 +251,14 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, view.close()) }()
+	defer func() {
+		// Keep the history reader through catalog activation. Its final
+		// release can unlink the old pin after the publication lock drops.
+		err = errors.Join(err, view.reader.Close())
+		if view.tail != nil {
+			err = errors.Join(err, view.tail.Release())
+		}
+	}()
 	cutoff, ok := view.tail.Cutoff(job.cutoff)
 	if !ok || job.cutoff <= view.point.NextOrdinal {
 		return errors.New("compaction cutoff is outside committed frame boundaries")
@@ -344,6 +351,10 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	}
 	pruneUnselectedIndexes = false
 	old := retiredGeneration{s.current, s.manifest, tail, s.manifest == ordinaryManifest}
+	// Publication has finished reading the suffix. Drop the private WAL
+	// capture and its frame index before validating the successor.
+	closeErr = errors.Join(closeErr, view.tail.Release())
+	view.tail, view.input = nil, nil
 	// A durable selector must finish activation even on shutdown.
 	activateErr := s.installSelected(context.WithoutCancel(ctx), ticket, selected.Generation)
 	if activateErr != nil {

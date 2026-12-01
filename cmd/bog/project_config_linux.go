@@ -28,22 +28,37 @@ const (
 type projectConfigFile struct {
 	Projects []string                  `json:"projects"`
 	Accounts map[string]projectAccount `json:"accounts"`
-	Options  map[string]projectOptions `json:"project_options"`
+	Options  map[string]projectOptions `json:"project_options,omitempty"`
 }
 
 type projectOptions struct {
-	FollowFiles       []string                 `json:"follow_files"`
-	FollowJournals    []string                 `json:"follow_journals"`
-	FollowJournal     projectMonitor           `json:"follow_journal"`
-	OCSFMappings      string                   `json:"ocsf_mappings"`
-	WriteConcurrency  projectWriteConcurrency  `json:"write_concurrency"`
-	SearchConcurrency projectSearchConcurrency `json:"search_concurrency"`
+	FollowFiles       []string                 `json:"follow_files,omitempty"`
+	FollowJournals    []string                 `json:"follow_journals,omitempty"`
+	FollowJournal     projectMonitor           `json:"follow_journal,omitempty"`
+	OCSFMappings      string                   `json:"ocsf_mappings,omitempty"`
+	WriteConcurrency  projectWriteConcurrency  `json:"write_concurrency,omitzero"`
+	SearchConcurrency projectSearchConcurrency `json:"search_concurrency,omitzero"`
 }
 
 type projectAccount struct {
 	Password string              `json:"password"`
 	Grants   map[string][]string `json:"grants"`
-	Monitor  projectMonitor      `json:"monitor"`
+	Monitor  projectMonitor      `json:"monitor,omitzero"`
+	Backup   projectBackup       `json:"backup,omitzero"`
+}
+
+type projectBackup bool
+
+func (b *projectBackup) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "true":
+		*b = true
+	case "false":
+		*b = false
+	default:
+		return errors.New("backup must be a boolean")
+	}
+	return nil
 }
 
 type projectMonitor bool
@@ -87,6 +102,7 @@ func (c *projectSearchConcurrency) UnmarshalJSON(data []byte) error {
 }
 
 type projectConfig struct {
+	data     []byte
 	ids      []string
 	accounts map[string]httpapi.ProjectAccount
 	policy   *streampolicy.Engine
@@ -110,8 +126,8 @@ func validateProjectFlags(fs *flag.FlagSet, path string, addr string) error {
 		switch f.Name {
 		case "project-config":
 			enabled = true
-		case "additional-data-dir", "check-storage", "storage-check-format", "export-stopped",
-			"verify-upgrade-from", "backup-dir", "follow-file", "follow-journal", "journal-file", "ocsf-mappings":
+		case "check-storage", "storage-check-format", "export-stopped",
+			"verify-upgrade-from", "follow-file", "follow-journal", "journal-file", "ocsf-mappings":
 			incompatible = f.Name
 		}
 	})
@@ -154,13 +170,29 @@ func loadProjectConfig(path string) (_ projectConfig, err error) {
 	if len(data) > maxProjectConfigBytes {
 		return projectConfig{}, errors.New("project configuration file exceeds size limit")
 	}
+	return parseProjectConfig(data)
+}
+
+func decodeProjectConfig(data []byte) (projectConfigFile, error) {
 	var file projectConfigFile
 	// JSON v2 rejects duplicate decoded names and invalid UTF-8 by default.
 	// Diagnostics deliberately omit decoder errors and configuration values.
 	if err := json.Unmarshal(data, &file, json.RejectUnknownMembers(true)); err != nil {
-		return projectConfig{}, errors.New("invalid project configuration JSON")
+		return file, errors.New("invalid project configuration JSON")
 	}
-	return compileProjectConfig(file)
+	return file, nil
+}
+
+func parseProjectConfig(data []byte) (projectConfig, error) {
+	file, err := decodeProjectConfig(data)
+	if err != nil {
+		return projectConfig{}, err
+	}
+	cfg, err := compileProjectConfig(file)
+	if err == nil {
+		cfg.data = data
+	}
+	return cfg, err
 }
 
 func privateFile(mode os.FileMode) bool {
@@ -208,6 +240,7 @@ func compileProjectConfig(file projectConfigFile) (projectConfig, error) {
 		accounts[name] = httpapi.ProjectAccount{
 			PasswordDigest: sha256.Sum256([]byte(account.Password)),
 			Monitor:        bool(account.Monitor),
+			Backup:         bool(account.Backup),
 		}
 		for id, permissions := range account.Grants {
 			scope, exists := scopes[id]

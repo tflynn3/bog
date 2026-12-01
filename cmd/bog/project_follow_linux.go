@@ -18,12 +18,12 @@ func prepareProjectFollowers(cfg projectConfig, storage *projectStorage, writes 
 		}
 	}()
 	for i, id := range cfg.ids {
-		owner := storage.owners[i]
+		project := storage.projects[i]
 		options := cfg.options[id]
 		gate := writes[id]
-		dir := pinnedFollowerDirectory(owner.dir)
+		dir := pinnedFollowerDirectory(project.active.dir)
 		paths := followFlags(options.FollowFiles)
-		group, e := prepareFollowers(&paths, dir, owner.AppendContext)
+		group, e := prepareFollowers(&paths, dir, project.AppendContext)
 		if e != nil {
 			return nil, fmt.Errorf("project %q: %w", id, e)
 		}
@@ -36,9 +36,10 @@ func prepareProjectFollowers(cfg projectConfig, storage *projectStorage, writes 
 				}
 			}
 		}
+		start := len(all.workers)
 		all.workers = append(all.workers, group.workers...)
 		addJournal := func(path string) error {
-			if err := all.addJournal(path, dir, owner.AppendContext); err != nil {
+			if err := all.addJournal(path, dir, project.AppendContext); err != nil {
 				return fmt.Errorf("project %q: %w", id, err)
 			}
 			journal := all.workers[len(all.workers)-1].(*journalFollower)
@@ -57,6 +58,12 @@ func prepareProjectFollowers(cfg projectConfig, storage *projectStorage, writes 
 		if options.FollowJournal {
 			if err := addJournal(""); err != nil {
 				return nil, err
+			}
+		}
+		if project.original != nil {
+			group := &followers{workers: all.workers[start:]}
+			if err := inheritFollowerProgress(group, pinnedFollowerDirectory(project.original.dir)); err != nil {
+				return nil, fmt.Errorf("project %q: %w", id, err)
 			}
 		}
 	}

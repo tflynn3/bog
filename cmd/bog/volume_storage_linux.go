@@ -78,7 +78,7 @@ func openExpandedStorage(ctx context.Context, primary, extra string, projector *
 	}
 	defer func() { err = errors.Join(err, b.owner.Close()) }()
 
-	pair, err := prepareVolumePair(a, b)
+	pair, err := prepareVolumePair(a, b, "")
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +145,17 @@ func openExpandedStorage(ctx context.Context, primary, extra string, projector *
 	return &servingStorage{active: active, original: historical, activePath: bPath, source: source}, nil
 }
 
-func prepareVolumePair(a, b *lockedVolume) (*volumeMembership, error) {
+func prepareVolumePair(a, b *lockedVolume, projects string) (*volumeMembership, error) {
+	if err := errors.Join(checkProjectRestore(a.root), checkProjectRestore(b.root)); err != nil {
+		return nil, err
+	}
+	if projects == "" {
+		if _, err := a.root.Lstat(projectDirectory); err == nil {
+			return nil, errors.New("shared data directory requires -project-config")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
 	am, err := a.membership()
 	if err != nil {
 		return nil, err
@@ -168,6 +178,9 @@ func prepareVolumePair(a, b *lockedVolume) (*volumeMembership, error) {
 	}
 	if am == nil {
 		return nil, fmt.Errorf("registered original data directory %q is missing its membership record", bm.Original.Path)
+	}
+	if am.Projects != projects {
+		return nil, errors.New("registered shared volume projects differ from startup configuration")
 	}
 	if am.Role != originalVolume {
 		return nil, fmt.Errorf("data directory %q is registered as additional; use %q as -data-dir", a.member.Path, am.Original.Path)

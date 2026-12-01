@@ -109,7 +109,7 @@ type image struct {
 }
 
 // Receipt identifies a verified bundle by its committed row count and the
-// lowercase hexadecimal SHA-256 of its complete bog.backup metadata file.
+// lowercase hexadecimal SHA-256 of its complete metadata or manifest.
 type Receipt struct {
 	Rows          uint64 `json:"rows"`
 	RecoveryPoint string `json:"recovery_point"`
@@ -242,43 +242,51 @@ func restoreBackupWithReceipt(ctx context.Context, bundle, destination string, p
 			return err
 		}
 		defer func() { err = errors.Join(err, src.Close()) }()
-		img, err := inspect(src)
+		img, err := copyVerifiedImage(ctx, src, stage)
 		if err != nil {
 			return err
 		}
-		metadataBytes := int64(len(img.metadata.encode()))
-		files := []struct {
-			name     string
-			min, max int64
-		}{
-			{metadataName, metadataBytes, metadataBytes},
-			{manifestName, 1, manifestLimit},
-			{tailName, img.tailSize(), img.tailSize()},
-		}
-		for _, f := range files {
-			if err := copyRegular(ctx, src, stage, f.name, f.min, f.max); err != nil {
-				return err
-			}
-		}
-		for _, s := range img.Segments {
-			if err := copyRegular(ctx, src, stage, s.Name, s.Size, s.Size); err != nil {
-				return err
-			}
-		}
-		verified, _, err := verifyImage(ctx, stage)
-		if err != nil {
-			return err
-		}
-		if verified.metadata != img.metadata {
-			return corrupt("bundle recovery point changed during restore")
-		}
-		receipt = verified.receipt()
+		receipt = img.receipt()
 		return nil
 	})
 	if err != nil {
 		return Receipt{}, err
 	}
 	return receipt, nil
+}
+
+func copyVerifiedImage(ctx context.Context, src, stage *os.Root) (image, error) {
+	img, err := inspect(src)
+	if err != nil {
+		return image{}, err
+	}
+	metadataBytes := int64(len(img.metadata.encode()))
+	files := []struct {
+		name     string
+		min, max int64
+	}{
+		{metadataName, metadataBytes, metadataBytes},
+		{manifestName, 1, manifestLimit},
+		{tailName, img.tailSize(), img.tailSize()},
+	}
+	for _, f := range files {
+		if err := copyRegular(ctx, src, stage, f.name, f.min, f.max); err != nil {
+			return image{}, err
+		}
+	}
+	for _, s := range img.Segments {
+		if err := copyRegular(ctx, src, stage, s.Name, s.Size, s.Size); err != nil {
+			return image{}, err
+		}
+	}
+	verified, _, err := verifyImage(ctx, stage)
+	if err != nil {
+		return image{}, err
+	}
+	if verified.metadata != img.metadata {
+		return image{}, corrupt("bundle recovery point changed during restore")
+	}
+	return verified, nil
 }
 
 func verifyImage(ctx context.Context, root *os.Root) (image, []bounds, error) {

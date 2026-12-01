@@ -58,11 +58,24 @@ func ExportRecoveryViewWithReceipt(ctx context.Context, view RecoveryView, desti
 }
 
 func exportRecoveryView(ctx context.Context, view RecoveryView, destination string, maxSuffixBytes uint64, publish publisher) (Receipt, error) {
-	if err := ctx.Err(); err != nil {
+	m, err := recoveryViewMetadata(ctx, view, maxSuffixBytes)
+	if err != nil {
 		return Receipt{}, err
 	}
+	if err := publish(ctx, destination, func(stage *os.Root) error {
+		return stageRecoveryView(ctx, stage, view, m)
+	}); err != nil {
+		return Receipt{}, err
+	}
+	return newReceipt(m.committedOrdinal, sha256.Sum256(m.encode())), nil
+}
+
+func recoveryViewMetadata(ctx context.Context, view RecoveryView, maxSuffixBytes uint64) (metadata, error) {
+	if err := ctx.Err(); err != nil {
+		return metadata{}, err
+	}
 	if view == nil {
-		return Receipt{}, errors.New("backup recovery view is required")
+		return metadata{}, errors.New("backup recovery view is required")
 	}
 	point := view.Point()
 	m := metadata{
@@ -71,40 +84,37 @@ func exportRecoveryView(ctx context.Context, view RecoveryView, destination stri
 		tailSum: point.SuffixSHA256, v2: true, committedOrdinal: point.CommittedOrdinal,
 	}
 	if !validSuffixBounds(m.Point, m.committedOrdinal) {
-		return Receipt{}, corrupt("invalid captured recovery point")
+		return metadata{}, corrupt("invalid captured recovery point")
 	}
 	if uint64(m.tailSize()) > maxSuffixBytes {
-		return Receipt{}, fmt.Errorf("backup suffix exceeds limit of %d bytes", maxSuffixBytes)
+		return metadata{}, fmt.Errorf("backup suffix exceeds limit of %d bytes", maxSuffixBytes)
 	}
-	encoded := m.encode()
-	if err := publish(ctx, destination, func(stage *os.Root) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		r, err := view.OpenManifest()
-		if err != nil {
-			return fmt.Errorf("open captured manifest: %w", err)
-		}
-		b, err := readLimited(cancellableReadCloser{contextReader{ctx, r}, r}, manifestLimit)
-		if err != nil {
-			return fmt.Errorf("read captured manifest: %w", err)
-		}
-		generation, err := readManifest(b, m.Point, true)
-		if err != nil {
-			return err
-		}
-		if err := stageGeneration(ctx, stage, view, b, generation); err != nil {
-			return err
-		}
-		if err := exportSuffix(ctx, view, stage, m); err != nil {
-			return err
-		}
-		return writeBytes(stage, metadataName, encoded)
-	}); err != nil {
-		return Receipt{}, err
+	return m, nil
+}
+
+func stageRecoveryView(ctx context.Context, stage *os.Root, view RecoveryView, m metadata) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	sum := sha256.Sum256(encoded)
-	return newReceipt(point.CommittedOrdinal, sum), nil
+	r, err := view.OpenManifest()
+	if err != nil {
+		return fmt.Errorf("open captured manifest: %w", err)
+	}
+	b, err := readLimited(cancellableReadCloser{contextReader{ctx, r}, r}, manifestLimit)
+	if err != nil {
+		return fmt.Errorf("read captured manifest: %w", err)
+	}
+	generation, err := readManifest(b, m.Point, true)
+	if err != nil {
+		return err
+	}
+	if err := stageGeneration(ctx, stage, view, b, generation); err != nil {
+		return err
+	}
+	if err := exportSuffix(ctx, view, stage, m); err != nil {
+		return err
+	}
+	return writeBytes(stage, metadataName, m.encode())
 }
 
 type cancellableReadCloser struct {

@@ -39,3 +39,21 @@ The browser submits a URL-encoded form to `POST /timeline/report` with the searc
 In shared mode, sign in to the root page and select **Incident timeline** to search across every project for which your account has search permission. The combined view is also available at `GET /projects/timeline`. An account with no searchable project receives 403; invalid credentials receive 401. Each project is captured separately as the search runs, so the combined view is not a single simultaneous snapshot across projects. Results show project identity and are ordered by timestamp, project ID, and append order. Context comes from the same project as the match. The newest 100 matches across the combined view are shown.
 
 Watch refreshes the combined search. A failed project scan or resource refusal fails the whole search rather than returning a partial timeline. To download a combined report, select entries from projects for which you have both search and export permission. `POST /projects/timeline/report` checks those grants for every selected project and returns 403 if any is unauthorized. It resolves the selection against a fresh combined window; if an entry has fallen out of that window, it returns 409. The report contains selected entries and their project identities, raw context, and available mapped fields. See [shared mode](shared-mode.md) for configuration and permissions.
+
+
+## Compare event counts
+
+In shared mode, open **Incident timeline** and select **Event counts**, or visit `/projects/timeline/counts`. Choose an OCSF event class, RFC3339 start and end, a positive whole-second bucket width, and a group: project or a field supported by that class. Optional exact filters use the same rules as [event search](ocsf-events.md). For example, after signing in as an account with search access:
+
+```sh
+curl -u analyst --get 'http://127.0.0.1:8080/projects/timeline/counts' \
+  --data-urlencode 'start=2026-01-02T00:00:00Z' \
+  --data-urlencode 'end=2026-01-02T00:03:00Z' \
+  --data-urlencode 'step=60' \
+  --data-urlencode 'class_uid=4002' \
+  --data-urlencode 'group=project'
+```
+
+The HTML table counts matching committed rows in half-open buckets anchored at the start, with at most 120 buckets; the last ends at the requested end. Duplicate appends count separately. Project grouping includes every searchable project, even with zero counts. Field grouping includes observed values after filtering; absent fields have no series. HTTP Activity can also be grouped by `http_request.http_method`.
+
+Select a nonzero count to view original lines for that bucket and series. The drill-down checks current search grants and scans a fresh capture, so its results can differ from the earlier count as data or permissions change. It shows the newest matching lines and indicates truncation. Each project's count comes from its own capture, not a simultaneous installation-wide snapshot. Accounts without a searchable project receive 403; invalid credentials receive 401. Invalid parameters return 400, and resource or work exhaustion can return 503 without a partial table. Project and global search admission limits apply to counts and drill-downs.

@@ -8,11 +8,11 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 
 - Share a private installation across projects with independent send, search, and export permissions.
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart.
-- Import and follow timestamped application log files and Linux journal entries, preserving their original timestamps and lines.
+- Import and follow timestamped application log files and Linux journal entries, preserving their original timestamps and lines; assign local sources to projects in shared mode.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
 - Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, longer incident codes, and newly acknowledged logs. Eight-byte probes can distinguish longer codes even when their seven-byte fragments are common.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
-- Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats without rebuilding Bog.
+- Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats without rebuilding Bog, including per-project mappings in shared mode.
 - Reconstruct an incident across local sources or authorized shared projects in a browser timeline, inspect neighboring raw lines and mapped fields, and download selected entries as an offline HTML report.
 - Inspect database status, search history, and follow newly committed rows in the browser. Shared-mode monitors can view installation status without project access.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
@@ -71,7 +71,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 
 For two-directory setup and its operational limits, see [local volume expansion](docs/guides/local-volumes.md). Backup subcommands use `bog backup -url URL -name NAME`, `bog verify-backup -backup BUNDLE`, and `bog restore-backup -backup BUNDLE -dest DIRECTORY`; see the backup guide for the complete procedure.
 
-To import existing lines and follow new ones, see the [source following guide](docs/guides/source-following.md) for input formats, checkpoints, and recovery.
+To import existing lines and follow new ones, see the [source following guide](docs/guides/source-following.md) for input formats, project assignments, checkpoints, and recovery.
 
 ## HTTP & OCSF Query API
 

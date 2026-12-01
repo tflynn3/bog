@@ -49,6 +49,12 @@ curl -u analyst 'http://127.0.0.1:8080/projects/operations/query?start=2025-01-0
 
 Open <http://127.0.0.1:8080/> and sign in as an account with search permission to use the project browser. The [incident timeline guide](incident-timeline.md) describes timeline searches and reports. Sign in as the operator to view installation status, or run `curl -u operator http://127.0.0.1:8080/statusz` and enter the password when prompted. See [monitoring](monitoring.md) for the status fields and response behavior.
 
+## Project sources and mappings
+
+Use `project_options` in the same configuration file to assign local application files and journals to individual projects. Each follower writes to its project's history and keeps its checkpoint with that project. See [source following](source-following.md#assign-sources-to-shared-projects) for a configuration example, input requirements, and recovery guidance.
+
+A project can also set `"ocsf_mappings": "/path/to/mappings.json"` in its options. The rules apply to that project's retained and incoming rows; other projects use their own mappings or built-in projections. See [local OCSF mappings](ocsf-mappings.md) for the file format and restart behavior.
+
 ## Operational limits
 
-Shared mode requires a literal loopback address and numeric port. It cannot be combined with `-additional-data-dir`, `-check-storage`, `-storage-check-format`, `-export-stopped`, `-verify-upgrade-from`, `-backup-dir`, `-follow-file`, `-follow-journal`, `-journal-file`, or `-ocsf-mappings`. Shared `GET /statusz` provides installation-wide status to monitor accounts. Standalone `/ready`, `/metrics`, `/checkpointz`, and backup routes are not exposed in shared mode. Built-in event projections remain available. Shared owners share query and ingest admission resources, so capacity pressure in one project can affect others. Plan for the limits described in the [system architecture](../architecture/SYSTEM.md).
+Shared mode requires a literal loopback address and numeric port. It cannot be combined with `-additional-data-dir`, `-check-storage`, `-storage-check-format`, `-export-stopped`, `-verify-upgrade-from`, `-backup-dir`, `-follow-file`, `-follow-journal`, `-journal-file`, or `-ocsf-mappings`. Shared `GET /statusz` provides installation-wide status to monitor accounts. Standalone `/ready`, `/metrics`, `/checkpointz`, and backup routes are not exposed in shared mode. Built-in event projections remain available, and project options can supply local mappings and followers. Shared owners share query and ingest admission resources, so capacity pressure in one project can affect others. Plan for the limits described in the [system architecture](../architecture/SYSTEM.md).

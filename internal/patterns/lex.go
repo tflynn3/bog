@@ -14,6 +14,7 @@ const (
 
 type token struct {
 	text    string
+	start   uint16
 	capture bool
 	dotted  bool
 }
@@ -24,24 +25,26 @@ func tokenize(line string, dst *[maxTokens]token) ([]token, bool) {
 	if len(line) > maxLine {
 		return nil, false
 	}
+	end := len(line)
 	line = message(line)
 	n := 0
-	write := func(s string, capture bool) bool {
+	write := func(s string, start int, capture bool) bool {
 		if n == len(dst) {
 			return false
 		}
-		dst[n] = token{text: s, capture: capture, dotted: capture && dottedPair(s)}
+		dst[n] = token{text: s, start: uint16(start), capture: capture, dotted: capture && dottedPair(s)}
 		n++
 		return true
 	}
 	for len(line) != 0 {
+		start := end - len(line)
 		r, width := utf8.DecodeRuneInString(line)
 		if unicode.IsSpace(r) {
 			line = line[width:]
 			continue
 		}
 		if r < utf8.RuneSelf && punctuation(byte(r)) {
-			if !write(line[:1], false) {
+			if !write(line[:1], start, false) {
 				return nil, false
 			}
 			line = line[1:]
@@ -60,9 +63,10 @@ func tokenize(line string, dst *[maxTokens]token) ([]token, bool) {
 		value := n > 0 && dst[n-1].text == "="
 		// A named prefix on a generated identifier is part of the shape.
 		if prefix, suffix, ok := strings.Cut(word, "_"); ok && letters(prefix) && suffix != "" && digit(suffix[0]) {
-			if !write(word[:len(prefix)+1], false) {
+			if !write(word[:len(prefix)+1], start, false) {
 				return nil, false
 			}
+			start += len(prefix) + 1
 			word = suffix
 			value = true
 		}
@@ -70,19 +74,21 @@ func tokenize(line string, dst *[maxTokens]token) ([]token, bool) {
 		// an address is a separator and the complete address is a field.
 		if slash := strings.LastIndexByte(word, '/'); slash >= 0 && isIPv4(word[slash+1:]) {
 			host := word[:slash]
-			if host != "" && !write(host, true) {
+			if host != "" && !write(host, start, true) {
 				return nil, false
 			}
-			if !write(word[slash:slash+1], false) {
+			if !write(word[slash:slash+1], start+slash, false) {
 				return nil, false
 			}
 			word = word[slash+1:]
+			start += slash + 1
 			value = true
 		}
-		if !write(word, value || variableWord(word)) {
+		if !write(word, start, value || variableWord(word)) {
 			return nil, false
 		}
 	}
+	// Offsets are relative to the original line, including any envelope.
 	return dst[:n], n > 0
 }
 

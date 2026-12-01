@@ -65,7 +65,14 @@ For a shared backup, restore to a fresh service-owned 0700 directory, or supply 
 ./bog -data-dir ./restored-data -project-config ./restored-data/projects.json -addr 127.0.0.1:8080
 ```
 
-For a shared backup from two registered directories, prepare a second fresh 0700 path on the desired local filesystem and add `-additional-data-dir ./restored-extra` to both commands. Use both restored paths in the same roles on subsequent starts. After an interrupted restore, retry with the same bundle and the same destinations. An incomplete restore prevents the listener from opening until publication finishes.
+For a shared backup from two registered directories, use two fresh service-owned destinations on the desired local filesystems:
+
+```sh
+./bog restore-backup -backup ./shared-001 -dest ./restored-data -additional-data-dir ./restored-extra
+./bog -data-dir ./restored-data -additional-data-dir ./restored-extra -project-config ./restored-data/projects.json -addr 127.0.0.1:8080
+```
+
+Use both restored paths in the same roles on subsequent starts. After an interrupted restore, retry with the same bundle and the same destinations. An incomplete restore prevents the listener from opening until publication finishes.
 
 Compare the verification and restore receipts with the source receipt. Use a trusted bundle and verify it on the destination host. Ensure the restored directories and their parents are accessible to the service user. Arrange separately for logs that arrived after the recovery point. Start a fresh paginated query after restart or restore because cursors belong to the issuing process.
 

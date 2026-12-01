@@ -17,7 +17,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Inspect database status, search history, and follow newly committed rows in the browser. Shared-mode monitors can view installation status and project admission counters without project access.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
 - Expand a searchable history onto a second local directory while retaining access to older rows.
-- Create and verify a single-directory live backup and restore it on another Linux host; check storage prerequisites and verify a stopped copy before a v1.23.0 upgrade.
+- Back up and restore a shared installation, including both registered directories, project settings and mappings; standalone live backup supports one directory.
 
 ## Quickstart
 
@@ -111,7 +111,7 @@ The root page shows health, write and event-search status, checkpoint compressio
 
 Use a trusted, service-owned local filesystem and parent directory supporting advisory locking, atomic rename, file and directory sync, and powersafe overwrite. Keep the entire data directory together. Bog acquires an exclusive lock and validates durable authority before listening; it selects a retained generation and committed WAL suffix, advances checkpoints during ingest, and pins captures through query delivery. On restart it validates committed data before discarding incomplete trailing bytes. A drain failure keeps the lock until process exit.
 
-To expand onto a second local directory, follow the [local volume expansion guide](docs/guides/local-volumes.md). Both registered directories are required at startup; live backup, stopped export, and upgrade verification do not support a multi-volume database.
+To expand onto a second local directory, follow the [local volume expansion guide](docs/guides/local-volumes.md). Both registered directories are required at startup. Shared live backups cover both; standalone multi-volume live backup, stopped export, and upgrade verification are unavailable.
 
 For live backup, verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
 

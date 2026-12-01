@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Patterns · Bog</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+<main>
+  <nav><a href="{{.Prefix}}/">Bog home</a></nav>
+  <h1>Patterns</h1>
+  <p>Explore recurring patterns and inferred fields from your logs.</p>
+  <section aria-labelledby="pattern-search-heading">
+    <h2 id="pattern-search-heading">Search inferred fields</h2>
+    <form id="pattern-search-form" method="get" action="{{.Prefix}}/patterns">
+      <div class="event-filters">
+        <label>Start (UTC) <input name="start" value="{{.Start}}" placeholder="2026-01-02T00:00:00Z" required></label>
+        <label>End (UTC) <input name="end" value="{{.End}}" placeholder="2026-01-02T00:01:00Z" required></label>
+        <label>Limit <input name="limit" type="number" min="1" value="{{.Limit}}"></label>
+        <label>Pattern
+          <select name="pattern">
+            <option value="">All patterns</option>
+            {{range .Patterns}}<option value="{{.ID}}"{{if eq .ID $.Pattern}} selected{{end}}>{{.Label}}</option>{{end}}
+          </select>
+        </label>
+        <label>Inferred field
+          <select name="field">
+            <option value="">Any field</option>
+            {{range .Patterns}}{{$pattern := .}}<optgroup label="{{.Label}}">
+              {{range .Fields}}<option value="{{.ID}}"{{if and (eq $pattern.ID $.Pattern) (eq .ID $.Field)}} selected{{end}}>{{.Label}} ({{.Type}}, inferred)</option>{{end}}
+            </optgroup>{{end}}
+          </select>
+        </label>
+        <label>Operator
+          <select name="op">
+            <option value="eq"{{if eq .Op "eq"}} selected{{end}}>Equals</option>
+            <option value="gte"{{if eq .Op "gte"}} selected{{end}}>Integer at least</option>
+          </select>
+        </label>
+        <label>Value <input name="value" value="{{.Value}}"></label>
+      </div>
+      <button type="submit">Search patterns</button>
+    </form>
+    <p id="pattern-status" role="status">{{.Status}}</p>
+  </section>
+  <section aria-labelledby="patterns-heading">
+    <h2 id="patterns-heading">Inferred patterns and fields</h2>
+    {{range .Patterns}}
+    <article class="pattern-catalog-entry">
+      <h3>{{.Label}}</h3>
+      <ul>{{range .Fields}}<li>{{.Label}} ({{.Type}}, inferred)</li>{{else}}<li>No inferred fields.</li>{{end}}</ul>
+    </article>
+    {{else}}<p>No patterns available.</p>{{end}}
+  </section>
+  <section aria-labelledby="pattern-results-heading">
+    <h2 id="pattern-results-heading">Results</h2>
+    {{range .Rows}}
+    <article class="pattern-result">
+      <p><time>{{.TS}}</time> · Pattern: {{.Pattern}}</p>
+      <dl>{{range .Fields}}<dt>{{.ID}} ({{.Type}}, inferred)</dt><dd>{{.Value}}</dd>{{end}}</dl>
+      <h3>Exact raw line</h3>
+      <pre>{{.Line}}</pre>
+    </article>
+    {{else}}<p>No matching rows.</p>{{end}}
+  </section>
+</main>
+</body>
+</html>

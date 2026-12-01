@@ -34,3 +34,14 @@ td { white-space: pre-wrap; overflow-wrap: anywhere; }
   .database-status dt:not(:first-child) { margin-top: .5rem; }
   .event-detail:not([hidden]) { grid-template-columns: 1fr; }
 }
+
+#pattern-search-form { display: grid; justify-items: start; gap: 1rem; }
+#pattern-status:empty { margin: 0; }
+.pattern-catalog-entry, .pattern-result { overflow-wrap: anywhere; }
+.pattern-catalog-entry + .pattern-catalog-entry, .pattern-result + .pattern-result { border-top: 1px solid #d6dee3; }
+.pattern-result dt { font-weight: 600; }
+.pattern-result dd { margin: 0 0 .5rem; }
+.pattern-result pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 40rem) {
+  #pattern-search-form .event-filters, #pattern-search-form label { width: 100%; }
+}

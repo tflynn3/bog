@@ -41,6 +41,7 @@ type segmentIndexBuilder struct {
 	events      bool
 	projector   *ingest.EventProjector
 	cache       func() (*os.File, error)
+	eventDir    *os.File
 	scratch     checkpoint.BlockScratch
 	postings    []ingest.Posting
 }
@@ -56,8 +57,11 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 	var rebuildEvents bool
 	eventDir := b.dir
 	if b.events {
+		if b.eventDir != nil {
+			eventDir = b.eventDir
+		}
 		header = s.eventHeader(b.projector.MappingIdentity())
-		valid, err := s.loadEvents(ctx, b.dir, b.nextOrdinal, header)
+		valid, err := s.loadEvents(ctx, eventDir, b.nextOrdinal, header)
 		if err != nil {
 			return segmentError(s.name, err)
 		}
@@ -84,6 +88,13 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 		}
 	}
 	return nil
+}
+
+func (b *segmentIndexBuilder) addEvent(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) {
+	if event, ok := b.projector.Project(string(line)); ok {
+		offset, skip := pos.Coordinates()
+		b.postings = event.AppendPostings(b.postings, row.Time, row.Ordinal, offset, skip, 0)
+	}
 }
 
 func (s *segment) eventHeader(mappingIdentity [sha256.Size]byte) [eventHeaderSize]byte {
@@ -236,7 +247,11 @@ func removeEventArtifact(dir *os.File, name string) (bool, error) {
 
 // PruneEventIndexes reclaims stage files and sidecars whose segments have
 // drained and been reclaimed. Call under the runtime directory owner's lock.
-func PruneEventIndexes(ctx context.Context, dir *os.File) (err error) {
+func PruneEventIndexes(ctx context.Context, dir *os.File) error {
+	return pruneEventIndexes(ctx, dir, dir)
+}
+
+func pruneEventIndexes(ctx context.Context, dir, source *os.File) (err error) {
 	scan, _, err := openPinnedDirectory(dir)
 	if err != nil {
 		return err
@@ -267,7 +282,7 @@ func PruneEventIndexes(ctx context.Context, dir *os.File) (err error) {
 				continue
 			}
 			if !stage {
-				f, _, err := openRegular(dir, base)
+				f, _, err := openRegular(source, base)
 				if err == nil {
 					if err := f.Close(); err != nil {
 						return err
@@ -294,17 +309,18 @@ func PruneEventIndexes(ctx context.Context, dir *os.File) (err error) {
 }
 
 type eventSegmentSource struct {
-	seg *segment
-	dir *os.File
+	seg    *segment
+	dir    *os.File
+	events segmentEvents
 }
 
 func (s eventSegmentSource) ReadAt(b []byte, off int64) (n int, err error) {
-	f, stat, err := openRegular(s.seg.events.dir, s.seg.name+eventIndexSuffix)
+	f, stat, err := openRegular(s.events.dir, s.seg.name+eventIndexSuffix)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	if !sameSegment(s.seg.events.stat, stat) {
+	if !sameSegment(s.events.stat, stat) {
 		return 0, corrupt(s.seg.name, "event index changed after acquisition")
 	}
 	return f.ReadAt(b, off)
@@ -347,8 +363,12 @@ func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *stor
 		return &ExpiredError{ID: r.info.ID}
 	}
 	g.refs.Add(1)
+	mapping := r.mapping
+	if mapping.cache != nil {
+		mapping.cache.retain()
+	}
 	r.mu.Unlock()
-	defer func() { err = errors.Join(err, g.release()) }()
+	defer func() { err = errors.Join(err, g.release(), mapping.cache.release()) }()
 	scratch := checkpoint.NewIndexedBlockScratch(work)
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
@@ -358,11 +378,12 @@ func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *stor
 			return err
 		}
 		s := &g.segments[i]
-		if s.events.count == 0 || s.hi.Before(start) || !s.lo.Before(end) {
+		events := mapping.segment(s, i)
+		if events.count == 0 || s.hi.Before(start) || !s.lo.Before(end) {
 			continue
 		}
-		source := eventSegmentSource{seg: s, dir: g.dir}
-		run := ingest.EventRun{Reader: source, Base: int64(eventHeaderSize), Count: s.events.count,
+		source := eventSegmentSource{seg: s, dir: g.dir, events: events}
+		run := ingest.EventRun{Reader: source, Base: int64(eventHeaderSize), Count: events.count,
 			Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
 				return source.load(p, work, &scratch)
 			},
@@ -385,19 +406,29 @@ func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (er
 		return os.ErrClosed
 	}
 	g.refs.Add(1)
+	mapping := r.mapping
+	if mapping.cache != nil {
+		mapping.cache.retain()
+	}
 	r.mu.Unlock()
-	defer func() { err = errors.Join(err, g.release()) }()
+	defer func() { err = errors.Join(err, g.release(), mapping.cache.release()) }()
 	m, _, err := readManifest(g.dir, checkpoint.GenerationManifestName(id))
 	if err != nil {
 		return err
 	}
-	previous := make(map[string]*segment, len(g.segments))
+	previous := make(map[string]int, len(g.segments))
 	for i := range g.segments {
 		s := &g.segments[i]
-		previous[s.name] = s
+		previous[s.name] = i
 	}
 	var buf []byte
 	builder := segmentIndexBuilder{dir: g.dir, nextOrdinal: m.NextOrdinal, events: true, projector: g.projector}
+	eventDir := g.dir
+	if mapping.cache != nil {
+		builder.projector = mapping.cache.projector
+		eventDir = mapping.cache.dir
+		builder.eventDir = eventDir
+	}
 	for _, meta := range m.Segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -406,16 +437,17 @@ func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (er
 		if !ok {
 			return corrupt(meta.Name, "invalid index source digest")
 		}
-		if old := previous[meta.Name]; old != nil && old.digest == sum {
-			if old.events.count == 0 {
+		if i, ok := previous[meta.Name]; ok && g.segments[i].digest == sum {
+			events := mapping.segment(&g.segments[i], i)
+			if events.count == 0 {
 				continue
 			}
-			f, info, err := openRegular(g.dir, meta.Name+eventIndexSuffix)
+			f, info, err := openRegular(eventDir, meta.Name+eventIndexSuffix)
 			if err == nil {
 				if err := f.Close(); err != nil {
 					return err
 				}
-				if sameSegment(old.events.stat, info) {
+				if sameSegment(events.stat, info) {
 					continue
 				}
 			} else if !errors.Is(err, os.ErrNotExist) {

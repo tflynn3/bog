@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"bog/internal/checkpoint"
+	"bog/internal/history"
 	"bog/internal/ingest"
 )
 
@@ -38,7 +39,13 @@ func projectVolumeKey(ids []string) string {
 	return strings.Join(sorted, ",")
 }
 
-func openProjectVolumes(ctx context.Context, primary, extra string, ids []string, projectors map[string]*ingest.EventProjector) (_ *projectStorage, err error) {
+func openProjectVolumes(ctx context.Context, primary, extra string, ids []string, projectors map[string]*ingest.EventProjector) (*projectStorage, error) {
+	return openProjectVolumesWithMappings(ctx, primary, extra, ids, func([]string) (map[string]*ingest.EventProjector, error) {
+		return projectors, nil
+	})
+}
+
+func openProjectVolumesWithMappings(ctx context.Context, primary, extra string, ids []string, load projectMappingLoader) (_ *projectStorage, err error) {
 	path, err := canonicalVolumePath(primary)
 	if err != nil {
 		return nil, err
@@ -71,9 +78,14 @@ func openProjectVolumes(ctx context.Context, primary, extra string, ids []string
 		if err := requireUnregisteredProjectRoot(a.root); err != nil {
 			return nil, err
 		}
+		projectors, selected, err := s.loadMappingSelections(ids, load)
+		if err != nil {
+			return nil, err
+		}
 		if err := s.openSingleProjects(ctx, ids, projectors); err != nil {
 			return nil, err
 		}
+		s.initMappingBuilds(ctx, ids, selected)
 		return s, nil
 	}
 
@@ -89,9 +101,19 @@ func openProjectVolumes(ctx context.Context, primary, extra string, ids []string
 		return nil, fmt.Errorf("lock additional shared data directory: %w", err)
 	}
 	s.additional = b
-	if err := s.openPairedProjects(ctx, ids, projectors); err != nil {
+	key := projectVolumeKey(ids)
+	membership, err := prepareVolumePair(a, b, key)
+	if err != nil {
 		return nil, err
 	}
+	projectors, selected, err := s.loadMappingSelections(ids, load)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.openPairedProjects(ctx, ids, projectors, key, membership); err != nil {
+		return nil, err
+	}
+	s.initMappingBuilds(ctx, ids, selected)
 	return s, errors.Join(a.checkPath(), b.checkPath())
 }
 
@@ -133,6 +155,9 @@ func (s *projectStorage) openSingleProjects(ctx context.Context, ids []string, p
 		if err != nil {
 			return fmt.Errorf("open project %q: %w", id, err)
 		}
+		if err := recoverProjectMappingCaches(ctx, v.root); err != nil {
+			return fmt.Errorf("recover project %q mapping caches: %w", id, errors.Join(err, v.owner.Close()))
+		}
 		owner, err := recoverRetainedOwner(ctx, v.owner, budget, nil, nil, projectors[id])
 		if err = errors.Join(err, v.owner.Close()); err != nil {
 			return fmt.Errorf("recover project %q: %w", id, err)
@@ -146,13 +171,10 @@ func (s *projectStorage) openSingleProjects(ctx context.Context, ids []string, p
 	return nil
 }
 
-func (s *projectStorage) openPairedProjects(ctx context.Context, ids []string, projectors map[string]*ingest.EventProjector) (err error) {
+func (s *projectStorage) openPairedProjects(ctx context.Context, ids []string, projectors map[string]*ingest.EventProjector,
+	key string, membership *volumeMembership,
+) (err error) {
 	a, b := s.primary, s.additional
-	key := projectVolumeKey(ids)
-	membership, err := prepareVolumePair(a, b, key)
-	if err != nil {
-		return err
-	}
 	catalog, err := readProjectVolumeCatalog(b.root, ids)
 	if err != nil {
 		return err
@@ -325,6 +347,9 @@ func recoverProjectVolume(ctx context.Context, root *lockedVolume, ns *os.File, 
 			return recoveredProjectVolume{}, err
 		}
 	}
+	if err := recoverProjectMappingCaches(ctx, v.root); err != nil {
+		return recoveredProjectVolume{}, err
+	}
 	owner, err := recoverVolume(ctx, v, budget, projector, historical, spool)
 	if err != nil {
 		return recoveredProjectVolume{}, err
@@ -333,6 +358,19 @@ func recoverProjectVolume(ctx context.Context, root *lockedVolume, ns *os.File, 
 		return recoveredProjectVolume{}, errors.Join(err, closeStartupStorage(owner))
 	}
 	return recoveredProjectVolume{volume: v, retained: owner}, nil
+}
+
+// Runtime caches can exist only after activation of the writable authority.
+// An unactivated restore image is verified with its exact file set intact.
+func recoverProjectMappingCaches(ctx context.Context, root *os.Root) error {
+	for _, name := range []string{"bog.authority", "bog.wal"} {
+		if _, err := root.Lstat(name); err == nil {
+			return history.RecoverMappingCaches(ctx, root)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func lockProjectVolume(parent *lockedVolume, ns *os.File, id string, create bool) (_ *lockedVolume, err error) {

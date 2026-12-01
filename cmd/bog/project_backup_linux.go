@@ -4,8 +4,10 @@ package main
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -48,14 +50,23 @@ func (s *projectStorage) exportBackup(ctx context.Context, destination string, i
 		}
 	}()
 
-	// Holding this lock stops only WAL appends. Maintenance may replace an
-	// authority, but cannot change its committed ordinal while the cut is
-	// taken. Each pin owns the generation and matching suffix.
+	// Hold off appends and mapping publication while taking the cut. Each
+	// pin owns the generation and matching suffix even if maintenance
+	// replaces an authority without changing its committed ordinal.
+	settings.Mappings = maps.Clone(settings.Mappings)
+	if settings.Mappings == nil {
+		settings.Mappings = make(map[string][]byte)
+	}
+	var runtimeMappings []string
 	s.capture.Lock()
 	err = func() error {
 		defer s.capture.Unlock()
 		for _, i := range order {
 			project := s.projects[i]
+			if project.mapping.active != nil {
+				settings.Mappings[ids[i]] = project.mapping.active
+				runtimeMappings = append(runtimeMappings, ids[i])
+			}
 			owners := []*retained{project.active}
 			if project.original != nil {
 				owners = []*retained{project.original, project.active}
@@ -73,6 +84,10 @@ func (s *projectStorage) exportBackup(ctx context.Context, destination string, i
 	if err != nil {
 		return backup.Receipt{}, err
 	}
+	settings.Config, err = backupMappingConfig(settings.Config, runtimeMappings)
+	if err != nil {
+		return backup.Receipt{}, err
+	}
 
 	projects := make([]backup.SharedProject, 0, len(order))
 	for n, i := range order {
@@ -86,6 +101,32 @@ func (s *projectStorage) exportBackup(ctx context.Context, destination string, i
 		projects = append(projects, project)
 	}
 	return backup.ExportShared(ctx, destination, volumes, projects, settings, wal.MaxTailBytes)
+}
+
+func backupMappingConfig(data []byte, runtimeMappings []string) ([]byte, error) {
+	if len(runtimeMappings) == 0 {
+		return data, nil
+	}
+	file, err := decodeProjectConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	if file.Options == nil {
+		file.Options = make(map[string]projectOptions)
+	}
+	changed := false
+	for _, id := range runtimeMappings {
+		options := file.Options[id]
+		if options.OCSFMappings == "" {
+			options.OCSFMappings = restoredMappings + "/" + id + ".json"
+			file.Options[id] = options
+			changed = true
+		}
+	}
+	if !changed {
+		return data, nil
+	}
+	return json.Marshal(file, json.Deterministic(true))
 }
 
 func backupVolume(m volumeMember) backup.SharedVolume {

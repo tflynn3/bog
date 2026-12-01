@@ -10,6 +10,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,11 +33,12 @@ type eventSpool interface {
 	Truncate(int64) error
 }
 
-// Event postings are private derived data, one spool per WAL inode. The
-// capture file owns the spool until all references to that inode drain.
+// The selected WAL and each capture own separate references to the spool.
+// A mapping change can retire postings without retiring the raw WAL inode.
 type eventTail struct {
 	file eventSpool
 	end  int64 // first unused byte, under the WAL I/O mutex
+	refs atomic.Int64
 }
 
 func (l *Log) openEventTail() (*eventTail, error) {
@@ -62,7 +64,9 @@ func openEventTail(dir *os.File, root *os.Root) (*eventTail, error) {
 	if err := errors.Join(f.Chmod(0600), removeStage(root, name)); err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
-	return &eventTail{file: f}, nil
+	tail := &eventTail{file: f}
+	tail.refs.Store(1)
+	return tail, nil
 }
 
 func eventSpoolCreateError(err error) error {
@@ -75,10 +79,16 @@ func eventSpoolCreateError(err error) error {
 }
 
 func (t *eventTail) close() error {
-	if t == nil {
+	if t == nil || t.refs.Add(-1) != 0 {
 		return nil
 	}
 	return t.file.Close()
+}
+
+func (t *eventTail) retain() {
+	if t != nil {
+		t.refs.Add(1)
+	}
 }
 
 // EnableEventSearch rebuilds the derived index for the selected, validated
@@ -168,6 +178,7 @@ func (l *Log) enableEventSearch(ctx context.Context, openTail func() (*eventTail
 // A writer reuses its scratch across frames. Neither a failed append nor a
 // failed tail replacement can publish its prepared posting ranges.
 type eventTailWriter struct {
+	ctx       context.Context
 	projector *ingest.EventProjector
 	tail      *eventTail
 	next      int64
@@ -186,6 +197,11 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 			continue
 		}
 		add := func(row store.Row) error {
+			if w.ctx != nil {
+				if err := w.ctx.Err(); err != nil {
+					return err
+				}
+			}
 			if event, ok := w.projector.Project(row.Line); ok {
 				f.eventRowBytes = max(f.eventRowBytes, len(line))
 				w.rows = event.AppendPostings(w.rows, row.TS, ordinal,

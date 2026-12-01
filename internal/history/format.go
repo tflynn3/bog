@@ -166,6 +166,7 @@ func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation,
 }
 
 type validationOptions struct {
+	eventDir   *os.File
 	eventCache func() (*os.File, error)
 	search     bool
 	events     bool

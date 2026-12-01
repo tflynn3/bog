@@ -45,6 +45,7 @@ type retained struct {
 	// Opens after the WAL publishes its derived postings. Event search, append,
 	// and compaction share this gate. Raw captures are available independently.
 	eventIndexReady atomic.Bool
+	maintenance     sync.Mutex // serializes checkpoint work and runtime mapping builds
 
 	// mu pairs the installed catalog generation with the WAL selector and
 	// protects view ownership and maintenance status.

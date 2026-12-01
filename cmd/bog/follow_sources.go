@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"bog/internal/store"
 )
@@ -48,6 +49,20 @@ type sourceDescriptor struct {
 	position  followPosition
 }
 type sourceCommit func(context.Context, []byte, []store.Row) error
+
+const followPoll = 200 * time.Millisecond
+
+func waitForFollowPoll(ctx context.Context) bool {
+	timer := time.NewTimer(followPoll)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 type sourceWorker interface {
 	run(context.Context) error
 	close() error

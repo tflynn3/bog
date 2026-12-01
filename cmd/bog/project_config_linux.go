@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"unicode"
@@ -31,10 +32,11 @@ type projectConfigFile struct {
 }
 
 type projectOptions struct {
-	FollowFiles    []string       `json:"follow_files"`
-	FollowJournals []string       `json:"follow_journals"`
-	FollowJournal  projectMonitor `json:"follow_journal"`
-	OCSFMappings   string         `json:"ocsf_mappings"`
+	FollowFiles      []string                `json:"follow_files"`
+	FollowJournals   []string                `json:"follow_journals"`
+	FollowJournal    projectMonitor          `json:"follow_journal"`
+	OCSFMappings     string                  `json:"ocsf_mappings"`
+	WriteConcurrency projectWriteConcurrency `json:"write_concurrency"`
 }
 
 type projectAccount struct {
@@ -54,6 +56,19 @@ func (m *projectMonitor) UnmarshalJSON(data []byte) error {
 	default:
 		return errors.New("monitor must be a boolean")
 	}
+	return nil
+}
+
+// Zero represents omission. JSON must explicitly supply one of the three
+// supported integer limits.
+type projectWriteConcurrency int
+
+func (c *projectWriteConcurrency) UnmarshalJSON(data []byte) error {
+	n, err := strconv.Atoi(string(data))
+	if err != nil || n < 1 || n > 3 {
+		return errors.New("write_concurrency must be an integer from 1 to 3")
+	}
+	*c = projectWriteConcurrency(n)
 	return nil
 }
 

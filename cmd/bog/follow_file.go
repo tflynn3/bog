@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"syscall"
-	"time"
 	"unicode/utf8"
 
 	"bog/internal/store"
@@ -18,11 +17,11 @@ import (
 )
 
 const followMaxLine = 256 << 10
-const followPoll = 200 * time.Millisecond
 
 type fileFollower struct {
-	source sourceDescriptor
-	commit sourceCommit
+	source    sourceDescriptor
+	commit    sourceCommit
+	writeGate *projectWriteGate
 }
 
 func (f *fileFollower) close() error { return f.source.file.Close() }
@@ -57,14 +56,8 @@ func (f *fileFollower) follow(ctx context.Context) error {
 			if len(buf) > followMaxLine {
 				return fmt.Errorf("line at byte %d exceeds %d bytes", d.position.Offset, followMaxLine)
 			}
-			timer := time.NewTimer(followPoll)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
+			if !waitForFollowPoll(ctx) {
 				return nil
-			case <-timer.C:
 			}
 			continue
 		}
@@ -89,38 +82,54 @@ func (f *fileFollower) follow(ctx context.Context) error {
 		if _, err = store.DecodeIngest(payload); err != nil {
 			return fmt.Errorf("invalid record at byte %d: %w", d.position.Offset, err)
 		}
-		old := d.position
-		pending := old
-		pending.Pending = true
-		pending.End = old.Offset + int64(i) + 1
-		if err = writeFollowPosition(d.statePath, pending); err != nil {
-			return fmt.Errorf("publish pending checkpoint; operator recovery required: %w", err)
-		}
-		// Once pending is durable, finish the admitted commit even during shutdown.
-		err = f.commit(context.Background(), payload, []store.Row{row})
+		retry, err := f.appendLine(ctx, payload, row, d.position.Offset+int64(i)+1)
 		if err != nil {
-			if errors.Is(err, wal.ErrUncertain) {
-				return fmt.Errorf("ambiguous append; pending checkpoint requires operator recovery: %w", err)
-			}
-			if e := writeFollowPosition(d.statePath, old); e != nil {
-				return fmt.Errorf("restore checkpoint after refusal; operator recovery required: %w", errors.Join(err, e))
-			}
-			if errors.Is(err, wal.ErrCapacity) || errors.Is(err, syscall.ENOSPC) {
-				select {
-				case <-ctx.Done():
-					return nil
-				case <-time.After(followPoll):
-					continue
-				}
-			}
-			return fmt.Errorf("append refused: %w", err)
+			return err
 		}
-		next := old
-		next.Offset = pending.End
-		if err = writeFollowPosition(d.statePath, next); err != nil {
-			return fmt.Errorf("committed append but checkpoint publication failed; operator recovery required: %w", err)
+		if retry && !waitForFollowPoll(ctx) {
+			return nil
 		}
-		d.position = next
 	}
 	return nil
+}
+
+// appendLine returns retry for a proven refusal, leaving the offset unchanged.
+func (f *fileFollower) appendLine(ctx context.Context, payload []byte, row store.Row, end int64) (bool, error) {
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if f.writeGate != nil {
+		if !f.writeGate.TryAcquire() {
+			return true, nil
+		}
+		defer f.writeGate.Release()
+	}
+	d := &f.source
+	old := d.position
+	pending := old
+	pending.Pending = true
+	pending.End = end
+	if err := writeFollowPosition(d.statePath, pending); err != nil {
+		return false, fmt.Errorf("publish pending checkpoint; operator recovery required: %w", err)
+	}
+	// Once pending is durable, finish the admitted commit even during shutdown.
+	if err := f.commit(context.Background(), payload, []store.Row{row}); err != nil {
+		if errors.Is(err, wal.ErrUncertain) {
+			return false, fmt.Errorf("ambiguous append; pending checkpoint requires operator recovery: %w", err)
+		}
+		if restoreErr := writeFollowPosition(d.statePath, old); restoreErr != nil {
+			return false, fmt.Errorf("restore checkpoint after refusal; operator recovery required: %w", errors.Join(err, restoreErr))
+		}
+		if errors.Is(err, wal.ErrCapacity) || errors.Is(err, syscall.ENOSPC) {
+			return true, nil
+		}
+		return false, fmt.Errorf("append refused: %w", err)
+	}
+	next := old
+	next.Offset = end
+	if err := writeFollowPosition(d.statePath, next); err != nil {
+		return false, fmt.Errorf("committed append but checkpoint publication failed; operator recovery required: %w", err)
+	}
+	d.position = next
+	return false, nil
 }

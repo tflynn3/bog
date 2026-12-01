@@ -109,17 +109,30 @@ func TestInstallationStatusViews(t *testing.T) {
 	}{
 		{
 			name: "ready", write: "Ready", raw: "Ready", events: "Ready", available: "8192", rss: "65536",
-			snapshot: InstallationStatus{WriteReady, RawSearchReady, EventSearchReady, new(uint64(8192)), new(uint64(65536)), 268435456},
+			snapshot: InstallationStatus{
+				WriteStatus: WriteReady, RawSearchStatus: RawSearchReady, EventSearchStatus: EventSearchReady,
+				FilesystemAvailableBytes: new(uint64(8192)), ResidentMemoryBytes: new(uint64(65536)), ResidentMemoryBudgetBytes: 268435456,
+				ProjectLimits: map[string]ProjectLimits{
+					"a": {Writes: ProjectWriteStatus{Limit: new(1), InFlight: 1, AtLimit: true, Refused: 3}},
+					"b": {Writes: ProjectWriteStatus{}},
+				},
+			},
 		},
 		{
 			name: "full and partial", write: "Disk full. Free space to resume writes.", raw: "Ready",
 			events: "Available in some projects", available: "0", rss: "65536",
-			snapshot: InstallationStatus{WriteDiskFull, RawSearchReady, EventSearchPartial, new(uint64(0)), new(uint64(65536)), 268435456},
+			snapshot: InstallationStatus{
+				WriteStatus: WriteDiskFull, RawSearchStatus: RawSearchReady, EventSearchStatus: EventSearchPartial,
+				FilesystemAvailableBytes: new(uint64(0)), ResidentMemoryBytes: new(uint64(65536)), ResidentMemoryBudgetBytes: 268435456,
+			},
 		},
 		{
 			name: "missing measurements", write: "Not ready", raw: "Ready", events: "Event index recovering",
 			available: "Unavailable", rss: "Unavailable",
-			snapshot: InstallationStatus{WriteNotReady, RawSearchReady, EventSearchRecovering, nil, nil, 268435456},
+			snapshot: InstallationStatus{
+				WriteStatus: WriteNotReady, RawSearchStatus: RawSearchReady, EventSearchStatus: EventSearchRecovering,
+				ResidentMemoryBudgetBytes: 268435456,
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

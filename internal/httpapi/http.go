@@ -186,14 +186,21 @@ func health(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
-	a.ingestBatch(w, r, nil)
+	a.ingestBatch(w, r, nil, nil)
 }
 
-func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, validatePolicy func(context.Context, []store.Row) error) {
+func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission ProjectWriteAdmission, validatePolicy func(context.Context, []store.Row) error) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
+	}
+	if admission != nil {
+		if !admission.TryAcquire() {
+			projectWriteLimitReached(w, r)
+			return
+		}
+		defer admission.Release()
 	}
 	select {
 	case a.slots <- struct{}{}:

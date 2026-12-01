@@ -52,7 +52,7 @@ func TestInstallationStatusProvider(t *testing.T) {
 				a.wal.Fence(syscall.EIO)
 			}
 			fsCalls, rssCalls := 0, 0
-			provider := newInstallationStatusProvider([]*retained{a, b}, func() (readiness.FilesystemObservation, error) {
+			provider := newInstallationStatusProvider([]*retained{a, b}, nil, func() (readiness.FilesystemObservation, error) {
 				fsCalls++
 				if tc.probeFailure {
 					return readiness.FilesystemObservation{}, syscall.EIO

@@ -9,14 +9,14 @@ import (
 	"bog/internal/wal"
 )
 
-func (s *projectStorage) statusProvider() httpapi.InstallationStatusProvider {
+func (s *projectStorage) statusProvider(writes map[string]*projectWriteGate) httpapi.InstallationStatusProvider {
 	_, dir := s.parent.Directory()
-	return newInstallationStatusProvider(s.owners, func() (readiness.FilesystemObservation, error) {
+	return newInstallationStatusProvider(s.owners, writes, func() (readiness.FilesystemObservation, error) {
 		return readiness.ObserveFilesystem(dir)
 	}, processRSS)
 }
 
-func newInstallationStatusProvider(owners []*retained, filesystem func() (readiness.FilesystemObservation, error), rss func() (uint64, error)) httpapi.InstallationStatusProvider {
+func newInstallationStatusProvider(owners []*retained, writes map[string]*projectWriteGate, filesystem func() (readiness.FilesystemObservation, error), rss func() (uint64, error)) httpapi.InstallationStatusProvider {
 	return func(ctx context.Context) (httpapi.InstallationStatus, error) {
 		if err := ctx.Err(); err != nil {
 			return httpapi.InstallationStatus{}, err
@@ -58,6 +58,10 @@ func newInstallationStatusProvider(owners []*retained, filesystem func() (readin
 			log.Printf("measure resident memory: %v", err)
 		} else {
 			status.ResidentMemoryBytes = new(n)
+		}
+		status.ProjectLimits = make(map[string]httpapi.ProjectLimits, len(writes))
+		for id, gate := range writes {
+			status.ProjectLimits[id] = httpapi.ProjectLimits{Writes: gate.snapshot()}
 		}
 		if err := ctx.Err(); err != nil {
 			return httpapi.InstallationStatus{}, err

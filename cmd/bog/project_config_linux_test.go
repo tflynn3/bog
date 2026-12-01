@@ -166,3 +166,49 @@ func TestProjectOptionsStrict(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectWriteConcurrencyConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, options string
+		limit         int
+		invalid       bool
+	}{
+		{"omitted", `{}`, 0, false},
+		{"one", `{"a":{"write_concurrency": 1 }}`, 1, false},
+		{"two with follower", `{"a":{"follow_journal":true,"write_concurrency":2}}`, 2, false},
+		{"three", `{"a":{"write_concurrency":3}}`, 3, false},
+		{"null", `{"a":{"write_concurrency":null}}`, 0, true},
+		{"fraction", `{"a":{"write_concurrency":1.5}}`, 0, true},
+		{"decimal", `{"a":{"write_concurrency":1.0}}`, 0, true},
+		{"exponent", `{"a":{"write_concurrency":1e0}}`, 0, true},
+		{"leading zero", `{"a":{"write_concurrency":01}}`, 0, true},
+		{"leading plus", `{"a":{"write_concurrency":+1}}`, 0, true},
+		{"string", `{"a":{"write_concurrency":"1"}}`, 0, true},
+		{"boolean", `{"a":{"write_concurrency":true}}`, 0, true},
+		{"array", `{"a":{"write_concurrency":[1]}}`, 0, true},
+		{"zero", `{"a":{"write_concurrency":0}}`, 0, true},
+		{"negative", `{"a":{"write_concurrency":-1}}`, 0, true},
+		{"too high", `{"a":{"write_concurrency":4}}`, 0, true},
+		{"overflow", `{"a":{"write_concurrency":18446744073709551616}}`, 0, true},
+		{"duplicate", `{"a":{"write_concurrency":1,"write_concurrenc\u0079":2}}`, 0, true},
+		{"unknown case", `{"a":{"Write_Concurrency":1}}`, 0, true},
+		{"undeclared project", `{"c":{"write_concurrency":1}}`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := strings.Replace(validProjectFixture, `"projects":`, `"project_options":`+tc.options+`,"projects":`, 1)
+			cfg, err := loadProjectConfig(writeProjectFixture(t, data, 0600))
+			if tc.invalid {
+				if err == nil {
+					t.Fatalf("accepted %s", tc.options)
+				}
+				return
+			}
+			if got := int(cfg.options["a"].WriteConcurrency); err != nil || got != tc.limit || cfg.options["b"].WriteConcurrency != 0 {
+				t.Fatalf("limits = %d and %d, err = %v", got, cfg.options["b"].WriteConcurrency, err)
+			}
+			if tc.name == "two with follower" && !cfg.options["a"].FollowJournal {
+				t.Fatal("follow_journal was lost")
+			}
+		})
+	}
+}

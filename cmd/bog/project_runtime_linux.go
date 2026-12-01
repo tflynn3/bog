@@ -59,7 +59,8 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, boundedShutdown(storage.close))
 	}
-	follow, err := prepareProjectFollowers(cfg, storage)
+	writes := newProjectWriteGates(cfg)
+	follow, err := prepareProjectFollowers(cfg, storage, writes)
 	if err != nil {
 		return errors.Join(err, boundedShutdown(storage.close))
 	}
@@ -86,11 +87,12 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 	apis := make([]*httpapi.API, 0, len(storage.owners))
 	projects := make(map[string]httpapi.ProjectHandlers, len(storage.owners))
 	for i, owner := range storage.owners {
+		id := cfg.ids[i]
 		api := httpapi.NewWithPageSourceAndQueryResources(owner, owner, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget, limits, shared)
 		apis = append(apis, api)
-		projects[cfg.ids[i]] = httpapi.ProjectHandlers{API: api, Tail: liveHandler(live, owner.wal)}
+		projects[id] = httpapi.ProjectHandlers{API: api, Tail: liveHandler(live, owner.wal), WriteAdmission: writes[id]}
 	}
-	handler := httpapi.NewProjectHandlerWithTimeline(cfg.policy, cfg.accounts, projects, storage.statusProvider(),
+	handler := httpapi.NewProjectHandlerWithTimeline(cfg.policy, cfg.accounts, projects, storage.statusProvider(writes),
 		shared, c.maxResponseBytes, c.queryWorkBudget)
 	closeAll := func(ctx context.Context) error {
 		var err error

@@ -65,8 +65,9 @@ type ProjectAccount struct {
 
 // ProjectHandlers serves one retained project's API and live subscriptions.
 type ProjectHandlers struct {
-	API  *API
-	Tail http.Handler
+	API            *API
+	Tail           http.Handler
+	WriteAdmission ProjectWriteAdmission
 }
 
 // NewProjectHandler exposes the exact shared-mode routes. The engine's
@@ -214,7 +215,7 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/":
 		h.browser.ServeHTTP(w, r)
 	case "/ingest":
-		project.API.ingestBatch(w, r, func(ctx context.Context, rows []store.Row) error {
+		project.API.ingestBatch(w, r, project.WriteAdmission, func(ctx context.Context, rows []store.Row) error {
 			return checkIdentityIngest(ctx, admission, rows)
 		})
 	case "/tail":
@@ -229,11 +230,15 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func projectError(w http.ResponseWriter, r *http.Request, message string, status int) {
+	closeProjectConnectionForUnreadBody(w, r)
+	http.Error(w, message, status)
+}
+
+func closeProjectConnectionForUnreadBody(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		// Return denials without net/http draining an unread request body.
 		w.Header().Set("Connection", "close")
 	}
-	http.Error(w, message, status)
 }
 
 func checkIdentityIngest(ctx context.Context, admission streampolicy.IngestAdmission, rows []store.Row) error {

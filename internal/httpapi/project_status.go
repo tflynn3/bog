@@ -21,12 +21,27 @@ const (
 // InstallationStatus reports readiness across the projects and process-wide
 // measurements. A nil byte count represents an unavailable measurement.
 type InstallationStatus struct {
-	WriteStatus               WriteStatus       `json:"write_status"`
-	RawSearchStatus           RawSearchStatus   `json:"raw_search_status"`
-	EventSearchStatus         EventSearchStatus `json:"event_search_status"`
-	FilesystemAvailableBytes  *uint64           `json:"filesystem_available_bytes"`
-	ResidentMemoryBytes       *uint64           `json:"resident_memory_bytes"`
-	ResidentMemoryBudgetBytes uint64            `json:"resident_memory_budget_bytes"`
+	WriteStatus               WriteStatus              `json:"write_status"`
+	RawSearchStatus           RawSearchStatus          `json:"raw_search_status"`
+	EventSearchStatus         EventSearchStatus        `json:"event_search_status"`
+	FilesystemAvailableBytes  *uint64                  `json:"filesystem_available_bytes"`
+	ResidentMemoryBytes       *uint64                  `json:"resident_memory_bytes"`
+	ResidentMemoryBudgetBytes uint64                   `json:"resident_memory_budget_bytes"`
+	ProjectLimits             map[string]ProjectLimits `json:"project_limits,omitempty"`
+}
+
+// ProjectLimits reports the usage of the project's admission pools.
+type ProjectLimits struct {
+	Writes ProjectWriteStatus `json:"writes"`
+}
+
+// ProjectWriteStatus is a point-in-time write admission snapshot. A nil
+// Limit represents an uncapped project.
+type ProjectWriteStatus struct {
+	Limit    *int   `json:"limit"`
+	InFlight int    `json:"in_flight"`
+	AtLimit  bool   `json:"at_limit"`
+	Refused  uint64 `json:"refused"`
 }
 
 // InstallationStatusProvider gathers one snapshot for either shared view.

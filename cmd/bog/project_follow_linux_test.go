@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"bog/internal/httpapi"
 	"bog/internal/store"
 )
 
@@ -94,7 +96,7 @@ exec unshare --user --map-root-user --mount --propagation private sh -ec '
 	explicitRows := []store.Row{add(explicit, boot, "explicit journal first", 1)}
 	add(filepath.Join(root, "persistent", "remote", "remote-host.journal"), boot, "unassigned remote journal", 1)
 
-	opts := fmt.Sprintf(`{"a":{"follow_journal":true},"b":{"follow_journals":[%q]}}`, explicit)
+	opts := fmt.Sprintf(`{"a":{"follow_journal":true,"write_concurrency":1},"b":{"follow_journals":[%q],"write_concurrency":1}}`, explicit)
 	config := strings.Replace(validProjectFixture, `"projects":`, `"project_options":`+opts+`,"projects":`, 1)
 	configPath := writeProjectFixture(t, config, 0600)
 	data := privateDataDir(t)
@@ -139,10 +141,42 @@ exec unshare --user --map-root-user --mount --propagation private sh -ec '
 		t.Fatalf("GET %s = %s, want %q", path, last, want)
 	}
 
+	writeStatus := func() httpapi.ProjectWriteStatus {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, client.base+"/statusz", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SetBasicAuth("monitor", "fixture-monitor")
+		resp, err := client.http.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := serviceResponse(t, resp)
+		var snapshot httpapi.InstallationStatus
+		if err := json.Unmarshal(body, &snapshot); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %s %s, err = %v", resp.Status, body, err)
+		}
+		return snapshot.ProjectLimits["a"].Writes
+	}
+
 	p := start()
 	check(p, "a", localRows)
 	check(p, "b", explicitRows)
-	localRows = append(localRows, add(local, boot, "default journal live second", 2), add(local, boot, "default journal live third", 3))
+	waitForProjectWriteCondition(t, 4*time.Second, "initial journal checkpoint", func() bool {
+		return writeStatus().InFlight == 0
+	})
+	heldBatch := volumePayload(t, store.Row{TS: eventEpoch, Line: "disconnected writer"})
+	held, reader := openProjectIngestSocket(t, address.String(), "/projects/a/ingest", "svc", "fixture-secret", len(heldBatch), true)
+	requireProjectContinue(t, reader)
+	newRows := []store.Row{add(local, boot, "default journal live second", 2), add(local, boot, "default journal live third", 3)}
+	waitForProjectWriteCondition(t, 4*time.Second, "default journal refusal", func() bool {
+		writes := writeStatus()
+		return writes.AtLimit && writes.InFlight == 1 && writes.Refused > 0
+	})
+	check(p, "a", localRows)
+	closeProjectIngestSocket(t, held)
+	localRows = append(localRows, newRows...)
 	check(p, "a", localRows)
 	check(p, "b", explicitRows)
 	p.stop(t)

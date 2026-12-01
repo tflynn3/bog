@@ -36,6 +36,7 @@ type journalFollower struct {
 	statePath string
 	position  journalPosition
 	commit    sourceCommit
+	writeGate *projectWriteGate
 }
 
 func (f *followers) addJournal(path, dir string, commit sourceCommit) error {
@@ -241,37 +242,19 @@ func (j *journalFollower) consume(ctx context.Context, out io.Reader) error {
 			return fmt.Errorf("invalid journal entry: %w", err)
 		}
 		for {
-			old := j.position
-			pending := old
-			pending.Pending = true
-			pending.End = cursor
-			if err = writeFollowCheckpoint(j.statePath, pending); err != nil {
-				return fmt.Errorf("publish pending journal checkpoint; operator recovery required: %w", err)
+			if ctx.Err() != nil {
+				return nil
 			}
-			err = j.commit(context.Background(), payload, []store.Row{row})
+			retry, err := j.appendRecord(payload, row, cursor)
 			if err != nil {
-				if errors.Is(err, wal.ErrUncertain) {
-					return fmt.Errorf("ambiguous journal append; operator recovery required: %w", err)
-				}
-				if e := writeFollowCheckpoint(j.statePath, old); e != nil {
-					return fmt.Errorf("restore journal checkpoint; operator recovery required: %w", errors.Join(err, e))
-				}
-				if errors.Is(err, wal.ErrCapacity) || errors.Is(err, syscall.ENOSPC) {
-					select {
-					case <-ctx.Done():
-						return nil
-					case <-time.After(followPoll):
-						continue
-					}
-				}
-				return fmt.Errorf("journal append refused: %w", err)
+				return err
 			}
-			next := journalPosition{Version: 1, Cursor: cursor}
-			if err = writeFollowCheckpoint(j.statePath, next); err != nil {
-				return fmt.Errorf("publish journal checkpoint; operator recovery required: %w", err)
+			if !retry {
+				break
 			}
-			j.position = next
-			break
+			if !waitForFollowPoll(ctx) {
+				return nil
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
@@ -281,4 +264,40 @@ func (j *journalFollower) consume(ctx context.Context, out io.Reader) error {
 		return errors.New("journal resume anchor unavailable; operator recovery required")
 	}
 	return nil
+}
+
+// appendRecord returns retry for a proven refusal, leaving the cursor unchanged.
+func (j *journalFollower) appendRecord(payload []byte, row store.Row, cursor string) (bool, error) {
+	if j.writeGate != nil {
+		if !j.writeGate.TryAcquire() {
+			return true, nil
+		}
+		defer j.writeGate.Release()
+	}
+	old := j.position
+	pending := old
+	pending.Pending = true
+	pending.End = cursor
+	if err := writeFollowCheckpoint(j.statePath, pending); err != nil {
+		return false, fmt.Errorf("publish pending journal checkpoint; operator recovery required: %w", err)
+	}
+	// Once pending is durable, finish the admitted commit even during shutdown.
+	if err := j.commit(context.Background(), payload, []store.Row{row}); err != nil {
+		if errors.Is(err, wal.ErrUncertain) {
+			return false, fmt.Errorf("ambiguous journal append; operator recovery required: %w", err)
+		}
+		if restoreErr := writeFollowCheckpoint(j.statePath, old); restoreErr != nil {
+			return false, fmt.Errorf("restore journal checkpoint; operator recovery required: %w", errors.Join(err, restoreErr))
+		}
+		if errors.Is(err, wal.ErrCapacity) || errors.Is(err, syscall.ENOSPC) {
+			return true, nil
+		}
+		return false, fmt.Errorf("journal append refused: %w", err)
+	}
+	next := journalPosition{Version: 1, Cursor: cursor}
+	if err := writeFollowCheckpoint(j.statePath, next); err != nil {
+		return false, fmt.Errorf("publish journal checkpoint; operator recovery required: %w", err)
+	}
+	j.position = next
+	return false, nil
 }

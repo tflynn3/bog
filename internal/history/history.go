@@ -47,11 +47,12 @@ type Boundary struct {
 type Generation struct {
 	ID             GenerationID
 	MaxLineBytes   int
-	DictionaryRows uint64
+	DictionaryRows uint64 // Rows represented by compressed block formats.
+	PackedRows     uint64
 	DecodedBytes   uint64 // Segment bytes when represented as raw blocks.
 	StoredBytes    uint64 // Encoded segment bytes, excluding indexes and WAL.
 	EventSegments  int
-	RestartBytes   uint64 // Per-scan decoded restart storage for this generation.
+	RestartBytes   uint64 // Per-scan restart storage and shared codec scratch for this generation.
 	Boundary       Boundary
 	Drained        <-chan struct{}
 }

@@ -204,6 +204,7 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 		return nil, nil, err
 	}
 	var watchScratch checkpoint.BlockScratch
+	var packed bool
 	for i := range g.segments {
 		segment := &g.segments[i]
 		if options.search && segment.block.Info.Rows > 1 {
@@ -216,11 +217,14 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 		}
 		g.info.MaxLineBytes = max(g.info.MaxLineBytes, segment.maxLineBytes)
 		g.info.DictionaryRows += uint64(segment.block.Info.DictionaryRows)
+		g.info.PackedRows += uint64(segment.block.Info.PackedRows)
 		g.info.DecodedBytes += uint64(segment.block.Info.DecodedSize)
 		g.info.StoredBytes += uint64(segment.stat.Size())
-		if segment.block.Info.DictionaryRows != 0 {
-			g.info.RestartBytes += checkpoint.RestartBufferBytes
-		}
+		g.info.RestartBytes += segment.block.RestartBytes()
+		packed = packed || segment.block.Info.PackedRows != 0
+	}
+	if packed {
+		g.info.RestartBytes += checkpoint.PackedScratchBytes
 	}
 	return g, &m, nil
 }

@@ -103,25 +103,35 @@ func (a *publicationAttempt) writeBlock(rows []BlockRow, replacing bool) (staged
 	if err != nil {
 		return stagedBlock{}, err
 	}
+	var data []byte
+	if a.pub.packed {
+		data, err = a.packed.encode(a.ctx, rows, size, lo, hi)
+		if err != nil {
+			return stagedBlock{}, err
+		}
+	}
 	var encoder dictionaryEncoder
 	var compressed int
-	if a.pub.dictionary {
+	if data == nil && a.pub.dictionary {
 		compressed, err = encoder.measure(a.ctx, rows, size)
 		if err != nil {
 			return stagedBlock{}, err
 		}
 	}
 	encodedSize := size
-	if compressed != 0 {
+	if data != nil {
+		encodedSize = len(data)
+	} else if compressed != 0 {
 		encodedSize = compressed
 	}
 	charge, err := a.reserveBlock(encodedSize)
 	if err != nil {
 		return stagedBlock{}, err
 	}
-	var data []byte
 	var decodedSize int64
-	if compressed != 0 {
+	if data != nil {
+		decodedSize = int64(size)
+	} else if compressed != 0 {
 		data = make([]byte, encodedSize)
 		if err := encoder.write(a.ctx, rows, size, lo, hi, data); err != nil {
 			return stagedBlock{}, err

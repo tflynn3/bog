@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"bog/internal/checkpoint"
 	"bog/internal/httpapi"
 	"bog/internal/ingest"
+	"bog/internal/store"
 	"bog/internal/wal"
 )
 
@@ -25,16 +27,30 @@ const (
 )
 
 type projectStorage struct {
-	parent *wal.DirectoryOwner
-	owners []*retained
-	fatal  chan error
+	primary, additional *lockedVolume
+	projects            []*projectStorageHandle
+	fatal               chan error
+	capture             sync.RWMutex
+}
+
+type projectStorageHandle struct {
+	*servingStorage
+	capture *sync.RWMutex
+}
+
+func (p *projectStorageHandle) Append(payload []byte, rows []store.Row) error {
+	return p.AppendContext(context.Background(), payload, rows)
+}
+
+func (p *projectStorageHandle) AppendContext(ctx context.Context, payload []byte, rows []store.Row) error {
+	return p.active.appendContext(ctx, payload, rows, p.capture)
 }
 
 func serveProjects(ctx context.Context, c config) error {
 	return serveProjectsWithProjectors(ctx, c, nil)
 }
 
-func serveProjectsWithProjectors(ctx context.Context, c config, load func(projectConfig) (map[string]*ingest.EventProjector, error)) (result error) {
+func serveProjectsWithProjectors(ctx context.Context, c config, load func(projectConfig) (map[string]*ingest.EventProjector, map[string][]byte, error)) error {
 	cfg, err := loadProjectConfig(c.projectConfig)
 	if err != nil {
 		return err
@@ -43,8 +59,9 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 		return err
 	}
 	var projectors map[string]*ingest.EventProjector
+	var mappings map[string][]byte
 	if load != nil {
-		projectors, err = load(cfg)
+		projectors, mappings, err = load(cfg)
 		if err != nil {
 			return err
 		}
@@ -55,10 +72,14 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 			}
 		}
 	}
-	storage, err := openProjectStorageWithProjectors(ctx, c.dir, cfg.ids, projectors)
+	storage, err := openProjectVolumes(ctx, c.dir, c.additionalDir, cfg.ids, projectors)
 	if err != nil {
 		return err
 	}
+	return serveProjectListener(ctx, c, cfg, mappings, storage)
+}
+
+func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mappings map[string][]byte, storage *projectStorage) (result error) {
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, boundedShutdown(storage.close))
 	}
@@ -87,19 +108,23 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 	shared := httpapi.NewProjectQueryResources(limits, min(c.queryConcurrency, maxProjectConnections), signalUncertain)
 	live, stopLive := context.WithCancel(context.Background())
 	defer stopLive()
-	apis := make([]*httpapi.API, 0, len(storage.owners))
-	projects := make(map[string]httpapi.ProjectHandlers, len(storage.owners))
-	for i, owner := range storage.owners {
+	apis := make([]*httpapi.API, 0, len(storage.projects))
+	projects := make(map[string]httpapi.ProjectHandlers, len(storage.projects))
+	for i, project := range storage.projects {
 		id := cfg.ids[i]
-		api := httpapi.NewWithPageSourceAndQueryResources(owner, owner, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget, limits, shared)
+		api := httpapi.NewWithPageSourceAndQueryResources(project.source, project, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget, limits, shared)
 		apis = append(apis, api)
 		projects[id] = httpapi.ProjectHandlers{
-			API: api, Tail: liveHandler(live, owner.wal),
+			API: api, Tail: liveHandler(live, project.active.wal),
 			WriteAdmission: writes[id], SearchAdmission: searches[id],
 		}
 	}
-	handler := httpapi.NewProjectHandlerWithTimeline(cfg.policy, cfg.accounts, projects, storage.statusProvider(writes, searches),
-		shared, c.maxResponseBytes, c.queryWorkBudget)
+	var backups http.Handler
+	if c.upgrade.backupDir != "" {
+		backups = newBackupHandler(ctx, c.upgrade.backupDir, storage.backupExporter(cfg, mappings))
+	}
+	handler := httpapi.NewProjectHandlerWithBackup(cfg.policy, cfg.accounts, projects, storage.statusProvider(writes, searches),
+		shared, c.maxResponseBytes, c.queryWorkBudget, backups)
 	closeAll := func(ctx context.Context) error {
 		var err error
 		for _, api := range apis {
@@ -114,7 +139,7 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 	if err != nil {
 		return errors.Join(err, boundedShutdown(closeAll))
 	}
-	for _, owner := range storage.owners {
+	for _, owner := range storage.projects {
 		owner.startMaintenance(false)
 	}
 	startedFollowers = true
@@ -129,7 +154,7 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 		stop: func() {
 			follow.stop()
 			stopLive()
-			for _, owner := range storage.owners {
+			for _, owner := range storage.projects {
 				owner.stopMaintenance()
 			}
 		},
@@ -149,84 +174,31 @@ func openProjectStorage(ctx context.Context, path string, ids []string) (_ *proj
 	return openProjectStorageWithProjectors(ctx, path, ids, nil)
 }
 
-func openProjectStorageWithProjectors(ctx context.Context, path string, ids []string, projectors map[string]*ingest.EventProjector) (_ *projectStorage, err error) {
-	parent, err := wal.LockDirectory(path)
-	if err != nil {
-		return nil, fmt.Errorf("lock shared data directory: %w", err)
-	}
-	// Each owner can report one terminal maintenance failure. Leave one
-	// further slot for signaling an uncertain append from the HTTP side.
-	storage := &projectStorage{parent: parent, fatal: make(chan error, len(ids)+1)}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, boundedShutdown(storage.close))
-		}
-	}()
+func openProjectStorageWithProjectors(ctx context.Context, path string, ids []string, projectors map[string]*ingest.EventProjector) (*projectStorage, error) {
+	return openProjectVolumes(ctx, path, "", ids, projectors)
+}
 
-	root, dir := parent.Directory()
-	for _, name := range []string{"bog.wal", "bog.commit", "bog.authority", ordinaryManifest,
-		"bog.backup", "bog.wal.tail", volumeMembershipFile, volumeMembershipComplete, volumeMembershipStage} {
-		if _, err := root.Lstat(name); err == nil {
-			return nil, errors.New("shared data directory contains standalone storage")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("inspect shared data directory: %w", err)
-		}
+func projectStorageBudget(owners int, paired bool) *checkpoint.Budget {
+	captures := projectQueryCaptures
+	if paired {
+		captures *= 2
 	}
-	if err := parent.SyncParent(); err != nil {
-		return nil, fmt.Errorf("sync parent of shared data directory: %w", err)
-	}
-	namespace, err := openPrivateProjectDirectory(dir, projectDirectory)
-	if err != nil {
-		return nil, fmt.Errorf("open project namespace: %w", err)
-	}
-	defer func() { err = errors.Join(err, namespace.Close()) }()
-
-	// All publishers, catalogs, and recovery work charge the same budget.
-	// Count baseline generations and maintenance readers separately from
-	// the aggregate pools for extra generations and HTTP captures.
-	budget := checkpoint.NewBudget(checkpoint.Limits{
+	// Each owner needs a baseline generation, a maintenance reader, and
+	// space for one installation backup reader.
+	return checkpoint.NewBudget(checkpoint.Limits{
 		checkpoint.StagingBytes:      4 << 30,
 		checkpoint.ReplayTailBytes:   wal.MaxTailBytes,
-		checkpoint.PinnedGenerations: uint64(len(ids)) + 4,
-		checkpoint.LiveCaptures:      uint64(len(ids)) + projectQueryCaptures,
+		checkpoint.PinnedGenerations: uint64(owners) + 4,
+		checkpoint.LiveCaptures:      uint64(2*owners + captures),
 	})
-	for _, id := range ids {
-		if err := ctx.Err(); err != nil {
+}
+
+func openPrivateProjectDirectory(parent *os.File, name string, create bool) (_ *os.File, err error) {
+	// Both the namespace and project IDs are single safe path components.
+	if create {
+		if err := os.Mkdir(filepath.Join(pinnedFollowerDirectory(parent), name), 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
-		owner, err := openProjectOwner(ctx, namespace, id, budget, projectors[id])
-		if err != nil {
-			return nil, fmt.Errorf("recover project %q: %w", id, err)
-		}
-		owner.fatal = storage.fatal
-		storage.owners = append(storage.owners, owner)
-	}
-	return storage, nil
-}
-
-func openProjectOwner(ctx context.Context, namespace *os.File, id string, budget *checkpoint.Budget, projector *ingest.EventProjector) (_ *retained, err error) {
-	dir, err := openPrivateProjectDirectory(namespace, id)
-	if err != nil {
-		return nil, err
-	}
-	// The proc path names the checked directory inode, even if an ancestor
-	// path changes. The owner takes independent handles and the WAL lock.
-	owner, lockErr := wal.LockDirectory(pinnedFollowerDirectory(dir))
-	closeErr := dir.Close()
-	if lockErr != nil {
-		return nil, errors.Join(lockErr, closeErr)
-	}
-	defer func() { err = errors.Join(err, owner.Close()) }()
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	return recoverRetainedOwner(ctx, owner, budget, nil, nil, projector)
-}
-
-func openPrivateProjectDirectory(parent *os.File, name string) (_ *os.File, err error) {
-	// Both the namespace and project IDs are single safe path components.
-	if err := os.Mkdir(filepath.Join(pinnedFollowerDirectory(parent), name), 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
 	}
 	fd, err := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
@@ -246,24 +218,38 @@ func openPrivateProjectDirectory(parent *os.File, name string) (_ *os.File, err 
 	if !ok || stat.Uid != uint32(os.Geteuid()) || info.Mode() != os.ModeDir|0700 {
 		return nil, errors.New("project directories must be service-owned and mode 0700")
 	}
-	if err := parent.Sync(); err != nil {
-		return nil, fmt.Errorf("sync project parent: %w", err)
+	if create {
+		if err := parent.Sync(); err != nil {
+			return nil, fmt.Errorf("sync project parent: %w", err)
+		}
 	}
 	return dir, nil
 }
 
 func (s *projectStorage) close(ctx context.Context) error {
 	var err error
-	for _, owner := range s.owners {
-		err = errors.Join(err, owner.drain(ctx))
+	for _, project := range s.projects {
+		if project.active != nil {
+			err = errors.Join(err, project.active.drain(ctx))
+		}
+		if project.original != nil {
+			err = errors.Join(err, project.original.drain(ctx))
+		}
 	}
 	if err = errors.Join(err, ctx.Err()); err != nil {
 		return err
 	}
-	// Drain every owner before releasing any WAL lock. The shared
-	// directory lock is held until the last project has closed.
-	for _, owner := range s.owners {
-		err = errors.Join(err, owner.wal.Close())
+	// Keep both roots and every child locked until all owners have drained.
+	for _, project := range s.projects {
+		if project.active != nil {
+			err = errors.Join(err, project.active.wal.Close())
+		}
+		if project.original != nil {
+			err = errors.Join(err, project.original.wal.Close())
+		}
 	}
-	return errors.Join(err, s.parent.Close())
+	if s.additional != nil {
+		err = errors.Join(err, s.additional.owner.Close())
+	}
+	return errors.Join(err, s.primary.owner.Close())
 }

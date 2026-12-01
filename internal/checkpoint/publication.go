@@ -55,6 +55,7 @@ type publicationAttempt struct {
 	files      []stagedBlock
 	scratch    []byte
 	installing bool
+	packed     packedEncoder
 	manifest   *ownedSegment
 }
 
@@ -63,6 +64,7 @@ type publication struct {
 	dir        *os.File
 	stage      *stagingAccount
 	dictionary bool
+	packed     bool
 
 	segmentDirSync  func() error
 	manifestRename  func(string, string) error
@@ -76,10 +78,10 @@ type publication struct {
 // the exact v1 prefix through end. Previous is nil for a first publication.
 // Publication takes its own lock and requires recovery of any pending attempt.
 func PublishCaptured(ctx context.Context, root *os.Root, dir *os.File, input io.ReaderAt, end int64, previous *Manifest, next uint64, source string) (*Manifest, error) {
-	return publishCaptured(ctx, root, dir, input, end, previous, next, source, nil, false)
+	return publishCaptured(ctx, root, dir, input, end, previous, next, source, nil, false, false)
 }
 
-func publishCaptured(ctx context.Context, root *os.Root, dir *os.File, input io.ReaderAt, end int64, previous *Manifest, next uint64, source string, stage *stagingAccount, dictionary bool) (published *Manifest, err error) {
+func publishCaptured(ctx context.Context, root *os.Root, dir *os.File, input io.ReaderAt, end int64, previous *Manifest, next uint64, source string, stage *stagingAccount, dictionary, packed bool) (published *Manifest, err error) {
 	if input == nil || !validPublicationBoundary(end, next, source) {
 		return nil, fmt.Errorf("%w: invalid checkpoint prefix", ErrIntegrity)
 	}
@@ -109,7 +111,7 @@ func publishCaptured(ctx context.Context, root *os.Root, dir *os.File, input io.
 		m.Segments = previous.Segments
 	}
 	p.stage = stage
-	p.dictionary = dictionary
+	p.dictionary, p.packed = dictionary, packed
 	return p.publish(ctx, m, &next, func(visit func(uint64, []store.Row) error) error {
 		return scanCapturedFrames(ctx, input, start, end, m.NextOrdinal, func(_, _ int64, first uint64, rows []store.Row) error {
 			return visit(first, rows)

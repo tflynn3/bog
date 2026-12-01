@@ -307,6 +307,7 @@ func rowKey(header []byte, remaining int64) (Position, int64, bool) {
 type bounds struct {
 	min, max   time.Time
 	dictionary dictionaryBlock
+	packed     packedBlock
 }
 
 func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, next uint64, scratch *dictionaryScratch) (bounds, uint64, error) {
@@ -326,6 +327,7 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 
 	result := bounds{min: lo, max: hi}
 	var c dictionaryCursor
+	var packed packedCursor
 	switch version {
 	case 1:
 		if s.DecodedSize != 0 {
@@ -342,6 +344,16 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 		end := dictionaryPrefix + n
 		result.dictionary = dictionaryBlock{bytes.Clone(b[dictionaryPrefix:end]), int64(end)}
 		c = dictionaryCursor{dictionaryBlock: result.dictionary, offset: int64(end)}
+	case packedVersion:
+		if len(b) < packedPrefix || s.DecodedSize != int64(little.Uint32(b[44:48])) || s.DecodedSize <= s.Size {
+			return bounds{}, 0, corrupt("invalid packed decoded size for %s", s.Name)
+		}
+		var err error
+		result.packed, err = readPackedBlock(b, scratch)
+		if err != nil {
+			return bounds{}, 0, err
+		}
+		packed = packedCursor{packedBlock: result.packed, offset: result.packed.start}
 	default:
 		return bounds{}, 0, corrupt("unsupported block version %d in %s", version, s.Name)
 	}
@@ -363,7 +375,20 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 		}
 		var key Position
 		var line []byte
-		if version == dictionaryVersion {
+		switch version {
+		case packedVersion:
+			if packed.rows == 0 {
+				if err := packed.load(int64(len(b)), read, scratch); err != nil {
+					return bounds{}, 0, err
+				}
+			}
+			var err error
+			key, line, err = packed.record(scratch.line)
+			if err != nil {
+				return bounds{}, 0, err
+			}
+			scratch.line = line
+		case dictionaryVersion:
 			if c.rows == 0 {
 				if err := c.load(int64(len(b)), read, scratch); err != nil {
 					return bounds{}, 0, corrupt("invalid restart in %s: %v", s.Name, err)
@@ -378,7 +403,7 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 			}
 			scratch.line = encoded.appendTo(scratch.line[:0], pos.Time)
 			key, line = pos, scratch.line
-		} else {
+		default:
 			if len(payload) < rowHeader {
 				return bounds{}, 0, corrupt("truncated row header in %s", s.Name)
 			}
@@ -389,7 +414,7 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 			}
 			key, line, payload = pos, payload[:n], payload[n:]
 		}
-		if !utf8.Valid(line) || key.Ordinal >= next || (i != 0 && !prev.less(key)) ||
+		if int64(len(line)) > s.rawSize()-decoded-rowHeader || !utf8.Valid(line) || key.Ordinal >= next || (i != 0 && !prev.less(key)) ||
 			(i == 0 && !key.Time.Equal(lo)) {
 			return bounds{}, 0, corrupt("invalid row or order in %s", s.Name)
 		}
@@ -402,7 +427,9 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 		decoded += rowHeader + int64(len(line))
 	}
 	exhausted := len(payload) == 0
-	if version == dictionaryVersion {
+	if version == packedVersion {
+		exhausted = packed.rows == 0 && packed.offset == int64(len(b))
+	} else if version == dictionaryVersion {
 		exhausted = c.rows == 0 && c.offset == int64(len(b))
 	}
 	if !exhausted || decoded != s.rawSize() || !prev.Time.Equal(hi) {

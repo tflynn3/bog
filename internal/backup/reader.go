@@ -192,7 +192,9 @@ func (r *Reader) segmentRuns(ctx context.Context, q Query) (segmentHeap, error) 
 			continue
 		}
 		cursor := &segmentCursor{segment: s, next: blockHeader, scratch: &scratch}
-		if bounds.dictionary.dictionary != nil {
+		if bounds.packed.templates != nil {
+			cursor.packed = packedCursor{packedBlock: bounds.packed, offset: bounds.packed.start}
+		} else if bounds.dictionary.dictionary != nil {
 			cursor.dictionary = dictionaryCursor{dictionaryBlock: bounds.dictionary, offset: bounds.dictionary.start}
 		}
 		if err := cursor.advance(ctx, r.root, q); err != nil {
@@ -262,12 +264,16 @@ type segmentCursor struct {
 	pageOffset        int64
 	page              []byte
 	dictionary        dictionaryCursor
+	packed            packedCursor
 	encodedLine       dictionaryLine
 	scratch           *dictionaryScratch
 }
 
 func (c *segmentCursor) advance(ctx context.Context, root *os.Root, q Query) error {
 	c.valid = false
+	if c.packed.templates != nil {
+		return c.advancePacked(ctx, root, q)
+	}
 	if c.dictionary.dictionary != nil {
 		return c.advanceDictionary(ctx, root, q)
 	}
@@ -325,7 +331,37 @@ func (c *segmentCursor) advanceDictionary(ctx context.Context, root *os.Root, q 
 	return nil
 }
 
+func (c *segmentCursor) advancePacked(ctx context.Context, root *os.Root, q Query) error {
+	p := &c.packed
+	for p.rows != 0 || p.offset < c.Size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if p.rows == 0 {
+			if err := p.load(c.Size, func(dst []byte, off int64) error { return c.readAt(root, dst, off) }, c.scratch); err != nil {
+				return err
+			}
+		}
+		key, line, err := p.record(p.line)
+		if err != nil {
+			return err
+		}
+		p.line = line
+		if !key.Time.Before(q.End) {
+			return nil
+		}
+		if q.includes(key) {
+			c.key, c.valid = key, true
+			return nil
+		}
+	}
+	return nil
+}
+
 func (c *segmentCursor) line(root *os.Root) (string, error) {
+	if c.packed.templates != nil {
+		return string(c.packed.line), nil
+	}
 	if c.dictionary.dictionary != nil {
 		c.scratch.line = c.encodedLine.appendTo(c.scratch.line[:0], c.key.Time)
 		return string(c.scratch.line), nil

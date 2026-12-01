@@ -10,13 +10,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"bog/internal/store"
 )
 
 const (
 	dictionaryStart    = blockHeaderSize + 6
 	maxDictionaryBytes = 1024
-	// RestartBufferBytes is the largest live decoded buffer per scanning cursor.
+	// RestartBufferBytes is the largest live decoded buffer per v2 cursor.
 	RestartBufferBytes = 8 << 10
 	restartBytes       = RestartBufferBytes
 	restartRows        = 256
@@ -165,6 +167,7 @@ type BlockScratch struct {
 	input    bytes.Reader
 	encoded  []byte
 	indexed  bool
+	zstd     *zstd.Decoder
 }
 
 // NewIndexedBlockScratch meters a random-access restart in groups of 16
@@ -253,7 +256,7 @@ func (c *BlockCursor) loadRestart(s *BlockScratch) (err error) {
 	if err := s.Work.Charge(uint64(units)); err != nil {
 		return err
 	}
-	if s.encoded == nil {
+	if cap(s.encoded) < maxEncodedRestart {
 		s.encoded = make([]byte, maxEncodedRestart)
 	}
 	if err := readBlockAt(c.source, s.encoded[:n], off); err != nil {

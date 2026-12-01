@@ -1,7 +1,7 @@
 # Checkpoint block format
 
 Each immutable segment contains one nonempty block. Fixed-width fields are
-little-endian. The 44-byte header is shared by both versions.
+little-endian. The 44-byte header is shared by all versions.
 
 | Bytes | Field |
 | --- | --- |
@@ -60,10 +60,52 @@ restart or the size comparison fails, the writer emits v1. A v2 block's
 rows contribute to the dictionary row count. A seek position is a raw row
 offset in v1, or a restart offset and row index within that restart in v2.
 
+## Version 3, packed
+
+After the common header are the equivalent v1 block size (u32), the
+encoded dictionary byte count (u16), and its decoded byte count (u16).
+Both dictionary counts are zero when the block has no templates.
+Otherwise the dictionary is a Zstd frame. The decoded dictionary starts
+with an unsigned varint count of up to 4,096 large decimal values, each
+stored as a u64. After that come up to 512 length-prefixed templates,
+using at most 24 KiB in total. Template IDs begin at one. Byte 0xff in a
+template marks a decimal value slot and precedes a flags byte. Bit 6
+marks a large-value slot. The remaining bits are zero or an odd number
+whose high bits specify a zero-padded decimal width from 2 through 20.
+Everything outside the markers is literal UTF-8. A template has at most
+32 slots.
+
+The block then contains independent restarts with the same three u16
+length and row-count fields as v2. A restart contains up to 32 KiB of
+decoded columns and 2,048 rows. A payload shorter than the decoded size
+is a Zstd frame. Equal sizes identify literal compact bytes. Zstd
+windows are bounded to 64 KiB and decoded byte counts are checked before
+use. All signed and unsigned variable-length integers use Go's varint
+and uvarint encodings.
+
+Each restart starts with a length-prefixed metadata column. In row order
+it carries the changes in Unix seconds, the nanosecond fraction, and the
+append ordinal as signed varints, then the template ID as an unsigned
+varint. The initial state is zero. Ordinal changes wrap modulo 2^64.
+Following the metadata are the count of template groups and each group's
+template ID followed by its length-prefixed value columns. The restart
+contains at most 512 value columns. Template zero has one column of
+length-prefixed raw UTF-8 lines. Other templates have one numeric column
+per slot, each starting at zero and storing signed deltas modulo 2^64.
+A large-value column delta-decodes to a one-based reference into the
+segment's numeric dictionary. Reference zero reads an additional
+unsigned varint containing the literal value. In all cases reconstructing
+the decimal value restores any zero padding indicated by the template.
+
+Positions identify the encoded restart offset and the row to skip to
+inside it. A live cursor owns its decoded columns and value state.
+Concurrent scans use separate scratch. Walk checks every row and exact
+column exhaustion before the block becomes a validated segment.
+
 ## Validation
 
 Readers verify both CRCs, timestamp bounds, exact row and byte counts, UTF-8,
 and decoded size. Segment consumers also validate the encoded size and
-SHA-256 from the manifest, the reconstructed size for v2, strict row order
+SHA-256 from the manifest, the reconstructed size for compressed formats, strict row order
 by timestamp and append ordinal, and exact ordinal coverage across the
 generation before exposing it.

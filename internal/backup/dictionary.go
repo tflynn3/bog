@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // The offline verifier implements the v2 wire format independently of the
@@ -29,6 +31,7 @@ type dictionaryBlock struct {
 
 type dictionaryScratch struct {
 	z       io.ReadCloser
+	packed  *zstd.Decoder
 	input   bytes.Reader
 	encoded []byte
 	line    []byte

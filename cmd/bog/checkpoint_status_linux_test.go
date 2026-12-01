@@ -49,7 +49,7 @@ func TestCheckpointStatusWaitsForOrdinaryCapture(t *testing.T) {
 	requireCheckpointOK(t, s.reclaim(ctx))
 	m := selectedCheckpointManifest(t, s)
 	want := checkpointStatus{
-		Rows: 400, DictionaryRows: 400,
+		Rows: 400, DictionaryRows: 400, PackedRows: 400,
 		DecodedBytes: rawCheckpointBytes(t, rows, 0),
 		StoredBytes:  checkpointFileBytes(t, s, m),
 	}
@@ -88,8 +88,29 @@ func TestMixedCheckpointStartupAndBackup(t *testing.T) {
 	requireCheckpointOK(t, err)
 	old, err := legacy.Publish()
 	requireCheckpointOK(t, errors.Join(err, legacy.Close()))
+	dictionaryRows := checkpointTestRows(180)
+	appendOrdinary(dictionaryRows)
+	var middle *checkpoint.Manifest
+	func() {
+		var db store.Store
+		log, err := wal.Open(dir, &db)
+		requireCheckpointOK(t, err)
+		defer func() { requireCheckpointOK(t, log.Close()) }()
+		c, err := log.Capture(ctx)
+		requireCheckpointOK(t, err)
+		defer func() { requireCheckpointOK(t, c.Release()) }()
+		root, dirFile := log.Directory()
+		p := checkpoint.NewDictionaryPublisher(root, dirFile, retainedBudget(false))
+		sum, err := rangeDigest(c, 0, c.CommittedEnd())
+		requireCheckpointOK(t, err)
+		middle, err = p.PublishCaptured(ctx, c, c.CommittedEnd(), old, c.NextOrdinal(), fmt.Sprintf("%x", sum))
+		requireCheckpointOK(t, err)
+	}()
+	if len(middle.Segments) != 2 || middle.Segments[1].DecodedSize == 0 {
+		t.Fatalf("expected one v2 segment: %+v", middle.Segments)
+	}
 	appendOrdinary(newRows)
-	want := append(slices.Clone(rawRows), newRows...)
+	want := slices.Concat(rawRows, dictionaryRows, newRows)
 	slices.SortStableFunc(want, func(a, b store.Row) int { return a.TS.Compare(b.TS) })
 
 	run := func(path string, export bool) {
@@ -119,12 +140,12 @@ func TestMixedCheckpointStartupAndBackup(t *testing.T) {
 		out := request("/checkpointz")
 		status := decodeCheckpointStatus(t, out.Header(), out.Body.Bytes())
 		current := selectedCheckpointManifest(t, s)
-		if len(current.Segments) != 2 || current.Segments[0] != old.Segments[0] || current.Segments[1].DecodedSize == 0 {
+		if len(current.Segments) != 3 || !slices.Equal(current.Segments[:2], middle.Segments) || current.Segments[2].DecodedSize == 0 {
 			t.Fatalf("startup did not carry forward the raw segment: %+v", current.Segments)
 		}
 		expected := checkpointStatus{
-			Rows: 602, DictionaryRows: 600, OrdinaryWALRetired: true,
-			DecodedBytes: uint64(old.Segments[0].Size) + rawCheckpointBytes(t, newRows, 2),
+			Rows: 782, DictionaryRows: 780, PackedRows: 600, OrdinaryWALRetired: true,
+			DecodedBytes: uint64(old.Segments[0].Size+middle.Segments[1].DecodedSize) + rawCheckpointBytes(t, newRows, 182),
 			StoredBytes:  checkpointFileBytes(t, s, current),
 		}
 		if status != expected {
@@ -139,7 +160,7 @@ func TestMixedCheckpointStartupAndBackup(t *testing.T) {
 		params := "/query?start=" + start + "&end=" + end + "&contains=sshd&limit=23"
 		paging := "&page=1"
 		var got []store.Row
-		for pages := 0; pages < 30; pages++ {
+		for pages := 0; pages < 40; pages++ {
 			out := request(params + paging)
 			rows, err := store.Decode(out.Body.Bytes())
 			requireCheckpointOK(t, err)
@@ -189,7 +210,7 @@ func decodeCheckpointStatus(t *testing.T, header http.Header, body []byte) check
 	// Check that zero totals are present as numeric fields at bootstrap.
 	var fields map[string]json.RawMessage
 	requireCheckpointOK(t, json.Unmarshal(body, &fields))
-	for _, name := range []string{"rows", "dictionary_rows", "ordinary_wal_retired", "decoded_bytes", "stored_bytes", "uncompressed_bytes"} {
+	for _, name := range []string{"rows", "dictionary_rows", "packed_rows", "ordinary_wal_retired", "decoded_bytes", "stored_bytes", "uncompressed_bytes"} {
 		if v := fields[name]; len(v) == 0 || bytes.Equal(v, []byte("null")) {
 			t.Fatalf("/checkpointz lacks %s: %s", name, body)
 		}
@@ -244,7 +265,7 @@ func verifyMixedBackup(t *testing.T, restored string, want []store.Row) {
 	start := want[0].TS
 	query := backup.Query{Start: start, End: start.Add(time.Hour)}
 	var got []store.Row
-	for pages := 0; pages < 30; pages++ {
+	for pages := 0; pages < 40; pages++ {
 		rows, next, err := reader.QueryPage(ctx, query, 23)
 		requireCheckpointOK(t, err)
 		for _, row := range rows {

@@ -936,3 +936,228 @@ func TestAuthenticationEventFiltersKeepRawIngest(t *testing.T) {
 		t.Fatalf("raw row = %+v, %v", got, err)
 	}
 }
+
+func TestPackedProjectedEventsScanAndRebuild(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	var want []history.ProjectedEvent
+	var lines = make(map[uint64]store.Row)
+	filter := ingest.OCSFFilter{EventFilter: ingest.EventFilter{
+		ClassUID: ingest.HTTPActivity, Path: "/projection", Code: 200,
+	}}
+	var saved map[string][]byte
+	scan := func(s *retained, hideRaw bool) {
+		t.Helper()
+		view, err := s.pin(ctx)
+		requireCheckpointOK(t, err)
+		defer func() { requireCheckpointOK(t, view.close()) }()
+		if hideRaw {
+			manifest := selectedCheckpointManifest(t, s)
+			for _, segment := range manifest.Segments {
+				from := filepath.Join(dir, segment.Name)
+				to := from + ".hidden"
+				requireCheckpointOK(t, os.Rename(from, to))
+				defer func() { requireCheckpointOK(t, os.Rename(to, from)) }()
+			}
+		}
+		if bound := view.reader.ProjectedScanBytes(); bound == 0 || bound > 2<<20 {
+			t.Fatalf("projected scan bound = %d", bound)
+		}
+		start, end := eventEpoch.Add(4*time.Second), eventEpoch.Add(16*time.Second)
+		call := func(work *store.QueryWork, visit func(history.ProjectedEvent) error) error {
+			return view.reader.ScanProjectedEvents(ctx, start, end, filter, work, visit)
+		}
+		if err := call(store.NewQueryWork(ctx, 1), func(history.ProjectedEvent) error {
+			t.Fatal("insufficient work visited a projection")
+			return nil
+		}); !errors.Is(err, store.ErrQueryWorkExhausted) {
+			t.Fatalf("low work limit = %v", err)
+		}
+		var got []history.ProjectedEvent
+		requireCheckpointOK(t, call(store.NewQueryWork(ctx, 8<<20), func(e history.ProjectedEvent) error {
+			if !hideRaw {
+				row, err := view.reader.ReadProjectedLine(ctx, e.Position, store.NewQueryWork(ctx, 8<<20))
+				if err != nil {
+					return err
+				}
+				if row != lines[e.Ordinal] {
+					t.Fatalf("raw locator %d = %+v, want %+v", e.Ordinal, row, lines[e.Ordinal])
+				}
+			}
+			e.Position = history.EventPosition{}
+			got = append(got, e)
+			return nil
+		}))
+		if !slices.Equal(want, got) {
+			t.Fatalf("projected scan returned %d results, want %d ordered typed matches", len(got), len(want))
+		}
+	}
+	func() {
+		s, err := openRetained(dir)
+		requireCheckpointOK(t, err)
+		defer func() { requireCheckpointOK(t, s.close(context.Background())) }()
+		for batch := range 2 {
+			rows := make([]store.Row, 800)
+			for i := range rows {
+				path := "/projection"
+				if i%3 != 0 {
+					path = "/unselected"
+				}
+				row := eventTestRow(i, path)
+				row.TS = eventEpoch.Add(time.Duration(i%30) * time.Second)
+				rows[i] = row
+				event, ok := ingest.ProjectEvent(row.Line)
+				if !ok {
+					t.Fatalf("invalid fixture line: %q", row.Line)
+				}
+				ordinal := uint64(batch*len(rows) + i)
+				lines[ordinal] = row
+				if i%30 >= 4 && i%30 < 16 && filter.Matches(event) {
+					want = append(want, history.ProjectedEvent{Time: row.TS, Ordinal: ordinal, Event: event})
+				}
+			}
+			requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+			requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64((batch + 1) * len(rows))}))
+			requireCheckpointOK(t, s.reclaim(ctx))
+		}
+		slices.SortStableFunc(want, func(a, b history.ProjectedEvent) int { return a.Time.Compare(b.Time) })
+		scan(s, false)
+		scan(s, true)
+		files, err := filepath.Glob(filepath.Join(dir, "bog-segment-*.events"))
+		requireCheckpointOK(t, err)
+		if len(files) != 2 {
+			t.Fatalf("expected two indexes, found %v", files)
+		}
+		saved = make(map[string][]byte)
+		for _, name := range files {
+			data, err := os.ReadFile(name)
+			requireCheckpointOK(t, err)
+			if !bytes.HasPrefix(data, []byte("BOGPROJ1")) {
+				t.Fatalf("expected compact index in %s", name)
+			}
+			saved[name] = data
+		}
+	}()
+	for name, data := range saved {
+		bad := bytes.Clone(data)
+		bad[len(bad)/2] ^= 0xff
+		requireCheckpointOK(t, os.WriteFile(name, bad, 0600))
+	}
+	s, err := openRetained(dir)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, s.close(context.Background())) }()
+	for name, want := range saved {
+		index, err := os.ReadFile(name)
+		requireCheckpointOK(t, err)
+		if !bytes.Equal(index, want) {
+			t.Fatalf("rebuilt projection differs from %s", name)
+		}
+	}
+	scan(s, true)
+}
+
+func TestPackedProjectionLargeMappedValueAndPin(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	command := strings.Repeat("wide λ literal ", 3600)
+	projector, err := ingest.CompileEventMappings(fmt.Appendf(nil,
+		`{"mappings":[{"class_uid":1007,"pattern":"^action=[0-9]+$","fields":{"activity_id":1,"process.cmd_line":%q}}]}`, command))
+	requireCheckpointOK(t, err)
+	dir := t.TempDir()
+	s, err := openRetainedWithProjector(ctx, dir, nil, projector)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, s.close(context.Background())) }()
+	rows := make([]store.Row, 64)
+	for i := range rows {
+		rows[i] = store.Row{TS: eventEpoch, Line: fmt.Sprintf("action=%d", i)}
+	}
+	requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(len(rows))}))
+	requireCheckpointOK(t, s.reclaim(ctx))
+	files, err := filepath.Glob(filepath.Join(dir, "bog-segment-*.events"))
+	requireCheckpointOK(t, err)
+	if len(files) != 1 {
+		t.Fatalf("event artifacts: %v", files)
+	}
+	stat, err := os.Stat(files[0])
+	requireCheckpointOK(t, err)
+	if stat.Size() > int64(len(command)+4096) {
+		t.Fatalf("large value occupies %d bytes for %d-byte field", stat.Size(), len(command))
+	}
+
+	view, err := s.pin(ctx)
+	requireCheckpointOK(t, err)
+	reader := view.reader
+	old := reader.Generation()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	completed := make(chan error, 1)
+	done := (<-chan error)(completed)
+	go func() {
+		i := 0
+		err := reader.ScanProjectedEvents(ctx, eventEpoch, eventEpoch.Add(time.Second),
+			ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity}, ActivityID: 1},
+			store.NewQueryWork(ctx, 2<<20), func(row history.ProjectedEvent) error {
+				if row.Event.CommandLine != command || row.Ordinal != uint64(i) {
+					return fmt.Errorf("unexpected projection at ordinal %d", row.Ordinal)
+				}
+				if i == 0 {
+					close(entered)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				i++
+				return nil
+			})
+		if err == nil && i != len(rows) {
+			err = fmt.Errorf("visited %d rows, want %d", i, len(rows))
+		}
+		completed <- err
+	}()
+	defer func() {
+		cancel()
+		// Leave the goroutine time to release its scan-owned references on
+		// early failure as well as normal completion.
+		if done != nil {
+			requireCheckpointOK(t, <-done)
+		}
+		if view != nil {
+			requireCheckpointOK(t, view.close())
+		}
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		done = nil
+		t.Fatalf("scan ended before first result: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	requireCheckpointOK(t, view.close())
+	view = nil
+	suffix := []store.Row{{TS: eventEpoch, Line: "action=99"}}
+	requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, suffix), suffix))
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(len(rows)) + 1}))
+	requireCheckpointOK(t, s.reclaim(ctx))
+	select {
+	case <-old.Drained:
+		t.Fatal("generation drained while the projection visitor was active")
+	default:
+	}
+	close(resume)
+	select {
+	case err := <-done:
+		done = nil
+		requireCheckpointOK(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	requireCheckpointOK(t, s.reclaim(ctx))
+	select {
+	case <-old.Drained:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}

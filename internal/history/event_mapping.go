@@ -80,7 +80,7 @@ func (r *Reader) BuildEventMapping(ctx context.Context, root *os.Root, budget *c
 		}
 	}()
 	events := mappingEvents{cache: cache, segments: make([]segmentEvents, len(g.segments))}
-	builder := segmentIndexBuilder{projector: projector}
+	builder := segmentIndexBuilder{projector: projector, nextOrdinal: g.info.Boundary.NextOrdinal}
 	var data []byte
 	for i, s := range g.segments {
 		if err := ctx.Err(); err != nil {
@@ -93,7 +93,7 @@ func (r *Reader) BuildEventMapping(ctx context.Context, root *os.Root, budget *c
 		if err := s.readVerified(g.dir, block); err != nil {
 			return nil, err
 		}
-		builder.postings = builder.postings[:0]
+		builder.reset()
 		err := s.block.Walk(ctx, block, &builder.scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -105,7 +105,7 @@ func (r *Reader) BuildEventMapping(ctx context.Context, root *os.Root, budget *c
 			return nil, segmentError(s.name, err)
 		}
 		s.events = segmentEvents{}
-		if err := s.writeEvents(ctx, cache.dir, s.eventHeader(projector.MappingIdentity()), builder.postings); err != nil {
+		if err := builder.writeDerived(ctx, &s, cache.dir); err != nil {
 			return nil, segmentError(s.name, err)
 		}
 		events.segments[i] = s.events

@@ -29,9 +29,10 @@ const (
 // and final SHA-256 form a disposable sidecar. The original manifest and
 // segments remain the only retained authority and backup inputs.
 type segmentEvents struct {
-	dir   *os.File
-	stat  os.FileInfo
-	count int
+	dir        *os.File
+	stat       os.FileInfo
+	count      int
+	projection projectedIndex
 }
 
 // segmentIndexBuilder reuses decode scratch and postings across segments.
@@ -44,6 +45,8 @@ type segmentIndexBuilder struct {
 	eventDir    *os.File
 	scratch     checkpoint.BlockScratch
 	postings    []ingest.Posting
+	projections []projectedRow
+	codec       projectionCodec
 }
 
 // prepare validates the source before considering its derived sidecar. A
@@ -53,15 +56,13 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 	if err := s.openVerifiedBlock(b.dir, meta, data); err != nil {
 		return err
 	}
-	var header [eventHeaderSize]byte
 	var rebuildEvents bool
 	eventDir := b.dir
 	if b.events {
 		if b.eventDir != nil {
 			eventDir = b.eventDir
 		}
-		header = s.eventHeader(b.projector.MappingIdentity())
-		valid, err := s.loadEvents(ctx, eventDir, b.nextOrdinal, header)
+		valid, err := b.loadDerived(ctx, s, eventDir)
 		if err != nil {
 			return segmentError(s.name, err)
 		}
@@ -70,7 +71,7 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 			if err != nil {
 				return segmentError(s.name, err)
 			}
-			valid, err = s.loadEvents(ctx, eventDir, b.nextOrdinal, header)
+			valid, err = b.loadDerived(ctx, s, eventDir)
 			if err != nil {
 				return segmentError(s.name, err)
 			}
@@ -83,17 +84,68 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 		}
 	}
 	if rebuildEvents {
-		if err := s.writeEvents(ctx, eventDir, header, b.postings); err != nil {
+		if err := b.writeDerived(ctx, s, eventDir); err != nil {
 			return segmentError(s.name, err)
 		}
 	}
 	return nil
 }
 
+func (b *segmentIndexBuilder) loadDerived(ctx context.Context, s *segment, dir *os.File) (bool, error) {
+	identity := b.projector.MappingIdentity()
+	compact := s.block.Info.Rows > legacyEventRows
+	name := s.name + eventIndexSuffix
+	if !compact {
+		valid, err := s.loadEvents(ctx, dir, b.nextOrdinal, s.eventHeader(identity))
+		if err != nil || !valid {
+			return false, err
+		}
+		name = s.name + projectedSuffix
+	}
+	index, err := s.loadProjected(ctx, dir, name, identity, b.nextOrdinal, &b.codec, compact)
+	if err != nil || index.stat == nil {
+		return false, err
+	}
+	s.events.projection = index
+	if compact {
+		s.events.dir, s.events.stat, s.events.count = dir, index.stat, index.postings
+	}
+	return true, nil
+}
+
+func (b *segmentIndexBuilder) writeDerived(ctx context.Context, s *segment, dir *os.File) error {
+	if s.block.Info.Rows <= legacyEventRows {
+		if s.events.stat == nil || s.events.dir != dir || s.events.count != len(b.postings) {
+			s.events = segmentEvents{}
+			if err := s.writeEvents(ctx, dir, s.eventHeader(b.projector.MappingIdentity()), b.postings); err != nil {
+				return err
+			}
+		}
+		return b.writeProjected(ctx, s, dir, s.name+projectedSuffix, s.name+projectedStageSuffix, false)
+	}
+	s.events = segmentEvents{}
+	if err := b.writeProjected(ctx, s, dir, s.name+eventIndexSuffix, s.name+eventStageSuffix, true); err != nil {
+		return err
+	}
+	p := &s.events.projection
+	if p.stat != nil {
+		s.events.dir, s.events.stat, s.events.count = dir, p.stat, p.postings
+	}
+	return nil
+}
+
+func (b *segmentIndexBuilder) reset() {
+	clear(b.projections)
+	b.projections = b.projections[:0]
+	b.postings = b.postings[:0]
+}
+
 func (b *segmentIndexBuilder) addEvent(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) {
 	if event, ok := b.projector.Project(string(line)); ok {
+		id := uint32(len(b.projections))
+		b.projections = append(b.projections, projectedRow{key: Position{row.Time, row.Ordinal}, at: pos, event: event})
 		offset, skip := pos.Coordinates()
-		b.postings = event.AppendPostings(b.postings, row.Time, row.Ordinal, offset, skip, 0)
+		b.postings = event.AppendPostings(b.postings, row.Time, row.Ordinal, offset, skip, id)
 	}
 }
 
@@ -177,6 +229,28 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHe
 		}
 		return err
 	}
+	err = publishEvents(ctx, dir, final, stage, func(writer io.Writer) error {
+		if err := writeProjectionBytes(writer, header[:]); err != nil {
+			return err
+		}
+		ingest.SortPostings(rows)
+		for i := range rows {
+			rows[i].Check = 0 // The legacy retained format leaves this field unused.
+		}
+		return ingest.WritePostings(writer, rows)
+	})
+	if err != nil {
+		return err
+	}
+	f, stat, err := openRegular(dir, final)
+	if err != nil {
+		return err
+	}
+	s.events = segmentEvents{dir: dir, stat: stat, count: len(rows)}
+	return f.Close()
+}
+
+func publishEvents(ctx context.Context, dir *os.File, final, stage string, write func(io.Writer) error) (err error) {
 	if _, err := removeEventArtifact(dir, stage); err != nil {
 		return err
 	}
@@ -187,8 +261,11 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHe
 	f := os.NewFile(uintptr(fd), stage)
 	defer func() {
 		if err != nil {
-			_, cleanupErr := removeEventArtifact(dir, stage)
+			removed, cleanupErr := removeEventArtifact(dir, stage)
 			err = errors.Join(err, cleanupErr)
+			if removed {
+				err = errors.Join(err, dir.Sync())
+			}
 		}
 	}()
 	err = func() (err error) {
@@ -197,19 +274,11 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHe
 			return err
 		}
 		h := sha256.New()
-		writer := io.MultiWriter(f, h)
-		if _, err := writer.Write(header[:]); err != nil {
+		if err := write(io.MultiWriter(f, h)); err != nil {
 			return err
 		}
-		ingest.SortPostings(rows)
-		if err := ingest.WritePostings(writer, rows); err != nil {
+		if err := writeProjectionBytes(f, h.Sum(nil)); err != nil {
 			return err
-		}
-		sum := h.Sum(nil)
-		if n, err := f.Write(sum); err != nil {
-			return err
-		} else if n != len(sum) {
-			return io.ErrShortWrite
 		}
 		return f.Sync()
 	}()
@@ -222,15 +291,7 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHe
 	if err := renameat(int(dir.Fd()), stage, final); err != nil {
 		return err
 	}
-	if err := dir.Sync(); err != nil {
-		return err
-	}
-	f, stat, err := openRegular(dir, final)
-	if err != nil {
-		return err
-	}
-	s.events = segmentEvents{dir: dir, stat: stat, count: len(rows)}
-	return f.Close()
+	return dir.Sync()
 }
 
 func removeEventArtifact(dir *os.File, name string) (bool, error) {
@@ -272,10 +333,16 @@ func pruneEventIndexes(ctx context.Context, dir, source *os.File) (err error) {
 			name := entry.Name()
 			base, stage := strings.CutSuffix(name, eventStageSuffix)
 			if !stage {
+				base, stage = strings.CutSuffix(name, projectedStageSuffix)
+			}
+			if !stage {
 				var indexed bool
 				base, indexed = strings.CutSuffix(name, eventIndexSuffix)
 				if !indexed {
-					continue
+					base, indexed = strings.CutSuffix(name, projectedSuffix)
+					if !indexed {
+						continue
+					}
 				}
 			}
 			if !validSegmentName(base) {
@@ -350,7 +417,7 @@ func (s eventSegmentSource) load(p ingest.Posting, work *store.QueryWork, scratc
 }
 
 // EventRuns visits the indexed segments overlapping the request. The caller
-// keeps the Reader open while consuming the returned runs.
+// keeps the Reader open and consumes the returned runs serially with work.
 func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *store.QueryWork, visit func(ingest.EventRun) error) (err error) {
 	r.mu.Lock()
 	g := r.gen
@@ -370,6 +437,7 @@ func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *stor
 	r.mu.Unlock()
 	defer func() { err = errors.Join(err, g.release(), mapping.cache.release()) }()
 	scratch := checkpoint.NewIndexedBlockScratch(work)
+	var compact compactPostingScratch
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -387,6 +455,10 @@ func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *stor
 			Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
 				return source.load(p, work, &scratch)
 			},
+		}
+		if events.projection.postings != 0 {
+			run.Reader = compactPostings{index: &events.projection, segment: s, scratch: &compact, work: work, next: g.info.Boundary.NextOrdinal}
+			run.Base = 0
 		}
 		if err := visit(run); err != nil {
 			return fmt.Errorf("search segment %s: %w", s.name, err)
@@ -442,16 +514,19 @@ func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (er
 			if events.count == 0 {
 				continue
 			}
-			f, info, err := openRegular(eventDir, meta.Name+eventIndexSuffix)
-			if err == nil {
-				if err := f.Close(); err != nil {
+			name := meta.Name + eventIndexSuffix
+			same, err := checkEventArtifact(eventDir, name, events.stat)
+			if err != nil {
+				return err
+			}
+			if same && events.projection.name != name {
+				same, err = checkEventArtifact(eventDir, events.projection.name, events.projection.stat)
+				if err != nil {
 					return err
 				}
-				if sameSegment(events.stat, info) {
-					continue
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
+			}
+			if same {
+				continue
 			}
 		}
 		s := segment{name: meta.Name, digest: sum}
@@ -463,4 +538,19 @@ func (r *Reader) PrepareEventSuccessor(ctx context.Context, id GenerationID) (er
 		}
 	}
 	return nil
+}
+
+// An exact inode match is sufficient for sidecars carried forward unchanged.
+func checkEventArtifact(dir *os.File, name string, want os.FileInfo) (bool, error) {
+	if want == nil {
+		return false, nil
+	}
+	f, stat, err := openRegular(dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return sameSegment(want, stat), f.Close()
 }

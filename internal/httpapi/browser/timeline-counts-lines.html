@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Original lines · Event counts</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+  <style>
+    #timeline-count-lines { padding-block: .5rem; }
+    #timeline-count-lines article { padding: 1rem 0; }
+    #timeline-count-lines article + article { border-top: 1px solid #d6dee3; }
+    .count-line-meta { display: flex; flex-wrap: wrap; gap: .25rem 1rem; font-size: .875rem; overflow-wrap: anywhere; }
+    .count-line-meta time { font-variant-numeric: tabular-nums; }
+    #timeline-count-lines pre { margin: .5rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: .875rem/1.5 ui-monospace, monospace; }
+    @media (max-width: 40rem) {
+      main { margin-top: 1rem; }
+      #timeline-count-lines { padding-inline: .875rem; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <nav><a href="/projects/timeline/counts">Event counts</a></nav>
+  <h1>Original lines</h1>
+  {{if .Truncated}}<p role="status">Showing newest {{len .Rows}} of {{.Total}}</p>{{end}}
+  {{if .Rows}}
+  <section id="timeline-count-lines" aria-label="Original lines">
+    {{range .Rows}}
+    <article data-project="{{.Project}}">
+      {{$ts := .Raw.TS.UTC.Format "2006-01-02T15:04:05.999999999Z07:00"}}
+      <div class="count-line-meta">
+        <time datetime="{{$ts}}">{{$ts}}</time>
+        <span>Project <strong>{{.Project}}</strong></span>
+      </div>
+      {{if rawContainsNUL .Raw.Line -}}
+      <pre data-raw-line="{{range rawPayloadChunks .Raw.Line}}{{.}}{{end}}"></pre>
+      {{- else -}}
+      <pre>{{range rawChunks .Raw.Line}}{{.}}{{end}}</pre>
+      {{- end}}
+    </article>
+    {{end}}
+  </section>
+  {{else}}<p role="status">No matching lines.</p>{{end}}
+</main>
+{{if .RestoreRawLines}}
+<script>
+  (() => {
+    const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+    for (const line of document.querySelectorAll('pre[data-raw-line]')) {
+      const encoded = line.dataset.rawLine.replaceAll('-', '+').replaceAll('_', '/');
+      const decoded = atob(encoded);
+      const bytes = Uint8Array.from(decoded, byte => byte.charCodeAt(0));
+      line.textContent = decoder.decode(bytes);
+    }
+  })();
+</script>
+{{end}}
+</body>
+</html>

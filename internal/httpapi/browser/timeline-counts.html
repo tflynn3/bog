@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
   <title>Event counts · Incident timeline</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/ui/style.css">
@@ -90,7 +91,8 @@
           {{range .Series}}
           <tr data-series="{{.Value.String}}">
             <th scope="row">{{.Value.String}}</th>
-            {{range .Counts}}<td data-count="{{.}}">{{.}}</td>{{end}}
+            {{$series := .Value}}
+            {{range $index, $count := .Counts}}<td data-count="{{$count}}">{{if $count}}<a href="{{$.CellLink $index $series}}">{{$count}}</a>{{else}}0{{end}}</td>{{end}}
           </tr>
           {{end}}
         </tbody>

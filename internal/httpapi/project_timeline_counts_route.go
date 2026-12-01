@@ -58,6 +58,8 @@ type timelineCountView struct {
 	Filters                 url.Values
 	Buckets                 []timelineCountBucket
 	Series                  []*timelineCountSeries
+	linkWork                *store.QueryWork
+	predicateBytes          int
 }
 
 func (timelineCountView) Classes() []timelineCountClassOption { return timelineCountClasses }
@@ -90,7 +92,7 @@ func parseTimelineCounts(q url.Values) (timelineCountRequest, error) {
 		return req, errors.New("invalid range: maximum 120 buckets")
 	}
 	req.group = q.Get("group")
-	if req.group != timelineCountProject && !slices.Contains(timelineCountGroupFields(class), req.group) {
+	if !validTimelineCountGroup(class, req.group) {
 		return req, errors.New("invalid group for event class")
 	}
 	req.events.Filter, err = parseEventFilter(q, class)
@@ -185,17 +187,20 @@ func (h *projectHandler) serveProjectTimelineCounts(w http.ResponseWriter, r *ht
 }
 
 func (h *projectHandler) writeTimelineCounts(w http.ResponseWriter, view timelineCountView, memory *queryReservation, work *store.QueryWork, maxText int) error {
+	view.linkWork = work
 	for _, field := range timelineCountFormFields {
 		value := view.Filters.Get(field.Name)
 		if err := work.Charge(queryDeliveryWork(len(value))); err != nil {
 			return err
 		}
-		maxText = max(maxText, len(value))
+		if view.Filters.Has(field.Name) {
+			view.predicateBytes += len(field.Name) + len(value)
+		}
 	}
-	// The template formats one cell or field at a time. Include copies for
-	// attribute escaping and formatting of the largest expression.
+	// One link at a time includes all predicates and the largest series
+	// selector. Allow for URL encoding, template formatting and escaping.
 	scratch := queryReservation{budget: memory.budget}
-	if err := scratch.grow(8192 + 40*uint64(maxText)); err != nil {
+	if err := scratch.grow(8192 + 40*uint64(maxText+view.predicateBytes)); err != nil {
 		return err
 	}
 	defer scratch.release()
@@ -209,6 +214,22 @@ func (h *projectHandler) writeTimelineCounts(w http.ResponseWriter, view timelin
 	}
 	writeTimelineHTML(w, body.data)
 	return nil
+}
+
+func (v timelineCountView) CellLink(bucket int, series timelineCountValue) (string, error) {
+	if err := v.linkWork.Charge(1, queryDeliveryWork(v.predicateBytes+len(series.Text))); err != nil {
+		return "", err
+	}
+	link := timelineCountCell{
+		bucket: v.Buckets[bucket], class: v.Class, group: v.Group, series: series,
+	}.link(v.Filters)
+	// The shared listener admits 16 KiB of request headers plus Go's
+	// read-buffer allowance. Refuse a table with a link that cannot fit
+	// alongside normal authentication and browser headers.
+	if len(link) > 16<<10 {
+		return "", ErrQueryResponseCapacityExhausted
+	}
+	return link, nil
 }
 
 func (v timelineCountValue) String() string {

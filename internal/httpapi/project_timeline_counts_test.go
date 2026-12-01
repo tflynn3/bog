@@ -191,13 +191,13 @@ func TestSharedTimelineCountRoute(t *testing.T) {
 		group, suffix string
 		want          []string
 	}{
-		{"project", "", []string{`data-series="a"`, `<td data-count="1">1</td><td data-count="2">2</td><td data-count="0">0</td>`,
+		{"project", "", []string{`data-series="a"`, `<td data-count="1"><a href="`, `>1</a></td><td data-count="2"><a href="`,
 			`data-series="b"`, `<td data-count="0">0</td><td data-count="0">0</td><td data-count="0">0</td>`}},
 		{"http_response.code", "&http_response.code=503", []string{`data-series="503"`,
-			`<td data-count="0">0</td><td data-count="2">2</td><td data-count="0">0</td>`}},
+			`<td data-count="0">0</td><td data-count="2"><a href="`, `>2</a></td><td data-count="0">0</td>`}},
 		{"http_request.url.path", "", []string{`data-series="/&lt;café&gt;&amp;"`, `data-series="/items"`}},
 		{"http_request.http_method", "", []string{`data-series="GET"`,
-			`<td data-count="1">1</td><td data-count="2">2</td><td data-count="0">0</td>`}},
+			`<td data-count="1"><a href="`, `>1</a></td><td data-count="2"><a href="`, `>2</a></td><td data-count="0">0</td>`}},
 		{"http_response.code", "&src_endpoint.ip=2001:db8::2", []string{"No matching field values.", `id="event-counts-table"`}},
 	} {
 		path := projectTimelineCountsPath + strings.Replace(countsQuery, "group=project", "group="+tc.group, 1) + tc.suffix

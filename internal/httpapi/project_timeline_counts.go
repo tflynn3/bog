@@ -26,6 +26,10 @@ func timelineCountGroupFields(class int) []string {
 	return fields
 }
 
+func validTimelineCountGroup(class int, group string) bool {
+	return group == timelineCountProject || slices.Contains(timelineCountGroupFields(class), group)
+}
+
 type timelineCountRequest struct {
 	events EventRequest
 	step   uint64

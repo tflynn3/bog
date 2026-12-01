@@ -1,0 +1,18 @@
+{{define "projectBackupStatus"}}{{with .LatestVerified}}
+<section aria-labelledby="latest-verified-heading">
+  <h2 id="latest-verified-heading">Latest verified recovery point</h2>
+  <dl class="database-status">
+    <dt>Backup name</dt><dd>{{.Name}}</dd>
+    <dt>Rows</dt><dd>{{.Rows}}</dd>
+    <dt>Recovery digest</dt><dd>{{.RecoveryPoint}}</dd>
+    <dt>Verified at</dt><dd>{{.VerifiedAt}}</dd>
+  </dl>
+</section>{{end}}{{with .LatestFailure}}
+<section aria-labelledby="latest-failure-heading">
+  <h2 id="latest-failure-heading">Latest failed backup</h2>
+  <dl class="database-status">
+    <dt>Backup name</dt><dd>{{.Name}}</dd>
+    <dt>Failed at</dt><dd>{{.FailedAt}}</dd>
+    <dt>Reason</dt><dd>{{.Reason}}</dd>
+  </dl>
+</section>{{end}}{{end}}

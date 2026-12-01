@@ -25,6 +25,24 @@ type compactionJob struct {
 var errCompactionUnavailable = errors.New("compaction unavailable")
 
 const maintenanceInterval = 250 * time.Millisecond
+const maintenanceIdleInterval = 2 * time.Second
+
+// idleObservation belongs exclusively to the maintenance worker.
+type idleObservation struct {
+	ordinal uint64
+	since   time.Time
+}
+
+func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold bool) bool {
+	if ordinal <= covered {
+		*o = idleObservation{}
+		return false
+	}
+	if o.since.IsZero() || o.ordinal != ordinal {
+		o.ordinal, o.since = ordinal, now
+	}
+	return threshold || now.Sub(o.since) >= maintenanceIdleInterval
+}
 
 func (s *retained) Append(payload []byte, rows []store.Row) error {
 	return s.AppendContext(context.Background(), payload, rows)
@@ -108,6 +126,7 @@ func (s *retained) startMaintenance(manual bool) {
 	s.auto = !manual
 	go func() {
 		defer close(s.done)
+		var idle idleObservation
 		ticker := time.NewTicker(maintenanceInterval)
 		defer ticker.Stop()
 		for ctx.Err() == nil {
@@ -122,7 +141,7 @@ func (s *retained) startMaintenance(manual bool) {
 			if ctx.Err() != nil {
 				return
 			}
-			if !s.maintain(ctx, manual, tick, ticker) {
+			if !s.maintain(ctx, manual, tick, ticker, &idle) {
 				return
 			}
 		}
@@ -131,7 +150,7 @@ func (s *retained) startMaintenance(manual bool) {
 
 // Maintenance and mapping builds share ownership of the raw generation and
 // tail layout. The gate does not cover ingestion or query capture.
-func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time.Ticker) bool {
+func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time.Ticker, idle *idleObservation) bool {
 	s.maintenance.Lock()
 	defer s.maintenance.Unlock()
 	if ctx.Err() != nil {
@@ -195,7 +214,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 			return false
 		}
 	}
-	job := s.nextCompaction(ctx, manual)
+	job := s.nextCompaction(ctx, manual, idle)
 	if job.cutoff == 0 {
 		return true
 	}
@@ -224,7 +243,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	return true
 }
 
-func (s *retained) nextCompaction(ctx context.Context, manual bool) compactionJob {
+func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleObservation) compactionJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.historical || !s.EventIndexReady() || s.stopping.Load() {
@@ -242,7 +261,8 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool) compactionJo
 	if err != nil {
 		return compactionJob{}
 	}
-	due, cutoff := checkpointDue(c, s.current.Boundary.CoveredOffset), c.NextOrdinal()
+	cutoff := c.NextOrdinal()
+	due := idle.due(time.Now(), cutoff, s.current.Boundary.NextOrdinal, checkpointDue(c, s.current.Boundary.CoveredOffset))
 	if err := c.Release(); err != nil {
 		log.Printf("release WAL maintenance observation: %v", err)
 	}

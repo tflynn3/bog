@@ -72,6 +72,20 @@ var registry = map[string]rule{
 	streamPolicyVerifier:         {verifierModel, nil},
 }
 
+// The Patterns track can update the measured graph here. SYSTEM.md's
+// checked-in diagram and package table are outside this track's write scope.
+func registryWithPatterns() map[string]rule {
+	const patterns = "bog/internal/patterns"
+	rules := maps.Clone(registry)
+	rules[patterns] = rule{runtimeLibrary, []string{"bog/internal/store"}}
+	for _, importer := range []string{server, "bog/internal/httpapi"} {
+		entry := rules[importer]
+		entry.imports = append(slices.Clone(entry.imports), patterns)
+		rules[importer] = entry
+	}
+	return rules
+}
+
 // Operator roots use the verifier role for package kind and reachability.
 func isOperatorCommand(path string) bool {
 	return path == operatorCommand || path == exportCommand
@@ -140,23 +154,24 @@ func checkLinuxArchitecture(t *testing.T, arch string) {
 		}
 		packages[pkg.ImportPath] = pkg
 	}
-	for _, problem := range listenerBoundaryProblems(packages, registry) {
+	rules := registryWithPatterns()
+	for _, problem := range listenerBoundaryProblems(packages, rules) {
 		t.Error(problem)
 	}
-	for _, problem := range capacityEvidenceBoundaryProblems(packages, registry) {
+	for _, problem := range capacityEvidenceBoundaryProblems(packages, rules) {
 		t.Error(problem)
 	}
-	for _, problem := range reportPublicationBoundaryProblems(packages, registry) {
+	for _, problem := range reportPublicationBoundaryProblems(packages, rules) {
 		t.Error(problem)
 	}
-	for _, problem := range architectureProblems(packages, registry) {
+	for _, problem := range architectureProblems(packages, rules) {
 		t.Error(problem)
 	}
-	for _, problem := range measuredCutoverBoundaryProblems(packages, registry) {
+	for _, problem := range measuredCutoverBoundaryProblems(packages, rules) {
 		t.Error(problem)
 	}
 	t.Run("RetainedRuntimeWiring", func(t *testing.T) {
-		required := retainedRuntimeConstructors(registry, reachableImports(packages, server))
+		required := retainedRuntimeConstructors(rules, reachableImports(packages, server))
 		for _, problem := range retainedRuntimeWiringProblems(t, "../..", arch, required) {
 			t.Error(problem)
 		}

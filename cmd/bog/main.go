@@ -190,7 +190,8 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 	capacity := capacityEnabled(listener)
 	background, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
-	handler, api := newStorageHandlerWithFileFollowStatus(background, c, storage, probe, capacity, fileFollowErrorsSnapshot(followers))
+	patternSource := startPatterns(background, storage.source, nil)
+	handler, api := newStorageHandlerForSource(background, c, storage, patternSource, probe, capacity, fileFollowErrorsSnapshot(followers))
 	storage.startMaintenance(capacity)
 	followers.start()
 	var originalFatal <-chan error
@@ -207,7 +208,7 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 		},
 		wait: followers.wait,
 		close: func(ctx context.Context) error {
-			apiErr := api.Close(ctx)
+			apiErr := errors.Join(patternSource.learner.Wait(ctx), api.Close(ctx))
 			probeErr := probe.Close()
 			if apiErr != nil || ctx.Err() != nil {
 				return errors.Join(apiErr, probeErr, ctx.Err())

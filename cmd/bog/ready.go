@@ -25,12 +25,16 @@ func newStorageHandler(ctx context.Context, c config, storage *servingStorage, p
 }
 
 func newStorageHandlerWithFileFollowStatus(ctx context.Context, c config, storage *servingStorage, probe *os.File, capacity bool, fileFollowErrors func() []httpapi.FileFollowError) (http.Handler, *httpapi.API) {
+	return newStorageHandlerForSource(ctx, c, storage, storage.source, probe, capacity, fileFollowErrors)
+}
+
+func newStorageHandlerForSource(ctx context.Context, c config, storage *servingStorage, source servingSearchSource, probe *os.File, capacity bool, fileFollowErrors func() []httpapi.FileFollowError) (http.Handler, *httpapi.API) {
 	s := storage.active
 	var api *httpapi.API
 	mux := http.NewServeMux()
 	// Readiness observes the retained appender's WAL outcome and index state.
 	handler := readiness.NewHandlerForDirectory(ctx, probe, s, func(appender readiness.Appender) http.Handler {
-		api = httpapi.NewWithPageSourceAndQueryResources(storage.source, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
+		api = httpapi.NewWithPageSourceAndQueryResources(source, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
 			httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: 64})
 		return mux
 	})
@@ -44,7 +48,7 @@ func newStorageHandlerWithFileFollowStatus(ctx context.Context, c config, storag
 	status := browserStatusProvider(ctx, snapshot, func(ctx context.Context) (uint64, error) {
 		return storage.allocatedBytes(ctx, probe)
 	}, processRSS, s.checkpointStatus, storage.activePath)
-	mux.Handle("/{$}", httpapi.NewBrowserHandler(status))
+	mux.Handle("/{$}", api.BrowserHandler(status))
 	mux.Handle("/statusz", httpapi.NewDatabaseStatusHandler(status, fileFollowErrors))
 	mux.HandleFunc("/metrics", api.MetricsHandler(metricsGaugeProvider(handler.Snapshot, processRSS)))
 	mux.Handle("/tail", liveHandler(ctx, s.wal))

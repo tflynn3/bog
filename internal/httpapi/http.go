@@ -108,7 +108,7 @@ func newAPIForSource(source PageSource, w appender, maxBytes int, workBudget uin
 
 func (a *API) handler(concurrency int) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/", browserHandler{})
+	mux.Handle("/", a.BrowserHandler(nil))
 	mux.HandleFunc("/healthz", health)
 	mux.HandleFunc("/ingest", a.ingest)
 	queryRoutes := http.NewServeMux()
@@ -133,6 +133,7 @@ func (a *API) registerTimelineReport(mux, queryRoutes *http.ServeMux, admitted h
 // The outer mux selects methods before admission. The inner mux uses the
 // same admission gate for every investigation route on this issuer.
 func (a *API) registerInvestigationRoutes(mux, queryRoutes *http.ServeMux, admitted http.Handler) {
+	a.registerPatterns(mux, queryRoutes, admitted)
 	queryRoutes.HandleFunc("/query", withScopedProjectSearch(a.query))
 	if source, ok := a.captures.source.(TimelineWatchSource); ok && timelineWatchEnabled {
 		queryRoutes.HandleFunc("/timeline", func(w http.ResponseWriter, r *http.Request) {

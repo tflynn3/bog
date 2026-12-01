@@ -41,6 +41,9 @@ func (a *API) MetricsHandler(gauges MetricsGaugeProvider) http.HandlerFunc {
 			body = appendGauge(body, "bog_process_resident_memory_bytes", *current.ProcessResidentMemoryBytes)
 		}
 		body = appendGauge(body, "bog_memory_budget_bytes", current.MemoryBudgetBytes)
+		if source, ok := a.captures.source.(PatternSource); ok {
+			body = appendGauge(body, "bog_patterns_lag_rows", source.PatternLag())
+		}
 		body = a.search.appendMetrics(body)
 		body = append(body, "# EOF\n"...)
 		w.Header().Set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")

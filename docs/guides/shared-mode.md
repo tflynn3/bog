@@ -32,7 +32,7 @@ Except for `GET /healthz`, shared routes require Basic authentication. The root 
 | Permission | Project routes | Access |
 | --- | --- | --- |
 | `send` | `POST /ingest` | Append a validated batch to this project |
-| `search` | `/`, `/query`, `/events`, `/tail`, `/timeline`, `/timeline/watch`, `POST /ocsf-mappings/preview` | Browser, searches, captures, live views, and mapping preview |
+| `search` | `/`, `/query`, `/events`, `/patterns`, `/patterns/rows`, `/tail`, `/timeline`, `/timeline/watch`, `POST /ocsf-mappings/preview` | Browser, searches, captures, live views, and mapping preview |
 | `search` and `manage_mappings` | `PUT /ocsf-mappings`, `GET /ocsf-mappings/status` | Apply mappings and inspect build status |
 | `export` | `GET /export` | Paginated raw NDJSON export |
 | `search` and `export` | `POST /timeline/report` | Download an offline incident report |
@@ -66,7 +66,7 @@ The optional `write_concurrency` and `search_concurrency` members of a project's
 | Option | Accepted value | Operations counted |
 | --- | --- | --- |
 | `write_concurrency` | Integer from 1 to 3 | Project HTTP ingest and local file and journal follower appends. |
-| `search_concurrency` | Positive integer less than both `-query-concurrency` and 64 | Project raw and event searches, exports, timelines, Watch, reports, event counts and count drill-downs. |
+| `search_concurrency` | Positive integer less than both `-query-concurrency` and 64 | Project raw, event and pattern searches, exports, timelines, Watch, reports, event counts and count drill-downs. |
 
 The default `-query-concurrency` is 8, so the largest valid search limit with the default is 7. These caps leave room for other projects but do not reserve capacity: all projects still share global admission and storage resources. A cross-project timeline or report must acquire a search slot for every authorized project it scans; if any is full, the request is refused and the acquired slots are released. Slots remain held through response delivery.
 

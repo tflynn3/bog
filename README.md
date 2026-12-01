@@ -9,7 +9,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Share a private installation across projects with independent send, search, and export permissions, and optional per-project write and search concurrency limits.
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart. Concurrent ingest requests can share a durable commit, while each success still acknowledges its whole batch. Packed checkpoints compress repeated message templates while preserving exact raw lines; derived OCSF projections support indexed event search.
 - Import and follow timestamped application log files, including rename-and-replace rotation, and Linux journal entries; assign local sources to projects in shared mode.
-- Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
+- Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors. Explore recurring patterns and search inferred fields without writing parsing rules.
 - Find selective request IDs and error phrases in retained history and newly committed logs. Search summaries can skip irrelevant checkpoint ranges and WAL frames; exact matching still checks the original lines. Performance depends on the data and available summaries.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats; preview and apply per-project mappings while a shared installation is running.
@@ -85,6 +85,8 @@ The routes below describe standalone mode. Shared mode exposes project operation
 | `GET /query` | Search raw lines by time and substring, with optional snapshot pagination |
 | `DELETE /query?cursor=TOKEN` | Release a paginated query capture |
 | `GET /events` | Search supported indexed OCSF events |
+| `GET /patterns` | Explore inferred patterns and fields in the browser |
+| `GET /patterns/rows` | Search learned patterns and return matching rows as NDJSON |
 | `GET /tail` | Stream newly committed rows as server-sent events |
 | `GET /timeline` | Render an incident timeline as HTML |
 | `POST /timeline/report` | Download selected timeline entries as an HTML attachment |
@@ -107,7 +109,7 @@ See the [HTTP and OCSF API guide](docs/guides/http-api.md) for input validation,
 
 ## Browser UI
 
-The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. The Incident timeline searches an exact user, host, or request ID across supported lines, shows surrounding raw context, and offers pivots and Watch. Select entries and download an offline HTML incident report for handoff. See the [incident timeline guide](docs/guides/incident-timeline.md) for matching rules, reports, and limits. During event-index recovery the status indicates that raw search remains available. In standalone mode the UI uses the same unauthenticated listener as the API. In shared mode, authenticated users can search one timeline across all projects for which they have search access. Reports require both search and export permission for every selected project. Shared event counts group events into time buckets by project or projected field, with links to original lines; see [event counts](docs/guides/incident-timeline.md#compare-event-counts). Accounts with the independent monitor capability also see installation status.
+The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. Its Patterns page discovers recurring log shapes and lets you filter inferred fields; see [pattern search](docs/guides/pattern-search.md) for coverage and limits. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. The Incident timeline searches an exact user, host, or request ID across supported lines, shows surrounding raw context, and offers pivots and Watch. Select entries and download an offline HTML incident report for handoff. See the [incident timeline guide](docs/guides/incident-timeline.md) for matching rules, reports, and limits. During event-index recovery the status indicates that raw search remains available. In standalone mode the UI uses the same unauthenticated listener as the API. In shared mode, authenticated users can search one timeline across all projects for which they have search access. Reports require both search and export permission for every selected project. Shared event counts group events into time buckets by project or projected field, with links to original lines; see [event counts](docs/guides/incident-timeline.md#compare-event-counts). Accounts with the independent monitor capability also see installation status.
 
 ## Storage & Recovery
 
@@ -129,7 +131,7 @@ For checkpoint compression, counters, and recovery behavior, see [packed checkpo
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Packed checkpoints and event projections](docs/guides/packed-checkpoints.md) for storage and observability
 - [Query captures and retirement](docs/guides/query-captures.md)
-- [Searching raw logs for incident markers](docs/guides/raw-search.md)
+- [Searching raw logs for incident markers](docs/guides/raw-search.md) and [inferred pattern search](docs/guides/pattern-search.md)
 - [Ingest and retries](docs/guides/ingest.md) for durable acknowledgments, concurrent writes, and ambiguous outcomes; [staged keyed retry design](docs/ingest-retries.md)
 - [Exporter](cmd/bog-export/README.md) and [backup verifier](cmd/bog-verify/README.md)
 - [System architecture](docs/architecture/SYSTEM.md) and [architecture decisions](docs/adr/0001-single-writer-retained-history.md)

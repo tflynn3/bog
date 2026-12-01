@@ -31,3 +31,5 @@ All classes also accept `src_endpoint.ip`, a single bare IPv4 or IPv6 address co
 
 Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search duration histograms. See the [monitoring guide](monitoring.md) for metric names, labels, and missing measurements.
 
+
+For inferred recurring log shapes and typed field filters, use `GET /patterns` and `GET /patterns/rows`. See [pattern search](pattern-search.md) for requests, result coverage, and limits.

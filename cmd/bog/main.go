@@ -20,6 +20,7 @@ import (
 type config struct {
 	dir, additionalDir, addr           string
 	projectConfig                      string
+	backupInterval                     time.Duration
 	maxResponseBytes, queryConcurrency int
 	queryWorkBudget                    uint64
 	checkStorage                       bool
@@ -46,6 +47,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs.StringVar(&c.additionalDir, "additional-data-dir", "", "additional local data directory for new writes (empty on first registration)")
 	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
 	c.upgrade.register(fs)
+	fs.DurationVar(&c.backupInterval, "backup-interval", 0, "interval between verified shared backups (requires -project-config and -backup-dir)")
 	registerFollowFlags(fs, &c.follow)
 	fs.BoolVar(&c.followJournal, "follow-journal", false, "follow the local journal")
 	fs.StringVar(&c.journalFile, "journal-file", "", "follow an explicit journal file")
@@ -61,6 +63,9 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 			fs.SetOutput(output)
 			fs.Usage()
 		}
+		return c, err
+	}
+	if err := validateBackupInterval(fs, c); err != nil {
 		return c, err
 	}
 	if err := validateProjectFlags(fs, c.projectConfig, c.addr); err != nil {

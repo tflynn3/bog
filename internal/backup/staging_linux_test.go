@@ -36,6 +36,54 @@ func TestBackupCanPublishUnderActiveWALDirectory(t *testing.T) {
 	assertBackupPoint(t, target, f)
 }
 
+func TestBackupCancellationBoundsGuardCleanupAndAllowsRetry(t *testing.T) {
+	parent := t.TempDir()
+	path := filepath.Join(parent, "bundle")
+	ctx, cancel := context.WithCancel(t.Context())
+	reached, done := make(chan struct{}), make(chan error, 1)
+	var worker sync.WaitGroup
+	defer worker.Wait()
+	defer cancel()
+	worker.Go(func() {
+		done <- publish(ctx, path, func(stage *os.Root) error {
+			if err := writeBytes(stage, "partial", []byte("staged")); err != nil {
+				return err
+			}
+			close(reached)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	})
+	select {
+	case <-reached:
+	case err := <-done:
+		t.Fatalf("publisher exited before filling the stage: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("publisher did not enter staging")
+	}
+	lock, err := os.OpenFile(filepath.Join(parent, stagingGuard), os.O_RDWR, 0)
+	must(t, err)
+	t.Cleanup(func() { must(t, lock.Close()) })
+	must(t, tryLock(lock))
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled publisher returned %v", err)
+		}
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatal("canceled publisher waited beyond the cleanup budget")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled publication left a destination: %v", err)
+	}
+	must(t, unlock(lock))
+	f := newFixture(t)
+	must(t, Export(t.Context(), f, path))
+	assertBackupPoint(t, path, f)
+	backupChildren(t, parent, stagingGuard, "bundle")
+}
+
 func TestBackupRetryAfterSIGKILL(t *testing.T) {
 	for _, mode := range []string{"export", "restore"} {
 		t.Run(mode, func(t *testing.T) {

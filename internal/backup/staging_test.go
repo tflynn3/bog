@@ -232,6 +232,51 @@ func TestConcurrentBackupPublishers(t *testing.T) {
 	backupChildren(t, folder, stagingGuard, "other", "out")
 }
 
+func TestPublicationRequiringAbsentDestinationPreservesEmptyDirectory(t *testing.T) {
+	parent := t.TempDir()
+	destination := filepath.Join(parent, "scheduled")
+	var existing os.FileInfo
+	err := publish(WithNewDestination(t.Context()), destination, func(stage *os.Root) error {
+		// Model a destination that appears after the scheduler's lookup.
+		must(t, os.Mkdir(destination, 0700))
+		info, err := os.Stat(destination)
+		must(t, err)
+		existing = info
+		return writeBytes(stage, "replacement", []byte("data"))
+	})
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("publication over existing directory returned %v", err)
+	}
+	info, err := os.Stat(destination)
+	must(t, err)
+	if !os.SameFile(info, existing) {
+		t.Fatal("publication replaced existing directory")
+	}
+	backupChildren(t, destination)
+	backupChildren(t, parent, stagingGuard, "scheduled")
+}
+
+type fullSourceReader struct{}
+
+func (fullSourceReader) Read([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestPublicationDistinguishesSourceAndDestinationENOSPC(t *testing.T) {
+	destination := filepath.Join(t.TempDir(), "bundle")
+	err := publish(t.Context(), destination, func(stage *os.Root) error {
+		return copyFile(t.Context(), stage, "file", io.NopCloser(fullSourceReader{}), 1)
+	})
+	if !errors.Is(err, syscall.ENOSPC) || errors.Is(err, ErrDestinationFull) {
+		t.Fatalf("source ENOSPC returned %v", err)
+	}
+	ops := publicationOps{renameStage, func(*os.File) error { return syscall.ENOSPC }}
+	err = publishWithOps(t.Context(), destination, func(stage *os.Root) error {
+		return writeBytes(stage, "file", []byte("data"))
+	}, ops)
+	if !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, ErrDestinationFull) || !errors.Is(err, ErrPublicationUncertain) {
+		t.Fatalf("destination sync ENOSPC returned %v", err)
+	}
+}
+
 func TestBackupPublicationErrors(t *testing.T) {
 	tests := []struct {
 		name      string

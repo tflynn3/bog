@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 )
 
 type RawSearchStatus string
@@ -30,6 +31,27 @@ type InstallationStatus struct {
 	ResidentMemoryBytes       *uint64                  `json:"resident_memory_bytes"`
 	ResidentMemoryBudgetBytes uint64                   `json:"resident_memory_budget_bytes"`
 	ProjectLimits             map[string]ProjectLimits `json:"project_limits,omitempty"`
+	BackupSchedule            *BackupScheduleStatus    `json:"backup_schedule"`
+}
+
+// BackupScheduleStatus tracks the two most recent outcomes independently.
+// A nil record means that outcome has yet to occur.
+type BackupScheduleStatus struct {
+	LatestVerified *VerifiedBackupStatus `json:"latest_verified"`
+	LatestFailure  *FailedBackupStatus   `json:"latest_failure"`
+}
+
+type VerifiedBackupStatus struct {
+	Name          string    `json:"name"`
+	Rows          uint64    `json:"rows"`
+	RecoveryPoint string    `json:"recovery_point"`
+	VerifiedAt    time.Time `json:"verified_at"`
+}
+
+type FailedBackupStatus struct {
+	Name     string    `json:"name"`
+	FailedAt time.Time `json:"failed_at"`
+	Reason   string    `json:"reason"`
 }
 
 // ProjectLimits reports the usage of the project's admission pools.
@@ -108,25 +130,30 @@ func parseProjectListPage() *template.Template {
         <dt>Resident memory (bytes)</dt><dd id="resident-memory-bytes">{{.RSS}}</dd>
         <dt>Resident memory budget (bytes)</dt><dd id="resident-memory-budget-bytes">{{.Budget}}</dd>
       </dl>
-    </section>{{block "projectLimits" .ProjectLimits}}{{end}}{{end}}
+    </section>{{block "projectLimits" .ProjectLimits}}{{end}}
+    {{with .BackupSchedule}}{{block "projectBackupStatus" .}}{{end}}{{end}}{{end}}
   </main>
 </body>
 </html>
 `))
-	fragment, err := browserAssets.ReadFile("browser/project-limits.html")
-	if errors.Is(err, fs.ErrNotExist) {
-		return page
+	for _, path := range []string{"browser/project-limits.html", "browser/project-backup-status.html"} {
+		fragment, err := browserAssets.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			panic(err)
+		}
+		template.Must(page.Parse(string(fragment)))
 	}
-	if err != nil {
-		panic(err)
-	}
-	return template.Must(page.Parse(string(fragment)))
+	return page
 }
 
 type installationStatusView struct {
 	Write, RawSearch, EventSearch, Available, RSS, Budget string
 	DiskFull                                              bool
 	ProjectLimits                                         map[string]ProjectLimits
+	BackupSchedule                                        *BackupScheduleStatus
 }
 
 func renderInstallationStatus(snapshot InstallationStatus) *installationStatusView {
@@ -134,7 +161,8 @@ func renderInstallationStatus(snapshot InstallationStatus) *installationStatusVi
 		Write: browserWriteStatus(snapshot.WriteStatus), RawSearch: unavailable, EventSearch: unavailable,
 		Available: browserByteCount(snapshot.FilesystemAvailableBytes), RSS: browserByteCount(snapshot.ResidentMemoryBytes),
 		Budget: strconv.FormatUint(snapshot.ResidentMemoryBudgetBytes, 10), DiskFull: snapshot.WriteStatus == WriteDiskFull,
-		ProjectLimits: snapshot.ProjectLimits,
+		ProjectLimits:  snapshot.ProjectLimits,
+		BackupSchedule: snapshot.BackupSchedule,
 	}
 	switch snapshot.RawSearchStatus {
 	case RawSearchReady:

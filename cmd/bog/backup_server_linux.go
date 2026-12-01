@@ -16,10 +16,36 @@ import (
 
 const maxBackupRequestBytes = 4 << 10
 
+type backupOperation func(context.Context, string) (backup.Receipt, error)
+
+type backupService struct {
+	parent string
+	export backupOperation
+	slot   chan struct{}
+}
+
+func newBackupService(parent string, export backupOperation) *backupService {
+	// A backup can pin a predecessor generation and WAL across replacement.
+	// Manual and scheduled operations share this slot.
+	return &backupService{parent: parent, export: export, slot: make(chan struct{}, 1)}
+}
+
+func (s *backupService) tryAcquire() bool {
+	select {
+	case s.slot <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *backupService) release() { <-s.slot }
+
 func newBackupHandler(server context.Context, parent string, export func(context.Context, string) (backup.Receipt, error)) http.HandlerFunc {
-	// A backup can keep a predecessor and its WAL pinned across replacement.
-	// Admit one at a time, independently of ingest and query admission.
-	slot := make(chan struct{}, 1)
+	return newBackupService(parent, export).handler(server)
+}
+
+func (s *backupService) handler(server context.Context) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -27,13 +53,11 @@ func newBackupHandler(server context.Context, parent string, export func(context
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		select {
-		case slot <- struct{}{}:
-			defer func() { <-slot }()
-		default:
+		if !s.tryAcquire() {
 			http.Error(w, "backup already in progress", http.StatusServiceUnavailable)
 			return
 		}
+		defer s.release()
 
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBackupRequestBytes))
 		var tooLarge *http.MaxBytesError
@@ -58,7 +82,7 @@ func newBackupHandler(server context.Context, parent string, export func(context
 			http.Error(w, "backup unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		receipt, err := export(ctx, filepath.Join(parent, request.Name))
+		receipt, err := s.export(ctx, filepath.Join(s.parent, request.Name))
 		if err != nil {
 			var refusal *multiVolumeRefusal
 			switch {

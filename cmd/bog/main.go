@@ -187,7 +187,7 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 	capacity := capacityEnabled(listener)
 	background, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
-	handler, api := newStorageHandler(background, c, storage, probe, capacity)
+	handler, api := newStorageHandlerWithFileFollowStatus(background, c, storage, probe, capacity, fileFollowErrorsSnapshot(followers))
 	storage.startMaintenance(capacity)
 	followers.start()
 	var originalFatal <-chan error

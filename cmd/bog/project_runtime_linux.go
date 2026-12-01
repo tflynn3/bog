@@ -135,7 +135,8 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 	if c.backupInterval > 0 {
 		scheduleSnapshot = scheduleState.snapshot
 	}
-	handler := httpapi.NewProjectHandlerWithBackup(cfg.policy, cfg.accounts, projects, storage.statusProvider(writes, searches, scheduleSnapshot),
+	status := storage.statusProvider(writes, searches, scheduleSnapshot, fileFollowErrorsSnapshot(follow))
+	handler := httpapi.NewProjectHandlerWithBackup(cfg.policy, cfg.accounts, projects, status,
 		shared, c.maxResponseBytes, c.queryWorkBudget, backups)
 	var scheduleDone <-chan struct{}
 	closeAll := func(ctx context.Context) error {

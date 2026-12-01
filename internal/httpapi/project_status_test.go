@@ -43,6 +43,7 @@ func TestInstallationStatusAccess(t *testing.T) {
 	api := NewWithPageSource(nil, nil, DefaultQueryMaxResponseBytes, DefaultQueryConcurrency, DefaultQueryWorkBudget)
 	closeRetirementTestAPI(t, api)
 	projects := map[string]ProjectHandlers{"a": {API: api}, "b": {API: api}}
+	const pausedPath = "/var/log/api.log"
 	calls := 0
 	requestCtx := t.Context()
 	h := NewProjectHandlerWithStatus(policy, accounts, projects, func(ctx context.Context) (InstallationStatus, error) {
@@ -50,7 +51,9 @@ func TestInstallationStatusAccess(t *testing.T) {
 		if ctx != requestCtx {
 			t.Error("provider did not receive the request context")
 		}
-		return InstallationStatus{}, nil
+		return InstallationStatus{FileFollowErrors: []FileFollowError{
+			{Project: "a", Path: pausedPath, Reason: "previous_file_missing", CommittedOffsetBytes: 38},
+		}}, nil
 	})
 	for _, tc := range []struct {
 		name, method, path, account, password string
@@ -98,6 +101,11 @@ func TestInstallationStatusAccess(t *testing.T) {
 			if tc.path == "/" && strings.Contains(w.Body.String(), `href="/projects/a/"`) {
 				t.Errorf("unexpected project a in %s", w.Body)
 			}
+			if tc.path == "/statusz" && w.Code == http.StatusOK {
+				assertFileFollowErrorsJSON(t, w.Body.Bytes(), `[{"project":"a","path":"/var/log/api.log","reason":"previous_file_missing","committed_offset_bytes":38}]`)
+			} else if strings.Contains(w.Body.String(), pausedPath) {
+				t.Errorf("unexpected paused file in %s", w.Body)
+			}
 		})
 	}
 }
@@ -138,9 +146,12 @@ func TestInstallationStatusViews(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := installationTestHandler(func(context.Context) (InstallationStatus, error) { return tc.snapshot, nil })
 			out := installationTestGET(t, h, "/statusz", "application/json", http.StatusOK)
+			assertFileFollowErrorsJSON(t, out.Body.Bytes(), `[]`)
+			want := tc.snapshot
+			want.FileFollowErrors = []FileFollowError{}
 			var got InstallationStatus
-			if err := json.Unmarshal(out.Body.Bytes(), &got); err != nil || !reflect.DeepEqual(got, tc.snapshot) {
-				t.Fatalf("status JSON = %s, decode error = %v, want %+v", out.Body, err, tc.snapshot)
+			if err := json.Unmarshal(out.Body.Bytes(), &got); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("status JSON = %s, decode error = %v, want %+v", out.Body, err, want)
 			}
 			if tc.snapshot.FilesystemAvailableBytes == nil &&
 				(!strings.Contains(out.Body.String(), `"filesystem_available_bytes":null`) || !strings.Contains(out.Body.String(), `"resident_memory_bytes":null`)) {

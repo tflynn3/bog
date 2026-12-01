@@ -1,0 +1,145 @@
+package wal
+
+import (
+	"errors"
+	"slices"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"bog/internal/store"
+)
+
+func TestCoalescingCollectsPeersWithoutIOFence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wake func(*Log)
+		wait time.Duration
+	}{
+		{"peers ready", func(l *Log) {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.queue = append(l.queue, &appendRequest{}, &appendRequest{})
+			l.wakeGroup()
+		}, 0},
+		{"fenced", func(l *Log) { l.Fence(syscall.EIO) }, 0},
+		{"closed", func(l *Log) {
+			if err := l.Close(); err != nil {
+				t.Error(err)
+			}
+		}, 0},
+		{"deadline survives partial progress", func(l *Log) {
+			time.Sleep(groupWindow / 2)
+			l.mu.Lock()
+			l.queue = append(l.queue, &appendRequest{})
+			l.wakeGroup()
+			l.mu.Unlock()
+		}, groupWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := &Log{queue: []*appendRequest{{}}, appendPeak: 3}
+				elapsed := make(chan time.Duration, 1)
+				go func() {
+					var timer *time.Timer
+					start := time.Now()
+					l.mu.Lock()
+					l.coalesce(&timer)
+					l.mu.Unlock()
+					elapsed <- time.Since(start)
+				}()
+				synctest.Wait()
+				select {
+				case <-elapsed:
+					t.Fatal("dispatched before peers or the deadline")
+				default:
+				}
+				if !l.ioMu.TryLock() {
+					t.Fatal("coalescing held the I/O fence")
+				}
+				l.ioMu.Unlock()
+				tc.wake(l)
+				if got := <-elapsed; got != tc.wait {
+					t.Fatalf("waited %v, want %v", got, tc.wait)
+				}
+			})
+		})
+	}
+}
+
+func TestValidatedGroupENOSPCRetryAndReplay(t *testing.T) {
+	dir := t.TempDir()
+	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	inputs := []string{
+		`{"ts":"2026-01-02T00:00:00Z","line":"seed"}`,
+		"\n" + `{"line":"first\trow","ts":"2026-01-02T01:00:00.000000001+01:00"}`,
+		`{"ts":"2026-01-02T00:00:00.000000001Z","line":"second row"}`,
+	}
+	var batches []store.ValidatedBatch
+	var want []store.Row
+	for _, input := range inputs {
+		batch, err := store.DecodeValidatedBatch([]byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		batches = append(batches, batch)
+		want = append(want, batch.Rows()...)
+	}
+	if err := l.AppendValidated(batches[0]); err != nil {
+		t.Fatal(err)
+	}
+	runGroup := func(wantErr error) {
+		t.Helper()
+		l.mu.Lock()
+		group := make([]*appendRequest, 0, 3)
+		for _, b := range []store.ValidatedBatch{batches[1], batches[1], batches[2]} {
+			prepared, err := l.prepareValidatedBatch(b, l.prepareOptions())
+			if err != nil {
+				l.mu.Unlock()
+				t.Fatal(err)
+			}
+			group = append(group, &appendRequest{preparedBatch: prepared, done: make(chan error, 1)})
+		}
+		l.queue, l.running = group, true
+		l.mu.Unlock()
+		l.run()
+		for _, req := range group {
+			if err := <-req.done; !errors.Is(err, wantErr) || errors.Is(err, ErrUncertain) {
+				t.Fatalf("group append = %v, want %v", err, wantErr)
+			}
+		}
+	}
+	old := mustCapture(t, l)
+	original := l.f
+	l.f = &eventSyncFailure{file: original}
+	runGroup(syscall.ENOSPC)
+	afterFailure := mustCapture(t, l)
+	if afterFailure.NextOrdinal() != 1 || afterFailure.CommittedEnd() != old.CommittedEnd() {
+		t.Fatal("failed group changed the committed boundary")
+	}
+	l.f = original
+	runGroup(nil)
+	if current := mustCapture(t, l); current.NextOrdinal() != 4 || old.NextOrdinal() != 1 {
+		t.Fatal("retry did not publish the whole group or changed the prior capture")
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var recovered store.Store
+	reopened, err := Open(dir, &recovered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	start := want[0].TS
+	want = slices.Insert(want, 2, want[1])
+	if got := recovered.Query(start, start.Add(time.Second), "", 10); !slices.Equal(got, want) {
+		t.Fatalf("replayed %+v, want %+v", got, want)
+	}
+}

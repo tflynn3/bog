@@ -238,7 +238,17 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		http.Error(w, "incomplete body", http.StatusBadRequest)
 		return
 	}
-	rows, err := store.DecodeIngest(b)
+	validated, canAppendValidated := a.wal.(store.ValidatedBatchAppender)
+	var batch store.ValidatedBatch
+	var rows []store.Row
+	if canAppendValidated {
+		batch, err = store.DecodeValidatedBatch(b)
+		if validatePolicy != nil {
+			rows = batch.Rows()
+		}
+	} else {
+		rows, err = store.DecodeIngest(b)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -249,7 +259,9 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 			return
 		}
 	}
-	if w, ok := a.wal.(contextualAppender); ok {
+	if canAppendValidated {
+		err = validated.AppendValidatedContext(r.Context(), batch)
+	} else if w, ok := a.wal.(contextualAppender); ok {
 		err = w.AppendContext(r.Context(), b, rows)
 	} else {
 		err = a.wal.Append(b, rows)

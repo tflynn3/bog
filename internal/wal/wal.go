@@ -1,13 +1,10 @@
 package wal
 
 import (
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"hash"
 	"hash/crc32"
 	"io"
-	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -39,21 +36,25 @@ type Log struct {
 	frames    []Frame // immutable through each capture
 	bounds    frameBounds
 
-	mu        sync.Mutex
-	cond      *sync.Cond
-	queue     []*appendRequest
-	preparing int
-	running   bool
-	f         file
-	s         *store.Store
-	offset    int64
-	committed captureBoundary // protected by mu after recovery
-	captures  *captureFile
-	live      map[*LiveSubscription]struct{}
-	poisoned  error
-	closed    bool
-	closeDone bool
-	closeErr  error
+	mu         sync.Mutex
+	cond       *sync.Cond
+	queue      []*appendRequest
+	preparing  int
+	groupWake  chan struct{}
+	appendPeak int
+	committing int
+	lastGroup  time.Time
+	running    bool
+	f          file
+	s          *store.Store
+	offset     int64
+	committed  captureBoundary // protected by mu after recovery
+	captures   *captureFile
+	live       map[*LiveSubscription]struct{}
+	poisoned   error
+	closed     bool
+	closeDone  bool
+	closeErr   error
 
 	root            *os.Root
 	dir             *os.File
@@ -62,13 +63,6 @@ type Log struct {
 	lastDiagnostic  time.Time
 	diagnosticDrops atomic.Uint64
 	diagnostics     *diagnosticDispatcher
-}
-
-const maxGroup = 16
-
-type appendRequest struct {
-	preparedBatch
-	done chan error
 }
 
 func writeAll(w io.Writer, p []byte) error {
@@ -93,246 +87,6 @@ func (l *Log) initCond() {
 	}
 }
 
-// Append waits for admission and for its entire batch to become durable and visible.
-// Callers must keep payload and rows unmodified until Append returns.
-func (l *Log) Append(payload []byte, rows []store.Row) error {
-	opts, err := l.beginPreparation()
-	if err != nil {
-		return err
-	}
-	batch, err := l.prepareBatch(payload, rows, opts)
-	return l.finishPreparation(batch, err)
-}
-
-// Reserve one slot before constructing artifacts. The owner has at most
-// maxGroup prepared or preparing requests behind a group of at most maxGroup.
-func (l *Log) beginPreparation() (prepareOptions, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.initCond()
-	for l.preparing+len(l.queue) >= maxGroup && l.admissionError() == nil {
-		l.cond.Wait()
-	}
-	if err := l.admissionError(); err != nil {
-		return prepareOptions{}, err
-	}
-	l.preparing++
-	return l.prepareOptions(), nil
-}
-
-func (l *Log) finishPreparation(batch preparedBatch, err error) error {
-	l.mu.Lock()
-	l.preparing--
-	if err == nil {
-		err = l.admissionError()
-	}
-	if err != nil {
-		batch.release()
-		l.cond.Broadcast()
-		l.mu.Unlock()
-		return err
-	}
-	req := &appendRequest{preparedBatch: batch, done: make(chan error, 1)}
-	l.queue = append(l.queue, req)
-	if !l.running {
-		l.running = true
-		go l.run()
-	}
-	l.mu.Unlock()
-	return <-req.done
-}
-
-// admissionError is called under mu. Preserve the uncertainty cause for queued
-// and future callers as well as for the group that encountered it.
-func (l *Log) admissionError() error {
-	if l.poisoned != nil {
-		return l.poisoned
-	}
-	if l.closed {
-		return os.ErrClosed
-	}
-	return nil
-}
-
-func (l *Log) run() {
-	for {
-		// Leave prepared requests available for grouping while a checkpoint
-		// or mapping publication holds the I/O fence.
-		l.ioMu.Lock()
-		l.mu.Lock()
-		if len(l.queue) == 0 {
-			l.running = false
-			l.cond.Broadcast()
-			l.mu.Unlock()
-			l.ioMu.Unlock()
-			return
-		}
-		group := l.queue
-		l.queue = nil
-		l.cond.Broadcast()
-		l.mu.Unlock()
-
-		operation, err := l.appendGroup(group)
-		outcome := newCommitOutcome(operation, err)
-		l.mu.Lock()
-		if !errors.Is(err, ErrCapacity) {
-			l.lastOutcome.Store(&outcome)
-		}
-		if outcome.State == CommitUncertain {
-			l.poisoned = err
-			l.closeLive(err)
-			for _, req := range l.queue {
-				req.release()
-				req.done <- err
-			}
-			l.queue = nil
-			l.cond.Broadcast()
-		}
-		if outcome.State == CommitRolledBack && !errors.Is(err, ErrCapacity) {
-			l.diagnoseRollback(outcome)
-		}
-		for _, req := range group {
-			req.release()
-			req.done <- err
-		}
-		l.mu.Unlock()
-		l.ioMu.Unlock()
-	}
-}
-
-func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
-	l.mu.Lock()
-	poisoned := l.poisoned
-	l.mu.Unlock()
-	if poisoned != nil {
-		return "authority", poisoned
-	}
-	a := l.authority
-	next, ordinal := l.offset+a.TailBase, l.committed.nextOrdinal
-	var prepared [maxGroup]Frame
-	for i, req := range group {
-		f := req.frame
-		if next > math.MaxInt64-f.End || f.NextOrdinal > math.MaxUint64-ordinal {
-			return "admission", ErrCapacity
-		}
-		f.Start, f.End = next, next+f.End
-		f.FirstOrdinal, f.NextOrdinal = ordinal, ordinal+f.NextOrdinal
-		prepared[i] = f
-		next, ordinal = f.End, f.NextOrdinal
-	}
-	if l.s == nil && (next-max(int64(len(magic)), a.CoveredOffset) > MaxTailBytes ||
-		len(l.frames)+len(group) > MaxLiveFrames) {
-		return "admission", ErrCapacity
-	}
-	tail := l.captures
-	if tail == nil || tail.search == nil {
-		for i := range group {
-			prepared[i].search = nil
-		}
-	}
-	var events *eventTailWriter
-	if tail != nil && tail.events != nil {
-		events = &eventTailWriter{tail: tail.events, next: tail.events.end, projector: l.projector}
-		defer func() {
-			if err != nil && events.dirty {
-				if cleanupErr := tail.events.file.Truncate(tail.events.end); cleanupErr != nil {
-					err = errors.Join(err, fmt.Errorf("discard uncommitted event postings: %w", cleanupErr))
-				}
-			}
-		}()
-		for i, req := range group {
-			f := &prepared[i]
-			var err error
-			if req.options.events && req.options.projector.MappingIdentity() == events.projector.MappingIdentity() {
-				err = events.write(f, req.postings)
-			} else {
-				err = events.index(f, req.payload, req.rows)
-			}
-			if err != nil {
-				return "event_index", err
-			}
-		}
-	}
-	var digest hash.Cloner
-	if l.suffix != nil {
-		var err error
-		digest, err = l.suffix.Clone()
-		if err != nil {
-			return "authority_preparation", err
-		}
-	}
-	for _, req := range group {
-		h := req.header[:]
-		if err := writeAll(l.f, h); err != nil {
-			return "wal_write", l.rollback(err)
-		}
-		if err := writeAll(l.f, req.payload); err != nil {
-			return "wal_write", l.rollback(err)
-		}
-		if digest != nil {
-			if err := errors.Join(writeAll(digest, h), writeAll(digest, req.payload)); err != nil {
-				return "authority_preparation", l.rollback(err)
-			}
-		}
-	}
-	if err := l.f.Sync(); err != nil {
-		return "wal_sync", l.rollback(err)
-	}
-	if l.root != nil {
-		var operation string
-		var err error
-		if digest != nil {
-			a.CommittedEnd, a.CommittedOrdinal = next, ordinal
-			a.SuffixSHA256 = hex.EncodeToString(digest.Sum(nil))
-			operation, err = l.selectAuthority(a)
-		} else {
-			operation, err = l.commit(next)
-		}
-		if err != nil {
-			if !errors.Is(err, ErrUncertain) {
-				err = l.rollback(err)
-			}
-			return operation, err
-		}
-	}
-	if l.s != nil {
-		for _, req := range group {
-			l.s.Publish(req.rows)
-		}
-	}
-	l.mu.Lock()
-	l.offset, l.suffix, l.authority = next-a.TailBase, digest, a
-	l.committed = captureBoundary{next, ordinal}
-	if l.s == nil {
-		for i, frame := range prepared[:len(group)] {
-			if frame.search != nil {
-				tail.search.attach(frame.search)
-				group[i].frame.search = nil
-			}
-			l.addFrame(frame)
-		}
-	}
-	if events != nil {
-		events.tail.end = events.next
-	}
-	l.publishLive(group)
-	l.mu.Unlock()
-	return "commit", nil
-}
-
-func (l *Log) rollback(cause error) error {
-	if err := l.f.Truncate(l.offset); err != nil {
-		return errors.Join(ErrUncertain, cause, fmt.Errorf("truncate WAL: %w", err))
-	}
-	if err := l.f.Sync(); err != nil {
-		return errors.Join(ErrUncertain, cause, fmt.Errorf("sync truncated WAL: %w", err))
-	}
-	if _, err := l.f.Seek(l.offset, io.SeekStart); err != nil {
-		return errors.Join(ErrUncertain, cause, fmt.Errorf("seek truncated WAL: %w", err))
-	}
-	return cause
-}
-
 func (l *Log) Close() error {
 	l.mu.Lock()
 	l.initCond()
@@ -345,6 +99,7 @@ func (l *Log) Close() error {
 		return err
 	}
 	l.closed = true
+	l.wakeGroup()
 	l.closeLive(io.EOF)
 	l.cond.Broadcast()
 	for l.running || l.preparing != 0 {

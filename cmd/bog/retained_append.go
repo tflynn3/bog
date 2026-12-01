@@ -1,0 +1,89 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"syscall"
+	"time"
+
+	"bog/internal/store"
+	"bog/internal/wal"
+)
+
+func (s *retained) Append(payload []byte, rows []store.Row) error {
+	return s.AppendContext(context.Background(), payload, rows)
+}
+
+func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []store.Row) error {
+	return s.appendContext(ctx, payload, rows, nil)
+}
+
+var _ store.ValidatedBatchAppender = (*retained)(nil)
+
+func (s *retained) AppendValidatedContext(ctx context.Context, batch store.ValidatedBatch) error {
+	return s.appendWithCapacityRetry(ctx, nil, func() error { return s.wal.AppendValidated(batch) })
+}
+
+func (s *retained) appendContext(ctx context.Context, payload []byte, rows []store.Row, capture *sync.RWMutex) error {
+	return s.appendWithCapacityRetry(ctx, capture, func() error { return s.wal.Append(payload, rows) })
+}
+
+func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RWMutex, appendBatch func() error) error {
+	if s.historical {
+		return errors.New("historical data directory is frozen")
+	}
+	if !s.EventIndexReady() {
+		return syscall.ENOSPC
+	}
+	deadline := time.Now().Add(time.Second)
+	var retry *time.Timer
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.progressMu.Lock()
+		progress := s.progress
+		s.progressMu.Unlock()
+		if capture != nil {
+			capture.RLock()
+		}
+		err := ctx.Err()
+		if err == nil {
+			err = appendBatch()
+		}
+		if capture != nil {
+			capture.RUnlock()
+		}
+		// The maintenance tick handles normal threshold and idle checkpoints.
+		// Wake immediately when an append is blocked on capacity.
+		if !errors.Is(err, wal.ErrCapacity) || !s.auto || s.stopping.Load() {
+			return err
+		}
+		// Capacity refusal precedes all WAL writes. Let an admitted batch
+		// wait briefly for checkpoint selection to free tail capacity.
+		s.signalMaintenance()
+		if retry == nil {
+			retry = time.NewTimer(time.Until(deadline))
+		}
+		select {
+		case <-progress:
+			if !time.Now().Before(deadline) {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.done:
+			return err
+		case <-retry.C:
+			return err
+		}
+	}
+}
+
+func (s *retained) LastCommitOutcome() wal.CommitOutcome { return s.wal.LastCommitOutcome() }

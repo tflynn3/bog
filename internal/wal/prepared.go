@@ -72,22 +72,43 @@ func (l *Log) prepareBatch(payload []byte, rows []store.Row, opts prepareOptions
 	if f.NextOrdinal != uint64(len(rows)) {
 		return preparedBatch{}, errors.New("WAL batch row count differs from payload")
 	}
-	f.End = frameHeader + int64(len(payload))
-	f.payloadDigest = sha256.Sum256(payload)
-	n := uint32(len(payload))
+	return completePreparation(batch)
+}
+
+func (l *Log) prepareValidatedBatch(validated store.ValidatedBatch, opts prepareOptions) (preparedBatch, error) {
+	rows := validated.Rows()
+	if len(rows) == 0 {
+		return preparedBatch{}, errors.New("invalid WAL batch: empty batch")
+	}
+	batch := preparedBatch{payload: validated.Payload(), rows: rows, options: opts}
+	var last time.Time
+	for _, row := range rows {
+		if err := batch.frame.add(row, &last); err != nil {
+			return preparedBatch{}, err
+		}
+	}
+	return completePreparation(batch)
+}
+
+func completePreparation(batch preparedBatch) (preparedBatch, error) {
+	f := &batch.frame
+	f.End = frameHeader + int64(len(batch.payload))
+	f.payloadDigest = sha256.Sum256(batch.payload)
+	n := uint32(len(batch.payload))
 	binary.LittleEndian.PutUint32(batch.header[:], n)
 	binary.LittleEndian.PutUint32(batch.header[4:], ^n)
-	binary.LittleEndian.PutUint32(batch.header[8:], crc32.Checksum(payload, table))
+	binary.LittleEndian.PutUint32(batch.header[8:], crc32.Checksum(batch.payload, table))
 	binary.LittleEndian.PutUint32(batch.header[12:], crc32.Checksum(batch.header[:12], table))
-	if opts.events {
-		batch.postings, f.eventRowBytes, err = collectFramePostings(nil, opts.projector, nil, payload, batch.rows, f.NextOrdinal, maxPreparedPostings)
+	if batch.options.events {
+		var err error
+		batch.postings, f.eventRowBytes, err = collectFramePostings(nil, batch.options.projector, nil, batch.payload, batch.rows, f.NextOrdinal, maxPreparedPostings)
 		if err == errPreparedPostingsLimit {
 			batch.options.events = false
 		} else if err != nil {
 			return preparedBatch{}, err
 		}
 	}
-	if opts.search {
+	if batch.options.search {
 		f.search = reserveFrameSearch()
 		if f.search != nil {
 			for _, row := range batch.rows {

@@ -121,7 +121,12 @@ func handlerForMonitor(m *monitor, log Appender, newAPI func(Appender) http.Hand
 			return readinessOutcome(logWithOutcome.LastCommitOutcome())
 		}}
 	}
-	return &readyHandler{api: newAPI(&observedAppender{wal: log, monitor: m}), monitor: m}
+	observed := &observedAppender{wal: log, monitor: m}
+	var appender Appender = observed
+	if validated, ok := log.(store.ValidatedBatchAppender); ok {
+		appender = &observedValidatedAppender{observed, validated}
+	}
+	return &readyHandler{api: newAPI(appender), monitor: m}
 }
 
 func statOpenDirectory(dir *os.File, fs *syscall.Statfs_t) error {
@@ -155,7 +160,21 @@ func (a *observedAppender) Append(payload []byte, rows []store.Row) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	err := a.wal.Append(payload, rows)
+	return a.observe(a.wal.Append(payload, rows))
+}
+
+type observedValidatedAppender struct {
+	*observedAppender
+	validated store.ValidatedBatchAppender
+}
+
+func (a *observedValidatedAppender) AppendValidatedContext(ctx context.Context, batch store.ValidatedBatch) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.observe(a.validated.AppendValidatedContext(ctx, batch))
+}
+
+func (a *observedAppender) observe(err error) error {
 	result := outcome{at: time.Now()}
 	switch {
 	case err == nil:

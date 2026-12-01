@@ -7,13 +7,11 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"sync"
 	"syscall"
 	"time"
 
 	"bog/internal/checkpoint"
 	"bog/internal/history"
-	"bog/internal/store"
 	"bog/internal/wal"
 )
 
@@ -26,11 +24,29 @@ var errCompactionUnavailable = errors.New("compaction unavailable")
 
 const maintenanceInterval = 250 * time.Millisecond
 const maintenanceIdleInterval = 2 * time.Second
+const maintenanceBurstGrace = time.Second
 
 // idleObservation belongs exclusively to the maintenance worker.
 type idleObservation struct {
-	ordinal uint64
-	since   time.Time
+	ordinal        uint64
+	since          time.Time
+	thresholdSince time.Time
+}
+
+// Give active writers a bounded period to clear a burst before starting an
+// automatic checkpoint. Large tails and capacity pressure bypass the grace.
+func (o *idleObservation) thresholdDue(now time.Time, threshold, deferForBurst bool) bool {
+	if !threshold {
+		o.thresholdSince = time.Time{}
+		return false
+	}
+	if !deferForBurst {
+		return true
+	}
+	if o.thresholdSince.IsZero() {
+		o.thresholdSince = now
+	}
+	return now.Sub(o.thresholdSince) >= maintenanceBurstGrace
 }
 
 func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold bool) bool {
@@ -43,73 +59,6 @@ func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold 
 	}
 	return threshold || now.Sub(o.since) >= maintenanceIdleInterval
 }
-
-func (s *retained) Append(payload []byte, rows []store.Row) error {
-	return s.AppendContext(context.Background(), payload, rows)
-}
-
-func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []store.Row) error {
-	return s.appendContext(ctx, payload, rows, nil)
-}
-
-func (s *retained) appendContext(ctx context.Context, payload []byte, rows []store.Row, capture *sync.RWMutex) error {
-	if s.historical {
-		return errors.New("historical data directory is frozen")
-	}
-	if !s.EventIndexReady() {
-		return syscall.ENOSPC
-	}
-	deadline := time.Now().Add(time.Second)
-	var retry *time.Timer
-	defer func() {
-		if retry != nil {
-			retry.Stop()
-		}
-	}()
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		s.progressMu.Lock()
-		progress := s.progress
-		s.progressMu.Unlock()
-		if capture != nil {
-			capture.RLock()
-		}
-		err := ctx.Err()
-		if err == nil {
-			err = s.wal.Append(payload, rows)
-		}
-		if capture != nil {
-			capture.RUnlock()
-		}
-		// The maintenance tick handles normal threshold and idle checkpoints.
-		// Wake immediately when an append is blocked on capacity.
-		if !errors.Is(err, wal.ErrCapacity) || !s.auto || s.stopping.Load() {
-			return err
-		}
-		// Capacity refusal precedes all WAL writes. Let an admitted batch
-		// wait briefly for checkpoint selection to free tail capacity.
-		s.signalMaintenance()
-		if retry == nil {
-			retry = time.NewTimer(time.Until(deadline))
-		}
-		select {
-		case <-progress:
-			if !time.Now().Before(deadline) {
-				return err
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-s.done:
-			return err
-		case <-retry.C:
-			return err
-		}
-	}
-}
-
-func (s *retained) LastCommitOutcome() wal.CommitOutcome { return s.wal.LastCommitOutcome() }
 
 func (s *retained) signalMaintenance() {
 	select {
@@ -224,6 +173,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	}
 	s.mu.Unlock()
 	if err == nil {
+		*idle = idleObservation{}
 		s.progressMu.Lock()
 		close(s.progress)
 		s.progress = make(chan struct{})
@@ -260,7 +210,13 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		return compactionJob{}
 	}
 	cutoff := c.NextOrdinal()
-	due := idle.due(time.Now(), cutoff, s.current.Boundary.NextOrdinal, checkpointDue(c, s.current.Boundary.CoveredOffset))
+	now := time.Now()
+	covered := s.current.Boundary.CoveredOffset
+	last := s.wal.LastCommitOutcome()
+	deferForBurst := last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval &&
+		c.CommittedEnd()-covered < 2*checkpointBytes && c.FrameCount() < checkpointFrames
+	threshold := idle.thresholdDue(now, checkpointDue(c, covered), deferForBurst)
+	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
 	if err := c.Release(); err != nil {
 		log.Printf("release WAL maintenance observation: %v", err)
 	}

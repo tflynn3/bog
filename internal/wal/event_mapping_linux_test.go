@@ -82,11 +82,15 @@ func TestEventMappingCatchesUpWholeFramesOnSameInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	validated, err := store.DecodeValidatedBatch(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
 	opts, err := l.beginPreparation()
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, prepErr := l.prepareBatch(payload, []store.Row{final}, opts)
+	prepared, prepErr := l.prepareValidatedBatch(validated, opts)
 	pending := true
 	defer func() {
 		if pending {

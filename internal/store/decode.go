@@ -6,17 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"time"
 	"unicode/utf8"
 )
 
 const MaxBatch = 4 << 20
 
-var timestamp = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$`)
+var errBatchTooLarge = errors.New("batch too large")
+var latestQueryEnd = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
 
 func ParseTime(s string) (time.Time, error) {
-	if !timestamp.MatchString(s) {
+	if !timestampFormat(s) {
 		return time.Time{}, errors.New("invalid timestamp")
 	}
 	t, err := time.Parse(time.RFC3339Nano, s)
@@ -36,6 +36,41 @@ func ParseTime(s string) (time.Time, error) {
 	}
 	return t, nil
 }
+
+// Check the exact RFC3339 spelling before time.Parse, which also accepts a
+// comma or more than nine fractional digits and some noncanonical forms.
+func timestampFormat(s string) bool {
+	if len(s) < 20 || s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' ||
+		!digits(s[:4]) || !digits(s[5:7]) || !digits(s[8:10]) ||
+		!digits(s[11:13]) || !digits(s[14:16]) || !digits(s[17:19]) {
+		return false
+	}
+	zone := s[19:]
+	if zone[0] == '.' {
+		i := 1
+		for i < len(zone) && isDigit(zone[i]) {
+			i++
+		}
+		if i < 2 || i > 10 {
+			return false
+		}
+		zone = zone[i:]
+	}
+	return zone == "Z" || len(zone) == 6 && (zone[0] == '+' || zone[0] == '-') &&
+		zone[3] == ':' && digits(zone[1:3]) && digits(zone[4:])
+}
+
+func digits(s string) bool {
+	for i := range len(s) {
+		if !isDigit(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
 func Decode(data []byte) ([]Row, error) {
 	return decodeAppend(nil, data)
 }
@@ -71,7 +106,7 @@ func VisitDecoded(data []byte, visit func(Row) error) error {
 
 func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 	if len(data) > MaxBatch {
-		return errors.New("batch too large")
+		return errBatchTooLarge
 	}
 	if !ingest && !utf8.Valid(data) {
 		return errors.New("invalid UTF-8")
@@ -105,8 +140,8 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 }
 
 func decodeRow(line []byte, ingest bool) (Row, error) {
-	ts, text, plain := plainRow(line)
-	if !plain {
+	ts, text, ok := fastRow(line, ingest)
+	if !ok {
 		var err error
 		ts, text, err = decodeJSONRow(line, ingest)
 		if err != nil {
@@ -177,9 +212,9 @@ func decodeJSONRow(line []byte, ingest bool) (ts, text string, err error) {
 	return ts, text, nil
 }
 
-// plainRow accepts only the unescaped, two-field form. All other forms go
-// through the JSON decoder, including malformed input and escaped keys.
-func plainRow(b []byte) (ts, line string, ok bool) {
+// fastRow handles the two-string-field form directly and decodes escaped
+// strings individually. The full decoder supplies diagnostics on failure.
+func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
 	i := 0
 	space := func() {
 		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
@@ -201,14 +236,28 @@ func plainRow(b []byte) (ts, line string, ok bool) {
 		}
 		i++
 		start := i
+		escaped := false
 		for i < len(b) && b[i] != '"' {
-			if b[i] < 0x20 || b[i] == '\\' {
+			if b[i] < 0x20 {
 				return "", false
+			}
+			if b[i] == '\\' {
+				escaped = true
+				i++
 			}
 			i++
 		}
-		if i == len(b) {
+		if i >= len(b) {
 			return "", false
+		}
+		if escaped {
+			raw := b[start-1 : i+1]
+			i++
+			var value string
+			if json.Unmarshal(raw, &value) != nil || ingest && !validSurrogates(raw) {
+				return "", false
+			}
+			return value, true
 		}
 		v := string(b[start:i])
 		i++
@@ -259,7 +308,7 @@ func checkedTime(ts string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, errors.New("invalid ts: expected an RFC3339 timestamp")
 	}
-	if t.Equal(time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)) {
+	if t.Equal(latestQueryEnd) {
 		return time.Time{}, errors.New("timestamp reserved for exclusive query end")
 	}
 	return t, nil

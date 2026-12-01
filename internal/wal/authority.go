@@ -513,6 +513,7 @@ func (l *Log) Fence(cause error) {
 		l.poisoned = errors.Join(ErrUncertain, cause)
 		outcome := newCommitOutcome("authority", l.poisoned)
 		l.lastOutcome.Store(&outcome)
+		l.wakeGroup()
 		if l.cond != nil {
 			l.cond.Broadcast()
 		}

@@ -1,0 +1,194 @@
+package wal
+
+import (
+	"errors"
+	"os"
+	"time"
+
+	"bog/internal/store"
+)
+
+const (
+	maxGroup    = 16
+	groupWindow = 2 * time.Millisecond
+)
+
+type appendRequest struct {
+	preparedBatch
+	done chan error
+}
+
+// Append waits for admission and for its entire batch to become durable and visible.
+// Callers must keep payload and rows unmodified until Append returns.
+func (l *Log) Append(payload []byte, rows []store.Row) error {
+	opts, err := l.beginPreparation()
+	if err != nil {
+		return err
+	}
+	batch, err := l.prepareBatch(payload, rows, opts)
+	return l.finishPreparation(batch, err)
+}
+
+// AppendValidated waits for durable publication of an already validated batch.
+func (l *Log) AppendValidated(batch store.ValidatedBatch) error {
+	opts, err := l.beginPreparation()
+	if err != nil {
+		return err
+	}
+	prepared, err := l.prepareValidatedBatch(batch, opts)
+	return l.finishPreparation(prepared, err)
+}
+
+// Reserve one slot before constructing artifacts. The owner has at most
+// maxGroup prepared or preparing requests behind a group of at most maxGroup.
+func (l *Log) beginPreparation() (prepareOptions, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.initCond()
+	for l.preparing+len(l.queue) >= maxGroup && l.admissionError() == nil {
+		l.cond.Wait()
+	}
+	if err := l.admissionError(); err != nil {
+		return prepareOptions{}, err
+	}
+	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= 2*groupWindow {
+		l.appendPeak = 0
+	}
+	l.preparing++
+	l.appendPeak = max(l.appendPeak, l.preparing+len(l.queue)+l.committing)
+	return l.prepareOptions(), nil
+}
+
+func (l *Log) finishPreparation(batch preparedBatch, err error) error {
+	l.mu.Lock()
+	l.preparing--
+	if err == nil {
+		err = l.admissionError()
+	}
+	if err != nil {
+		batch.release()
+		l.cond.Broadcast()
+		l.wakeGroup()
+		l.mu.Unlock()
+		return err
+	}
+	req := &appendRequest{preparedBatch: batch, done: make(chan error, 1)}
+	l.queue = append(l.queue, req)
+	l.wakeGroup()
+	if !l.running {
+		l.running = true
+		go l.run()
+	}
+	l.mu.Unlock()
+	return <-req.done
+}
+
+// admissionError is called under mu. Preserve the uncertainty cause for queued
+// and future callers as well as for the group that encountered it.
+func (l *Log) admissionError() error {
+	if l.poisoned != nil {
+		return l.poisoned
+	}
+	if l.closed {
+		return os.ErrClosed
+	}
+	return nil
+}
+
+func (l *Log) run() {
+	var timer *time.Timer
+	for {
+		l.mu.Lock()
+		if len(l.queue) == 0 {
+			l.running = false
+			l.cond.Broadcast()
+			l.mu.Unlock()
+			return
+		}
+		l.coalesce(&timer)
+		l.mu.Unlock()
+
+		// Leave prepared requests available for grouping while a checkpoint
+		// or mapping publication holds the I/O fence. The durable append
+		// rechecks the fence and capacity against the authority it acquires.
+		l.ioMu.Lock()
+		l.mu.Lock()
+		group := l.queue
+		l.queue = nil
+		l.committing = len(group)
+		l.cond.Broadcast()
+		l.mu.Unlock()
+
+		operation, err := l.appendGroup(group)
+		outcome := newCommitOutcome(operation, err)
+		l.mu.Lock()
+		if !errors.Is(err, ErrCapacity) {
+			l.lastOutcome.Store(&outcome)
+		}
+		if outcome.State == CommitUncertain {
+			l.poisoned = err
+			l.closeLive(err)
+			for _, req := range l.queue {
+				req.release()
+				req.done <- err
+			}
+			l.queue = nil
+			l.cond.Broadcast()
+		}
+		if outcome.State == CommitRolledBack && !errors.Is(err, ErrCapacity) {
+			l.diagnoseRollback(outcome)
+		}
+		l.committing = 0
+		l.lastGroup = outcome.At
+		if len(group) == 1 && len(l.queue) == 0 && l.preparing == 0 {
+			l.appendPeak = 1
+		}
+		for _, req := range group {
+			req.release()
+			req.done <- err
+		}
+		l.mu.Unlock()
+		l.ioMu.Unlock()
+	}
+}
+
+// A lone writer proceeds immediately. During a burst, use the observed
+// number of concurrent writers to let peers finish preparation or refill
+// their queues after the previous acknowledgment. Keep one deadline for
+// the whole group. The caller holds mu, but not ioMu.
+func (l *Log) coalesce(timer **time.Timer) {
+	if !l.shouldCoalesce() {
+		return
+	}
+	if l.groupWake == nil {
+		l.groupWake = make(chan struct{}, 1)
+	}
+	if *timer == nil {
+		*timer = time.NewTimer(groupWindow)
+	} else {
+		(*timer).Reset(groupWindow)
+	}
+	defer (*timer).Stop()
+	for l.shouldCoalesce() {
+		l.mu.Unlock()
+		select {
+		case <-(*timer).C:
+			l.mu.Lock()
+			return
+		case <-l.groupWake:
+			l.mu.Lock()
+		}
+	}
+}
+
+func (l *Log) shouldCoalesce() bool {
+	return l.admissionError() == nil && len(l.queue) < min(l.appendPeak, maxGroup)
+}
+
+// wakeGroup is called with mu held. A full channel already carries a wakeup.
+func (l *Log) wakeGroup() {
+	select {
+	case l.groupWake <- struct{}{}:
+	default:
+	}
+}

@@ -30,11 +30,15 @@ func TestPreparedBatchCrossesTailReplacement(t *testing.T) {
 	}
 	predecessor := mustCapture(t, l)
 	batchPayload := []byte("\n" + string(payload) + "\r\n \t\n" + string(payload))
+	validated, err := store.DecodeValidatedBatch(batchPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
 	opts, err := l.beginPreparation()
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch, prepErr := l.prepareBatch(batchPayload, append(slices.Clone(rows), rows...), opts)
+	batch, prepErr := l.prepareValidatedBatch(validated, opts)
 	pending := true
 	defer func() {
 		if pending {

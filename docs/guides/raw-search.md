@@ -48,11 +48,13 @@ curl --get 'http://127.0.0.1:8080/query' \
   --data-urlencode 'limit=10'
 ```
 
-For literals of eight bytes or more, retained search also probes eight-byte
-windows when the summary has that bitmap. These can prune checkpoint ranges
-and committed WAL frames even when the code's seven-byte fragments are common.
-A successful empty response confirms a miss only for the selected snapshot
-and range; a budget refusal is not a miss. The retained-search tests exercise selective hits and misses across checkpointed
+For longer literals, retained search also probes wider windows when the
+summary has the corresponding bitmap. Eight-byte windows can prune checkpoint
+ranges and committed WAL frames even when the code's seven-byte fragments are
+common; nine-byte windows can distinguish longer literals whose eight-byte
+fragments are common. A successful empty response confirms a miss only for the
+selected snapshot and range; a budget refusal is not a miss. The retained-search
+tests exercise selective hits and misses across checkpointed
 history and the committed WAL, including after restart and under a fixed work
 budget. Selectivity depends on the actual data; even eight-byte fragments can
 be common, so pruning does not guarantee that a longer literal fits a budget.

@@ -10,7 +10,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart. Packed checkpoints compress repeated message templates while preserving exact raw lines; derived OCSF projections support indexed event search.
 - Import and follow timestamped application log files, including rename-and-replace rotation, and Linux journal entries; assign local sources to projects in shared mode.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
-- Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, longer incident codes, and newly acknowledged logs. Eight-byte probes can distinguish longer codes even when their seven-byte fragments are common.
+- Find selective request IDs and error phrases in retained history and newly committed logs. Search summaries can skip irrelevant checkpoint ranges and WAL frames; exact matching still checks the original lines. Performance depends on the data and available summaries.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats; preview and apply per-project mappings while a shared installation is running.
 - Reconstruct an incident across local sources or authorized shared projects in a browser timeline, inspect neighboring raw lines and mapped fields, and download selected entries as an offline HTML report. Compare OCSF event counts across searchable projects and drill into original lines.
@@ -37,7 +37,7 @@ printf '%s\n' '{"ts":"2025-01-01T00:00:00.123456789Z","line":"hello"}' | curl -i
 curl 'http://127.0.0.1:8080/query?start=2025-01-01T00:00:00Z&end=2025-01-02T00:00:00Z&contains=hello&limit=10'
 ```
 
-The ingest returns 204 after durable commit. Open <http://127.0.0.1:8080/> for the UI. Stop the server with Ctrl-C; the process drains requests and storage before releasing its directory lock.
+The ingest returns 204 after the whole batch is durably committed. The query returns an NDJSON row containing `hello`; its time range includes `start` and excludes `end`. Open <http://127.0.0.1:8080/> for the UI. Stop the server with Ctrl-C; the process drains requests and storage before releasing its directory lock.
 
 ## CLI Flags
 
@@ -45,7 +45,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 
 | Binary | Purpose | More information |
 | --- | --- | --- |
-| `bog` | Serve logs, check storage, or create, verify and restore backups | Flags below and [backup guide](docs/guides/backup-restore.md) |
+| `bog` | Serve logs, check storage, create or restore backups, and prepare an upgrade | Flags below, [backup guide](docs/guides/backup-restore.md), and [upgrade guide](docs/guides/upgrade-v6.md) |
 | `bog-export` | Export a complete paginated query to NDJSON, optionally with a progress checkpoint | [Exporter guide](cmd/bog-export/README.md) |
 | `bog-verify` | Verify a backup, compare it with a server, or run a restore drill | [Verifier guide](cmd/bog-verify/README.md) |
 
@@ -71,7 +71,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-query-concurrency` | `8` | Maximum concurrent admitted queries |
 | `-query-work-budget` | `1073741824` | Maximum work units per query |
 
-For two-directory setup and its operational limits, see [local volume expansion](docs/guides/local-volumes.md). Backup subcommands use `bog backup -url URL -name NAME`, `bog verify-backup -backup BUNDLE`, and `bog restore-backup -backup BUNDLE -dest DIRECTORY`; see the backup guide for the complete procedure.
+For two-directory setup and its operational limits, see [local volume expansion](docs/guides/local-volumes.md). The `bog` subcommands `backup`, `verify-backup`, and `restore-backup` manage backup bundles; `prepare-upgrade` rehearses a shared upgrade. See the [backup guide](docs/guides/backup-restore.md) and [upgrade guide](docs/guides/upgrade-v6.md) for their flags and complete procedures.
 
 To import existing lines and follow new ones, see the [source following guide](docs/guides/source-following.md) for input formats, rotation, project assignments, checkpoints, and recovery.
 
@@ -96,7 +96,7 @@ The routes below describe standalone mode. Shared mode exposes project operation
 | `POST /backups` | Create a named live backup for a single-directory database when `-backup-dir` is configured |
 | `GET /` | Browser UI |
 
-Send UTF-8 NDJSON to `/ingest`; a 204 confirms the entire batch was committed. Search with RFC3339 `start` and `end` bounds and an optional case-sensitive `contains` filter. Use `page=1` and continuation cursors for a complete snapshot walk. `/events` searches indexed OCSF projections while raw search retains every line.
+Send UTF-8 NDJSON to `/ingest`; a 204 confirms the entire batch was committed. Search with RFC3339 `start` and `end` bounds and an optional case-sensitive `contains` filter. Use `page=1` and continuation cursors for a complete snapshot walk, and retire the capture when finished. An ordinary query can return a single short page. `/events` searches indexed OCSF projections while raw search retains every line. A successful empty result is a miss within the requested range and snapshot; an error is not a miss.
 
 ```sh
 curl 'http://127.0.0.1:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z&class_uid=3002&user.name=ana&status_id=2&limit=10'
@@ -127,7 +127,7 @@ For checkpoint compression, counters, and recovery behavior, see [packed checkpo
 - [Local volume expansion](docs/guides/local-volumes.md) for two-directory setup and limitations
 - [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), [shared v6.0.0 upgrade](docs/guides/upgrade-v6.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
-- [Packed checkpoints and event projections](docs/guides/packed-checkpoints.md) for v6.1 storage and observability
+- [Packed checkpoints and event projections](docs/guides/packed-checkpoints.md) for storage and observability
 - [Query captures and retirement](docs/guides/query-captures.md)
 - [Searching raw logs for incident markers](docs/guides/raw-search.md)
 - [Ingest retry contract](docs/ingest-retries.md)

@@ -15,6 +15,8 @@ const (
 	typedXORHigh  = typedSubtract + packedSlots
 	typedXORLow   = typedXORHigh + packedSlots
 	typedModeEnd  = typedXORLow + packedSlots
+	typedSparse   = typedModeEnd
+	typedRepeat   = typedSparse + packedSlots + 1
 	typedCase     = 128
 )
 
@@ -57,19 +59,33 @@ func writeTypedBits(dst []byte, width, at int, value uint64) {
 }
 
 type typedReadLane struct {
-	base, last    uint64
-	bits, cases   typedBits
-	width, mode   uint8
-	first, unread bool
+	base, last, previous uint64
+	bits, cases, repeats typedBits
+	width, mode          uint8
+	first, unread        bool
 }
 
-func (l *typedReadLane) open(data []byte, offset, slot int, code byte) bool {
+func (l *typedReadLane) open(data []byte, offset, slot int, code byte, grouped bool) bool {
 	if len(data) < 3 {
 		return false
 	}
 	mode, width := data[0], data[1]&^typedCase
-	if width > 64 || mode >= typedXOR && (mode >= typedModeEnd || int(mode-typedXOR)%packedSlots >= slot) {
+	if width > 64 {
 		return false
+	}
+	sparse := mode
+	if sparse >= typedRepeat {
+		sparse -= typedRepeat - typedSparse
+	}
+	switch {
+	case mode >= typedSparse:
+		if !grouped || int(sparse-typedSparse) > slot || (sparse == typedSparse) != (width == 0) {
+			return false
+		}
+	case mode >= typedXOR:
+		if int(mode-typedXOR)%packedSlots >= slot {
+			return false
+		}
 	}
 	withCase := data[1]&typedCase != 0
 	end := offset + len(data)
@@ -80,7 +96,24 @@ func (l *typedReadLane) open(data []byte, offset, slot int, code byte) bool {
 	}
 	*l = typedReadLane{mode: mode, base: base, width: width, unread: true}
 	data = data[n:]
-	if mode == typedPrevious {
+	if mode >= typedSparse {
+		mask, n := binary.Uvarint(data)
+		if n <= 0 || mask&base != 0 || maskRuns(mask) > 8 ||
+			sparse != typedSparse && (mask|base)>>width != 0 {
+			return false
+		}
+		l.last = mask
+		data = data[n:]
+		if mode >= typedRepeat {
+			rep, tail, ok := takePackedBytes(data)
+			if !ok || len(rep) == 0 {
+				return false
+			}
+			start := end - len(tail) - len(rep)
+			l.repeats = typedBits{at: uint16(start), end: uint16(start + len(rep))}
+			data = tail
+		}
+	} else if mode == typedPrevious {
 		seed, n := binary.Uvarint(data)
 		if n <= 0 {
 			return false
@@ -106,8 +139,31 @@ func (l *typedReadLane) open(data []byte, offset, slot int, code byte) bool {
 
 func (l *typedReadLane) next(data []byte, code byte, fields []PackedField) (PackedField, int, bool) {
 	var v uint64
-	l.unread = false
-	if l.first {
+	if l.mode >= typedSparse {
+		mode := l.mode
+		var repeat uint64
+		if mode >= typedRepeat {
+			mode -= typedRepeat - typedSparse
+			var ok bool
+			repeat, ok = l.repeats.take(data, 1)
+			if !ok || repeat != 0 && l.unread {
+				return PackedField{}, 0, false
+			}
+		}
+		if repeat != 0 {
+			v = l.previous
+		} else {
+			compact, ok := l.bits.take(data, bits.OnesCount64(l.last))
+			if !ok {
+				return PackedField{}, 0, false
+			}
+			v = l.base | spreadPackedBits(compact, l.last)
+			if mode != typedSparse {
+				v ^= fields[mode-typedSparse-1].Value & (1<<l.width - 1)
+			}
+		}
+		l.previous = v
+	} else if l.first {
 		l.first = false
 		v = l.last
 	} else {
@@ -130,6 +186,7 @@ func (l *typedReadLane) next(data []byte, code byte, fields []PackedField) (Pack
 			v ^= fields[l.mode-typedXOR].Value
 		}
 	}
+	l.unread = false
 	var upper uint64
 	if l.cases.end != 0 {
 		var ok bool
@@ -166,3 +223,41 @@ func (p typedPrediction) size() int { return typedByteCount(p.count, p.width()) 
 func typedByteCount(count, width int) int { return (count*width + 7) / 8 }
 
 func uvarintBytes(v uint64) int { return (bits.Len64(v|1) + 6) / 7 }
+
+func maskRuns(mask uint64) int { return bits.OnesCount64(mask &^ (mask << 1)) }
+
+func gatherPackedBits(value, mask uint64) uint64 {
+	var out uint64
+	var shift int
+	for mask != 0 {
+		start := bits.TrailingZeros64(mask)
+		width := bits.TrailingZeros64(^(mask >> start))
+		run := uint64(1)<<width - 1
+		out |= (value >> start & run) << shift
+		mask &^= run << start
+		shift += width
+	}
+	return out
+}
+
+func spreadPackedBits(value, mask uint64) uint64 {
+	var out uint64
+	for mask != 0 {
+		start := bits.TrailingZeros64(mask)
+		width := bits.TrailingZeros64(^(mask >> start))
+		run := uint64(1)<<width - 1
+		out |= (value & run) << start
+		mask &^= run << start
+		value >>= width
+	}
+	return out
+}
+
+type sparsePrediction struct {
+	all, any uint64
+}
+
+func (p *sparsePrediction) add(v uint64) {
+	p.all &= v
+	p.any |= v
+}

@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-// PackedKind describes how a v4 template slot renders its value.
+// PackedKind describes how a typed template slot renders its value.
 type PackedKind uint8
 
 const (
@@ -17,9 +17,10 @@ const (
 )
 
 const (
-	typedBlockVersion = 4
-	typedIPv4         = 32
-	typedHex          = 64 // Plus the number of digits minus one.
+	typedBlockVersion   = 4
+	groupedBlockVersion = 5
+	typedIPv4           = 32
+	typedHex            = 64 // Plus the number of digits minus one.
 )
 
 // PackedField is a copy of a current slot. IPv4 Value is in network byte order.
@@ -95,17 +96,17 @@ func validTypedSlot(code byte) bool {
 	return code == 0 || code >= 2 && code <= 20 || code == typedIPv4 || code >= typedHex && code < typedHex+16
 }
 
-// PackedFields is a read-only view of a v4 row's template and typed values.
+// PackedFields is a read-only view of a typed row's template and typed values.
 // The view is valid until the next call to Next on its cursor.
 type PackedFields struct {
 	template *packedTemplate
 	fields   *[packedSlots]PackedField
 }
 
-// PackedFields returns a view for the current v4 templated row. Literal rows
+// PackedFields returns a view for the current typed templated row. Literal rows
 // and v1 through v3 blocks do not expose a view.
 func (c *BlockCursor) PackedFields() (PackedFields, bool) {
-	if !c.hasRecord || c.reader.version != typedBlockVersion || c.packedID == 0 {
+	if !c.hasRecord || c.reader.version < typedBlockVersion || c.packedID == 0 {
 		return PackedFields{}, false
 	}
 	return PackedFields{&c.reader.templates[c.packedID], &c.typedFields}, true
@@ -179,4 +180,17 @@ func parsePackedTemplate(shape string, typed bool) (packedTemplate, bool) {
 		t.size -= 2
 		offset += i + 2
 	}
+}
+
+func compatiblePackedSlots(a, b *packedTemplate) bool {
+	if len(a.slots) != len(b.slots) {
+		return false
+	}
+	for i, at := range a.slots {
+		x, y := a.shape[at+1], b.shape[b.slots[i]+1]
+		if x != y && (x > 20 || y > 20) {
+			return false
+		}
+	}
+	return true
 }

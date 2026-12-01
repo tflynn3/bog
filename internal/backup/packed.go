@@ -10,15 +10,16 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Independent reader for the v3 and v4 formats in checkpoint/BLOCK_FORMAT.md.
+// Independent reader for the v3 through v5 formats in checkpoint/BLOCK_FORMAT.md.
 const (
-	packedVersion      = 3
-	packedPrefix       = blockHeader + 8
-	packedWindow       = 64 << 10
-	packedRestartLimit = 32 << 10
-	packedLaneLimit    = 512
-	packedLargeSlot    = 64
-	packedSlotLimit    = 32
+	packedVersion        = 3
+	groupedPackedVersion = 5
+	packedPrefix         = blockHeader + 8
+	packedWindow         = 64 << 10
+	packedRestartLimit   = 32 << 10
+	packedLaneLimit      = 512
+	packedLargeSlot      = 64
+	packedSlotLimit      = 32
 )
 
 type packedBlock struct {
@@ -26,11 +27,13 @@ type packedBlock struct {
 	numbers   []uint64
 	start     int64
 	typed     bool
+	grouped   bool
 }
 
 type packedShape struct {
 	text  string
 	slots int
+	group int
 }
 
 func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) {
@@ -42,7 +45,8 @@ func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) 
 	if size > (24<<10)+(8*4096)+2 || start > len(b) || (n == 0) != (size == 0) {
 		return packedBlock{}, corrupt("invalid packed template lengths")
 	}
-	p := packedBlock{templates: []packedShape{{slots: 1}}, start: int64(start), typed: little.Uint32(b[:4]) == typedPackedVersion}
+	version := little.Uint32(b[:4])
+	p := packedBlock{templates: []packedShape{{slots: 1}}, start: int64(start), typed: version >= typedPackedVersion, grouped: version == groupedPackedVersion}
 	if n == 0 {
 		return p, nil
 	}
@@ -76,6 +80,14 @@ func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) 
 		return packedBlock{}, corrupt("packed template bytes exceed limit")
 	}
 	for len(plain) > 0 {
+		group := len(p.templates)
+		if version == groupedPackedVersion {
+			parent, n := binary.Uvarint(plain)
+			if n <= 0 || parent == 0 || parent > uint64(group) {
+				return packedBlock{}, corrupt("invalid packed lane group")
+			}
+			group, plain = int(parent), plain[n:]
+		}
 		length, n := binary.Uvarint(plain)
 		if n <= 0 || length > uint64(len(plain)-n) || len(p.templates) > 512 {
 			return packedBlock{}, corrupt("invalid packed template length or count")
@@ -106,7 +118,13 @@ func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) 
 			}
 			remaining = remaining[at+2:]
 		}
-		p.templates = append(p.templates, packedShape{shape, slots})
+		if group != len(p.templates) {
+			parent := p.templates[group]
+			if parent.group != group || !sameLaneTypes(shape, slots, parent) {
+				return packedBlock{}, corrupt("incompatible packed lane group")
+			}
+		}
+		p.templates = append(p.templates, packedShape{shape, slots, group})
 		plain = plain[uint64(n)+length:]
 	}
 	return p, nil
@@ -132,7 +150,7 @@ type packedCursor struct {
 	packedBlock
 	offset     int64
 	plain      []byte
-	meta       []byte
+	meta       [4][]byte
 	starts     [513]uint16
 	lanes      []packedColumn
 	typedLanes []typedPackedColumn
@@ -189,11 +207,18 @@ func (c *packedCursor) load(end int64, read func([]byte, int64) error, scratch *
 	c.lanes = c.lanes[:0]
 	clear(c.typedLanes)
 	c.typedLanes = c.typedLanes[:0]
-	meta, rest, ok := packedTake(c.plain)
-	if !ok {
-		return corrupt("invalid packed metadata lane")
+	metaCount := 1
+	if c.grouped {
+		metaCount = len(c.meta)
 	}
-	c.meta = meta
+	rest := c.plain
+	for i := range c.meta[:metaCount] {
+		meta, tail, ok := packedTake(rest)
+		if !ok {
+			return corrupt("invalid packed metadata lane")
+		}
+		c.meta[i], rest = meta, tail
+	}
 	groups, n := binary.Uvarint(rest)
 	if n <= 0 || groups > packedLaneLimit {
 		return corrupt("invalid packed column count")
@@ -201,7 +226,7 @@ func (c *packedCursor) load(end int64, read func([]byte, int64) error, scratch *
 	rest = rest[n:]
 	for i := uint64(0); i < groups; i++ {
 		id, n := binary.Uvarint(rest)
-		if n <= 0 || id >= uint64(len(c.templates)) || c.starts[id] != 0 {
+		if n <= 0 || id >= uint64(len(c.templates)) || c.starts[id] != 0 || c.templates[id].group != int(id) {
 			return corrupt("invalid packed column template")
 		}
 		rest = rest[n:]
@@ -224,7 +249,7 @@ func (c *packedCursor) load(end int64, read func([]byte, int64) error, scratch *
 					code := shape[at+1]
 					shape = shape[at+2:]
 					var ok bool
-					col, ok = unpackColumn(lane, j, code)
+					col, ok = unpackColumnVersion(lane, j, code, c.grouped)
 					if !ok {
 						return corrupt("invalid typed column")
 					}
@@ -251,29 +276,26 @@ func packedTake(src []byte) (data, rest []byte, ok bool) {
 }
 
 func (c *packedCursor) record(dst []byte) (Position, []byte, error) {
-	p := c.meta
-	ds, n := binary.Varint(p)
-	if n <= 0 || ds < minTime.Unix()-maxTime.Unix() || ds > maxTime.Unix()-minTime.Unix() {
-		return Position{}, nil, corrupt("invalid packed seconds delta")
+	var meta [4]uint64
+	for i := range meta {
+		lane := 0
+		if c.grouped {
+			lane = i
+		}
+		p := c.meta[lane]
+		v, n := binary.Uvarint(p)
+		if n <= 0 {
+			return Position{}, nil, corrupt("invalid packed metadata")
+		}
+		meta[i], c.meta[lane] = v, p[n:]
 	}
-	p = p[n:]
-	dn, n := binary.Varint(p)
-	if n <= 0 || dn <= -1e9 || dn >= 1e9 {
-		return Position{}, nil, corrupt("invalid packed nanoseconds delta")
+	ds, dn, delta, id := packedSigned(meta[0]), packedSigned(meta[1]), packedSigned(meta[2]), meta[3]
+	if ds < minTime.Unix()-maxTime.Unix() || ds > maxTime.Unix()-minTime.Unix() ||
+		dn <= -1e9 || dn >= 1e9 || id >= uint64(len(c.templates)) {
+		return Position{}, nil, corrupt("invalid packed metadata value")
 	}
-	p = p[n:]
-	delta, n := binary.Varint(p)
-	if n <= 0 {
-		return Position{}, nil, corrupt("invalid packed ordinal delta")
-	}
-	p = p[n:]
-	id, n := binary.Uvarint(p)
-	if n <= 0 || id >= uint64(len(c.templates)) {
-		return Position{}, nil, corrupt("invalid packed template reference")
-	}
-	p = p[n:]
 	line := dst[:0]
-	base := int(c.starts[id]) - 1
+	base := int(c.starts[c.templates[id].group]) - 1
 	if id == 0 {
 		if base < 0 {
 			return Position{}, nil, corrupt("missing packed literal lane")
@@ -349,13 +371,18 @@ func (c *packedCursor) record(dst []byte) (Position, []byte, error) {
 		return Position{}, nil, corrupt("packed timestamp out of range")
 	}
 	t := time.Unix(c.sec, c.ns).UTC()
-	c.meta, c.rows = p, c.rows-1
-	if !t.Before(maxTime) || (c.rows == 0) != (len(p) == 0) {
+	c.rows--
+	if !t.Before(maxTime) || (c.rows == 0) != (len(c.meta[0]) == 0) {
 		return Position{}, nil, corrupt("invalid packed timestamp or row count")
 	}
 	if c.rows == 0 {
+		for _, lane := range c.meta[1:] {
+			if len(lane) != 0 {
+				return Position{}, nil, corrupt("trailing packed metadata")
+			}
+		}
 		for _, lane := range c.typedLanes {
-			if lane.needsRow || !lane.data.exhausted() || !lane.cases.exhausted() {
+			if lane.needsRow || !lane.data.exhausted() || !lane.cases.exhausted() || !lane.repeats.exhausted() {
 				return Position{}, nil, corrupt("trailing typed column values")
 			}
 		}
@@ -367,3 +394,21 @@ func (c *packedCursor) record(dst []byte) (Position, []byte, error) {
 	}
 	return Position{t, c.ordinal}, line, nil
 }
+
+func sameLaneTypes(shape string, slots int, parent packedShape) bool {
+	if slots != parent.slots {
+		return false
+	}
+	other := parent.text
+	for range slots {
+		i, j := strings.IndexByte(shape, 0xff), strings.IndexByte(other, 0xff)
+		a, b := shape[i+1], other[j+1]
+		if a != b && (a > 20 || b > 20) {
+			return false
+		}
+		shape, other = shape[i+2:], other[j+2:]
+	}
+	return true
+}
+
+func packedSigned(n uint64) int64 { return int64(n>>1) ^ -int64(n&1) }

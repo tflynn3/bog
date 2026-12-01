@@ -154,6 +154,40 @@ Seek positions, metadata, pruning and query work use the v3 contracts.
 The writer stages raw v1 when a packed restart cannot fit or the complete
 packed block reaches the size of the equivalent raw block.
 
+## Version 5, grouped typed packed
+
+V5 uses the v4 prefix and restart framing with the same row, lane, decoded
+byte, and window limits. Each dictionary template starts with an unsigned
+varint group ID before its length and text. The ID is the one-based
+template ID of either itself or an earlier group root. Aliases must match
+the root's number and types of slots. Decimal padding widths may differ.
+Rows select their exact template while reading value lanes from the root.
+Each restart stores only one set of lanes per root.
+
+Four length-prefixed metadata columns replace the single interleaved
+column. They carry seconds, nanoseconds, and append ordinal deltas as signed
+varints, then template IDs as unsigned varints. All lanes must be exhausted
+at the end of the restart.
+
+V5 also accepts sparse predictors 130–162 and repeating sparse predictors
+163–195. In either range the first predictor uses no earlier slot and
+requires a width of zero. The other predictors XOR the residual with the
+low `width` bits of the earlier slot at index `predictor - first - 1`.
+After the width byte, the lane stores the constant set bits and the varying
+bit mask as unsigned varints. These masks must be disjoint. The varying
+mask has at most eight runs of set bits. For a predictor using an earlier
+slot, both masks must fit in the stated width. Each residual stores only
+the bits named by the varying mask, in increasing bit order. Reconstruct
+the residual by scattering those bits and ORing the constant set bits,
+then apply the earlier-slot XOR if present.
+
+Repeating sparse lanes place a length-prefixed bitmap after the two
+masks. Bit zero of the first byte belongs to the first row and must be
+clear. A set bit repeats the previous decoded value and consumes no
+residual bits. Case masks still advance once per row. Both the bitmap
+and residual stream have the same zero-padding and exact-exhaustion
+rules as v4 lanes.
+
 ## Validation
 
 Readers verify both CRCs, timestamp bounds, exact row and byte counts, UTF-8,

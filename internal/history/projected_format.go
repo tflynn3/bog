@@ -7,8 +7,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"net/netip"
 	"os"
+	"sort"
 	"time"
 	"unicode/utf8"
 
@@ -19,19 +21,22 @@ import (
 )
 
 const (
-	projectedVersion     = "BOGPROJ1"
-	projectedSuffix      = ".projected"
-	projectedStageSuffix = ".projected.tmp"
-	projectedHeaderSize  = len(projectedVersion) + 2*sha256.Size + 12
-	projectedPageHeader  = 10
-	projectedPageBytes   = 32 << 10
-	projectedPageRows    = 512
-	postingPageRows      = 256
+	projectedVersion      = "BOGPROJ1"
+	denseProjectedVersion = "BOGPROJ2"
+	projectedSuffix       = ".projected"
+	projectedStageSuffix  = ".projected.tmp"
+	projectedHeaderSize   = len(projectedVersion) + 2*sha256.Size + 12
+	projectedPageHeader   = 10
+	projectedPageBytes    = 32 << 10
+	projectedPageRows     = 512
+	postingPageRows       = 256
 	// Put large fields in a shared table. Repeated mapping literals then
 	// occupy space once, even when they project from every row in a block.
 	projectedInlineText = 2 << 10
 	projectedTextLimit  = 4*checkpoint.MaxBlockSize + ingest.MaxMappingBytes
 	legacyEventRows     = 15
+	// Large indexes amortize the bounded scratch for deriving key hashes.
+	denseEventRows = 1024
 )
 
 type projectedPage struct {
@@ -39,6 +44,7 @@ type projectedPage struct {
 	encoded, size int
 	first, count  int
 	lastTime      time.Time
+	columnar      bool
 }
 
 type projectedIndex struct {
@@ -46,6 +52,7 @@ type projectedIndex struct {
 	stat            os.FileInfo
 	name            string
 	rows, postings  int
+	dense           bool
 	pages, postPage []projectedPage
 	texts           []projectedText
 	maxRecordBytes  int
@@ -163,6 +170,7 @@ type projectInput struct {
 	read      func([]byte, int64) error // nil when validating only record structure
 	textBytes int
 	skipText  bool
+	keyText   bool
 }
 
 func (p *projectInput) unsigned() uint64 {
@@ -186,6 +194,25 @@ func (p *projectInput) signed() int64 {
 }
 
 func (p *projectInput) text() string { return p.textCode(p.unsigned()) }
+
+// postingText materializes only the short strings that feed posting keys.
+// Segments with external key text keep the original posting format, which
+// does not need to read and hash the text table during validation or seeks.
+func (p *projectInput) postingText() string {
+	if !p.keyText {
+		return p.text()
+	}
+	code := p.unsigned()
+	if code&1 != 0 {
+		p.bad = true
+		return ""
+	}
+	skip := p.skipText
+	p.skipText = false
+	text := p.textCode(code)
+	p.skipText = skip
+	return text
+}
 
 func (p *projectInput) ip() string {
 	code := p.unsigned()
@@ -223,7 +250,7 @@ func (p *projectInput) textCode(code uint64) string {
 		if !p.chargeText(text.size) {
 			return ""
 		}
-		if p.read == nil {
+		if p.read == nil || p.skipText {
 			// Table contents were validated once. Only required-field
 			// presence is checked when walking a sidecar at install.
 			return "x"
@@ -248,6 +275,9 @@ func (p *projectInput) textCode(code uint64) string {
 }
 
 func (p *projectInput) chargeText(n int) bool {
+	if p.bad {
+		return false
+	}
 	p.textBytes += n
 	p.err = p.work.Charge((uint64(n) + 15) / 16)
 	if p.err != nil {
@@ -290,11 +320,11 @@ func (p *projectionState) decode(in *projectInput, s *segment, next uint64) (pro
 		in.bad = in.bad || event.ActivityID != ingest.CreateAccount && event.ActivityID != ingest.DeleteAccount || event.Status < 0 || event.Status > 2
 	case 2:
 		event.ClassUID = ingest.Authentication
-		event.Status, event.User = int(in.unsigned()), in.text()
+		event.Status, event.User = int(in.unsigned()), in.postingText()
 		in.bad = in.bad || event.Status < 1 || event.Status > 2 || event.User == ""
 	case 3:
 		event.ClassUID = ingest.HTTPActivity
-		event.Code, event.Method, event.Path = int(in.unsigned()), in.text(), in.text()
+		event.Code, event.Method, event.Path = int(in.unsigned()), in.text(), in.postingText()
 		in.bad = in.bad || event.Code < 100 || event.Code > 599 || event.Method == "" || event.Path == ""
 	default:
 		in.bad = true
@@ -313,9 +343,19 @@ type projectionCodec struct {
 	decoder *zstd.Decoder
 	encoded []byte
 	plain   []byte
+	columns projectionColumns
+	rows    []byte
+	keys    []projectionKeys // Reused while validating a segment's posting order.
 }
 
-func (c *projectionCodec) write(w io.Writer, data []byte, count int) error {
+func (c *projectionCodec) write(w io.Writer, data []byte, count int, columnar bool) error {
+	if columnar {
+		c.rows = c.columns.encode(c.rows[:0], data, count)
+		columnar = len(c.rows) > 0 && len(c.rows) <= projectedPageBytes
+		if columnar {
+			data = c.rows
+		}
+	}
 	if c.encoder == nil {
 		var err error
 		c.encoder, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1),
@@ -330,7 +370,11 @@ func (c *projectionCodec) write(w io.Writer, data []byte, count int) error {
 		payload = c.encoded
 	}
 	var h [projectedPageHeader]byte
-	binary.LittleEndian.PutUint32(h[:4], uint32(len(payload)))
+	encoded := uint32(len(payload))
+	if columnar {
+		encoded |= projectedColumnFlag
+	}
+	binary.LittleEndian.PutUint32(h[:4], encoded)
 	binary.LittleEndian.PutUint32(h[4:8], uint32(len(data)))
 	binary.LittleEndian.PutUint16(h[8:10], uint16(count))
 	if err := writeProjectionBytes(w, h[:]); err != nil {
@@ -348,6 +392,21 @@ func writeProjectionBytes(w io.Writer, b []byte) error {
 }
 
 func (c *projectionCodec) decode(read func([]byte, int64) error, page projectedPage) ([]byte, error) {
+	data, err := c.decodeFrame(read, page)
+	if err != nil || !page.columnar {
+		return data, err
+	}
+	if cap(c.rows) < projectedPageBytes {
+		c.rows = make([]byte, 0, projectedPageBytes)
+	}
+	c.rows = decodeProjectionColumns(c.rows[:0], data, page.count)
+	if c.rows == nil {
+		return nil, errProjectionFrame
+	}
+	return c.rows, nil
+}
+
+func (c *projectionCodec) decodeFrame(read func([]byte, int64) error, page projectedPage) ([]byte, error) {
 	if page.encoded == page.size {
 		if cap(c.plain) < page.size {
 			c.plain = make([]byte, page.size)
@@ -380,9 +439,9 @@ func (c *projectionCodec) decode(read func([]byte, int64) error, page projectedP
 	return dst, nil
 }
 
-func (s *segment) projectedHeader(identity [sha256.Size]byte, rows, postings, textBytes int) [projectedHeaderSize]byte {
+func (s *segment) projectedHeader(version string, identity [sha256.Size]byte, rows, postings, textBytes int) [projectedHeaderSize]byte {
 	var b [projectedHeaderSize]byte
-	copy(b[:], projectedVersion)
+	copy(b[:], version)
 	copy(b[len(projectedVersion):], s.digest[:])
 	copy(b[len(projectedVersion)+sha256.Size:], identity[:])
 	binary.LittleEndian.PutUint32(b[len(b)-12:], uint32(rows))
@@ -412,7 +471,11 @@ func (b *segmentIndexBuilder) writeProjected(ctx context.Context, s *segment, di
 	if textBytes > projectedTextLimit {
 		return corrupt(s.name, "large projection fields exceed table limit")
 	}
-	header := s.projectedHeader(identity, len(b.projections), len(postingRows), textBytes)
+	version := projectedVersion
+	if compact && !b.largeKey && len(b.projections) >= denseEventRows {
+		version = denseProjectedVersion
+	}
+	header := s.projectedHeader(version, identity, len(b.projections), len(postingRows), textBytes)
 	err = publishEvents(ctx, dir, name, staging, func(writer io.Writer) error {
 		if err := writeProjectionBytes(writer, header[:]); err != nil {
 			return err
@@ -442,7 +505,7 @@ func (b *segmentIndexBuilder) writeProjected(ctx context.Context, s *segment, di
 			next := state
 			record = next.append(record[:0], row, ids)
 			if count != 0 && (count == projectedPageRows || len(plain)+len(record) > projectedPageBytes) {
-				if err := b.codec.write(writer, plain, count); err != nil {
+				if err := b.codec.write(writer, plain, count, version == denseProjectedVersion); err != nil {
 					return err
 				}
 				plain, count, next = plain[:0], 0, projectionState{}
@@ -454,7 +517,7 @@ func (b *segmentIndexBuilder) writeProjected(ctx context.Context, s *segment, di
 			state = next
 		}
 		if count > 0 {
-			if err := b.codec.write(writer, plain, count); err != nil {
+			if err := b.codec.write(writer, plain, count, version == denseProjectedVersion); err != nil {
 				return err
 			}
 		}
@@ -463,8 +526,16 @@ func (b *segmentIndexBuilder) writeProjected(ctx context.Context, s *segment, di
 				return err
 			}
 			count := min(postingPageRows, len(postingRows))
-			plain = encodeProjectionPostings(plain[:0], postingRows[:count])
-			if err := b.codec.write(writer, plain, count); err != nil {
+			if version == denseProjectedVersion {
+				plain = encodeDensePostings(plain[:0], postingRows[:count])
+			} else {
+				// The original format stores the projection index directly.
+				for i := range postingRows[:count] {
+					postingRows[i].Check >>= 2
+				}
+				plain = encodeProjectionPostings(plain[:0], postingRows[:count])
+			}
+			if err := b.codec.write(writer, plain, count, false); err != nil {
 				return err
 			}
 			postingRows = postingRows[count:]
@@ -502,12 +573,18 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 	if err := readExactAt(f, header[:], 0); err != nil {
 		return bad, err
 	}
-	rows := int(binary.LittleEndian.Uint32(header[len(header)-12:]))
-	posts := int(binary.LittleEndian.Uint32(header[len(header)-8:]))
-	textBytes := int(binary.LittleEndian.Uint32(header[len(header)-4:]))
-	if header != s.projectedHeader(identity, rows, posts, textBytes) || textBytes > projectedTextLimit ||
-		int64(textBytes)+int64(projectedHeaderSize) > size || rows < 1 || rows > s.block.Info.Rows ||
-		posts > 4*rows || compact != (posts != 0) {
+	rowCount := binary.LittleEndian.Uint32(header[len(header)-12:])
+	postCount := binary.LittleEndian.Uint32(header[len(header)-8:])
+	tableLength := binary.LittleEndian.Uint32(header[len(header)-4:])
+	if rowCount == 0 || rowCount > uint32(s.block.Info.Rows) || postCount > 4*rowCount ||
+		tableLength > projectedTextLimit || int64(tableLength)+int64(projectedHeaderSize) > size {
+		return bad, nil
+	}
+	rows, posts, textBytes := int(rowCount), int(postCount), int(tableLength)
+	version := string(header[:len(projectedVersion)])
+	dense := version == denseProjectedVersion
+	if (version != projectedVersion && !dense) || dense && !compact ||
+		header != s.projectedHeader(version, identity, rows, posts, textBytes) || compact != (posts != 0) {
 		return bad, nil
 	}
 	sum := sha256.New()
@@ -530,7 +607,7 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 	if !bytes.Equal(sum.Sum(nil), expected[:]) {
 		return bad, nil
 	}
-	index := projectedIndex{dir: dir, stat: stat, name: name, rows: rows, postings: posts}
+	index := projectedIndex{dir: dir, stat: stat, name: name, rows: rows, postings: posts, dense: dense}
 	offset := int64(projectedHeaderSize)
 	read := func(dst []byte, off int64) error { return readExactAt(f, dst, off) }
 	var textBuffer []byte
@@ -565,6 +642,15 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 	var previous Position
 	var previousPost projectedPosting
 	var postings [postingPageRows]projectedPosting
+	var refs [postingPageRows]densePostingRef
+	var keys []projectionKeys
+	var expectedPosts int
+	if dense {
+		if cap(codec.keys) < rows {
+			codec.keys = make([]projectionKeys, rows)
+		}
+		keys = codec.keys[:rows]
+	}
 	for _, section := range []struct {
 		count, pageRows int
 		pages           *[]projectedPage
@@ -584,10 +670,11 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 			if err := read(h[:], offset); err != nil {
 				return bad, err
 			}
+			encoded := binary.LittleEndian.Uint32(h[:4])
 			page := projectedPage{offset: offset + projectedPageHeader, first: at,
-				encoded: int(binary.LittleEndian.Uint32(h[:4])), size: int(binary.LittleEndian.Uint32(h[4:8])),
-				count: int(binary.LittleEndian.Uint16(h[8:]))}
-			if page.count < 1 || page.count > min(section.pageRows, section.count-at) ||
+				encoded: int(encoded &^ projectedColumnFlag), size: int(binary.LittleEndian.Uint32(h[4:8])),
+				count: int(binary.LittleEndian.Uint16(h[8:])), columnar: encoded&projectedColumnFlag != 0}
+			if page.columnar && (!dense || section.postings) || page.count < 1 || page.count > min(section.pageRows, section.count-at) ||
 				section.postings && page.count != min(section.pageRows, section.count-at) ||
 				page.size > projectedPageBytes || page.encoded < 1 || page.encoded > page.size ||
 				int64(page.encoded) > size-page.offset {
@@ -602,7 +689,21 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 			}
 			in := projectInput{data: plain, texts: index.texts, skipText: true}
 			if section.postings {
-				if !decodeProjectionPostings(&in, postings[:page.count], rows) {
+				if dense && posts != expectedPosts {
+					return bad, nil
+				}
+				if dense {
+					if !decodeDensePostings(&in, refs[:page.count], rows) {
+						return bad, nil
+					}
+					for i, ref := range refs[:page.count] {
+						k := keys[ref.row]
+						if ref.selector >= k.count {
+							return bad, nil
+						}
+						postings[i] = projectedPosting{key: k.keys[ref.selector], row: ref.row}
+					}
+				} else if !decodeProjectionPostings(&in, postings[:page.count], rows) {
 					return bad, nil
 				}
 				for i, p := range postings[:page.count] {
@@ -613,13 +714,23 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 				}
 			} else {
 				var state projectionState
+				if dense {
+					in.keyText = true
+				}
 				for i := 0; i < page.count; i++ {
 					in.textBytes = 0
 					row, err := state.decode(&in, s, next)
+					if in.err != nil {
+						return bad, in.err
+					}
 					if err != nil || at+i != 0 && !previous.less(row.key) {
 						return bad, nil
 					}
 					previous = row.key
+					if dense {
+						keys[at+i] = eventProjectionKeys(row.event)
+						expectedPosts += int(keys[at+i].count)
+					}
 					index.maxRecordBytes = max(index.maxRecordBytes, in.textBytes)
 				}
 				if len(in.data) != 0 {
@@ -651,5 +762,430 @@ func (p *projectedIndex) readAt(dst []byte, offset int64) (err error) {
 }
 
 func chargeProjectionPage(work *store.QueryWork, page projectedPage) error {
-	return work.Charge(1, uint64(page.encoded+page.size+15)/16)
+	n := page.encoded + page.size
+	if page.columnar {
+		n += projectedPageBytes
+	}
+	return work.Charge(1, uint64(n+15)/16)
+}
+
+// Dense posting pages carry only the delta of (projection index, key
+// selector). The exact key is derived from the verified typed projection.
+type densePostingRef struct {
+	row      int
+	selector uint8
+}
+
+func encodeDensePostings(dst []byte, posts []ingest.Posting) []byte {
+	var previous int64
+	for _, post := range posts {
+		current := int64(post.Check)
+		dst = binary.AppendVarint(dst, current-previous)
+		previous = current
+	}
+	return dst
+}
+
+func decodeDensePostings(in *projectInput, refs []densePostingRef, rows int) bool {
+	var previous int64
+	limit := int64(rows) * 4
+	for i := range refs {
+		delta := in.signed()
+		if in.bad || delta <= -limit || delta >= limit {
+			return false
+		}
+		previous += delta
+		if previous < 0 || previous >= limit {
+			return false
+		}
+		refs[i] = densePostingRef{row: int(previous >> 2), selector: uint8(previous & 3)}
+	}
+	return len(in.data) == 0
+}
+
+type projectionKeys struct {
+	keys  [4]uint64
+	count uint8
+}
+
+func eventProjectionKeys(event ingest.OCSFEvent) projectionKeys {
+	var buffer [4]ingest.Posting
+	posts := event.AppendPostings(buffer[:0], time.Time{}, 0, 0, 0, 0)
+	keys := projectionKeys{count: uint8(len(posts))}
+	for i, p := range posts {
+		keys.keys[i] = p.Key
+	}
+	return keys
+}
+
+type densePostingScratch struct {
+	index, locatorIndex *projectedIndex
+	page, locatorPage   projectedPage
+	posts, locators     projectionCodec
+	refs                [postingPageRows]densePostingRef
+	states              [projectedPageRows]projectionState
+	offsets             [projectedPageRows]int
+	data                []byte
+}
+
+type densePostings struct {
+	index   *projectedIndex
+	segment *segment
+	scratch *densePostingScratch
+	work    *store.QueryWork
+	next    uint64
+}
+
+func (p densePostings) ReadAt(dst []byte, offset int64) (int, error) {
+	if offset < 0 || offset%ingest.PostingSize != 0 || offset/ingest.PostingSize >= int64(p.index.postings) ||
+		len(dst) != ingest.PostingSize {
+		return 0, io.ErrUnexpectedEOF
+	}
+	at := int(offset / ingest.PostingSize)
+	page := p.index.postPage[at/postingPageRows]
+	s := p.scratch
+	if s.index != p.index || s.page != page {
+		if err := chargeProjectionPage(p.work, page); err != nil {
+			return 0, err
+		}
+		s.index = nil
+		data, err := s.posts.decode(p.index.readAt, page)
+		if err != nil {
+			return 0, err
+		}
+		if !decodeDensePostings(&projectInput{data: data}, s.refs[:page.count], p.index.rows) {
+			return 0, corrupt(p.index.name, "invalid dense posting page")
+		}
+		s.index, s.page = p.index, page
+	}
+	ref := s.refs[at-page.first]
+	if s.locatorIndex != p.index || ref.row < s.locatorPage.first || ref.row >= s.locatorPage.first+s.locatorPage.count {
+		if err := p.loadLocators(ref.row); err != nil {
+			return 0, err
+		}
+	}
+	i := ref.row - s.locatorPage.first
+	state := s.states[i]
+	in := projectInput{data: s.data[s.offsets[i]:], texts: p.index.texts, work: p.work, skipText: true, keyText: true}
+	row, err := state.decode(&in, p.segment, p.next)
+	if err := errors.Join(err, in.err); err != nil {
+		return 0, err
+	}
+	keys := eventProjectionKeys(row.event)
+	if ref.selector >= keys.count {
+		return 0, corrupt(p.index.name, "invalid dense posting selector")
+	}
+	rawOffset, skip := row.at.Coordinates()
+	post := ingest.Posting{Key: keys.keys[ref.selector], Ordinal: row.key.Ordinal, Seconds: row.key.Time.Unix(),
+		Nanos: uint32(row.key.Time.Nanosecond()), Offset: rawOffset, Aux: skip}
+	post.Encode(dst)
+	return len(dst), nil
+}
+
+func (p densePostings) loadLocators(row int) error {
+	pages := p.index.pages
+	if err := p.work.Charge(uint64(bits.Len(uint(len(pages))))); err != nil {
+		return err
+	}
+	i := sort.Search(len(pages), func(i int) bool { return row < pages[i].first+pages[i].count })
+	if i == len(pages) {
+		return corrupt(p.index.name, "invalid dense projection reference")
+	}
+	page := pages[i]
+	if err := chargeProjectionPage(p.work, page); err != nil {
+		return err
+	}
+	if err := p.work.Charge(uint64(page.count)); err != nil {
+		return err
+	}
+	s := p.scratch
+	s.locatorIndex = nil
+	data, err := s.locators.decode(p.index.readAt, page)
+	if err != nil {
+		return err
+	}
+	in := projectInput{data: data, texts: p.index.texts, skipText: true}
+	var state projectionState
+	for i := range page.count {
+		s.states[i], s.offsets[i] = state, len(data)-len(in.data)
+		if _, err := state.decode(&in, p.segment, p.next); err != nil {
+			return err
+		}
+	}
+	s.data = data
+	s.locatorIndex, s.locatorPage = p.index, page
+	return nil
+}
+
+// Columnar pages use the same logical records as BOGPROJ1. Transposing the
+// varints and text fields exposes sequences that are hidden in row order.
+// The four IPv4 octets use independent frames of reference.
+const (
+	projectedColumnFlag   = 1 << 31
+	projectionColumnCount = 25
+	columnIPMark          = 20
+	columnIPOctet         = 21
+	projectionOffsetCol   = 3
+	projectionSkipCol     = 4
+	projectionClassCol    = 5
+	projectionMaxSkip     = 2047
+)
+
+var projectionFields = [...]struct{ start, text, end int }{
+	{6, 8, 10},   // Process activity
+	{10, 12, 15}, // Account change
+	{15, 16, 17}, // Authentication
+	{17, 18, 20}, // HTTP activity
+}
+
+type projectionColumns struct {
+	lanes [projectionColumnCount][]byte
+}
+
+func projectedCode(data []byte) ([]byte, uint64, bool) {
+	v, n := binary.Uvarint(data)
+	if n <= 0 {
+		return nil, 0, false
+	}
+	return data[:n], v, true
+}
+
+func projectedColumnField(data []byte, text, ip bool) []byte {
+	field, code, ok := projectedCode(data)
+	if !ok {
+		return nil
+	}
+	n := uint64(len(field))
+	switch {
+	case ip && code == 1:
+		n += 4
+	case text && code&1 == 0:
+		n += code >> 1
+	}
+	if n > uint64(len(data)) {
+		return nil
+	}
+	return data[:n]
+}
+
+func (c *projectionColumns) encode(dst, data []byte, count int) []byte {
+	for i := range c.lanes {
+		c.lanes[i] = c.lanes[i][:0]
+	}
+	var skip int64
+	for range count {
+		for i := range projectionClassCol + 1 {
+			field, code, ok := projectedCode(data)
+			if !ok {
+				return nil
+			}
+			data = data[len(field):]
+			switch i {
+			case projectionOffsetCol:
+				if code != 0 {
+					skip = 0
+				}
+			case projectionSkipCol:
+				if code > projectionMaxSkip {
+					return nil
+				}
+				c.lanes[i] = binary.AppendVarint(c.lanes[i], int64(code)-skip)
+				skip = int64(code)
+				continue
+			case projectionClassCol:
+				if code >= uint64(len(projectionFields)) {
+					return nil
+				}
+				fields := projectionFields[code]
+				for j := fields.start; j < fields.end; j++ {
+					value := projectedColumnField(data, j >= fields.text, false)
+					if value == nil {
+						return nil
+					}
+					c.lanes[j] = append(c.lanes[j], value...)
+					data = data[len(value):]
+				}
+				ip := projectedColumnField(data, true, true)
+				if ip == nil {
+					return nil
+				}
+				if ip[0] == 1 {
+					c.lanes[columnIPMark] = append(c.lanes[columnIPMark], 1)
+					for j, octet := range ip[1:] {
+						c.lanes[columnIPOctet+j] = append(c.lanes[columnIPOctet+j], octet)
+					}
+				} else {
+					c.lanes[columnIPMark] = append(c.lanes[columnIPMark], ip...)
+				}
+				data = data[len(ip):]
+			}
+			c.lanes[i] = append(c.lanes[i], field...)
+		}
+	}
+	if len(data) != 0 {
+		return nil
+	}
+	for i, lane := range c.lanes {
+		if i >= columnIPOctet && len(lane) != 0 {
+			dst = appendProjectionOctets(dst, lane)
+			continue
+		}
+		dst = binary.AppendUvarint(dst, uint64(len(lane)))
+		dst = append(dst, lane...)
+	}
+	return dst
+}
+
+func appendProjectionOctets(dst, lane []byte) []byte {
+	lo, hi := byte(255), byte(0)
+	for _, v := range lane {
+		lo, hi = min(lo, v), max(hi, v)
+	}
+	width := bits.Len8(hi - lo)
+	size := (len(lane)*width + 7) / 8
+	dst = binary.AppendUvarint(dst, uint64(size+2))
+	dst = append(dst, lo, byte(width))
+	start := len(dst)
+	dst = append(dst, make([]byte, size)...)
+	if width != 0 {
+		for i, v := range lane {
+			at := i * width
+			word := uint16(v-lo) << (at % 8)
+			dst[start+at/8] |= byte(word)
+			if at%8+width > 8 {
+				dst[start+at/8+1] |= byte(word >> 8)
+			}
+		}
+	}
+	return dst
+}
+
+type projectionOctets struct {
+	data  []byte
+	at    int
+	width int
+	base  byte
+}
+
+func (o *projectionOctets) take() (byte, bool) {
+	if o.data == nil || o.at+o.width > len(o.data)*8 {
+		return 0, false
+	}
+	if o.width == 0 {
+		return o.base, true
+	}
+	pos := o.at / 8
+	word := uint16(o.data[pos])
+	if o.at%8+o.width > 8 {
+		word |= uint16(o.data[pos+1]) << 8
+	}
+	v := word >> (o.at % 8) & (1<<o.width - 1)
+	o.at += o.width
+	return byte(v) + o.base, v+uint16(o.base) <= 255
+}
+
+func decodeProjectionColumns(dst, data []byte, count int) []byte {
+	var lanes [projectionColumnCount][]byte
+	var octets [4]projectionOctets
+	for i := range lanes {
+		n, used := binary.Uvarint(data)
+		if used <= 0 || n > uint64(len(data)-used) {
+			return nil
+		}
+		lane := data[used : used+int(n)]
+		data = data[used+int(n):]
+		if i < columnIPOctet {
+			lanes[i] = lane
+		} else if n != 0 {
+			if n < 2 || lane[1] > 8 {
+				return nil
+			}
+			octets[i-columnIPOctet] = projectionOctets{data: lane[2:], width: int(lane[1]), base: lane[0]}
+		}
+	}
+	if len(data) != 0 {
+		return nil
+	}
+	var skip int64
+	ipRows := 0
+	for range count {
+		var class int
+		for i := range projectionClassCol + 1 {
+			field, code, ok := projectedCode(lanes[i])
+			if !ok || len(dst)+len(field) > projectedPageBytes {
+				return nil
+			}
+			lanes[i] = lanes[i][len(field):]
+			switch i {
+			case projectionOffsetCol:
+				if code != 0 {
+					skip = 0
+				}
+			case projectionSkipCol:
+				delta, _ := binary.Varint(field)
+				if delta < -projectionMaxSkip || delta > projectionMaxSkip {
+					return nil
+				}
+				skip += delta
+				if skip < 0 || skip > projectionMaxSkip || len(dst)+2 > projectedPageBytes {
+					return nil
+				}
+				dst = binary.AppendUvarint(dst, uint64(skip))
+				continue
+			case projectionClassCol:
+				if code >= uint64(len(projectionFields)) {
+					return nil
+				}
+				class = int(code)
+			}
+			dst = append(dst, field...)
+		}
+		fields := projectionFields[class]
+		for i := fields.start; i < fields.end; i++ {
+			field := projectedColumnField(lanes[i], i >= fields.text, false)
+			if field == nil || len(dst)+len(field) > projectedPageBytes {
+				return nil
+			}
+			dst = append(dst, field...)
+			lanes[i] = lanes[i][len(field):]
+		}
+		ip := lanes[columnIPMark]
+		if len(ip) == 0 {
+			return nil
+		}
+		if ip[0] == 1 {
+			if len(dst)+5 > projectedPageBytes {
+				return nil
+			}
+			dst = append(dst, 1)
+			for i := range octets {
+				v, ok := octets[i].take()
+				if !ok {
+					return nil
+				}
+				dst = append(dst, v)
+			}
+			ipRows++
+			lanes[columnIPMark] = ip[1:]
+		} else {
+			field := projectedColumnField(ip, true, true)
+			if field == nil || len(dst)+len(field) > projectedPageBytes {
+				return nil
+			}
+			dst = append(dst, field...)
+			lanes[columnIPMark] = ip[len(field):]
+		}
+	}
+	for _, lane := range lanes {
+		if len(lane) != 0 {
+			return nil
+		}
+	}
+	for _, o := range octets {
+		if (o.data == nil) != (ipRows == 0) ||
+			len(o.data) != (o.at+7)/8 || o.at%8 != 0 && o.data[o.at/8]>>(o.at%8) != 0 {
+			return nil
+		}
+	}
+	return dst
 }

@@ -31,7 +31,7 @@ type packedLane struct {
 }
 
 type packedReadColumns struct {
-	meta    []byte
+	meta    [4][]byte
 	start   [packedTemplateLimit + 1]uint16
 	lanes   []packedLane
 	typed   []typedReadLane
@@ -39,16 +39,24 @@ type packedReadColumns struct {
 	active  int
 }
 
-func (c *packedReadColumns) reset(restart []byte, templates []packedTemplate, typed bool) error {
+func (c *packedReadColumns) reset(restart []byte, templates []packedTemplate, version uint32) error {
+	typed := version >= typedBlockVersion
 	clear(c.start[:])
 	c.active = 0
 	c.literal = packedLane{}
 	clear(c.typed)
-	meta, rest, ok := takePackedBytes(restart)
-	if !ok {
-		return errBlock
+	metaCount := 1
+	if version == groupedBlockVersion {
+		metaCount = len(c.meta)
 	}
-	c.meta = meta
+	rest := restart
+	for i := range c.meta[:metaCount] {
+		meta, tail, ok := takePackedBytes(rest)
+		if !ok {
+			return errBlock
+		}
+		c.meta[i], rest = meta, tail
+	}
 	groups, n := binary.Uvarint(rest)
 	if n <= 0 || groups > packedLaneLimit {
 		return errBlock
@@ -56,7 +64,7 @@ func (c *packedReadColumns) reset(restart []byte, templates []packedTemplate, ty
 	rest = rest[n:]
 	for i := uint64(0); i < groups; i++ {
 		id, n := binary.Uvarint(rest)
-		if n <= 0 || id >= uint64(len(templates)) || c.start[id] != 0 {
+		if n <= 0 || id >= uint64(len(templates)) || c.start[id] != 0 || templates[id].group != uint16(id) {
 			return errBlock
 		}
 		rest = rest[n:]
@@ -88,7 +96,7 @@ func (c *packedReadColumns) reset(restart []byte, templates []packedTemplate, ty
 				} else {
 					t := &templates[id]
 					offset := len(restart) - len(tail) - len(data)
-					if !c.typed[c.active].open(data, offset, j, t.shape[t.slots[j]+1]) {
+					if !c.typed[c.active].open(data, offset, j, t.shape[t.slots[j]+1], version == groupedBlockVersion) {
 						return errBlock
 					}
 				}
@@ -120,12 +128,14 @@ type packedTemplate struct {
 	shape string
 	slots []uint16
 	size  int
+	group uint16
 }
 
-func openPacked(b []byte, typed bool, scratch *BlockScratch) ([]packedTemplate, []uint64, int64, error) {
+func openPacked(b []byte, version uint32, scratch *BlockScratch) ([]packedTemplate, []uint64, int64, error) {
 	if len(b) < packedPrefix {
 		return nil, nil, 0, errBlock
 	}
+	typed := version >= typedBlockVersion
 	n, size := int(binary.LittleEndian.Uint16(b[48:50])), int(binary.LittleEndian.Uint16(b[50:52]))
 	if size > packedDictionaryBytes || n > len(b)-packedPrefix || (n == 0) != (size == 0) {
 		return nil, nil, 0, errBlock
@@ -166,6 +176,16 @@ func openPacked(b []byte, typed bool, scratch *BlockScratch) ([]packedTemplate, 
 		return nil, nil, 0, errBlock
 	}
 	for len(data) != 0 {
+		id := uint64(len(templates))
+		group := id
+		if version == groupedBlockVersion {
+			var used int
+			group, used = binary.Uvarint(data)
+			if used <= 0 || group == 0 || group > id {
+				return nil, nil, 0, errBlock
+			}
+			data = data[used:]
+		}
 		length, used := binary.Uvarint(data)
 		if used <= 0 || length > uint64(len(data)-used) || len(templates) > packedTemplateLimit {
 			return nil, nil, 0, errBlock
@@ -176,6 +196,13 @@ func openPacked(b []byte, typed bool, scratch *BlockScratch) ([]packedTemplate, 
 		t, ok := parsePackedTemplate(shape, typed)
 		if !ok {
 			return nil, nil, 0, errBlock
+		}
+		t.group = uint16(group)
+		if group != id {
+			parent := &templates[group]
+			if parent.group != uint16(group) || !compatiblePackedSlots(parent, &t) {
+				return nil, nil, 0, errBlock
+			}
 		}
 		templates = append(templates, t)
 	}
@@ -270,38 +297,35 @@ func (c *BlockCursor) loadPackedRestart(s *BlockScratch) error {
 	if c.columns == nil {
 		c.columns = new(packedReadColumns)
 	}
-	return c.columns.reset(data, c.reader.templates, c.reader.version == typedBlockVersion)
+	return c.columns.reset(data, c.reader.templates, c.reader.version)
 }
 
 func (c *BlockCursor) packedRow() (BlockRecord, error) {
 	r := &c.restart
-	p := c.columns.meta
-	ds, n := binary.Varint(p)
-	if n <= 0 || ds < minBlockTime.Unix()-maxBlockTime.Unix() || ds > maxBlockTime.Unix()-minBlockTime.Unix() {
+	var meta [4]uint64
+	for i := range meta {
+		lane := 0
+		if c.reader.version == groupedBlockVersion {
+			lane = i
+		}
+		p := c.columns.meta[lane]
+		v, n := binary.Uvarint(p)
+		if n <= 0 {
+			return BlockRecord{}, errBlock
+		}
+		meta[i], c.columns.meta[lane] = v, p[n:]
+	}
+	ds, dn, dOrdinal, id := unzigzag(meta[0]), unzigzag(meta[1]), unzigzag(meta[2]), meta[3]
+	if ds < minBlockTime.Unix()-maxBlockTime.Unix() || ds > maxBlockTime.Unix()-minBlockTime.Unix() ||
+		dn <= -1e9 || dn >= 1e9 || id >= uint64(len(c.reader.templates)) {
 		return BlockRecord{}, errBlock
 	}
-	p = p[n:]
-	dn, n := binary.Varint(p)
-	if n <= 0 || dn <= -1e9 || dn >= 1e9 {
-		return BlockRecord{}, errBlock
-	}
-	p = p[n:]
-	dOrdinal, n := binary.Varint(p)
-	if n <= 0 {
-		return BlockRecord{}, errBlock
-	}
-	p = p[n:]
-	id, n := binary.Uvarint(p)
-	if n <= 0 || id >= uint64(len(c.reader.templates)) {
-		return BlockRecord{}, errBlock
-	}
-	p = p[n:]
 	c.packedID = int(id)
 	c.packedLiteral = nil
 	tpl := &c.reader.templates[id]
-	base := int(c.columns.start[id]) - 1
+	base := int(c.columns.start[tpl.group]) - 1
 	length := tpl.size
-	typed := c.reader.version == typedBlockVersion
+	typed := c.reader.version >= typedBlockVersion
 	if id == 0 {
 		if base < 0 {
 			return BlockRecord{}, errBlock
@@ -369,16 +393,22 @@ func (c *BlockCursor) packedRow() (BlockRecord, error) {
 	}
 	t := time.Unix(r.sec, r.nano).UTC()
 	r.rows--
-	c.columns.meta = p
-	if !validBlockTime(t) || (r.rows == 0) != (len(p) == 0) {
+	if !validBlockTime(t) || (r.rows == 0) != (len(c.columns.meta[0]) == 0) {
 		return BlockRecord{}, errBlock
+	}
+	if r.rows == 0 {
+		for _, lane := range c.columns.meta[1:] {
+			if len(lane) != 0 {
+				return BlockRecord{}, errBlock
+			}
+		}
 	}
 	if r.rows == 0 && typed {
 		if len(c.columns.literal.data) != 0 {
 			return BlockRecord{}, errBlock
 		}
 		for _, lane := range c.columns.typed {
-			if lane.unread || !lane.bits.done(r.plain) || !lane.cases.done(r.plain) {
+			if lane.unread || !lane.bits.done(r.plain) || !lane.cases.done(r.plain) || !lane.repeats.done(r.plain) {
 				return BlockRecord{}, errBlock
 			}
 		}
@@ -406,7 +436,7 @@ func (c *BlockCursor) readPackedLine(dst []byte) {
 		copy(dst, c.packedLiteral)
 		return
 	}
-	if c.reader.version == typedBlockVersion {
+	if c.reader.version >= typedBlockVersion {
 		c.readTypedLine(dst)
 		return
 	}

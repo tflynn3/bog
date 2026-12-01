@@ -2,6 +2,7 @@ package backup
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"strconv"
 )
 
@@ -9,6 +10,8 @@ const (
 	typedPackedVersion = 4
 	typedIPCode        = 32
 	typedHexCode       = 64
+	sparseColumn       = 130
+	repeatedColumn     = sparseColumn + packedSlotLimit + 1
 )
 
 func typedSlotCode(code byte) bool {
@@ -47,19 +50,34 @@ func (s packedBitStream) exhausted() bool {
 }
 
 type typedPackedColumn struct {
-	data, cases           packedBitStream
-	base, seed            uint64
+	data, cases, repeats  packedBitStream
+	base, seed, previous  uint64
 	width, mode           int
 	needsRow, initialSeed bool
 }
 
 func unpackColumn(src []byte, slot int, code byte) (typedPackedColumn, bool) {
+	return unpackColumnVersion(src, slot, code, false)
+}
+
+func unpackColumnVersion(src []byte, slot int, code byte, grouped bool) (typedPackedColumn, bool) {
 	var c typedPackedColumn
 	if len(src) < 3 {
 		return c, false
 	}
 	c.mode, c.width = int(src[0]), int(src[1]&127)
-	if c.width > 64 || c.mode >= 2 && (c.mode >= 130 || (c.mode-2)%32 >= slot) {
+	if c.width > 64 {
+		return c, false
+	}
+	sparse := c.mode
+	if sparse >= repeatedColumn {
+		sparse -= repeatedColumn - sparseColumn
+	}
+	if c.mode >= sparseColumn {
+		if !grouped || sparse-sparseColumn > slot || (sparse == sparseColumn) != (c.width == 0) {
+			return c, false
+		}
+	} else if c.mode >= 2 && (c.mode-2)%32 >= slot {
 		return c, false
 	}
 	caseMask := src[1]&128 != 0
@@ -69,7 +87,21 @@ func unpackColumn(src []byte, slot int, code byte) (typedPackedColumn, bool) {
 	}
 	src = src[2+n:]
 	c.base = v
-	if c.mode == 1 {
+	if c.mode >= sparseColumn {
+		c.seed, n = binary.Uvarint(src)
+		if n <= 0 || c.seed&c.base != 0 || bits.OnesCount64(c.seed&^(c.seed<<1)) > 8 ||
+			sparse != sparseColumn && (c.seed|c.base)>>c.width != 0 {
+			return c, false
+		}
+		src = src[n:]
+		if c.mode >= repeatedColumn {
+			data, rest, ok := packedTake(src)
+			if !ok || len(data) == 0 {
+				return c, false
+			}
+			c.repeats.data, src = data, rest
+		}
+	} else if c.mode == 1 {
 		c.seed, n = binary.Uvarint(src)
 		if n <= 0 {
 			return c, false
@@ -93,8 +125,39 @@ func unpackColumn(src []byte, slot int, code byte) (typedPackedColumn, bool) {
 
 func (c *typedPackedColumn) appendValue(line []byte, code byte, values []uint64) ([]byte, uint64, bool) {
 	var v uint64
-	c.needsRow = false
-	if c.initialSeed {
+	if c.mode >= sparseColumn {
+		mode := c.mode
+		var repeat uint64
+		if mode >= repeatedColumn {
+			mode -= repeatedColumn - sparseColumn
+			var ok bool
+			repeat, ok = c.repeats.read(1)
+			if !ok || repeat != 0 && c.needsRow {
+				return nil, 0, false
+			}
+		}
+		if repeat != 0 {
+			v = c.previous
+		} else {
+			x, ok := c.data.read(bits.OnesCount64(c.seed))
+			if !ok {
+				return nil, 0, false
+			}
+			v = c.base
+			for mask := c.seed; mask != 0; {
+				at := bits.TrailingZeros64(mask)
+				n := bits.TrailingZeros64(^(mask >> at))
+				run := uint64(1)<<n - 1
+				v |= (x & run) << at
+				x >>= n
+				mask &^= run << at
+			}
+			if mode != sparseColumn {
+				v ^= values[mode-sparseColumn-1] & (1<<c.width - 1)
+			}
+		}
+		c.previous = v
+	} else if c.initialSeed {
 		v = c.seed
 		c.initialSeed = false
 	} else {
@@ -118,6 +181,7 @@ func (c *typedPackedColumn) appendValue(line []byte, code byte, values []uint64)
 			v ^= values[c.mode-2]
 		}
 	}
+	c.needsRow = false
 	switch {
 	case code == typedIPCode:
 		if v > 0xffffffff {

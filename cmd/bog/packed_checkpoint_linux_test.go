@@ -39,9 +39,33 @@ func TestPackedCheckpointV3Upgrade(t *testing.T) {
 	if baseline == "" {
 		t.Skip("set BOG_PACKED_BASELINE to the v7.0.0 binary")
 	}
-	rows := packedCrashRows()
-	witnesses := addPackedSSHWitnesses(rows)
-	runPackedCheckpointWalk(t, rows, packedWalkOptions{firstBinary: baseline, witnesses: witnesses, backup: true})
+	rows, witnesses := packedUpgradeRows()
+	late := store.Row{TS: packedJourneyStart, Line: " \tcafé\r\n\x00" + strings.Repeat("λ", 1200) + " "}
+	runPackedCheckpointWalk(t, rows, packedWalkOptions{
+		firstBinary: baseline, witnesses: witnesses, backup: true, batchSize: 512, tail: []store.Row{late, late},
+	})
+}
+
+func packedUpgradeRows() ([]store.Row, []packedSSHWitness) {
+	rows := make([]store.Row, 8192)
+	var witnesses []packedSSHWitness
+	for i := range rows {
+		user, ip := "bob", "198.51.100.9"
+		switch i {
+		case 7:
+			user, ip = "ana", "192.0.2.7"
+		case 4103:
+			user, ip = "lee", "192.0.2.8"
+		}
+		rows[i] = store.Row{
+			TS:   packedJourneyStart.Add(time.Duration(i/2) * time.Millisecond),
+			Line: fmt.Sprintf("Jan  2 00:00:00 edge sshd[%d]: Accepted password for %s from %s port 2222 ssh2", i+1000, user, ip),
+		}
+		if i == 7 || i == 4103 {
+			witnesses = append(witnesses, packedSSHWitness{"src_endpoint.ip=" + ip, rows[i]})
+		}
+	}
+	return rows, witnesses
 }
 
 func packedCrashRows() []store.Row {
@@ -99,9 +123,8 @@ func TestPackedCheckpointLoghubBudget(t *testing.T) {
 	runPackedCheckpointWalk(t, rows, packedWalkOptions{maxAllocated: 1_354_971})
 }
 
-// This developer fixture mirrors the published scale and timestamp distribution.
-// Its independently generated values stress both correlated and high-entropy
-// columns. The same rows and filesystem are used for the optional v7.0.0 run.
+// This fixture mirrors the published 7.1 allocation journey, including the
+// input size and automatic publication on both binaries.
 func TestPackedCheckpointAllocatedBudget(t *testing.T) {
 	if os.Getenv("BOG_PACKED_BUDGET_CHECK") != "1" {
 		t.Skip("set BOG_PACKED_BUDGET_CHECK=1 to measure the 200,000-row fixture")
@@ -111,36 +134,51 @@ func TestPackedCheckpointAllocatedBudget(t *testing.T) {
 		sum := sha256.Sum256(strconv.AppendInt(nil, int64(i), 10))
 		return binary.BigEndian.Uint32(sum[:4])
 	}
-	ip := func(value uint32) string {
-		return fmt.Sprintf("%d.%d.%d.%d", byte(value>>24), byte(value>>16), byte(value>>8), byte(value))
-	}
 	for i := range rows {
-		a, b := hash(i), hash(i+len(rows))
+		a, b, c := hash(i), hash(i+len(rows)), hash(i/4)
+		j, sec := 7919*(i/20)%10000, i/3000%60
+		ip := fmt.Sprintf("10.%d.%d.%d", a%16, a>>8%32, a>>16%256)
 		var line string
-		switch i % 8 {
-		case 0:
-			line = fmt.Sprintf("Jan  2 00:00:01 ssh01 sshd[%d]: Accepted publickey for alice from %s port %d ssh2: RSA SHA256:%08x%08x", i, ip(a), 1024+b%64512, a, b)
-		case 1:
-			line = fmt.Sprintf("Jan  2 00:00:01 ssh02 sshd[%d]: Failed password for invalid user bob from %s port %d ssh2", i, ip(b), 1024+a%64512)
-		case 2, 3:
-			line = fmt.Sprintf(`%s - - [02/Jan/2026:00:00:01 +0000] "GET /app?id=%08x%08x HTTP/1.1" 200 %d`, ip(a), a, b, b%4096)
-		case 4:
-			line = fmt.Sprintf("Jan  2 00:00:01 node kernel: audit(%d): src=%s dst=%s id=%08X%08x", 100000+i, ip(a), ip(b), a, b)
-		case 5:
-			line = fmt.Sprintf("WARN request=%08x from=%s dst=%s count=%05d", a, ip(a), ip(b), i%32)
+		switch {
+		case j < 2500:
+			line = fmt.Sprintf("Jan  2 00:01:%02d edge%d sshd[%d]: %s %s for user%d from %s port %d ssh2",
+				sec, b%128, i%32768, [...]string{"Accepted", "Failed"}[a%2], [...]string{"password", "publickey"}[b%2],
+				c%512, ip, 1024+b%60000)
+		case j < 5000:
+			line = fmt.Sprintf(`%s - - [02/Jan/2026:00:01:%02d +0000] "%s /%s/t%d/obj%d?trace=%08x HTTP/1.1" %d %d`,
+				ip, sec, [...]string{"GET", "POST", "HEAD"}[b%3], [...]string{"api", "assets", "admin"}[c%3],
+				c%256, c%8192, c, [...]int{200, 304, 404, 503}[a%4], b%65536)
+		case j < 6250:
+			line = fmt.Sprintf("Jan  2 00:01:%02d host%d %s: %s job %08x for /var/%s/unit%d; elapsed=%dms",
+				sec, b%128, [...]string{"systemd", "kernel", "cron"}[c%3], [...]string{"Scheduled", "Finished", "Retrying"}[a%3],
+				c, [...]string{"run", "cache"}[b%2], c%1024, b%4096)
 		default:
-			line = fmt.Sprintf("INFO BlockReceiver: block=blk_-%d to=%s from=%s bytes=%d", uint64(a)<<32|uint64(b), ip(a), ip(b), b%4096)
+			line = fmt.Sprintf("260102 0001%02d %d INFO dfs.DataNode: %s block blk_-%d src: /%s:%d dest: /10.0.%d.1:50010",
+				sec, c%4096, [...]string{"Receiving", "Received", "Deleting"}[a%3], c, ip, 1024+b%60000, b%32)
 		}
 		rows[i] = store.Row{TS: packedJourneyStart.Add(time.Duration(i/3) * time.Millisecond), Line: line}
 	}
-	witnesses := addPackedSSHWitnesses(rows)
-	size := runPackedCheckpointWalk(t, rows, packedWalkOptions{maxAllocated: 3_500_000, witnesses: witnesses})
-	if baseline := os.Getenv("BOG_PACKED_BASELINE"); baseline != "" {
-		old := runPackedCheckpointWalk(t, rows, packedWalkOptions{binary: baseline, measureOnly: true})
-		if 2*size >= old {
-			t.Fatalf("v4 allocated %d bytes, want less than half of v7.0.0's %d bytes", size, old)
-		}
+	baseline := os.Getenv("BOG_PACKED_BASELINE")
+	if baseline == "" {
+		t.Fatal("set BOG_PACKED_BASELINE to the v7.0.0 binary")
 	}
+	old := runPackedCheckpointWalk(t, rows, packedWalkOptions{binary: baseline, measureOnly: true, automatic: true})
+	size := runPackedCheckpointWalk(t, rows, packedWalkOptions{automatic: true})
+	if size > 3_500_000 || 2*size >= old {
+		t.Fatalf("allocated %d bytes, want at most 3,500,000 and strictly less than half of v7.0.0's %d bytes", size, old)
+	}
+}
+
+func encodePackedJourneyBatch(rows []store.Row) []byte {
+	var payload []byte
+	for _, row := range rows {
+		payload = append(payload, `{"ts":"`...)
+		payload = row.TS.AppendFormat(payload, "2006-01-02T15:04:05.000Z")
+		payload = append(payload, `","line":`...)
+		payload = strconv.AppendQuote(payload, row.Line)
+		payload = append(payload, '}', '\n')
+	}
+	return payload
 }
 
 type packedSSHWitness struct {
@@ -170,17 +208,24 @@ type packedWalkOptions struct {
 	backup       bool
 	maxAllocated int64
 	measureOnly  bool
+	automatic    bool
+	batchSize    int
+	tail         []store.Row
 	witnesses    []packedSSHWitness
 }
 
 func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOptions) int64 {
 	t.Helper()
-	t.Setenv("BOG_CAPACITY_CONTROL", "1")
-	binary := opts.binary
-	if binary == "" {
-		binary = filepath.Join(t.TempDir(), "bog")
+	if opts.automatic {
+		t.Setenv("BOG_CAPACITY_CONTROL", "")
+	} else {
+		t.Setenv("BOG_CAPACITY_CONTROL", "1")
+	}
+	executable := opts.binary
+	if executable == "" {
+		executable = filepath.Join(t.TempDir(), "bog")
 		build, cancelBuild := context.WithTimeout(t.Context(), 2*time.Minute)
-		out, err := exec.CommandContext(build, "go", "build", "-o", binary, ".").CombinedOutput()
+		out, err := exec.CommandContext(build, "go", "build", "-o", executable, ".").CombinedOutput()
 		cancelBuild()
 		if err != nil {
 			t.Fatalf("build bog: %v\n%s", err, out)
@@ -212,31 +257,52 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 	}
 
 	boot, cancelBoot := context.WithTimeout(t.Context(), 8*time.Second)
-	first := binary
+	first := executable
 	if opts.firstBinary != "" {
 		first = opts.firstBinary
 	}
 	p := start(boot, first)
 	cancelBoot()
-	ingest, cancelIngest := context.WithTimeout(t.Context(), 90*time.Second)
-	defer cancelIngest()
-	const batchSize = 1000
-	cutoff := len(rows) / 2 / batchSize * batchSize
-	if len(rows) == 200000 {
-		cutoff = 106000
+	ingestTimeout := 90 * time.Second
+	if opts.automatic {
+		ingestTimeout = 15 * time.Second
 	}
-	for _, bounds := range [][2]int{{0, cutoff}, {cutoff, len(rows)}} {
+	ingest, cancelIngest := context.WithTimeout(t.Context(), ingestTimeout)
+	defer cancelIngest()
+	batchSize := opts.batchSize
+	if batchSize == 0 {
+		batchSize = 1000
+	}
+	cutoff := len(rows) / 2 / batchSize * batchSize
+	ranges := [][2]int{{0, cutoff}, {cutoff, len(rows)}}
+	if opts.automatic {
+		ranges = [][2]int{{0, len(rows)}}
+	}
+	var wireBytes int
+	for _, bounds := range ranges {
 		if bounds[0] != 0 && opts.firstBinary != "" {
 			p.stop(t)
 			restart, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-			p = start(restart, binary)
+			p = start(restart, executable)
 			cancel()
 		}
 		for i := bounds[0]; i < bounds[1]; {
 			end := min(i+batchSize, bounds[1])
-			payload := encodeCheckpointBatch(t, rows[i:end])
+			var payload []byte
+			if opts.automatic {
+				payload = encodePackedJourneyBatch(rows[i:end])
+				wireBytes += len(payload)
+			} else {
+				payload = encodeCheckpointBatch(t, rows[i:end])
+			}
 			client.expectResponseContext(t, ingest, http.MethodPost, "/ingest", string(payload), http.StatusNoContent)
 			i = end
+		}
+		if opts.automatic {
+			if wireBytes != 29_681_889 {
+				t.Fatalf("fixture has %d wire bytes, want 29,681,889", wireBytes)
+			}
+			continue
 		}
 		publish, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 		publishPath := "/_capacity/compaction?cutoff=" + strconv.Itoa(bounds[1])
@@ -248,7 +314,7 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 	}
 	cancelIngest()
 
-	allocCtx, cancelAlloc := context.WithTimeout(t.Context(), 4*time.Second)
+	allocCtx, cancelAlloc := context.WithTimeout(t.Context(), 14*time.Second)
 	defer cancelAlloc()
 	var size int64
 	var classes map[string]int64
@@ -260,49 +326,83 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 		size, classes = packedAllocation(t, dir)
 		return classes["wal"] == 0
 	})
+	cancelAlloc()
+	if opts.automatic {
+		limit := uint64(65536)
+		if opts.measureOnly {
+			limit = 0
+		}
+		checkPackedVmHWM(t, p, limit)
+		p.stop(t)
+		size, classes = packedAllocation(t, dir)
+		du, err := exec.CommandContext(t.Context(), "du", "-s", "-B1", dir).Output()
+		requireCheckpointOK(t, err)
+		fields := strings.Fields(string(du))
+		if len(fields) < 2 {
+			t.Fatalf("unexpected du output: %q", du)
+		}
+		bytes, err := strconv.ParseInt(fields[0], 10, 64)
+		requireCheckpointOK(t, err)
+		if bytes != size {
+			t.Fatalf("du reports %d bytes, stat breakdown totals %d", bytes, size)
+		}
+	}
 	if opts.maxAllocated > 0 && size > opts.maxAllocated {
 		t.Fatalf("allocated %d bytes by class: %v, limit %d", size, classes, opts.maxAllocated)
 	}
 	t.Logf("allocated %d bytes by class: %v", size, classes)
-	cancelAlloc()
 	if opts.firstBinary != "" {
 		verifyPackedSegmentVersions(t, dir)
 	}
 	if opts.measureOnly {
-		checkPackedVmHWM(t, p, 0)
-		p.stop(t)
 		return size
 	}
 	checkWitnesses := func(ctx context.Context) {
 		for _, witness := range opts.witnesses {
-			params := url.Values{"start": {packedJourneyStart.Format(time.RFC3339)}, "end": {packedJourneyStart.Add(16 * time.Millisecond).Format(time.RFC3339Nano)}}
+			params := url.Values{"start": {packedJourneyStart.Format(time.RFC3339)}, "end": {rows[len(rows)-1].TS.Add(time.Millisecond).Format(time.RFC3339Nano)}}
 			_, body := client.expectResponseContext(t, ctx, http.MethodGet, "/events?"+params.Encode()+"&class_uid=3002&"+witness.query, "", http.StatusOK)
 			requireEventRows(t, strings.NewReader(string(body)), witness.row)
 		}
 	}
-	checkWitnesses(t.Context())
-
-	late := store.Row{TS: rows[4].TS, Line: "late equal timestamp \t café \"cursor witness\" "}
-	tail := []store.Row{rows[4], late, late}
-	client.expect(t, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, tail)), http.StatusNoContent)
-	checkPackedVmHWM(t, p, 65536)
-	if opts.backup {
-		client.expect(t, http.MethodPost, "/backups", `{"name":"snapshot"}`, http.StatusCreated)
-		verifyPackedBackup(t, filepath.Join(backupDir, "snapshot"), rows, tail)
+	var tail []store.Row
+	var literalWitness []store.Row
+	if !opts.automatic {
+		checkWitnesses(t.Context())
+		tail = opts.tail
+		if tail == nil {
+			late := store.Row{TS: rows[4].TS, Line: "late equal timestamp \t café \"cursor witness\" "}
+			literalWitness = []store.Row{late, late}
+			tail = append([]store.Row{rows[4]}, literalWitness...)
+		}
+		if opts.backup && opts.firstBinary != "" {
+			client.expect(t, http.MethodPost, "/backups", `{"name":"snapshot"}`, http.StatusCreated)
+			verifyPackedBackup(t, filepath.Join(backupDir, "snapshot"), rows, nil)
+		}
+		checkPackedVmHWM(t, p, 65536)
+		client.expect(t, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, tail)), http.StatusNoContent)
+		if opts.backup && opts.firstBinary == "" {
+			client.expect(t, http.MethodPost, "/backups", `{"name":"suffix"}`, http.StatusCreated)
+			verifyPackedBackup(t, filepath.Join(backupDir, "suffix"), rows, tail)
+		}
+		client.http.CloseIdleConnections()
+		killErr := p.signalAndWait(t, syscall.SIGKILL, 4*time.Second)
+		var exit *exec.ExitError
+		if !errors.As(killErr, &exit) {
+			t.Fatalf("expected SIGKILL: %v: %s", killErr, p.logs.String())
+		}
+		if code, ok := exit.Sys().(syscall.WaitStatus); !ok || !code.Signaled() || code.Signal() != syscall.SIGKILL {
+			t.Fatalf("child exited without SIGKILL: %v", exit)
+		}
 	}
-	client.http.CloseIdleConnections()
-	killErr := p.signalAndWait(t, syscall.SIGKILL, 5*time.Second)
-	var exit *exec.ExitError
-	if !errors.As(killErr, &exit) {
-		t.Fatalf("expected SIGKILL: %v: %s", killErr, p.logs.String())
+	restart, cancelRestart := context.WithTimeout(t.Context(), 8*time.Second)
+	p = start(restart, executable)
+	cancelRestart()
+	readTimeout := 60 * time.Second
+	if opts.automatic {
+		readTimeout = 20 * time.Second
 	}
-	if code, ok := exit.Sys().(syscall.WaitStatus); !ok || !code.Signaled() || code.Signal() != syscall.SIGKILL {
-		t.Fatalf("child exited without SIGKILL: %v", exit)
-	}
-
-	read, cancelRead := context.WithTimeout(t.Context(), 60*time.Second)
+	read, cancelRead := context.WithTimeout(t.Context(), readTimeout)
 	defer cancelRead()
-	p = start(read, binary)
 	if got := status(read); got.Rows != uint64(len(rows)) || got.PackedRows != got.Rows {
 		t.Fatalf("restart status: %+v", got)
 	}
@@ -311,8 +411,8 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 	slices.SortStableFunc(expected, func(a, b store.Row) int { return a.TS.Compare(b.TS) })
 	params := url.Values{
 		"start": {packedJourneyStart.Format(time.RFC3339)},
-		"end":   {packedJourneyStart.Add(24 * time.Hour).Format(time.RFC3339)},
-		"limit": {"800"},
+		"end":   {packedJourneyStart.Add(120 * time.Second).Format(time.RFC3339)},
+		"limit": {"1000"},
 		"page":  {"1"},
 	}
 	at := 0
@@ -339,13 +439,15 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 	if at != len(expected) {
 		t.Fatalf("walked %d rows, want %d", at, len(expected))
 	}
-	params.Del("cursor")
-	params.Set("contains", "café \"cursor witness\"")
-	_, raw := client.expectResponseContext(t, read, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
-	match, err := store.Decode(raw)
-	requireCheckpointOK(t, err)
-	if !slices.Equal(match, []store.Row{late, late}) {
-		t.Fatalf("literal search = %+v", match)
+	if len(literalWitness) != 0 {
+		params.Del("cursor")
+		params.Set("contains", "café \"cursor witness\"")
+		_, raw := client.expectResponseContext(t, read, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+		match, err := store.Decode(raw)
+		requireCheckpointOK(t, err)
+		if !slices.Equal(match, literalWitness) {
+			t.Fatalf("literal search = %+v", match)
+		}
 	}
 	checkPackedVmHWM(t, p, 65536)
 	client.http.CloseIdleConnections()
@@ -371,8 +473,8 @@ func verifyPackedSegmentVersions(t *testing.T, dir string) {
 		versions = append(versions, version)
 	}
 	slices.Sort(versions)
-	if !slices.Equal(versions, []uint32{3, 4}) {
-		t.Fatalf("mixed generation has block versions %v, want v3 and v4", versions)
+	if !slices.Equal(versions, []uint32{3, 5}) {
+		t.Fatalf("mixed generation has block versions %v, want v3 and v5", versions)
 	}
 }
 

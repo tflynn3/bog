@@ -87,7 +87,7 @@ func openBlock(b []byte, scratch *BlockScratch) (BlockReader, error) {
 		}
 		r.start.offset = int64(dictionaryStart + n)
 		r.Info.DictionaryRows = r.Info.Rows
-	case packedBlockVersion, typedBlockVersion:
+	case packedBlockVersion, typedBlockVersion, groupedBlockVersion:
 		if len(b) < packedPrefix {
 			return BlockReader{}, errBlock
 		}
@@ -96,7 +96,7 @@ func openBlock(b []byte, scratch *BlockScratch) (BlockReader, error) {
 			return BlockReader{}, errBlock
 		}
 		var err error
-		r.templates, r.numbers, r.start.offset, err = openPacked(b, r.version == typedBlockVersion, scratch)
+		r.templates, r.numbers, r.start.offset, err = openPacked(b, r.version, scratch)
 		if err != nil {
 			return BlockReader{}, err
 		}
@@ -143,8 +143,8 @@ type BlockCursor struct {
 // RestartBytes bounds the decoded bytes retained by a live cursor. Packed
 // decoding also needs one shared PackedScratchBytes reservation per scan.
 func (r *BlockReader) RestartBytes() uint64 {
-	if r.version == typedBlockVersion {
-		return packedRestartBytes + packedLaneLimit*32 + 3072
+	if r.version >= typedBlockVersion {
+		return packedRestartBytes + packedLaneLimit*48 + 3072
 	}
 	if r.templates != nil {
 		return packedRestartBytes + (packedLaneLimit+128)*32 + 2048

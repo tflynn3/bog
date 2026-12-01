@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,10 +165,14 @@ func scanPackedHex(text string) packedValue {
 }
 
 func (e *packedEncoder) encode(ctx context.Context, rows []BlockRow, size int, lo, hi time.Time) ([]byte, error) {
+	return e.encodeVersion(ctx, rows, size, lo, hi, groupedBlockVersion)
+}
+
+func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size int, lo, hi time.Time, version uint32) ([]byte, error) {
 	if len(rows) < 16 {
 		return nil, nil
 	}
-	ids, templates, dict, err := typedDictionary(ctx, rows)
+	ids, templates, groups, dict, err := typedDictionary(ctx, rows, version == groupedBlockVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -189,8 +194,23 @@ func (e *packedEncoder) encode(ctx context.Context, rows []BlockRow, size int, l
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		chunk, count := e.writer.encode(rows[at:], ids, templates, plain[:0])
-		if count == 0 {
+		target := packedRestartBytes
+		if version == groupedBlockVersion {
+			// A bounded larger trial amortizes framing. Retry at the
+			// conservative limit if the encoded columns exceed 32 KiB.
+			target *= 4
+		}
+		chunk, count := e.writer.encode(rows[at:], ids, templates, groups, plain[:0], target, version == groupedBlockVersion)
+		if len(chunk) > packedRestartBytes && version == groupedBlockVersion {
+			// Scale the estimate to the observed density, then guarantee
+			// progress with the worst-case budget if the trial still fails.
+			target = max(packedRestartBytes, target*packedRestartBytes/len(chunk)*9/10)
+			chunk, count = e.writer.encode(rows[at:], ids, templates, groups, chunk[:0], target, true)
+			if len(chunk) > packedRestartBytes {
+				chunk, count = e.writer.encode(rows[at:], ids, templates, groups, chunk[:0], packedRestartBytes, true)
+			}
+		}
+		if count == 0 || len(chunk) > packedRestartBytes {
 			return nil, nil
 		}
 		payload := e.compress(chunk)
@@ -203,7 +223,7 @@ func (e *packedEncoder) encode(ctx context.Context, rows []BlockRow, size int, l
 		}
 		at += count
 	}
-	sealBlock(dst, typedBlockVersion, len(rows), lo, hi)
+	sealBlock(dst, version, len(rows), lo, hi)
 	return dst, nil
 }
 
@@ -218,7 +238,7 @@ func (e *packedEncoder) compress(b []byte) []byte {
 	return b
 }
 
-func typedDictionary(ctx context.Context, rows []BlockRow) (map[string]*packedCandidate, []string, []byte, error) {
+func typedDictionary(ctx context.Context, rows []BlockRow, grouped bool) (map[string]*packedCandidate, []string, []uint16, []byte, error) {
 	ids := make(map[string]*packedCandidate)
 	var shape [2048]byte
 	var values [packedSlots]packedValue
@@ -226,7 +246,7 @@ func typedDictionary(ctx context.Context, rows []BlockRow) (map[string]*packedCa
 	for i, row := range rows {
 		if i%1024 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 		}
 		key, _, ok := typedShape(row.Row.Line, shape[:0], &values)
@@ -250,20 +270,68 @@ func typedDictionary(ctx context.Context, rows []BlockRow) (map[string]*packedCa
 		return cmp.Or(cmp.Compare(ids[b].count, ids[a].count), strings.Compare(a, b))
 	})
 	templates := []string{""}
+	groups := []uint16{0}
+	layouts := make(map[string]uint16)
 	var dictionary []byte
+	var layoutScratch [2048]byte
 	for _, key := range shapes {
-		if len(dictionary)+uvarintBytes(uint64(len(key)))+len(key) > packedTemplateBytes {
+		id := uint16(len(templates))
+		group := id
+		var layout []byte
+		extra := 0
+		if grouped {
+			layout = packedLayout(layoutScratch[:0], key)
+			if prior := layouts[string(layout)]; prior != 0 {
+				group = prior
+			}
+			extra = uvarintBytes(uint64(group))
+		}
+		if len(dictionary)+uvarintBytes(uint64(len(key)))+len(key)+extra > packedTemplateBytes {
 			continue
 		}
-		ids[key].id = len(templates)
+		if grouped {
+			dictionary = binary.AppendUvarint(dictionary, uint64(group))
+			if group == id {
+				layouts[string(layout)] = id
+			}
+		}
+		ids[key].id = int(id)
 		templates = append(templates, key)
+		groups = append(groups, group)
 		dictionary = binary.AppendUvarint(dictionary, uint64(len(key)))
 		dictionary = append(dictionary, key...)
 		if len(templates) > packedTemplateLimit {
 			break
 		}
 	}
-	return ids, templates, dictionary, nil
+	return ids, templates, groups, dictionary, nil
+}
+
+// Similar templates share value columns across changes in literal words.
+// Punctuation distinguishes layouts, while decimal padding remains a
+// property of the exact template chosen for each row.
+func packedLayout(dst []byte, shape string) []byte {
+	for i := 0; i < len(shape); {
+		b := shape[i]
+		i++
+		switch {
+		case b == packedMarker:
+			code := shape[i]
+			if code <= 20 {
+				code = 0
+			}
+			dst = append(dst, b, code)
+			i++
+		case b|32 >= 'a' && b|32 <= 'z':
+			dst = append(dst, 'a')
+			for i < len(shape) && shape[i]|32 >= 'a' && shape[i]|32 <= 'z' {
+				i++
+			}
+		default:
+			dst = append(dst, b)
+		}
+	}
+	return dst
 }
 
 type typedWriteGroup struct {
@@ -276,22 +344,25 @@ type typedWriteRow struct {
 }
 
 type typedRestartWriter struct {
-	groups [packedTemplateLimit + 1]typedWriteGroup
-	rows   [packedRestartRows]typedWriteRow
-	values []packedValue
-	meta   []byte
-	lane   []byte
+	groups   [packedTemplateLimit + 1]typedWriteGroup
+	rows     [packedRestartRows]typedWriteRow
+	values   []packedValue
+	meta     []byte
+	metadata [4][]byte
+	lane     []byte
 }
 
-func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandidate, templates []string, chunk []byte) ([]byte, int) {
+func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandidate, templates []string, layout []uint16, chunk []byte, target int, grouped bool) ([]byte, int) {
 	clear(w.groups[:])
 	w.values, w.meta = w.values[:0], w.meta[:0]
+	for i := range w.metadata {
+		w.metadata[i] = w.metadata[i][:0]
+	}
 	var shape [2048]byte
 	var values [packedSlots]packedValue
-	var fields [4 * binary.MaxVarintLen64]byte
 	var sec, nano int64
 	var ordinal uint64
-	size, count, lanes, groups := 5, 0, 0, 0
+	size, count, lanes, groups := 14, 0, 0, 0
 	for _, row := range rows[:min(len(rows), packedRestartRows)] {
 		line := row.Row.Line
 		key, slots, ok := typedShape(line, shape[:0], &values)
@@ -302,12 +373,11 @@ func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandi
 			}
 		}
 		nextSec, nextNano := row.Row.TS.Unix(), int64(row.Row.TS.Nanosecond())
-		meta := binary.AppendVarint(fields[:0], nextSec-sec)
-		meta = binary.AppendVarint(meta, nextNano-nano)
-		meta = binary.AppendVarint(meta, int64(row.Ordinal-ordinal))
-		meta = binary.AppendUvarint(meta, uint64(id))
-
-		growth := len(meta)
+		meta := [4]uint64{zigzag(nextSec - sec), zigzag(nextNano - nano), zigzag(int64(row.Ordinal - ordinal)), uint64(id)}
+		growth := 0
+		for _, v := range meta {
+			growth += uvarintBytes(v)
+		}
 		if id == 0 {
 			slots = 1
 			growth += uvarintBytes(uint64(len(line))) + len(line)
@@ -316,7 +386,7 @@ func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandi
 			// value, and adds at most one byte of case bits per hex word.
 			growth += 9 * slots
 		}
-		g := &w.groups[id]
+		g := &w.groups[layout[id]]
 		first := g.first == 0 && slots > 0
 		if first {
 			if lanes+slots > packedLaneLimit {
@@ -324,10 +394,16 @@ func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandi
 			}
 			growth += 2 + 19*slots // Group ID, lane length, base, optional case framing.
 		}
-		if size+growth > cap(chunk) {
+		if size+growth > target {
 			break
 		}
-		w.meta = append(w.meta, meta...)
+		for i, v := range meta {
+			if grouped {
+				w.metadata[i] = binary.AppendUvarint(w.metadata[i], v)
+			} else {
+				w.meta = binary.AppendUvarint(w.meta, v)
+			}
+		}
 		if slots > 0 {
 			link := uint16(count + 1)
 			w.rows[count] = typedWriteRow{start: uint16(len(w.values))}
@@ -347,7 +423,13 @@ func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandi
 		count++
 		sec, nano, ordinal = nextSec, nextNano, row.Ordinal
 	}
-	chunk = appendPackedBytes(chunk, w.meta)
+	if grouped {
+		for _, column := range w.metadata {
+			chunk = appendPackedBytes(chunk, column)
+		}
+	} else {
+		chunk = appendPackedBytes(chunk, w.meta)
+	}
 	chunk = binary.AppendUvarint(chunk, uint64(groups))
 	for id, g := range w.groups {
 		if g.first == 0 {
@@ -369,7 +451,7 @@ func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandi
 		for i := 0; i < len(templates[id]); i++ {
 			if templates[id][i] == packedMarker {
 				i++
-				w.lane = w.encodeLane(g, slot, templates[id][i])
+				w.lane = w.encodeLane(g, slot, templates[id][i], grouped)
 				chunk = appendPackedBytes(chunk, w.lane)
 				slot++
 			}
@@ -383,10 +465,15 @@ func appendPackedBytes(dst, b []byte) []byte {
 	return append(dst, b...)
 }
 
-func (w *typedRestartWriter) encodeLane(g typedWriteGroup, slot int, code byte) []byte {
+func (w *typedRestartWriter) encodeLane(g typedWriteGroup, slot int, code byte, grouped bool) []byte {
 	var predictions [typedModeEnd]typedPrediction
+	var sparse [packedSlots + 1]sparsePrediction
+	for i := range sparse {
+		sparse[i].all = ^uint64(0)
+	}
 	var last, seed uint64
 	var withCase bool
+	var repeats int
 	// Compare nearby earlier columns. The wire format allows any prior
 	// slot, while the writer bounds correlation trials per value.
 	from := max(0, slot-8)
@@ -395,15 +482,25 @@ func (w *typedRestartWriter) encodeLane(g typedWriteGroup, slot int, code byte) 
 		v := w.values[at+slot]
 		withCase = withCase || v.upper != 0
 		predictions[0].add(v.value)
+		if grouped {
+			sparse[0].add(v.value)
+		}
 		if link == g.first {
 			seed = v.value
 		} else {
 			predictions[typedPrevious].add(zigzag(int64(v.value - last)))
+			if v.value == last {
+				repeats++
+			}
 		}
 		last = v.value
 		for i := from; i < slot; i++ {
 			other := w.values[at+i].value
-			predictions[typedXOR+i].add(v.value ^ other)
+			x := v.value ^ other
+			predictions[typedXOR+i].add(x)
+			if grouped {
+				sparse[i+1].add(x)
+			}
 			predictions[typedSubtract+i].add(v.value - other)
 			if v.value <= 0xffffffff {
 				predictions[typedXORHigh+i].add(v.value ^ (other >> 32))
@@ -430,12 +527,53 @@ func (w *typedRestartWriter) encodeLane(g typedWriteGroup, slot int, code byte) 
 	}
 	best := predictions[mode]
 	width := best.width()
-	lane := append(w.lane[:0], byte(mode), byte(width))
+	wireWidth := width
+	var mask, low uint64
+	if grouped {
+		lowWidth := bits.Len64(sparse[0].any)
+		low = 1<<lowWidth - 1
+		for i := 0; i <= slot; i++ {
+			if i != 0 && i <= from {
+				continue
+			}
+			p := sparse[i]
+			base, varying := p.all&low, (p.any^p.all)&low
+			nBits := bits.OnesCount64(varying)
+			count := predictions[0].count
+			sparseMode := typedSparse + i
+			header := uvarintBytes(base) + uvarintBytes(varying)
+			n := typedByteCount(count, nBits) + header
+			nRepeat := typedByteCount(count-repeats, nBits) + header
+			bitmapBytes := typedByteCount(count, 1)
+			nRepeat += uvarintBytes(uint64(bitmapBytes)) + bitmapBytes
+			if nRepeat < n {
+				sparseMode, n, count = typedRepeat+i, nRepeat, count-repeats
+			}
+			if n < size && maskRuns(varying) <= 8 {
+				mode, size, mask, width = sparseMode, n, varying, nBits
+				best.min, best.count = base, count
+				wireWidth = 0
+				if i != 0 {
+					wireWidth = lowWidth
+				}
+			}
+		}
+	}
+	lane := append(w.lane[:0], byte(mode), byte(wireWidth))
 	lane = binary.AppendUvarint(lane, best.min)
-	if mode == typedPrevious {
+	if mode >= typedSparse {
+		lane = binary.AppendUvarint(lane, mask)
+	} else if mode == typedPrevious {
 		lane = binary.AppendUvarint(lane, seed)
 	}
 	valueBytes := typedByteCount(best.count, width)
+	repeatBytes := 0
+	if mode >= typedRepeat {
+		repeatBytes = typedByteCount(predictions[0].count, 1)
+		lane = binary.AppendUvarint(lane, uint64(repeatBytes))
+	}
+	repeatStart := len(lane)
+	lane = append(lane, make([]byte, repeatBytes)...)
 	caseWidth := 0
 	if withCase {
 		caseWidth = int(code-typedHex) + 1
@@ -447,14 +585,36 @@ func (w *typedRestartWriter) encodeLane(g typedWriteGroup, slot int, code byte) 
 	lane = lane[:start+valueBytes+typedByteCount(predictions[0].count, caseWidth)]
 	clear(lane[start:])
 	data, cases := lane[start:start+valueBytes], lane[start+valueBytes:]
+	repeat := lane[repeatStart : repeatStart+repeatBytes]
 	last = seed
-	var at, caseAt int
+	var at, caseAt, repeatAt int
 	for link := g.first; link != 0; link = w.rows[link-1].next {
 		i := int(w.rows[link-1].start)
 		v := w.values[i+slot]
 		writeTypedBits(cases, caseWidth, caseAt, uint64(v.upper))
 		caseAt += caseWidth
 		residual := v.value
+		if mode >= typedSparse {
+			predictor := mode
+			if mode >= typedRepeat {
+				predictor -= typedRepeat - typedSparse
+				repeated := repeatAt != 0 && v.value == last
+				last = v.value
+				if repeated {
+					writeTypedBits(repeat, 1, repeatAt, 1)
+				}
+				repeatAt++
+				if repeated {
+					continue
+				}
+			}
+			if predictor != typedSparse {
+				residual ^= w.values[i+predictor-typedSparse-1].value & low
+			}
+			writeTypedBits(data, width, at, gatherPackedBits(residual, mask))
+			at += width
+			continue
+		}
 		switch {
 		case mode >= typedXORLow:
 			residual ^= uint64(uint32(w.values[i+mode-typedXORLow].value))

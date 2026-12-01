@@ -46,6 +46,7 @@ type segmentIndexBuilder struct {
 	scratch     checkpoint.BlockScratch
 	postings    []ingest.Posting
 	projections []projectedRow
+	largeKey    bool
 	codec       projectionCodec
 }
 
@@ -138,14 +139,25 @@ func (b *segmentIndexBuilder) reset() {
 	clear(b.projections)
 	b.projections = b.projections[:0]
 	b.postings = b.postings[:0]
+	b.largeKey = false
 }
 
 func (b *segmentIndexBuilder) addEvent(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) {
 	if event, ok := b.projector.Project(string(line)); ok {
+		if event.ClassUID == ingest.Authentication && len(event.User) > projectedInlineText ||
+			event.ClassUID == ingest.HTTPActivity && len(event.Path) > projectedInlineText {
+			b.largeKey = true
+		}
 		id := uint32(len(b.projections))
 		b.projections = append(b.projections, projectedRow{key: Position{row.Time, row.Ordinal}, at: pos, event: event})
 		offset, skip := pos.Coordinates()
+		start := len(b.postings)
 		b.postings = event.AppendPostings(b.postings, row.Time, row.Ordinal, offset, skip, id)
+		for i := range b.postings[start:] {
+			// Each row contributes at most four keys. The selector can be
+			// resolved from the projection without storing the key hash.
+			b.postings[start+i].Check = id<<2 | uint32(i)
+		}
 	}
 }
 
@@ -438,6 +450,7 @@ func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *stor
 	defer func() { err = errors.Join(err, g.release(), mapping.cache.release()) }()
 	scratch := checkpoint.NewIndexedBlockScratch(work)
 	var compact compactPostingScratch
+	var dense densePostingScratch
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -458,6 +471,9 @@ func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *stor
 		}
 		if events.projection.postings != 0 {
 			run.Reader = compactPostings{index: &events.projection, segment: s, scratch: &compact, work: work, next: g.info.Boundary.NextOrdinal}
+			if events.projection.dense {
+				run.Reader = densePostings{index: &events.projection, segment: s, scratch: &dense, work: work, next: g.info.Boundary.NextOrdinal}
+			}
 			run.Base = 0
 		}
 		if err := visit(run); err != nil {

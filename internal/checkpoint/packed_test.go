@@ -47,12 +47,17 @@ func packedTestRows(n int) []BlockRow {
 
 func encodePackedTest(t *testing.T, rows []BlockRow) []byte {
 	t.Helper()
+	return encodePackedTestVersion(t, rows, groupedBlockVersion)
+}
+
+func encodePackedTestVersion(t *testing.T, rows []BlockRow, version uint32) []byte {
+	t.Helper()
 	n, lo, hi, err := blockBounds(rows)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var enc packedEncoder
-	p, err := enc.encode(t.Context(), rows, n, lo, hi)
+	p, err := enc.encodeVersion(t.Context(), rows, n, lo, hi, version)
 	if err != nil || p == nil {
 		t.Fatalf("pack: %d bytes, %v", len(p), err)
 	}
@@ -154,7 +159,7 @@ func TestPackedBlockRejectsCorruption(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := tc.edit(bytes.Clone(good))
-			sealBlock(b, typedBlockVersion, r.Info.Rows, r.Info.MinTime, r.Info.MaxTime)
+			sealBlock(b, r.version, r.Info.Rows, r.Info.MinTime, r.Info.MaxTime)
 			if out, err := DecodeBlock(b); err == nil || out != nil {
 				t.Fatalf("accepted corruption: rows=%d err=%v", len(out), err)
 			}
@@ -267,7 +272,7 @@ func TestTypedColumnChecks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var lane typedReadLane
-			if got := lane.open(tc.lane, 0, 0, tc.code); got != tc.open {
+			if got := lane.open(tc.lane, 0, 0, tc.code, false); got != tc.open {
 				t.Fatalf("open = %v, want %v", got, tc.open)
 			}
 			if !tc.open {
@@ -289,7 +294,7 @@ func TestMixedBlockVersionsValidateGeneration(t *testing.T) {
 	var m Manifest
 	files := make(map[string][]byte)
 	var expected []BlockRow
-	for version := uint32(1); version <= typedBlockVersion; version++ {
+	for version := uint32(1); version <= groupedBlockVersion; version++ {
 		const count = 48
 		prefix := strings.Repeat("café ", 10)
 		rows := make([]BlockRow, count)
@@ -309,8 +314,8 @@ func TestMixedBlockVersionsValidateGeneration(t *testing.T) {
 			requirePublicationOK(t, enc.write(t.Context(), rows, len(raw), stamp, stamp, b))
 		case packedBlockVersion:
 			b = legacyPackedFixture(t, rows, prefix, len(raw))
-		case typedBlockVersion:
-			b = encodePackedTest(t, rows)
+		case typedBlockVersion, groupedBlockVersion:
+			b = encodePackedTestVersion(t, rows, version)
 		}
 		if version != rawBlockVersion {
 			decoded = int64(len(raw))
@@ -324,7 +329,7 @@ func TestMixedBlockVersionsValidateGeneration(t *testing.T) {
 		var scratch BlockScratch
 		_, err = cursor.Next(&scratch)
 		requirePublicationOK(t, err)
-		if _, ok := cursor.PackedFields(); ok != (version == typedBlockVersion) {
+		if _, ok := cursor.PackedFields(); ok != (version >= typedBlockVersion) {
 			t.Fatalf("version %d field availability = %v", version, ok)
 		}
 		name := fmt.Sprintf("bog-segment-%032x", version)
@@ -384,4 +389,114 @@ func legacyPackedFixture(t *testing.T, rows []BlockRow, prefix string, rawSize i
 	b = append(b, restart...)
 	sealBlock(b, packedBlockVersion, len(rows), stamp, stamp)
 	return b
+}
+
+func TestGroupedPackedTemplatesPreserveExactFields(t *testing.T) {
+	const count = 1800
+	stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	rows := make([]BlockRow, count)
+	for i := range rows {
+		// The low IP octet and hex word repeat while both the literal and
+		// case mask change. The copied low decimal bits predict the hex.
+		value := uint32(i/4) * 0x9e3779b9
+		entry := fmt.Sprintf("%s id=%03d hex=0x%08x ip=10.%d.%d.6",
+			[]string{"Started", "Missing"}[i%2], value&255, value, value>>8&15, value>>16&31)
+		if i%3 == 0 {
+			entry = fmt.Sprintf("%s id=%03d hex=0x%08X ip=10.%d.%d.6",
+				[]string{"Started", "Missing"}[i%2], value&255, value, value>>8&15, value>>16&31)
+		}
+		rows[i] = BlockRow{Row: store.Row{TS: stamp.Add(time.Duration(i/3) * time.Millisecond), Line: entry}, Ordinal: uint64(i)}
+	}
+	data := encodePackedTest(t, rows)
+	block, err := OpenBlock(data)
+	requirePublicationOK(t, err)
+	var aliases int
+	for id, template := range block.templates {
+		if int(template.group) != id {
+			aliases++
+		}
+	}
+	if aliases == 0 {
+		t.Fatal("fixture did not produce template aliases")
+	}
+	source := bytes.NewReader(data)
+	cursor := block.Cursor(source, block.Start())
+	var scratch BlockScratch
+	for i, want := range rows {
+		at := cursor.Position()
+		record, err := cursor.Next(&scratch)
+		requirePublicationOK(t, err)
+		if record.Time != want.Row.TS || record.Ordinal != want.Ordinal {
+			t.Fatalf("wrong key at row %d: %+v", i, record)
+		}
+		fields, ok := cursor.PackedFields()
+		if !ok {
+			t.Fatalf("missing fields at row %d", i)
+		}
+		var reconstructed []byte
+		for j := 0; j <= fields.SlotCount(); j++ {
+			text, _ := fields.Literal(j)
+			reconstructed = append(reconstructed, text...)
+			if field, ok := fields.Slot(j); ok {
+				reconstructed = field.AppendText(reconstructed)
+			}
+		}
+		if string(reconstructed) != want.Row.Line || len(reconstructed) != record.LineBytes {
+			t.Fatalf("row %d reconstructed %q, want %q", i, reconstructed, want.Row.Line)
+		}
+		if i%113 == 0 {
+			seek := block.Cursor(source, at)
+			got, err := seek.Next(&scratch)
+			requirePublicationOK(t, err)
+			line := make([]byte, got.LineBytes)
+			requirePublicationOK(t, seek.ReadLine(line))
+			if got != record || string(line) != want.Row.Line {
+				t.Fatalf("seek %d returned %+v and %q", i, got, line)
+			}
+		}
+	}
+}
+
+func TestGroupedPackedPredictorValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+		slot int
+	}{
+		{"missing earlier slot", []byte{typedSparse + 1, 8, 0, 1, 0}, 0},
+		{"unknown predictor", []byte{255, 8, 0, 1, 0}, 1},
+		{"nonzero absolute width", []byte{typedSparse, 8, 0, 1, 0}, 0},
+		{"overlapping masks", []byte{typedSparse, 0, 1, 1, 0}, 0},
+		{"predictor mask outside width", []byte{typedSparse + 1, 2, 0, 4, 0}, 1},
+		{"missing repeat bitmap", []byte{typedRepeat, 0, 0, 1, 0}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lane typedReadLane
+			if lane.open(tc.data, 0, tc.slot, 0, true) {
+				t.Fatal("invalid sparse lane opened")
+			}
+		})
+	}
+
+	data := []byte{typedRepeat, 0, 16, 5, 1, 0b00000110, 0b00001001}
+	var lane typedReadLane
+	if lane.open(data, 0, 0, 0, false) || !lane.open(data, 0, 0, 0, true) {
+		t.Fatal("repeat lane must be accepted only in the grouped format")
+	}
+	for i, want := range []uint64{17, 17, 17, 20} {
+		v, _, ok := lane.next(data, 0, nil)
+		if !ok || v.Value != want {
+			t.Fatalf("value %d = %+v, %v, want %d", i, v, ok, want)
+		}
+	}
+	if !lane.bits.done(data) || !lane.repeats.done(data) {
+		t.Fatal("valid repeated lane was not exhausted")
+	}
+	data[5] |= 1
+	if !lane.open(data, 0, 0, 0, true) {
+		t.Fatal("bitmap has a valid header")
+	}
+	if _, _, ok := lane.next(data, 0, nil); ok {
+		t.Fatal("first value cannot repeat")
+	}
 }

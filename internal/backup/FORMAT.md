@@ -87,7 +87,7 @@ These operations retain no full checkpoint or WAL history in memory.
 The restored query reader retains the segment metadata and sparse time bounds.
 Each page holds at most one 4 KiB buffer and one cursor per overlapping run,
 with a heap for their ordered merge and one transient checkpoint line up to
-the block limit. A v2 cursor adds an 8 KiB restart buffer. A v3 or v4 cursor
+the block limit. A v2 cursor adds an 8 KiB restart buffer. A v3, v4, or v5 cursor
 adds up to 32 KiB of decoded columns, bounded column state, and a
 reconstructed row. The page shares codec and encoded-restart scratch
 across cursors. It scans the bounded WAL suffix once per page and keeps at

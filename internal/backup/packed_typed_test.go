@@ -35,3 +35,33 @@ func TestOfflineTypedColumn(t *testing.T) {
 		})
 	}
 }
+
+func TestOfflineGroupedPackedColumns(t *testing.T) {
+	// The first value borrows bits from the previous slot. The second
+	// repeats the value even though the previous slot has changed.
+	data := []byte{164, 8, 0, 0x80, 1, 1, 0b10, 0b01}
+	if _, ok := unpackColumn(data, 1, 0); ok {
+		t.Fatal("v4 reader accepted v5 predictor")
+	}
+	col, ok := unpackColumnVersion(data, 1, 0, true)
+	if !ok {
+		t.Fatal("v5 reader rejected grouped predictor")
+	}
+	for _, prior := range []uint64{7, 42} {
+		line, value, ok := col.appendValue(nil, 0, []uint64{prior})
+		if !ok || value != 135 || string(line) != "135" {
+			t.Fatalf("reconstructed %q, %d, valid=%v, want 135", line, value, ok)
+		}
+	}
+	if !col.data.exhausted() || !col.repeats.exhausted() {
+		t.Fatal("grouped lane not exhausted")
+	}
+	data[6] |= 1
+	col, ok = unpackColumnVersion(data, 1, 0, true)
+	if !ok {
+		t.Fatal("bitmap has a valid header")
+	}
+	if _, _, ok := col.appendValue(nil, 0, []uint64{7}); ok {
+		t.Fatal("first value cannot repeat")
+	}
+}

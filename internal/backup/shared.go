@@ -141,20 +141,20 @@ func digestHex(data []byte) string {
 
 func makeSharedDirectory(parent *os.Root, name string, fill func(*os.Root) error) (err error) {
 	if err := parent.Mkdir(name, 0700); err != nil {
-		return err
+		return destinationError(err)
 	}
 	if err := parent.Chmod(name, 0700); err != nil {
-		return err
+		return destinationError(err)
 	}
 	dir, err := openSharedDirectory(parent, name)
 	if err != nil {
-		return err
+		return destinationError(err)
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
+	defer func() { err = errors.Join(err, destinationError(dir.Close())) }()
 	if err := fill(dir); err != nil {
 		return err
 	}
-	return syncDirectory(dir)
+	return destinationError(syncDirectory(dir))
 }
 
 func openSharedDirectory(parent *os.Root, name string) (*os.Root, error) {

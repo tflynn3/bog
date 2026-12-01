@@ -49,33 +49,55 @@ func runPrepareUpgrade(ctx context.Context, args []string, stdout, stderr io.Wri
 	return 0, nil
 }
 
-func prepareUpgrade(ctx context.Context, bundlePath, workPath string) (_ upgradeReceipt, err error) {
+type preparedUpgradeReceipt struct {
+	upgradeReceipt
+	CandidateSHA256 string `json:"candidate_sha256"`
+}
+
+func prepareUpgrade(ctx context.Context, bundlePath, workPath string) (_ preparedUpgradeReceipt, err error) {
 	if err := ctx.Err(); err != nil {
-		return upgradeReceipt{}, err
+		return preparedUpgradeReceipt{}, err
+	}
+	// Hash the running executable through a pinned descriptor, not its pathname.
+	executable, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return preparedUpgradeReceipt{}, fmt.Errorf("open candidate executable: %w", err)
+	}
+	defer func() { err = errors.Join(err, executable.Close()) }()
+	info, err := executable.Stat()
+	if err != nil {
+		return preparedUpgradeReceipt{}, fmt.Errorf("stat candidate executable: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return preparedUpgradeReceipt{}, errors.New("candidate executable is not a regular file")
+	}
+	candidate, err := rangeDigest(executable, 0, info.Size())
+	if err != nil {
+		return preparedUpgradeReceipt{}, fmt.Errorf("hash candidate executable: %w", err)
 	}
 	// Pin the bundle we checked for overlap and use that same directory for
 	// verified materialization even if its supplied pathname is retargeted.
 	dir, err := os.OpenFile(bundlePath, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
-		return upgradeReceipt{}, fmt.Errorf("open shared backup: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("open shared backup: %w", err)
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
 	bundleSource := pinnedFollowerDirectory(dir)
 	bundleCanonical, err := canonicalVolumePath(bundleSource)
 	if err != nil {
-		return upgradeReceipt{}, fmt.Errorf("resolve shared backup: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("resolve shared backup: %w", err)
 	}
 	bundle, err := backup.OpenShared(bundleSource)
 	if err != nil {
-		return upgradeReceipt{}, fmt.Errorf("validate shared backup: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("validate shared backup: %w", err)
 	}
 	if bundle == nil {
-		return upgradeReceipt{}, errors.New("prepare-upgrade requires a shared backup bundle")
+		return preparedUpgradeReceipt{}, errors.New("prepare-upgrade requires a shared backup bundle")
 	}
 	defer func() { err = errors.Join(err, bundle.Close()) }()
 	file, err := validateSharedSettings(bundle)
 	if err != nil {
-		return upgradeReceipt{}, fmt.Errorf("validate shared backup settings: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("validate shared backup settings: %w", err)
 	}
 
 	// Keep O_NOFOLLOW effective with a trailing slash and preserve the
@@ -85,25 +107,25 @@ func prepareUpgrade(ctx context.Context, bundlePath, workPath string) (_ upgrade
 	}
 	work, err := os.OpenFile(workPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return upgradeReceipt{}, fmt.Errorf("open -work-dir: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("open -work-dir: %w", err)
 	}
 	defer func() { err = errors.Join(err, work.Close()) }()
 	volumes := bundle.SourceVolumes()
 	if err := checkUpgradeWorkDirectory(work, bundleCanonical, volumes); err != nil {
-		return upgradeReceipt{}, fmt.Errorf("validate -work-dir: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("validate -work-dir: %w", err)
 	}
 	root, err := os.OpenRoot(pinnedFollowerDirectory(work))
 	if err != nil {
-		return upgradeReceipt{}, fmt.Errorf("pin -work-dir: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("pin -work-dir: %w", err)
 	}
 	defer func() { err = errors.Join(err, root.Close()) }()
 	if err := ctx.Err(); err != nil {
-		return upgradeReceipt{}, err
+		return preparedUpgradeReceipt{}, err
 	}
 
 	scratch, err := os.MkdirTemp(pinnedFollowerDirectory(work), "bog-prepare-upgrade-")
 	if err != nil {
-		return upgradeReceipt{}, fmt.Errorf("create upgrade scratch: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("create upgrade scratch: %w", err)
 	}
 	name := filepath.Base(scratch)
 	defer func() {
@@ -112,24 +134,27 @@ func prepareUpgrade(ctx context.Context, bundlePath, workPath string) (_ upgrade
 		}
 	}()
 	if err := root.Chmod(name, 0700); err != nil {
-		return upgradeReceipt{}, fmt.Errorf("set upgrade scratch permissions: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("set upgrade scratch permissions: %w", err)
 	}
 	primary, extra := filepath.Join(scratch, "primary"), ""
 	if len(volumes) == 2 {
 		extra = filepath.Join(scratch, "additional")
 	}
 	if err := restoreShared(ctx, bundle, file, bundleCanonical, primary, extra, nil); err != nil {
-		return upgradeReceipt{}, fmt.Errorf("restore upgrade rehearsal: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("restore upgrade rehearsal: %w", err)
 	}
 	digest, err := rehearseSharedUpgrade(ctx, bundle, primary, extra)
 	if err != nil {
-		return upgradeReceipt{}, fmt.Errorf("recover upgrade rehearsal: %w", err)
+		return preparedUpgradeReceipt{}, fmt.Errorf("recover upgrade rehearsal: %w", err)
 	}
-	return upgradeReceipt{
-		Version:        sharedUpgradeReceiptVersion,
-		Receipt:        bundle.Receipt(),
-		SourceVolumes:  volumes,
-		SettingsSHA256: digest,
+	return preparedUpgradeReceipt{
+		upgradeReceipt: upgradeReceipt{
+			Version:        2,
+			Receipt:        bundle.Receipt(),
+			SourceVolumes:  volumes,
+			SettingsSHA256: digest,
+		},
+		CandidateSHA256: fmt.Sprintf("%x", candidate),
 	}, nil
 }
 

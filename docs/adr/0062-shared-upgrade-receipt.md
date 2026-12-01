@@ -24,14 +24,15 @@ owners and removes its own scratch before reporting success. Validation,
 restore, recovery, cleanup, and cancellation errors suppress the receipt.
 The command starts no listener or followers.
 
-## Receipt version 1
+## Receipt version 2
 
 Success writes one newline-terminated JSON object to stdout. The object has
-five fields.
+six fields.
 
 | Field | Value |
 | --- | --- |
-| `version` | Integer schema version, currently 1. |
+| `version` | Integer schema version, currently 2. |
+| `candidate_sha256` | Lowercase hexadecimal SHA-256 of the running candidate executable, read from a pinned `/proc/self/exe` descriptor. |
 | `rows` | Verified backup row count across all project images. |
 | `recovery_point` | Lowercase hexadecimal SHA-256 of the shared backup manifest, as returned by `POST /backups`. |
 | `source_volumes` | Ordered array of captured volume records. Each contains the canonical absolute `path`, the two signed 32-bit `filesystem` ID components, and the unsigned 64-bit directory `inode`. Original or sole volume comes first, and additional volume comes second when present. |
@@ -52,7 +53,7 @@ the same projector. Keep the receipt private as installation metadata.
 
 ## Startup consumer
 
-The receipt binds the rehearsal to the ordered live volume identities
+The receipt binds the rehearsal to the candidate executable, ordered live volume identities
 and resolved settings. Under the regular owner locks, compare the live
 volume records and compute the settings digest using applied mapping
 selections in their normal precedence over configured defaults. Check

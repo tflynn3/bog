@@ -91,16 +91,19 @@ func TestPrepareUpgradeLiveSharedBackup(t *testing.T) {
 			if err != nil {
 				t.Fatalf("prepare-upgrade: %v: %s", err, stderr.String())
 			}
-			var receipt upgradeReceipt
+			var receipt preparedUpgradeReceipt
 			var fields map[string]json.RawMessage
 			requireCheckpointOK(t, json.Unmarshal(output, &fields))
-			if len(fields) != 5 || bytes.Count(output, []byte("\n")) != 1 {
-				t.Fatalf("want one five-field receipt, got %s", output)
+			if len(fields) != 6 || bytes.Count(output, []byte("\n")) != 1 {
+				t.Fatalf("want one six-field receipt, got %s", output)
 			}
 			requireCheckpointOK(t, json.Unmarshal(output, &receipt))
 			digest, err := upgradeSettingsDigest([]byte(configData), map[string]*ingest.EventProjector{"a": mapping.Projector})
 			requireCheckpointOK(t, err)
-			if receipt.Version != 1 || receipt.Receipt != want || receipt.SettingsSHA256 != digest ||
+			binaryBytes, err := os.ReadFile(binary)
+			requireCheckpointOK(t, err)
+			candidate := sha256.Sum256(binaryBytes)
+			if receipt.Version != 2 || receipt.CandidateSHA256 != fmt.Sprintf("%x", candidate) || receipt.Receipt != want || receipt.SettingsSHA256 != digest ||
 				!backupDigestPattern.MatchString(receipt.SettingsSHA256) || stderr.Len() != 0 {
 				t.Fatalf("unexpected receipt %s with stderr %q", output, stderr.String())
 			}
@@ -125,7 +128,16 @@ func TestPrepareUpgradeLiveSharedBackup(t *testing.T) {
 			}}
 			var repeated bytes.Buffer
 			code, err := runPrepareUpgrade(live, []string{"-backup", bundlePath, "-work-dir", work}, &repeated, io.Discard)
-			if code != 0 || err != nil || !probed || !bytes.Equal(output, repeated.Bytes()) {
+			var repeatedReceipt preparedUpgradeReceipt
+			requireCheckpointOK(t, json.Unmarshal(repeated.Bytes(), &repeatedReceipt))
+			selfBytes, readErr := os.ReadFile("/proc/self/exe")
+			requireCheckpointOK(t, readErr)
+			selfDigest := sha256.Sum256(selfBytes)
+			if repeatedReceipt.CandidateSHA256 != fmt.Sprintf("%x", selfDigest) {
+				t.Fatalf("repeat candidate digest = %q", repeatedReceipt.CandidateSHA256)
+			}
+			repeatedReceipt.CandidateSHA256 = receipt.CandidateSHA256
+			if code != 0 || err != nil || !probed || !reflect.DeepEqual(receipt, repeatedReceipt) {
 				t.Fatalf("repeat rehearsal gave exit %d, stdout %q, probe %v and error %v", code, repeated.String(), probed, err)
 			}
 			requireEmptyUpgradeWork(t, work)

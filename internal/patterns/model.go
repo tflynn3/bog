@@ -182,8 +182,13 @@ func (m *Model) Predicate(pattern, field, op, value string) (Predicate, error) {
 
 // MatchWork covers the additional hash passes for positional word pairs.
 func (m *Model) MatchWork(line string) uint64 {
-	if m.learnedWords[1] && len(line) <= maxLine {
-		return uint64(len(line) * (2 + min(len(line), maxTokens)))
+	if len(line) <= maxLine {
+		if m.learnedWords[1] {
+			return uint64(len(line) * (2 + min(len(line), maxTokens)))
+		}
+		if m.learnedWords[0] {
+			return uint64(2 * len(line))
+		}
 	}
 	return 0
 }

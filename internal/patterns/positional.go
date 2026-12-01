@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"iter"
 	"slices"
-	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const maxPositionalSlots = 2
@@ -29,7 +29,7 @@ func wordShapes(tokens []token, slots int) iter.Seq[wordShape] {
 		var words [maxTokens]bool
 		anchors := 0
 		for i, t := range tokens {
-			if !t.capture && (i+1 == len(tokens) || tokens[i+1].text != "=") && strings.IndexFunc(t.text, notLetter) < 0 {
+			if !t.capture && (i+1 == len(tokens) || tokens[i+1].text != "=") && positionalWord(t.text) {
 				anchors++
 				words[i] = true
 			}
@@ -75,7 +75,20 @@ func wordShapes(tokens []token, slots int) iter.Seq[wordShape] {
 	}
 }
 
-func notLetter(r rune) bool { return !unicode.IsLetter(r) }
+// A positional value may contain punctuation (for example an email address or
+// hostname). Require a letter so punctuation tokens remain structural, and
+// retain the two literal anchors required by wordShapes.
+func positionalWord(s string) bool {
+	if s == "" || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
 
 func extendShape(previous [sha256.Size]byte, t token, scratch *[sha256.Size + 1 + maxLine]byte) [sha256.Size]byte {
 	copy(scratch[:], previous[:])

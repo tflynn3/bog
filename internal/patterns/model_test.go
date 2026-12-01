@@ -230,3 +230,40 @@ func TestBoundedModelKeepsLearningAfterSingletonFlood(t *testing.T) {
 		t.Fatalf("catalog has %d patterns, want %d", got, maxPatterns)
 	}
 }
+
+func TestPunctuationValuesAndDispatchRows(t *testing.T) {
+	for _, tc := range []struct {
+		lines  []string
+		values []string
+	}{
+		{[]string{"login user alice@example.com succeeded", "login user bob@example.net succeeded"}, []string{"alice@example.com", "bob@example.net"}},
+		{[]string{"dispatch job=alpha-1 attempt=1", "dispatch job=alpha-23 attempt=23", "dispatch job=alpha-32 attempt=32"}, []string{"1", "23", "32"}},
+	} {
+		b := newModel().edit(uint64(len(tc.lines)))
+		for _, line := range tc.lines {
+			b.observe(line)
+		}
+		catalog := b.model.Catalog()
+		if len(catalog) != 1 {
+			t.Fatalf("catalog for %q: %+v", tc.lines, catalog)
+		}
+		for i, line := range tc.lines {
+			id, fields, ok := b.model.Match(line, Predicate{})
+			if !ok || id != catalog[0].ID {
+				t.Fatalf("missing %q: %q %+v", line, id, fields)
+			}
+			found := false
+			for _, f := range fields {
+				if fmt.Sprint(f.Value) == tc.values[i] {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing value %q in %+v", tc.values[i], fields)
+			}
+		}
+		if _, _, ok := b.model.Match("logout user alice@example.com succeeded", Predicate{}); ok {
+			t.Fatal("matched unrelated shape")
+		}
+	}
+}

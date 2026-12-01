@@ -9,7 +9,15 @@ import (
 	"bog/internal/ingest"
 )
 
-func loadOCSFMappings(path string) (_ *ingest.EventProjector, err error) {
+func loadOCSFMappings(path string) (*ingest.EventProjector, error) {
+	data, err := readOCSFMappings(path)
+	if err != nil {
+		return nil, err
+	}
+	return ingest.CompileEventMappings(data)
+}
+
+func readOCSFMappings(path string) (_ []byte, err error) {
 	// Nonblocking open lets configuration reject a FIFO without waiting for a
 	// writer. Operators can use ordinary files or symlinks to them.
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -28,5 +36,5 @@ func loadOCSFMappings(path string) (_ *ingest.EventProjector, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return ingest.CompileEventMappings(data)
+	return data, nil
 }

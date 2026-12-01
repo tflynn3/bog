@@ -12,7 +12,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
 - Skip irrelevant checkpoint ranges and committed WAL frames when searching for selective nonempty literals, including one-byte markers, longer incident codes, and newly acknowledged logs. Eight-byte probes can distinguish longer codes even when their seven-byte fragments are common.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
-- Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats without rebuilding Bog, including per-project mappings in shared mode.
+- Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats; preview and apply per-project mappings while a shared installation is running.
 - Reconstruct an incident across local sources or authorized shared projects in a browser timeline, inspect neighboring raw lines and mapped fields, and download selected entries as an offline HTML report.
 - Inspect database status, search history, and follow newly committed rows in the browser. Shared-mode monitors can view installation status and project admission counters without project access.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
@@ -76,7 +76,7 @@ To import existing lines and follow new ones, see the [source following guide](d
 
 ## HTTP & OCSF Query API
 
-The routes below describe standalone mode. Shared mode exposes project operations under `/projects/<project>/` with Basic authentication and independent grants; its route inventory and restrictions are in the [shared-mode guide](docs/guides/shared-mode.md).
+The routes below describe standalone mode. Shared mode exposes project operations under `/projects/<project>/` with Basic authentication and independent grants; its route inventory, mapping controls, and restrictions are in the [shared-mode guide](docs/guides/shared-mode.md).
 
 | Method and route | Purpose |
 | --- | --- |
@@ -122,7 +122,7 @@ For live backup, scheduled verification, and restore on another host, follow the
 - [Shared mode](docs/guides/shared-mode.md) for project configuration, permissions, and per-project admission limits
 - [Incident timeline](docs/guides/incident-timeline.md) for browser investigation and matching rules
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
-- [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters; [local mappings](docs/guides/ocsf-mappings.md) for custom formats
+- [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters; [local mappings](docs/guides/ocsf-mappings.md) for custom formats and live shared-project updates
 - [Local volume expansion](docs/guides/local-volumes.md) for two-directory setup and limitations
 - [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), and [monitoring](docs/guides/monitoring.md)
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)

@@ -23,7 +23,7 @@ JSON
 ./bog -data-dir ./shared-data -project-config ./projects.json -addr 127.0.0.1:8080
 ```
 
-Configuration is loaded at startup. It supports 1–8 projects and 1–256 accounts. Project IDs are 1–64 characters, starting with a lowercase ASCII letter or digit and continuing with lowercase letters, digits, `-`, or `_`. Grants reference declared projects and contain one or more distinct permissions. Each project has a separate retained owner beneath `bog.projects` in the data directory; keep that directory private and intact. Stop and restart Bog to apply configuration changes.
+Configuration is loaded at startup. It supports 1–8 projects and 1–256 accounts. Project IDs are 1–64 characters, starting with a lowercase ASCII letter or digit and continuing with lowercase letters, digits, `-`, or `_`. Grants reference declared projects and contain one or more distinct permissions. Each project has a separate retained owner beneath `bog.projects` in the data directory; keep that directory private and intact. Stop and restart Bog to apply account, project, source, and admission configuration changes. Shared-project OCSF mappings can also be applied while Bog is running.
 
 ## Permissions and routes
 
@@ -32,7 +32,8 @@ Except for `GET /healthz`, shared routes require Basic authentication. The root 
 | Permission | Project routes | Access |
 | --- | --- | --- |
 | `send` | `POST /ingest` | Append a validated batch to this project |
-| `search` | `/`, `/query`, `/events`, `/tail`, `/timeline`, `/timeline/watch` | Browser, searches, captures, and live views |
+| `search` | `/`, `/query`, `/events`, `/tail`, `/timeline`, `/timeline/watch`, `POST /ocsf-mappings/preview` | Browser, searches, captures, live views, and mapping preview |
+| `search` and `manage_mappings` | `PUT /ocsf-mappings`, `GET /ocsf-mappings/status` | Apply mappings and inspect build status |
 | `export` | `GET /export` | Paginated raw NDJSON export |
 | `search` and `export` | `POST /timeline/report` | Download an offline incident report |
 
@@ -56,7 +57,7 @@ Open <http://127.0.0.1:8080/> and sign in as an account with search permission t
 
 Use `project_options` in the same configuration file to assign local application files and journals to individual projects. Each follower writes to its project's history and keeps its checkpoint with that project. See [source following](source-following.md#assign-sources-to-shared-projects) for a configuration example, input requirements, and recovery guidance.
 
-A project can also set `"ocsf_mappings": "/path/to/mappings.json"` in its options. The rules apply to that project's retained and incoming rows; other projects use their own mappings or built-in projections. See [local OCSF mappings](ocsf-mappings.md) for the file format and restart behavior.
+A project can also set `"ocsf_mappings": "/path/to/mappings.json"` in its options. The rules apply to that project's retained and incoming rows; other projects use their own mappings or built-in projections. The configured file supplies the initial rules until a mapping is applied through the API; an applied selection persists across restart. See [local OCSF mappings](ocsf-mappings.md#preview-and-apply-shared-project-mappings) for preview, live application, and recovery behavior.
 
 ## Per-project concurrency limits
 

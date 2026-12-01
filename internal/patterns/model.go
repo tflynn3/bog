@@ -180,12 +180,25 @@ func (m *Model) Predicate(pattern, field, op, value string) (Predicate, error) {
 	return p, nil
 }
 
-// MatchWork covers the additional hash passes for positional word pairs.
+// MatchWork bounds span discovery, alignment, and the bytes hashed for
+// positional masks, including hash prefixes and up to one mask per pair.
 func (m *Model) MatchWork(line string) uint64 {
-	if m.learnedWords[1] && len(line) <= maxLine {
-		return uint64(len(line) * (2 + min(len(line), maxTokens)))
+	if len(line) == 0 || len(line) > maxLine {
+		return 0
 	}
-	return 0
+	n := uint64(min(len(line), maxTokens))
+	size := uint64(len(line))
+	digestPrefix := uint64(sha256.Size + 1)
+	maskSize := uint64(1 + 2*sha256.Size)
+	pass := 10*size + (2*digestPrefix+16)*n
+	var work uint64
+	if m.learnedWords[0] {
+		work += pass + maskSize*n
+	}
+	if m.learnedWords[1] {
+		work += pass + (size+digestPrefix)*n + (digestPrefix+maskSize)*n*(n-1)/2
+	}
+	return work
 }
 
 func (m *Model) Match(line string, p Predicate) (string, []Value, bool) {
@@ -197,8 +210,12 @@ func (m *Model) Match(line string, p Predicate) (string, []Value, bool) {
 	id := shapeID(tokens)
 	model := m.patterns[id]
 	if model == nil {
-		id = m.wordPattern(tokens)
+		shape := m.wordPattern(tokens)
+		id = shape.id
 		model = m.patterns[id]
+		if model != nil {
+			tokens = shape.alignedTokens(line, tokens)
+		}
 	}
 	if model == nil || p.hasID && p.pattern != id {
 		return "", nil, false
@@ -262,7 +279,8 @@ func (b *builder) observe(line string) {
 	if b.observePattern(id, tokens) {
 		return
 	}
-	if wordID := m.wordPattern(tokens); b.observePattern(wordID, tokens) {
+	if shape := m.wordPattern(tokens); shape.id != (patternID{}) {
+		b.observePattern(shape.id, shape.alignedTokens(line, tokens))
 		return
 	}
 	if pending, ok := m.candidates[id]; ok {
@@ -273,7 +291,7 @@ func (b *builder) observe(line string) {
 		m.nextPattern = (m.nextPattern + 1) % len(m.catalogOrder)
 		return
 	}
-	if b.learnWords(id, tokens, 1) || b.learnWords(id, tokens, 2) {
+	if b.learnWords(id, line, tokens, 1) || b.learnWords(id, line, tokens, 2) {
 		return
 	}
 	pos := m.nextCandidate
@@ -311,7 +329,7 @@ func (b *builder) publishPattern(id patternID, p *learnedPattern, pos int) {
 }
 
 func infer(tokens []token) *learnedPattern {
-	p := &learnedPattern{label: label(tokens, nil)}
+	p := &learnedPattern{label: label(tokens)}
 	for i, t := range tokens {
 		if !t.capture || len(p.fields) == maxFields {
 			continue
@@ -353,11 +371,11 @@ func shapeID(tokens []token) patternID {
 	return patternID(digest[:16])
 }
 
-func label(tokens []token, words []int) string {
+func label(tokens []token) string {
 	var out strings.Builder
-	for i, t := range tokens {
+	for _, t := range tokens {
 		text := t.text
-		if t.capture || slices.Contains(words, i) {
+		if t.capture {
 			text = "<*>"
 		}
 		if out.Len()+len(text)+1 > maxLabel {

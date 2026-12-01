@@ -230,3 +230,111 @@ func TestBoundedModelKeepsLearningAfterSingletonFlood(t *testing.T) {
 		t.Fatalf("catalog has %d patterns, want %d", got, maxPatterns)
 	}
 }
+
+func TestPunctuationValuesAndDispatchRows(t *testing.T) {
+	for _, tc := range []struct {
+		lines  []string
+		values []string
+	}{
+		{[]string{"login user alice@example.com succeeded", "login user bob@example.net succeeded"}, []string{"alice@example.com", "bob@example.net"}},
+		{[]string{"login user alice succeeded", "login user alice@example.com:443 succeeded"}, []string{"alice", "alice@example.com:443"}},
+		{[]string{"login user alice succeeded", "login user alice@example.com,443 succeeded", "login user bob2@example.net:8443,realm;edge succeeded"}, []string{"alice", "alice@example.com,443", "bob2@example.net:8443,realm;edge"}},
+		{[]string{"dispatch job=alpha-1 attempt=1", "dispatch job=alpha-23 attempt=23", "dispatch job=alpha-32 attempt=32"}, []string{"1", "23", "32"}},
+	} {
+		b := newModel().edit(uint64(len(tc.lines)))
+		for _, line := range tc.lines {
+			b.observe(line)
+		}
+		catalog := b.model.Catalog()
+		if len(catalog) != 1 {
+			t.Fatalf("catalog for %q: %+v", tc.lines, catalog)
+		}
+		for i, line := range tc.lines {
+			id, fields, ok := b.model.Match(line, Predicate{})
+			if !ok || id != catalog[0].ID {
+				t.Fatalf("missing %q: %q %+v", line, id, fields)
+			}
+			found := false
+			for _, f := range fields {
+				if fmt.Sprint(f.Value) == tc.values[i] {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing value %q in %+v", tc.values[i], fields)
+			}
+		}
+		if _, _, ok := b.model.Match("logout user alice@example.com succeeded", Predicate{}); ok {
+			t.Fatal("matched unrelated shape")
+		}
+	}
+}
+
+func TestPositionalSpansKeepFieldIdentity(t *testing.T) {
+	lines := []string{
+		"2026-01-01 01:00:00 INFO login user alice from london succeeded attempt=-9223372036854775808 peer=192.0.2.10",
+		"2026-01-01 01:00:01 INFO login user bob@example.net,443 from eu.example.net:8443,west succeeded attempt=+010 peer=192.0.2.11",
+		"2026-01-01 01:00:02 INFO login user ana from uk.example.org:8080 succeeded attempt=9223372036854775807 peer=192.0.2.12",
+	}
+	want := [][]any{
+		{"alice", "london", int64(math.MinInt64), "192.0.2.10"},
+		{"bob@example.net,443", "eu.example.net:8443,west", int64(10), "192.0.2.11"},
+		{"ana", "uk.example.org:8080", int64(math.MaxInt64), "192.0.2.12"},
+	}
+	var forward []Template
+	for _, order := range [][3]int{{0, 1, 2}, {1, 0, 2}} {
+		b := newModel().edit(uint64(len(lines)))
+		for _, i := range order {
+			b.observe(lines[i])
+		}
+		model := b.model
+		catalog := model.Catalog()
+		if len(catalog) != 1 || len(catalog[0].Fields) != 4 {
+			t.Fatalf("order %v gave unexpected catalog: %+v", order, catalog)
+		}
+		if forward == nil {
+			forward = catalog
+		}
+		if !reflect.DeepEqual(catalog, forward) {
+			t.Fatalf("order %v changed the pattern or fields: %+v", order, catalog)
+		}
+		pattern := catalog[0]
+		if pattern.Fields[0].Type != String || pattern.Fields[1].Type != String ||
+			pattern.Fields[2].Type != Integer || pattern.Fields[2].Label != "attempt" ||
+			pattern.Fields[3].Type != IPv4 || pattern.Fields[3].Label != "peer" {
+			t.Fatalf("unexpected typed fields: %+v", pattern.Fields)
+		}
+		pred, err := model.Predicate(pattern.ID, pattern.Fields[2].ID, "eq", "10")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range lines {
+			id, fields, ok := model.Match(line, Predicate{})
+			if !ok || id != pattern.ID || len(fields) != len(want[i]) {
+				t.Fatalf("matching %q gave %q, %+v, %v", line, id, fields, ok)
+			}
+			for j, value := range fields {
+				field := pattern.Fields[j]
+				if value.ID != field.ID || value.Type != field.Type || value.Value != want[i][j] {
+					t.Fatalf("row %d field %d gave %+v, want %+v with value %v", i, j, value, field, want[i][j])
+				}
+			}
+			if _, _, ok := model.Match(line, pred); ok != (i == 1) {
+				t.Fatalf("integer equality on row %d returned %v", i, ok)
+			}
+		}
+		for _, neighbor := range []string{
+			strings.Replace(lines[1], "bob@example.net,443", "bob@example.net: 443", 1),
+			strings.Replace(lines[1], "bob@example.net,443", "bob@example.net, 443", 1),
+			strings.Replace(lines[1], "bob@example.net,443", "bob@example.net=443", 1),
+			strings.Replace(lines[1], "bob@example.net,443", "bob@example.net,flag=443", 1),
+			strings.Replace(lines[1], "bob@example.net,443", "status:443", 1),
+			strings.Replace(lines[1], "bob@example.net,443", "bob@example.net,443;west,private;edge", 1),
+			strings.Replace(lines[1], "succeeded", "failed", 1),
+		} {
+			if _, _, ok := model.Match(neighbor, Predicate{}); ok {
+				t.Fatalf("matched near-neighbor %q", neighbor)
+			}
+		}
+	}
+}

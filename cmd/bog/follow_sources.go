@@ -68,34 +68,77 @@ type sourceWorker interface {
 	close() error
 }
 type followers struct {
-	workers []sourceWorker
-	cancel  context.CancelFunc
-	done    chan struct{}
-	failed  chan struct{}
-	mu      sync.Mutex
-	err     error
+	workers    []sourceWorker
+	cancel     context.CancelFunc
+	done       chan struct{}
+	failed     chan struct{}
+	mu         sync.Mutex
+	err        error
+	identities map[[2]uint64]*fileFollower
 }
 
 func prepareFollowers(paths *followFlags, dir string, commit sourceCommit) (*followers, error) {
+	return prepareFollowersInherited(paths, dir, "", commit)
+}
+func prepareFollowersInherited(paths *followFlags, dir, original string, commit sourceCommit) (*followers, error) {
 	f := &followers{done: make(chan struct{}), failed: make(chan struct{})}
 	if paths == nil {
 		return f, nil
 	}
 	for _, p := range *paths {
-		d, err := openFollowFile(p, dir)
+		d, err := openFollowFileInherited(p, dir, original)
 		if err != nil {
 			return nil, errors.Join(err, f.close())
 		}
+		file := &fileFollower{source: d, commit: commit}
 		for _, w := range f.workers {
-			if file, ok := w.(*fileFollower); ok && os.SameFile(d.info, file.source.info) {
-				return nil, errors.Join(fmt.Errorf("duplicate follow-file %q", p), d.file.Close(), f.close())
+			if other, ok := w.(*fileFollower); ok && sameFollowPosition(d.position, other.source.position) {
+				return nil, errors.Join(fmt.Errorf("duplicate follow-file %q", p), file.close(), f.close())
 			}
 		}
-		f.workers = append(f.workers, &fileFollower{source: d, commit: commit})
+		f.workers = append(f.workers, file)
 	}
 	return f, nil
 }
+func sameFollowPosition(a, b followPosition) bool { return a.Device == b.Device && a.Inode == b.Inode }
+func (f *followers) setupIdentities() error {
+	f.identities = make(map[[2]uint64]*fileFollower)
+	for _, w := range f.workers {
+		if file, ok := w.(*fileFollower); ok {
+			key := [2]uint64{file.source.position.Device, file.source.position.Inode}
+			if f.identities[key] != nil {
+				return fmt.Errorf("duplicate follow-file %q", file.source.path)
+			}
+			f.identities[key] = file
+			file.owner = f
+		}
+	}
+	return nil
+}
+func (f *followers) visitPausedFiles(visit func(project, path string, committedOffsetBytes int64)) {
+	type pause struct {
+		project, path string
+		offset        int64
+	}
+	var records []pause
+	f.mu.Lock()
+	for _, w := range f.workers {
+		if file, ok := w.(*fileFollower); ok && file.source.file == nil {
+			records = append(records, pause{file.project, file.source.path, file.source.position.Offset})
+		}
+	}
+	f.mu.Unlock()
+	for _, record := range records {
+		visit(record.project, record.path, record.offset)
+	}
+}
 func (f *followers) start() {
+	if err := f.setupIdentities(); err != nil {
+		f.err = err
+		close(f.failed)
+		close(f.done)
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 	var wg sync.WaitGroup

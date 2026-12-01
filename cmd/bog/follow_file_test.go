@@ -145,7 +145,129 @@ func TestFollowFileIdentityAndPending(t *testing.T) {
 	if err = os.WriteFile(path, []byte("replacement"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = openFollowFile(path, dir); err == nil {
-		t.Fatal("replacement accepted")
+	resumed, err := openFollowFile(path, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(resumed.info, d.info) {
+		t.Fatal("did not resume renamed file")
+	}
+	if err := resumed.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFollowRotationRestartAndPause(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.log")
+	state := t.TempDir()
+	lines := []string{"2026-01-02T00:00:01Z A", "2026-01-02T00:00:02Z B", "2026-01-02T00:00:02Z C", "2026-01-02T00:00:03Z D"}
+	if err := os.WriteFile(path, []byte(lines[0]+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var rows []string
+	commit := func(_ context.Context, _ []byte, batch []store.Row) error {
+		mu.Lock()
+		defer mu.Unlock()
+		rows = append(rows, batch[0].Line)
+		return nil
+	}
+	start := func() *followers {
+		t.Helper()
+		f, err := prepareFollowers(&followFlags{path}, state, commit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.start()
+		return f
+	}
+	wait := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			count := len(rows)
+			mu.Unlock()
+			if count >= n {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("waiting for %d rows", n)
+	}
+	stop := func(f *followers) {
+		t.Helper()
+		f.stop()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := f.wait(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.workerError(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendLine := func(p, line string) {
+		t.Helper()
+		file, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteString(line + "\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := start()
+	wait(1)
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * followPoll)
+	appendLine(path+".1", lines[1])
+	if err := os.WriteFile(path, []byte(lines[2]+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wait(3)
+	stop(f)
+	if err := os.Remove(path + ".1"); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(path, lines[3])
+	f = start()
+	wait(4)
+	stop(f)
+	mu.Lock()
+	defer mu.Unlock()
+	for i := range lines {
+		if len(rows) != len(lines) || rows[i] != lines[i] {
+			t.Fatalf("rows: %v", rows)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	f, err := prepareFollowers(&followFlags{path}, state, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offsets []int64
+	f.visitPausedFiles(func(_, p string, offset int64) {
+		if p != path {
+			t.Errorf("path %s", p)
+		}
+		offsets = append(offsets, offset)
+	})
+	if len(offsets) != 1 || offsets[0] == 0 {
+		t.Fatalf("paused: %v", offsets)
+	}
+	if err := f.close(); err != nil {
+		t.Fatal(err)
 	}
 }

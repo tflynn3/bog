@@ -5,7 +5,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
 )
 
 // prepareProjectFollowers attaches every source to its project's WAL and
@@ -23,15 +22,20 @@ func prepareProjectFollowers(cfg projectConfig, storage *projectStorage, writes 
 		gate := writes[id]
 		dir := pinnedFollowerDirectory(project.active.dir)
 		paths := followFlags(options.FollowFiles)
-		group, e := prepareFollowers(&paths, dir, project.AppendContext)
+		original := ""
+		if project.original != nil {
+			original = pinnedFollowerDirectory(project.original.dir)
+		}
+		group, e := prepareFollowersInherited(&paths, dir, original, project.AppendContext)
 		if e != nil {
 			return nil, fmt.Errorf("project %q: %w", id, e)
 		}
 		for _, w := range group.workers {
 			file := w.(*fileFollower)
 			file.writeGate = gate
+			file.project = id
 			for _, prior := range all.workers {
-				if other, ok := prior.(*fileFollower); ok && os.SameFile(file.source.info, other.source.info) {
+				if other, ok := prior.(*fileFollower); ok && sameFollowPosition(file.source.position, other.source.position) {
 					return nil, errors.Join(fmt.Errorf("duplicate follow-file in project %q", id), group.close())
 				}
 			}

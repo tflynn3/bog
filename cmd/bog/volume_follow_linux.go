@@ -15,7 +15,11 @@ func (s *servingStorage) prepareFollowers(c config) (_ *followers, err error) {
 		dir = pinnedFollowerDirectory(s.active.dir)
 	}
 	commit := s.active.AppendContext
-	f, err := prepareFollowers(c.follow, dir, commit)
+	original := ""
+	if s.original != nil {
+		original = pinnedFollowerDirectory(s.original.dir)
+	}
+	f, err := prepareFollowersInherited(c.follow, dir, original, commit)
 	if err != nil {
 		return nil, err
 	}
@@ -47,8 +51,7 @@ func inheritFollowerProgress(f *followers, original string) error {
 	for _, worker := range f.workers {
 		var state string
 		switch w := worker.(type) {
-		case *fileFollower:
-			state = w.source.statePath
+
 		case *journalFollower:
 			state = w.statePath
 		default:
@@ -66,18 +69,7 @@ func inheritFollowerProgress(f *followers, original string) error {
 			return err
 		}
 		switch w := worker.(type) {
-		case *fileFollower:
-			source, err := openFollowFile(w.source.path, original)
-			if err != nil {
-				return err
-			}
-			if err := source.file.Close(); err != nil {
-				return err
-			}
-			if !os.SameFile(w.source.info, source.info) {
-				return fmt.Errorf("follow-file %q changed during volume startup", w.source.path)
-			}
-			w.source.position = source.position
+
 		case *journalFollower:
 			var previous followers
 			if err := previous.addJournal(w.selection, original, w.commit); err != nil {

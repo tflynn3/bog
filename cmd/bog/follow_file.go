@@ -22,9 +22,16 @@ type fileFollower struct {
 	source    sourceDescriptor
 	commit    sourceCommit
 	writeGate *projectWriteGate
+	owner     *followers
+	project   string
 }
 
-func (f *fileFollower) close() error { return f.source.file.Close() }
+func (f *fileFollower) close() error {
+	if f.source.file == nil {
+		return nil
+	}
+	return f.source.file.Close()
+}
 func (f *fileFollower) run(ctx context.Context) error {
 	err := f.follow(ctx)
 	if err != nil {
@@ -35,12 +42,12 @@ func (f *fileFollower) run(ctx context.Context) error {
 func (f *fileFollower) follow(ctx context.Context) error {
 	d := &f.source
 	for ctx.Err() == nil {
-		info, err := os.Stat(d.path)
+		if d.file == nil {
+			return nil
+		}
+		info, err := d.file.Stat()
 		if err != nil {
 			return fmt.Errorf("stat source: %w", err)
-		}
-		if !os.SameFile(info, d.info) {
-			return errors.New("source replaced; operator intervention required")
 		}
 		if info.Size() < d.position.Offset {
 			return errors.New("source truncated below checkpoint; operator intervention required")
@@ -55,6 +62,13 @@ func (f *fileFollower) follow(ctx context.Context) error {
 		if i < 0 {
 			if len(buf) > followMaxLine {
 				return fmt.Errorf("line at byte %d exceeds %d bytes", d.position.Offset, followMaxLine)
+			}
+			switched, err := f.handoff()
+			if err != nil {
+				return err
+			}
+			if switched {
+				continue
 			}
 			if !waitForFollowPoll(ctx) {
 				return nil
@@ -91,6 +105,71 @@ func (f *fileFollower) follow(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// handoff runs only after all complete lines currently available have drained.
+func (f *fileFollower) handoff() (bool, error) {
+	d := &f.source
+	next, info, err := openRegularFollow(d.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	dev, ino, err := followIdentity(info)
+	if err != nil {
+		return false, errors.Join(err, next.Close())
+	}
+	if dev == d.position.Device && ino == d.position.Inode {
+		return false, next.Close()
+	}
+	// Recheck the old descriptor after opening the replacement before switching.
+	oldInfo, err := d.file.Stat()
+	if err != nil {
+		return false, errors.Join(err, next.Close())
+	}
+	if oldInfo.Size() < d.position.Offset {
+		return false, errors.Join(errors.New("source truncated below checkpoint"), next.Close())
+	}
+	if oldInfo.Size() > d.position.Offset {
+		buf := make([]byte, followMaxLine+1)
+		n, e := d.file.ReadAt(buf, d.position.Offset)
+		if e != nil && !errors.Is(e, io.EOF) {
+			return false, errors.Join(e, next.Close())
+		}
+		if bytes.IndexByte(buf[:n], '\n') >= 0 {
+			return false, next.Close()
+		}
+	}
+	current, err := os.Stat(d.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, next.Close()
+		}
+		return false, errors.Join(err, next.Close())
+	}
+	if !os.SameFile(current, info) {
+		return false, next.Close()
+	}
+	if f.owner != nil {
+		f.owner.mu.Lock()
+		defer f.owner.mu.Unlock()
+		if other := f.owner.identities[[2]uint64{dev, ino}]; other != nil && other != f {
+			return false, errors.Join(errors.New("duplicate follow-file replacement"), next.Close())
+		}
+	}
+	pos := followPosition{Version: 1, Device: dev, Inode: ino}
+	if err := writeFollowPosition(d.statePath, pos); err != nil {
+		return false, errors.Join(fmt.Errorf("publish replacement checkpoint: %w", err), next.Close())
+	}
+	old := d.file
+	if f.owner != nil {
+		delete(f.owner.identities, [2]uint64{d.position.Device, d.position.Inode})
+		f.owner.identities[[2]uint64{dev, ino}] = f
+	}
+	d.file, d.info, d.position = next, info, pos
+	return true, old.Close()
 }
 
 // appendLine returns retry for a proven refusal, leaving the offset unchanged.

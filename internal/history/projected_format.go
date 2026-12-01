@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"time"
 	"unicode/utf8"
@@ -98,7 +99,20 @@ func (p *projectionState) append(dst []byte, row projectedRow, texts map[string]
 		dst = appendProjectedText(dst, e.Method, texts)
 		dst = appendProjectedText(dst, e.Path, texts)
 	}
-	return appendProjectedText(dst, e.SourceIP, texts)
+	return appendProjectedIP(dst, e.SourceIP, texts)
+}
+
+func appendProjectedIP(dst []byte, value string, texts map[string]uint64) []byte {
+	if addr, err := netip.ParseAddr(value); err == nil && addr.Is4() {
+		var buf [15]byte
+		if string(addr.AppendTo(buf[:0])) == value {
+			// Code 1 is the previously reserved zero text-table ID.
+			ip := addr.As4()
+			dst = append(dst, 1)
+			return append(dst, ip[:]...)
+		}
+	}
+	return appendProjectedText(dst, value, texts)
 }
 
 func appendProjectedText(dst []byte, value string, texts map[string]uint64) []byte {
@@ -171,8 +185,31 @@ func (p *projectInput) signed() int64 {
 	return v
 }
 
-func (p *projectInput) text() string {
+func (p *projectInput) text() string { return p.textCode(p.unsigned()) }
+
+func (p *projectInput) ip() string {
 	code := p.unsigned()
+	if code != 1 {
+		return p.textCode(code)
+	}
+	if len(p.data) < 4 {
+		p.bad = true
+		return ""
+	}
+	ip := netip.AddrFrom4([4]byte(p.data[:4]))
+	p.data = p.data[4:]
+	var buf [15]byte
+	text := ip.AppendTo(buf[:0])
+	if !p.chargeText(len(text)) {
+		return ""
+	}
+	if p.skipText {
+		return "x"
+	}
+	return string(text)
+}
+
+func (p *projectInput) textCode(code uint64) string {
 	if p.bad {
 		return ""
 	}
@@ -262,7 +299,7 @@ func (p *projectionState) decode(in *projectInput, s *segment, next uint64) (pro
 	default:
 		in.bad = true
 	}
-	event.SourceIP = in.text()
+	event.SourceIP = in.ip()
 	if in.bad {
 		return projectedRow{}, corrupt(s.name, "invalid typed projection")
 	}

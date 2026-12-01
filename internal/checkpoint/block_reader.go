@@ -41,6 +41,7 @@ type BlockPosition struct {
 type BlockReader struct {
 	Info       BlockInfo
 	size       int64
+	version    uint32
 	start      BlockPosition
 	dictionary []byte
 	templates  []packedTemplate
@@ -50,6 +51,11 @@ type BlockReader struct {
 // OpenBlock checks the envelope and encoded payload checksum. Call Walk to
 // validate all rows and decoded sizes. The reader owns its dictionary.
 func OpenBlock(b []byte) (BlockReader, error) {
+	var scratch BlockScratch
+	return openBlock(b, &scratch)
+}
+
+func openBlock(b []byte, scratch *BlockScratch) (BlockReader, error) {
 	var r BlockReader
 	if len(b) < blockHeaderSize || len(b) > MaxBlockSize ||
 		binary.LittleEndian.Uint32(b[40:44]) != crc32.Checksum(b[:40], castagnoli) ||
@@ -66,7 +72,8 @@ func OpenBlock(b []byte) (BlockReader, error) {
 		return BlockReader{}, errBlock
 	}
 	r.Info.MinTime, r.Info.MaxTime = lo, hi
-	switch binary.LittleEndian.Uint32(b[:4]) {
+	r.version = binary.LittleEndian.Uint32(b[:4])
+	switch r.version {
 	case rawBlockVersion:
 		r.Info.DecodedSize = len(b)
 	case dictionaryBlockVersion:
@@ -80,7 +87,7 @@ func OpenBlock(b []byte) (BlockReader, error) {
 		}
 		r.start.offset = int64(dictionaryStart + n)
 		r.Info.DictionaryRows = r.Info.Rows
-	case packedBlockVersion:
+	case packedBlockVersion, typedBlockVersion:
 		if len(b) < packedPrefix {
 			return BlockReader{}, errBlock
 		}
@@ -88,9 +95,8 @@ func OpenBlock(b []byte) (BlockReader, error) {
 		if r.Info.DecodedSize <= len(b) {
 			return BlockReader{}, errBlock
 		}
-		var scratch BlockScratch
 		var err error
-		r.templates, r.numbers, r.start.offset, err = openPacked(b, &scratch)
+		r.templates, r.numbers, r.start.offset, err = openPacked(b, r.version == typedBlockVersion, scratch)
 		if err != nil {
 			return BlockReader{}, err
 		}
@@ -129,6 +135,7 @@ type BlockCursor struct {
 	dictionaryRow dictionaryRecord
 	packedID      int
 	packedValues  [packedSlots]uint64
+	typedFields   [packedSlots]PackedField
 	packedLiteral []byte
 	columns       *packedReadColumns
 }
@@ -136,6 +143,9 @@ type BlockCursor struct {
 // RestartBytes bounds the decoded bytes retained by a live cursor. Packed
 // decoding also needs one shared PackedScratchBytes reservation per scan.
 func (r *BlockReader) RestartBytes() uint64 {
+	if r.version == typedBlockVersion {
+		return packedRestartBytes + packedLaneLimit*32 + 3072
+	}
 	if r.templates != nil {
 		return packedRestartBytes + (packedLaneLimit+128)*32 + 2048
 	}
@@ -181,6 +191,10 @@ func (c *BlockCursor) Next(scratch *BlockScratch) (BlockRecord, error) {
 		row, err = c.nextPacked(scratch)
 	} else {
 		row, err = c.nextDictionary(scratch)
+	}
+	if err != nil {
+		// Leave Position at the failed row and reload its restart on a retry.
+		c.restart.rows = 0
 	}
 	c.hasRecord = err == nil
 	return row, err

@@ -32,7 +32,7 @@ func NewDictionaryPublisher(root *os.Root, dir *os.File, budget *Budget) *Publis
 	return p
 }
 
-// NewPackedPublisher enables v3 blocks with a raw fallback for new output.
+// NewPackedPublisher enables typed v4 blocks with a raw fallback for new output.
 func NewPackedPublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
 	p := NewPublisher(root, dir, budget)
 	p.packed = true

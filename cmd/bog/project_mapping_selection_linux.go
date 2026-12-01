@@ -60,9 +60,6 @@ func projectMappingName(id string) string  { return "bog.mapping-" + id }
 func projectMappingStage(id string) string { return "." + projectMappingName(id) + ".tmp" }
 
 func readMappingSelection(v *lockedVolume, id string) (_ httpapi.MappingCandidate, err error) {
-	if err := removeMappingStage(v.root, id); err != nil {
-		return httpapi.MappingCandidate{}, err
-	}
 	f, err := v.root.OpenFile(projectMappingName(id), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return httpapi.MappingCandidate{}, nil
@@ -94,10 +91,6 @@ func readMappingSelection(v *lockedVolume, id string) (_ httpapi.MappingCandidat
 	projector, err := ingest.CompileEventMappings(body)
 	if err != nil {
 		return httpapi.MappingCandidate{}, errors.New("invalid selected OCSF mappings")
-	}
-	// Resolve a publication interrupted after rename but before directory sync.
-	if err := v.dir.Sync(); err != nil {
-		return httpapi.MappingCandidate{}, err
 	}
 	return httpapi.MappingCandidate{JSON: body, Projector: projector}, nil
 }

@@ -46,6 +46,12 @@ func openProjectVolumes(ctx context.Context, primary, extra string, ids []string
 }
 
 func openProjectVolumesWithMappings(ctx context.Context, primary, extra string, ids []string, load projectMappingLoader) (_ *projectStorage, err error) {
+	return openProjectVolumesPreflight(ctx, primary, extra, ids, load, nil)
+}
+
+type projectPreflight func(*projectStorage, map[string]*ingest.EventProjector) error
+
+func openProjectVolumesPreflight(ctx context.Context, primary, extra string, ids []string, load projectMappingLoader, preflight projectPreflight) (_ *projectStorage, err error) {
 	path, err := canonicalVolumePath(primary)
 	if err != nil {
 		return nil, err
@@ -70,9 +76,6 @@ func openProjectVolumesWithMappings(ctx context.Context, primary, extra string, 
 			return nil, err
 		}
 	}
-	if err := a.owner.SyncParent(); err != nil {
-		return nil, fmt.Errorf("sync parent of shared data directory: %w", err)
-	}
 
 	if extra == "" {
 		if err := requireUnregisteredProjectRoot(a.root); err != nil {
@@ -80,6 +83,17 @@ func openProjectVolumesWithMappings(ctx context.Context, primary, extra string, 
 		}
 		projectors, selected, err := s.loadMappingSelections(ids, load)
 		if err != nil {
+			return nil, err
+		}
+		if preflight != nil {
+			if err := preflight(s, projectors); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.finishMappingInspection(ids); err != nil {
+			return nil, err
+		}
+		if err := a.owner.SyncParent(); err != nil {
 			return nil, err
 		}
 		if err := s.openSingleProjects(ctx, ids, projectors); err != nil {
@@ -102,11 +116,22 @@ func openProjectVolumesWithMappings(ctx context.Context, primary, extra string, 
 	}
 	s.additional = b
 	key := projectVolumeKey(ids)
-	membership, err := prepareVolumePair(a, b, key)
+	projectors, selected, err := s.loadMappingSelections(ids, load)
 	if err != nil {
 		return nil, err
 	}
-	projectors, selected, err := s.loadMappingSelections(ids, load)
+	if preflight != nil {
+		if err := preflight(s, projectors); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.finishMappingInspection(ids); err != nil {
+		return nil, err
+	}
+	if err := a.owner.SyncParent(); err != nil {
+		return nil, err
+	}
+	membership, err := prepareVolumePair(a, b, key)
 	if err != nil {
 		return nil, err
 	}
@@ -456,4 +481,21 @@ func writeProjectVolumeCatalog(v *lockedVolume, entries []registeredProject) err
 		return err
 	}
 	return v.dir.Sync()
+}
+
+func (s *projectStorage) finishMappingInspection(ids []string) error {
+	for _, v := range []*lockedVolume{s.primary, s.additional} {
+		if v == nil {
+			continue
+		}
+		for _, id := range ids {
+			if err := removeMappingStage(v.root, id); err != nil {
+				return err
+			}
+		}
+		if err := v.dir.Sync(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

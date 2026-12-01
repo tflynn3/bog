@@ -71,6 +71,9 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	if err := validateProjectFlags(fs, c.projectConfig, c.addr); err != nil {
 		return c, err
 	}
+	if c.upgrade.receipt != "" && c.projectConfig == "" {
+		return c, errors.New("upgrade-receipt requires -project-config")
+	}
 	if c.journalFile != "" && !c.followJournal {
 		return c, errors.New("journal-file requires follow-journal")
 	}

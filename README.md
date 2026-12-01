@@ -6,7 +6,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 
 ## Highlights
 
-- Share a private installation across projects with independent send, search, and export permissions.
+- Share a private installation across projects with independent send, search, and export permissions, and optional per-project write and search concurrency limits.
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart.
 - Import and follow timestamped application log files and Linux journal entries, preserving their original timestamps and lines; assign local sources to projects in shared mode.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors.
@@ -14,7 +14,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats without rebuilding Bog, including per-project mappings in shared mode.
 - Reconstruct an incident across local sources or authorized shared projects in a browser timeline, inspect neighboring raw lines and mapped fields, and download selected entries as an offline HTML report.
-- Inspect database status, search history, and follow newly committed rows in the browser. Shared-mode monitors can view installation status without project access.
+- Inspect database status, search history, and follow newly committed rows in the browser. Shared-mode monitors can view installation status and project admission counters without project access.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
 - Expand a searchable history onto a second local directory while retaining access to older rows.
 - Create and verify a single-directory live backup and restore it on another Linux host; check storage prerequisites and verify a stopped copy before a v1.23.0 upgrade.
@@ -118,7 +118,7 @@ For live backup, verification, and restore on another host, follow the [backup a
 ## Documentation Index
 
 - [HTTP and OCSF API](docs/guides/http-api.md) for request and response contracts
-- [Shared mode](docs/guides/shared-mode.md) for project configuration, permissions, and operational limits
+- [Shared mode](docs/guides/shared-mode.md) for project configuration, permissions, and per-project admission limits
 - [Incident timeline](docs/guides/incident-timeline.md) for browser investigation and matching rules
 - [Source following](docs/guides/source-following.md) for application files and Linux journals
 - [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters; [local mappings](docs/guides/ocsf-mappings.md) for custom formats

@@ -54,5 +54,6 @@ Curl prompts for the password. Configure the account as shown in the [shared-mod
 | `filesystem_available_bytes` | Available space on the shared data filesystem, or `null` when unavailable. |
 | `resident_memory_bytes` | Process resident memory, or `null` when unavailable. |
 | `resident_memory_budget_bytes` | Configured process memory budget. |
+| `project_limits` | Per-project write and search limits, in-flight operations, limit state, and refusal counts. |
 
-These are installation-wide observations, not per-project measurements. Shared mode does not expose standalone `/metrics`, `/ready`, or `/checkpointz`.
+The readiness and resource measurements are installation-wide. `project_limits` is keyed by project ID; each `writes` and `searches` object has `limit`, `in_flight`, `at_limit`, and `refused`. A null limit means uncapped, and refusal counts reset on restart. See [per-project concurrency limits](shared-mode.md#per-project-concurrency-limits) for configuration and 429 responses. Shared mode does not expose standalone `/metrics`, `/ready`, or `/checkpointz`.

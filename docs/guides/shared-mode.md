@@ -12,6 +12,7 @@ umask 077
 cat > projects.json <<'JSON'
 {
   "projects": ["operations"],
+  "project_options": {"operations": {"write_concurrency": 2, "search_concurrency": 4}},
   "accounts": {
     "collector": {"password": "replace-collector-secret", "grants": {"operations": ["send"]}},
     "analyst": {"password": "replace-analyst-secret", "grants": {"operations": ["search", "export"]}},
@@ -54,6 +55,21 @@ Open <http://127.0.0.1:8080/> and sign in as an account with search permission t
 Use `project_options` in the same configuration file to assign local application files and journals to individual projects. Each follower writes to its project's history and keeps its checkpoint with that project. See [source following](source-following.md#assign-sources-to-shared-projects) for a configuration example, input requirements, and recovery guidance.
 
 A project can also set `"ocsf_mappings": "/path/to/mappings.json"` in its options. The rules apply to that project's retained and incoming rows; other projects use their own mappings or built-in projections. See [local OCSF mappings](ocsf-mappings.md) for the file format and restart behavior.
+
+## Per-project concurrency limits
+
+The optional `write_concurrency` and `search_concurrency` members of a project's `project_options` limit simultaneous operations for that project. The example above sets both. Omit either member to leave that project uncapped for that operation; an explicit zero is invalid. Changes take effect after restart.
+
+| Option | Accepted value | Operations counted |
+| --- | --- | --- |
+| `write_concurrency` | Integer from 1 to 3 | Project HTTP ingest and local file and journal follower appends. |
+| `search_concurrency` | Positive integer less than both `-query-concurrency` and 64 | Project raw and event searches, exports, timelines, Watch and reports. |
+
+The default `-query-concurrency` is 8, so the largest valid search limit with the default is 7. These caps leave room for other projects but do not reserve capacity: all projects still share global admission and storage resources. A cross-project timeline or report must acquire a search slot for every authorized project it scans; if any is full, the request is refused and the acquired slots are released. Slots remain held through response delivery.
+
+At a project cap, HTTP returns 429 with `application/problem+json` and detail `Project write limit reached.` or `Project search limit reached.` A refused ingest has not been appended; retry with backoff. Followers wait and retry when their project's write cap is full. Other resource limits can still produce 503 responses; see [ingest retries](../ingest-retries.md) and [query admission](../query-admission.md).
+
+A monitor can inspect `project_limits` in `GET /statusz` or the shared status panel. Each project has `writes` and `searches` objects with `limit` (`null` when uncapped), `in_flight`, `at_limit`, and `refused`. Counts are process-local and reset on restart. See [monitoring](monitoring.md#shared-installation-status).
 
 ## Operational limits
 

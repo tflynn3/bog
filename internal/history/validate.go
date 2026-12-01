@@ -17,6 +17,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	var total uint64
 	builder := segmentIndexBuilder{
 		dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector, cache: options.eventCache,
+		eventDir: options.eventDir,
 	}
 	// Each admitted generation keeps at most 4 MiB of filter bits. Divide
 	// the allowance among its segments, keeping retired generations independent.
@@ -94,10 +95,7 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if event, ok := b.projector.Project(string(line)); ok {
-				offset, skip := pos.Coordinates()
-				b.postings = event.AppendPostings(b.postings, row.Time, row.Ordinal, offset, skip, 0)
-			}
+			b.addEvent(pos, row, line)
 		}
 		s.first = min(s.first, key.Ordinal)
 		s.last = max(s.last, key.Ordinal)

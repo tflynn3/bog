@@ -31,11 +31,13 @@ type projectStorage struct {
 	projects            []*projectStorageHandle
 	fatal               chan error
 	capture             sync.RWMutex
+	mappingBuilds       *projectMappingBuilds
 }
 
 type projectStorageHandle struct {
 	*servingStorage
 	capture *sync.RWMutex
+	mapping *projectMappingController
 }
 
 func (p *projectStorageHandle) Append(payload []byte, rows []store.Row) error {
@@ -58,21 +60,22 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 	if err := cfg.validateSearchConcurrency(c.queryConcurrency); err != nil {
 		return err
 	}
-	var projectors map[string]*ingest.EventProjector
 	var mappings map[string][]byte
-	if load != nil {
-		projectors, mappings, err = load(cfg)
-		if err != nil {
-			return err
-		}
-	} else {
-		for _, options := range cfg.options {
-			if options.OCSFMappings != "" {
-				return errors.New("project OCSF mappings require a projector loader")
+	storage, err := openProjectVolumesWithMappings(ctx, c.dir, c.additionalDir, cfg.ids, func(ids []string) (map[string]*ingest.EventProjector, error) {
+		if load == nil {
+			for _, id := range ids {
+				if cfg.options[id].OCSFMappings != "" {
+					return nil, errors.New("project OCSF mappings require a projector loader")
+				}
 			}
+			return nil, nil
 		}
-	}
-	storage, err := openProjectVolumes(ctx, c.dir, c.additionalDir, cfg.ids, projectors)
+		defaults := cfg
+		defaults.ids = ids
+		projectors, data, err := load(defaults)
+		mappings = data
+		return projectors, err
+	})
 	if err != nil {
 		return err
 	}
@@ -121,6 +124,7 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 		projects[id] = httpapi.ProjectHandlers{
 			API: api, Tail: liveHandler(live, project.active.wal),
 			WriteAdmission: writes[id], SearchAdmission: searches[id],
+			MappingController: project.mapping,
 		}
 	}
 	var backups http.Handler
@@ -182,6 +186,7 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 		wait:        follow.wait,
 		drainFailed: func() error { return nil },
 		stop: func() {
+			storage.mappingBuilds.stop()
 			stopBackups()
 			follow.stop()
 			stopLive()
@@ -214,8 +219,8 @@ func projectStorageBudget(owners int, paired bool) *checkpoint.Budget {
 	if paired {
 		captures *= 2
 	}
-	// Each owner needs a baseline generation, a maintenance reader, and
-	// space for one installation backup reader.
+	// Each owner needs a baseline generation, a maintenance or mapping
+	// build reader, and space for one installation backup reader.
 	return checkpoint.NewBudget(checkpoint.Limits{
 		checkpoint.StagingBytes:      4 << 30,
 		checkpoint.ReplayTailBytes:   wal.MaxTailBytes,
@@ -258,6 +263,12 @@ func openPrivateProjectDirectory(parent *os.File, name string, create bool) (_ *
 }
 
 func (s *projectStorage) close(ctx context.Context) error {
+	if s.mappingBuilds != nil {
+		s.mappingBuilds.stop()
+		if err := s.mappingBuilds.join(ctx); err != nil {
+			return err
+		}
+	}
 	var err error
 	for _, project := range s.projects {
 		if project.active != nil {

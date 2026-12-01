@@ -145,8 +145,10 @@ func (l *Log) captureLocked() *Capture {
 	f := l.captures
 	f.mu.Lock()
 	f.refs++
+	events := f.events
+	events.retain()
 	f.mu.Unlock()
-	return &Capture{lease: &captureLease{file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds, events: f.events}}
+	return &Capture{lease: &captureLease{file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds, events: events}}
 }
 
 // Cutoff locates an exact whole-frame boundary in the captured tail.
@@ -282,7 +284,7 @@ func (c *Capture) Release() error {
 		return nil
 	}
 	c.lease.released = true
-	return f.releaseLocked()
+	return errors.Join(f.releaseLocked(), c.lease.events.close())
 }
 
 // ScanBounds observes the current index bounds without taking a file pin.

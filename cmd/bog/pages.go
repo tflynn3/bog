@@ -16,6 +16,7 @@ import (
 	"bog/internal/checkpoint"
 	"bog/internal/history"
 	"bog/internal/httpapi"
+	"bog/internal/ingest"
 	"bog/internal/store"
 	"bog/internal/wal"
 )
@@ -37,13 +38,14 @@ func scanBound(limit, frame, line int) uint64 {
 
 type retainedView struct {
 	recoveryView
-	tail     *wal.Capture
-	reader   *history.Reader
-	refs     int
-	released bool
-	id       string
-	original *retainedView
-	offset   uint64 // Original member's frozen ordinal boundary.
+	tail      *wal.Capture
+	reader    *history.Reader
+	projector *ingest.EventProjector
+	refs      int
+	released  bool
+	id        string
+	original  *retainedView
+	offset    uint64 // Original member's frozen ordinal boundary.
 }
 
 func (v *retainedView) close() error {
@@ -72,7 +74,8 @@ func (s *retained) pinLocked(ctx context.Context) (view *retainedView, err error
 		if err != nil {
 			return errors.Join(err, tail.Release())
 		}
-		view = &retainedView{recoveryView: recoveryView{s: s, input: tail, point: point, name: s.manifest}, tail: tail, reader: reader}
+		view = &retainedView{recoveryView: recoveryView{s: s, input: tail, point: point, name: s.manifest},
+			tail: tail, reader: reader, projector: s.projector}
 		return nil
 	})
 	return view, err

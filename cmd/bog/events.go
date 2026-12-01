@@ -23,16 +23,16 @@ var (
 // a time. Include heap growth, run closures, per-record WAL JSON decoding,
 // retained restart storage, and response encoder scratch. Encoded output has
 // its own HTTP reservation.
-func (s *retained) eventScanBound(frames, segments, rowBytes, lineBytes int) uint64 {
+func eventScanBound(projector *ingest.EventProjector, frames, segments, rowBytes, lineBytes int) uint64 {
 	return (1 << 20) + uint64(frames+segments)*768 + uint64(rowBytes)*8 + uint64(lineBytes)*2 +
-		s.projector.ScanScratchBytes()
+		projector.ScanScratchBytes()
 }
 
 func (s *retained) EventScanBytes(req httpapi.EventRequest) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	frames, rowBytes := s.wal.EventScanStats()
-	return s.eventScanBound(frames, s.current.EventSegments, rowBytes, s.current.MaxLineBytes)
+	return eventScanBound(s.projector, frames, s.current.EventSegments, rowBytes, s.current.MaxLineBytes)
 }
 
 func (s *retained) EventAvailability() error {
@@ -72,7 +72,7 @@ func openRetainedEvents(ctx context.Context, req httpapi.EventRequest, work *sto
 func (v *retainedView) eventScanBytes() uint64 {
 	frames, rowBytes := v.tail.EventScanStats()
 	g := v.reader.Generation()
-	n := v.s.eventScanBound(frames, g.EventSegments, rowBytes, g.MaxLineBytes)
+	n := eventScanBound(v.projector, frames, g.EventSegments, rowBytes, g.MaxLineBytes)
 	if v.original != nil {
 		n += v.original.eventScanBytes()
 	}
@@ -138,7 +138,7 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		if err != nil {
 			return err
 		}
-		event, ok, err := c.owner.projector.ProjectWithWork(row.Line, work)
+		event, ok, err := c.view.projector.ProjectWithWork(row.Line, work)
 		if err != nil {
 			return err
 		}

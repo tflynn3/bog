@@ -122,92 +122,106 @@ func (s *retained) startMaintenance(manual bool) {
 			if ctx.Err() != nil {
 				return
 			}
-			recovering := !s.EventIndexReady()
-			if !tick && (s.startupPin || recovering) {
-				continue
-			}
-			if recovering && !s.historical {
-				var fs syscall.Statfs_t
-				// Storage keeps dir open until the maintenance worker drains.
-				if err := syscall.Fstatfs(int(s.dir.Fd()), &fs); err != nil {
-					s.fatal <- fmt.Errorf("stat filesystem for event index recovery: %w", err)
-					return
-				}
-				if fs.Bavail <= 2 {
-					// Pin promotion and the event spool both allocate blocks.
-					// Keep the lock-backed pin until there's room to retry.
-					continue
-				}
-			}
-			if s.startupPin {
-				promoted, err := s.catalog.PromoteStartupPin(ctx)
-				if err != nil {
-					if err != ctx.Err() {
-						s.fatal <- fmt.Errorf("promote startup history pin: %w", err)
-					}
-					return
-				}
-				if !promoted && !s.historical {
-					continue
-				}
-				s.startupPin = !promoted
-			}
-			if !s.startupPin && len(s.startupRetired) != 0 {
-				if err := s.reclaimStartup(ctx); err != nil {
-					if errors.Is(err, syscall.EWOULDBLOCK) {
-						continue
-					}
-					if err != ctx.Err() {
-						s.fatal <- fmt.Errorf("reclaim startup history: %w", err)
-					}
-					return
-				}
-			}
-			if err := s.reclaim(ctx); err != nil && ctx.Err() == nil && !(s.historical && errors.Is(err, syscall.EWOULDBLOCK)) {
-				log.Printf("reclaim retained history: %v", err)
-			}
-			if recovering {
-				switch err := s.rebuildEventIndex(ctx); {
-				case err == nil:
-				case err == ctx.Err():
-					return
-				case errors.Is(err, wal.ErrEventIndexNoSpace):
-					// Space may still be exhausted. Wait a full interval even
-					// if a tick arrived while building the discarded spool.
-					ticker.Reset(maintenanceInterval)
-				default:
-					s.fatal <- fmt.Errorf("rebuild WAL event index: %w", err)
-					return
-				}
-			}
-			job := s.nextCompaction(ctx, manual)
-			if job.cutoff == 0 {
-				continue
-			}
-			err := s.compact(ctx, job)
-			s.mu.Lock()
-			if s.requested == job.cutoff {
-				s.running = false
-				s.failed = err
-			}
-			s.mu.Unlock()
-			if err == nil {
-				s.progressMu.Lock()
-				close(s.progress)
-				s.progress = make(chan struct{})
-				s.progressMu.Unlock()
-				s.signalMaintenance()
-				continue
-			}
-			if errors.Is(err, wal.ErrUncertain) {
-				s.fatal <- fmt.Errorf("retained authority requires recovery: %w", err)
+			if !s.maintain(ctx, manual, tick, ticker) {
 				return
-			}
-			if ctx.Err() == nil {
-				log.Printf("advance retained history: %v", err)
 			}
 		}
 	}()
+}
+
+// Maintenance and mapping builds share ownership of the raw generation and
+// tail layout. The gate does not cover ingestion or query capture.
+func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time.Ticker) bool {
+	s.maintenance.Lock()
+	defer s.maintenance.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	recovering := !s.EventIndexReady()
+	if !tick && (s.startupPin || recovering) {
+		return true
+	}
+	if recovering && !s.historical {
+		var fs syscall.Statfs_t
+		// Storage keeps dir open until the maintenance worker drains.
+		if err := syscall.Fstatfs(int(s.dir.Fd()), &fs); err != nil {
+			s.fatal <- fmt.Errorf("stat filesystem for event index recovery: %w", err)
+			return false
+		}
+		if fs.Bavail <= 2 {
+			// Pin promotion and the event spool both allocate blocks.
+			// Keep the lock-backed pin until there's room to retry.
+			return true
+		}
+	}
+	if s.startupPin {
+		promoted, err := s.catalog.PromoteStartupPin(ctx)
+		if err != nil {
+			if err != ctx.Err() {
+				s.fatal <- fmt.Errorf("promote startup history pin: %w", err)
+			}
+			return false
+		}
+		if !promoted && !s.historical {
+			return true
+		}
+		s.startupPin = !promoted
+	}
+	if !s.startupPin && len(s.startupRetired) != 0 {
+		if err := s.reclaimStartup(ctx); err != nil {
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				return true
+			}
+			if err != ctx.Err() {
+				s.fatal <- fmt.Errorf("reclaim startup history: %w", err)
+			}
+			return false
+		}
+	}
+	if err := s.reclaim(ctx); err != nil && ctx.Err() == nil && !(s.historical && errors.Is(err, syscall.EWOULDBLOCK)) {
+		log.Printf("reclaim retained history: %v", err)
+	}
+	if recovering {
+		switch err := s.rebuildEventIndex(ctx); {
+		case err == nil:
+		case err == ctx.Err():
+			return false
+		case errors.Is(err, wal.ErrEventIndexNoSpace):
+			// Space may still be exhausted. Wait a full interval even
+			// if a tick arrived while building the discarded spool.
+			ticker.Reset(maintenanceInterval)
+		default:
+			s.fatal <- fmt.Errorf("rebuild WAL event index: %w", err)
+			return false
+		}
+	}
+	job := s.nextCompaction(ctx, manual)
+	if job.cutoff == 0 {
+		return true
+	}
+	err := s.compact(ctx, job)
+	s.mu.Lock()
+	if s.requested == job.cutoff {
+		s.running = false
+		s.failed = err
+	}
+	s.mu.Unlock()
+	if err == nil {
+		s.progressMu.Lock()
+		close(s.progress)
+		s.progress = make(chan struct{})
+		s.progressMu.Unlock()
+		s.signalMaintenance()
+		return true
+	}
+	if errors.Is(err, wal.ErrUncertain) {
+		s.fatal <- fmt.Errorf("retained authority requires recovery: %w", err)
+		return false
+	}
+	if ctx.Err() == nil {
+		log.Printf("advance retained history: %v", err)
+	}
+	return true
 }
 
 func (s *retained) nextCompaction(ctx context.Context, manual bool) compactionJob {
@@ -282,7 +296,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	var pruneUnselectedIndexes bool
 	defer func() {
 		if pruneUnselectedIndexes {
-			err = errors.Join(err, history.PruneEventIndexes(context.WithoutCancel(ctx), s.dir))
+			err = errors.Join(err, s.pruneEventIndexes(context.WithoutCancel(ctx)))
 		}
 	}()
 	// Explicit observation schedules small replacements in a bounded window
@@ -388,7 +402,7 @@ func (s *retained) reclaim(ctx context.Context) error {
 		if err := s.finishPublicationCleanup(ctx); err != nil {
 			return err
 		}
-		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
+		if err := s.pruneEventIndexes(ctx); err != nil {
 			return err
 		}
 		s.cleanupPending = false
@@ -423,7 +437,7 @@ func (s *retained) reclaim(ctx context.Context) error {
 				return err
 			}
 		}
-		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
+		if err := s.pruneEventIndexes(ctx); err != nil {
 			return err
 		}
 		if err := s.dir.Sync(); err != nil {
@@ -440,11 +454,15 @@ func (s *retained) reclaim(ctx context.Context) error {
 	return nil
 }
 
+func (s *retained) pruneEventIndexes(ctx context.Context) error {
+	return errors.Join(history.PruneEventIndexes(ctx, s.dir), s.catalog.PruneMappingEvents(ctx, s.dir))
+}
+
 func (s *retained) reclaimStartup(ctx context.Context) error {
 	if err := s.reclaimRecoveredGenerations(ctx, s.startupRetired); err != nil {
 		return err
 	}
-	if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
+	if err := s.pruneEventIndexes(ctx); err != nil {
 		return err
 	}
 	s.startupRetired = nil

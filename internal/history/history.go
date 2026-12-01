@@ -68,6 +68,7 @@ type Catalog struct {
 	events     bool
 	projector  *ingest.EventProjector
 	eventCache func() (*os.File, error)
+	mapping    mappingEvents // current generation's runtime event index, under mu
 }
 
 type generation struct {
@@ -182,7 +183,13 @@ func (c *Catalog) acquire(ctx context.Context, id *GenerationID, deadline time.T
 		}
 	}
 	g.refs.Add(1)
-	return &Reader{gen: g, info: g.info, deadline: deadline, charge: charge}, nil
+	info := g.info
+	mapping := c.mapping
+	if mapping.cache != nil {
+		mapping.cache.retain()
+		info.EventSegments = mapping.count
+	}
+	return &Reader{gen: g, info: info, deadline: deadline, charge: charge, mapping: mapping}, nil
 }
 
 // Close retires the current generation and prevents further replacement. It
@@ -193,11 +200,13 @@ func (c *Catalog) Close() error {
 	c.mu.Lock()
 	c.closed = true
 	g := c.current
+	mapping := c.mapping
 	c.current = nil
+	c.mapping = mappingEvents{}
 	c.mu.Unlock()
 	if g != nil {
 		c.trackRetired(g)
-		return g.release()
+		return errors.Join(g.release(), mapping.cache.release())
 	}
 	return nil
 }
@@ -210,6 +219,7 @@ type Reader struct {
 	info     Generation
 	deadline time.Time
 	charge   *checkpoint.Reservation
+	mapping  mappingEvents
 }
 
 // Generation returns information about the pinned snapshot.
@@ -219,13 +229,15 @@ func (r *Reader) Generation() Generation { return r.info }
 func (r *Reader) Close() error {
 	r.mu.Lock()
 	g, charge := r.gen, r.charge
+	mapping := r.mapping
 	r.gen, r.charge = nil, nil
+	r.mapping = mappingEvents{}
 	r.mu.Unlock()
 	if charge != nil {
 		defer charge.Release()
 	}
 	if g != nil {
-		return g.release()
+		return errors.Join(g.release(), mapping.cache.release())
 	}
 	return nil
 }

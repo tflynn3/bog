@@ -134,9 +134,13 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	if err := checkpoint.CheckPublication(dir); err != nil {
 		return Generation{}, false, err
 	}
-	next, _, err := loadGeneration(ctx, dir, name, validationOptions{
+	options := validationOptions{
 		search: true, events: c.events, projector: c.projector, eventCache: c.eventCache,
-	})
+	}
+	if cache := c.mapping.cache; cache != nil {
+		options.eventDir, options.eventCache = cache.dir, nil
+	}
+	next, _, err := loadGeneration(ctx, dir, name, options)
 	if err != nil {
 		return Generation{}, false, err
 	}
@@ -164,6 +168,10 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	r.catalog, r.charge = nil, nil
 	prev := c.current
 	c.current = next
+	if c.mapping.cache != nil {
+		c.mapping.segments = nil // The successor's sidecars were loaded during validation.
+		c.mapping.count = next.info.EventSegments
+	}
 	installed = true
 	c.mu.Unlock()
 	if prev != nil {

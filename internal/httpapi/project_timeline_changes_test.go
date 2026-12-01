@@ -47,17 +47,26 @@ func TestPatternChangeWindows(t *testing.T) {
 
 func TestClassifyPatternChange(t *testing.T) {
 	for _, tc := range []struct {
+		name               string
 		baseline, incident uint64
 		want               PatternChangeKind
 	}{
-		{0, 4, ""}, {0, 5, patternChangeNew}, {1, 5, ""}, {1, 6, patternChangeRising},
-		{3, 8, ""}, {3, 9, patternChangeRising}, {7, 0, ""},
-		{math.MaxUint64 / 3, math.MaxUint64, patternChangeRising},
-		{math.MaxUint64/3 + 1, math.MaxUint64, ""}, {math.MaxUint64, 5, ""},
+		{"new below floor", 0, 4, ""},
+		{"new at floor", 0, 5, patternChangeNew},
+		{"rising below floor", 1, 4, ""},
+		{"rising at floor", 1, 5, patternChangeRising},
+		{"rising below ratio", 2, 5, ""},
+		{"rising at ratio", 2, 6, patternChangeRising},
+		{"no incident matches", 7, 0, ""},
+		{"maximum incident at ratio", math.MaxUint64 / 3, math.MaxUint64, patternChangeRising},
+		{"maximum incident below ratio", math.MaxUint64/3 + 1, math.MaxUint64, ""},
+		{"maximum baseline", math.MaxUint64, 5, ""},
 	} {
-		if got := classifyPatternChange(tc.baseline, tc.incident); got != tc.want {
-			t.Errorf("baseline %d incident %d: got %q, want %q", tc.baseline, tc.incident, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyPatternChange(tc.baseline, tc.incident); got != tc.want {
+				t.Errorf("baseline %d incident %d: got %q, want %q", tc.baseline, tc.incident, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -174,7 +183,7 @@ func (e *changesTestEvidence) Prepare(results []*PatternChange, work *store.Quer
 		e.t.Fatalf("expected timestamp ties ordered by project and first ordinals, got %+v", projects)
 	}
 	rising := results[1]
-	if rising.Baseline != 1 || rising.Incident != 6 || len(rising.Projects) != 2 ||
+	if rising.Baseline != 2 || rising.Incident != 6 || len(rising.Projects) != 2 ||
 		rising.Projects[0].ID != "a" || rising.Projects[1].ID != "b" || !rising.Projects[1].First.Time.IsZero() {
 		e.t.Fatalf("expected baseline-only project after the first sightings, got %+v", rising)
 	}
@@ -195,6 +204,7 @@ func TestPatternChangesMergeAndEvidence(t *testing.T) {
 	b.append(60, "evict cache id=one")
 	b.append(61, "evict cache id=two")
 	b.append(0, "retry fetch id=baseline")
+	b.append(59, "retry fetch id=baseline")
 	for range 6 {
 		a.append(70, "retry fetch id=duplicate")
 		hidden.append(0, "evict cache id=secret")
@@ -219,6 +229,8 @@ func TestPatternChangesMergeAndEvidence(t *testing.T) {
 		body := out.Body.String()
 		if out.Code != 200 || strings.Count(body, `class="pattern-change"`) != 2 ||
 			!strings.Contains(body, `<dt>Baseline</dt><dd>0</dd>`) || !strings.Contains(body, `<dt>Incident</dt><dd>5</dd>`) ||
+			!strings.Contains(body, `First seen in <strong>a</strong> at <time datetime="2026-01-02T00:01:00Z">2026-01-02T00:01:00Z</time>`) ||
+			!strings.Contains(body, `First seen in <strong>a</strong> at <time datetime="2026-01-02T00:01:10Z">2026-01-02T00:01:10Z</time>`) ||
 			strings.Contains(body, "low volume") || strings.Contains(body, "example") || strings.Contains(body, `data-project="c"`) {
 			t.Fatalf("comparison = %d %s", out.Code, body)
 		}

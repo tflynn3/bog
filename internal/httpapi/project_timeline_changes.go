@@ -199,9 +199,11 @@ func (c *patternChangeComparison) add(id string, row TimelineWatchRow, capture T
 
 func classifyPatternChange(baseline, incident uint64) PatternChangeKind {
 	switch {
-	case baseline == 0 && incident >= 5:
+	case incident < 5:
+		return ""
+	case baseline == 0:
 		return patternChangeNew
-	case baseline > 0 && incident/3 >= baseline && incident-baseline >= 5:
+	case incident/3 >= baseline:
 		return patternChangeRising
 	default:
 		return ""

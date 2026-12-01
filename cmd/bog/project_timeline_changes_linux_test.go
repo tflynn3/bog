@@ -45,7 +45,7 @@ func TestSharedTimelinePatternChangesAfterRestart(t *testing.T) {
 	// Send the incident before the baseline, and append each batch in
 	// descending event-time order. Both windows contain 500 rows per project.
 	for _, id := range []string{"a", "b"} {
-		rising, fresh, first := 4, 3, 62
+		rising, fresh, first := 3, 3, 62
 		if id == "b" {
 			rising, fresh, first = 2, 2, 61
 		}
@@ -56,10 +56,13 @@ func TestSharedTimelinePatternChangesAfterRestart(t *testing.T) {
 			switch {
 			case i < fresh:
 				incident[i] = projectDownloadRow(first+fresh-1-i, fmt.Sprintf("cache evicted shard=%d", i))
-			case i < fresh+3*rising:
+				if id == "b" && i == fresh-1 {
+					incident[i].TS = incident[i].TS.Add(123456789 * time.Nanosecond)
+				}
+			case i < fresh+rising:
 				incident[i] = projectDownloadRow(60, "retry fetch id=same")
 			}
-			if i < rising {
+			if i == 0 {
 				baseline[i] = projectDownloadRow(0, "retry fetch id=same")
 			}
 		}
@@ -71,8 +74,8 @@ func TestSharedTimelinePatternChangesAfterRestart(t *testing.T) {
 	ingestSharedTimelineRows(t, client, "c", projectDownloadRow(0, "cache evicted shard=private"))
 	waitForSharedChangesCheckpoint(t, dir, "a", "b")
 
-	// Keep matches on both sides of the retained checkpoint boundary. The
-	// row at the exclusive end would change the result if counted.
+	// The tail contributes the sixth incident match for Rising. The row at
+	// the exclusive end would change the New total if counted.
 	ingestSharedTimelineRows(t, client, "a", projectDownloadRow(65, "retry fetch id=same"),
 		projectDownloadRow(120, "cache evicted shard=end"))
 	read := func() string {
@@ -82,7 +85,9 @@ func TestSharedTimelinePatternChangesAfterRestart(t *testing.T) {
 	before := read()
 	p.stop(t)
 	p = start()
+	started := time.Now()
 	after := read()
+	t.Logf("first comparison after restart with default budgets: %s", time.Since(started))
 	p.stop(t)
 	if before != after {
 		t.Fatal("comparison changed after restart with no intervening appends")
@@ -92,8 +97,8 @@ func TestSharedTimelinePatternChangesAfterRestart(t *testing.T) {
 	if len(results) != 2 || results[0][1] != "New" || results[1][1] != "Rising" {
 		t.Fatalf("expected one New and one Rising result, got %v", results)
 	}
-	assertSharedChangesSummary(t, results[0][2], "cache evicted", "0", "5", "b", "a")
-	assertSharedChangesSummary(t, results[1][2], "retry fetch", "6", "19", "a", "b")
+	assertSharedChangesSummary(t, results[0][2], "cache evicted", "0", "5", "b", "a", "2026-01-02T00:01:01.123456789Z")
+	assertSharedChangesSummary(t, results[1][2], "retry fetch", "2", "6", "a", "b", "2026-01-02T00:01:00Z")
 }
 
 func waitForSharedChangesCheckpoint(t *testing.T, dir string, projects ...string) {
@@ -126,14 +131,16 @@ func waitForSharedChangesCheckpoint(t *testing.T, dir string, projects ...string
 	}
 }
 
-func assertSharedChangesSummary(t *testing.T, finding, label, baseline, incident, first, second string) {
+func assertSharedChangesSummary(t *testing.T, finding, label, baseline, incident, first, second, ts string) {
 	t.Helper()
 	firstAt := strings.Index(finding, `data-project="`+first+`"`)
 	secondAt := strings.Index(finding, `data-project="`+second+`"`)
+	sighting := fmt.Sprintf(`First seen in <strong>%s</strong> at <time datetime="%s">%s</time>`, first, ts, ts)
+	sightingAt := strings.Index(finding, sighting)
 	if !strings.Contains(finding, "<code>"+label) ||
 		!strings.Contains(finding, "<dt>Baseline</dt><dd>"+baseline+"</dd>") ||
 		!strings.Contains(finding, "<dt>Incident</dt><dd>"+incident+"</dd>") ||
-		firstAt < 0 || secondAt <= firstAt || strings.Contains(finding, `data-project="c"`) {
+		sightingAt < 0 || firstAt <= sightingAt || secondAt <= firstAt || strings.Contains(finding, `data-project="c"`) {
 		t.Fatalf("unexpected %s summary: %s", label, finding)
 	}
 }
@@ -166,7 +173,7 @@ func TestSharedTimelinePatternChangesBrowser(t *testing.T) {
 	for range 2 {
 		ingestSharedTimelineRows(t, client, "b", projectDownloadRow(0, "worker retry # state=waiting"))
 	}
-	duplicates := make([]store.Row, 7)
+	duplicates := make([]store.Row, 6)
 	for i := range duplicates {
 		duplicates[i] = projectDownloadRow(75, "worker retry # state=waiting")
 	}
@@ -218,10 +225,16 @@ with sync_playwright() as pw:
             expect(fresh.locator("code").locator("*")).to_have_count(0)
             expect(fresh.locator("dd")).to_have_text(["0", "5"])
             expect(fresh.get_by_role("rowheader")).to_have_text(["a", "b"])
-            expect(fresh.locator("time")).to_have_text(["2026-01-02T00:01:00Z"] * 2)
-            expect(rising.locator("dd")).to_have_text(["2", "7"])
+            expect(fresh.locator("table time")).to_have_text(["2026-01-02T00:01:00Z"] * 2)
+            expect(rising.locator("dd")).to_have_text(["2", "6"])
             expect(rising.get_by_role("rowheader")).to_have_text(["a", "b"])
-            expect(rising.locator("time")).to_have_text(["2026-01-02T00:01:15Z"])
+            expect(rising.locator("table time")).to_have_text(["2026-01-02T00:01:15Z"])
+            for finding, kind, ts in [(fresh, "New", "2026-01-02T00:01:00Z"),
+                                      (rising, "Rising", "2026-01-02T00:01:15Z")]:
+                expect(finding).to_have_attribute("data-kind", kind)
+                sighting = finding.locator(".pattern-change-first-sighting")
+                expect(sighting).to_have_text(f"First seen in a at {ts}")
+                expect(sighting.locator("time")).to_have_attribute("datetime", ts)
             assert page.evaluate("document.documentElement.scrollWidth") == width
             assert not errors, (width, errors)
             if artifact_dir is not None and artifact_dir.is_dir():

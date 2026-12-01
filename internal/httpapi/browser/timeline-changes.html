@@ -16,6 +16,8 @@
     .pattern-change-totals { display: flex; flex-wrap: wrap; gap: .4rem 1.25rem; margin: .5rem 0; }
     .pattern-change-totals div { display: flex; gap: .4rem; }
     .pattern-change-totals dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+    .pattern-change-first-sighting { margin: .5rem 0 .75rem; }
+    .pattern-change-first-sighting time { display: inline-block; max-width: 100%; }
     .pattern-change table { table-layout: fixed; margin-bottom: 0; font-size: .875rem; }
     .pattern-change table th { overflow-wrap: anywhere; }
     .pattern-change .first-sighting { width: 42%; }
@@ -53,6 +55,9 @@
         <div><dt>Baseline</dt><dd>{{.Baseline}}</dd></div>
         <div><dt>Incident</dt><dd>{{.Incident}}</dd></div>
       </dl>
+      {{$first := index .Projects 0}}
+      {{$ts := $first.First.Time.Format "2006-01-02T15:04:05.999999999Z07:00"}}
+      <p class="pattern-change-first-sighting">First seen in <strong>{{$first.ID}}</strong> at <time datetime="{{$ts}}">{{$ts}}</time></p>
       <table aria-label="Project contributions">
         <thead>
           <tr><th scope="col">Project</th><th scope="col">Baseline</th><th scope="col">Incident</th><th scope="col" class="first-sighting">First incident match</th></tr>

@@ -7,65 +7,122 @@
   <title>Patterns · Bog</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/ui/style.css">
+  <style>
+    main > nav { margin-bottom: 1rem; }
+    #pattern-search-form .event-filters { display: grid; gap: 1rem; width: 100%; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    @media (max-width: 40rem) {
+      #pattern-search-form .event-filters { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
 </head>
 <body>
 <main>
   <nav><a href="{{.Prefix}}/">Bog home</a></nav>
   <h1>Patterns</h1>
-  <p>Explore recurring patterns and inferred fields from your logs.</p>
-  <section aria-labelledby="pattern-search-heading">
-    <h2 id="pattern-search-heading">Search inferred fields</h2>
+  <section>
+    {{if .Patterns}}
+    <h2>{{if .HasFields}}Search inferred fields{{else}}Search patterns{{end}}</h2>
     <form id="pattern-search-form" method="get" action="{{.Prefix}}/patterns">
       <div class="event-filters">
         <label>Start (UTC) <input name="start" value="{{.Start}}" placeholder="2026-01-02T00:00:00Z" required></label>
         <label>End (UTC) <input name="end" value="{{.End}}" placeholder="2026-01-02T00:01:00Z" required></label>
-        <label>Limit <input name="limit" type="number" min="1" value="{{.Limit}}"></label>
+        <label>Limit <input name="limit" type="number" min="1" max="1000" value="{{.Limit}}" required></label>
         <label>Pattern
           <select name="pattern">
             <option value="">All patterns</option>
             {{range .Patterns}}<option value="{{.ID}}"{{if eq .ID $.Pattern}} selected{{end}}>{{.Label}}</option>{{end}}
           </select>
         </label>
+        {{if .HasFields}}
         <label>Inferred field
-          <select name="field">
+          <select name="field"{{if not .PatternHasFields}} disabled{{end}}>
             <option value="">Any field</option>
-            {{range .Patterns}}{{$pattern := .}}<optgroup label="{{.Label}}">
-              {{range .Fields}}<option value="{{.ID}}"{{if and (eq $pattern.ID $.Pattern) (eq .ID $.Field)}} selected{{end}}>{{.Label}} ({{.Type}}, inferred)</option>{{end}}
-            </optgroup>{{end}}
+            {{range .Patterns}}{{if .Fields}}{{$selected := eq .ID $.Pattern}}
+            <optgroup label="{{.Label}}" data-pattern="{{.ID}}"{{if not $selected}} hidden disabled{{end}}>
+              {{range .Fields}}<option value="{{.ID}}" data-type="{{.Type}}"{{if and $selected (eq .ID $.Field)}} selected{{end}}>{{.Label}} ({{.Type}}, inferred)</option>{{end}}
+            </optgroup>
+            {{end}}{{end}}
           </select>
         </label>
         <label>Operator
-          <select name="op">
+          <select name="op"{{if not .Field}} disabled{{end}}>
             <option value="eq"{{if eq .Op "eq"}} selected{{end}}>Equals</option>
-            <option value="gte"{{if eq .Op "gte"}} selected{{end}}>Integer at least</option>
+            <option value="gte"{{if eq .Op "gte"}} selected{{end}}{{if not .IntegerField}} disabled{{end}}>At least</option>
           </select>
         </label>
-        <label>Value <input name="value" value="{{.Value}}"></label>
+        <label>Value <input name="value" value="{{.Value}}" spellcheck="false"{{if not .Field}} disabled{{end}}></label>
+        {{end}}
       </div>
       <button type="submit">Search patterns</button>
     </form>
+    {{end}}
     <p id="pattern-status" role="status">{{.Status}}</p>
   </section>
+  {{if .Patterns}}
   <section aria-labelledby="patterns-heading">
-    <h2 id="patterns-heading">Inferred patterns and fields</h2>
+    <h2 id="patterns-heading">Recurring patterns</h2>
     {{range .Patterns}}
     <article class="pattern-catalog-entry">
       <h3>{{.Label}}</h3>
       <ul>{{range .Fields}}<li>{{.Label}} ({{.Type}}, inferred)</li>{{else}}<li>No inferred fields.</li>{{end}}</ul>
     </article>
-    {{else}}<p>No patterns available.</p>{{end}}
+    {{end}}
   </section>
-  <section aria-labelledby="pattern-results-heading">
+  {{end}}
+  {{if .Rows}}
+  <section id="pattern-results" aria-labelledby="pattern-results-heading">
     <h2 id="pattern-results-heading">Results</h2>
     {{range .Rows}}
-    <article class="pattern-result">
-      <p><time>{{.TS}}</time> · Pattern: {{.Pattern}}</p>
-      <dl>{{range .Fields}}<dt>{{.ID}} ({{.Type}}, inferred)</dt><dd>{{.Value}}</dd>{{end}}</dl>
+    <article class="pattern-result" data-pattern="{{.Pattern}}">
+      <p><time datetime="{{.TS}}">{{.TS}}</time> · Pattern <code>{{.Pattern}}</code></p>
+      {{if .Fields}}<dl aria-label="Inferred field values">{{range .Fields}}<dt>{{.Label}} ({{.Type}}, inferred)</dt><dd>{{.Value}}</dd>{{end}}</dl>{{end}}
       <h3>Exact raw line</h3>
-      <pre>{{.Line}}</pre>
+      {{if rawContainsNUL .Line}}<pre data-raw-line="{{range rawPayloadChunks .Line}}{{.}}{{end}}"></pre>{{else}}<pre>{{range rawChunks .Line}}{{.}}{{end}}</pre>{{end}}
     </article>
-    {{else}}<p>No matching rows.</p>{{end}}
+    {{end}}
   </section>
+  {{end}}
 </main>
+<script>
+  const form = document.getElementById('pattern-search-form');
+  if (form?.elements.field) {
+    const {pattern, field, op, value} = form.elements;
+    const groups = new Map(Array.from(field.querySelectorAll('optgroup'), group => [group.dataset.pattern, group]));
+    const lowerBound = op.querySelector('[value="gte"]');
+    function updateFields() {
+      const selected = groups.get(pattern.value);
+      for (const group of groups.values()) {
+        if (group !== selected) group.remove();
+      }
+      if (selected) {
+        selected.hidden = selected.disabled = false;
+        if (!selected.isConnected) field.append(selected);
+      }
+      field.disabled = !selected;
+    }
+    function updateOperator() {
+      const option = field.selectedOptions[0];
+      const hasField = Boolean(option?.value);
+      lowerBound.disabled = option?.dataset.type !== 'integer';
+      if (lowerBound.disabled) op.value = 'eq';
+      op.disabled = value.disabled = !hasField;
+    }
+    pattern.addEventListener('change', () => {
+      updateFields();
+      field.value = '';
+      value.value = '';
+      op.value = 'eq';
+      updateOperator();
+    });
+    field.addEventListener('change', updateOperator);
+    updateFields();
+    updateOperator();
+  }
+  const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+  for (const node of document.querySelectorAll('[data-raw-line]')) {
+    const data = node.dataset.rawLine.replace(/-/g, '+').replace(/_/g, '/');
+    node.textContent = decoder.decode(Uint8Array.from(atob(data), char => char.charCodeAt(0)));
+  }
+</script>
 </body>
 </html>

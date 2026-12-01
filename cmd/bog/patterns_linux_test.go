@@ -115,7 +115,7 @@ func TestScopedPatternsAndOCSFOnShippedListener(t *testing.T) {
 	defer cancelStartup()
 	waitForCrashTestHealth(t, startup, client, child, addr.Port)
 	var want store.Row
-	const ssh = "Jan 2 03:04:05 example sshd[42]: Accepted publickey for ana from 192.0.2.10 port 4242 ssh2"
+	const ssh = "Jan  2 03:04:05 example sshd[42]: Accepted publickey for ana from 192.0.2.10 port 4242 ssh2"
 	for _, project := range []string{"alpha", "beta"} {
 		rows := make([]store.Row, 32)
 		for i := range rows {
@@ -138,9 +138,21 @@ func TestScopedPatternsAndOCSFOnShippedListener(t *testing.T) {
 	if !strings.Contains(home, `href="/projects/alpha/patterns"`) {
 		t.Fatal("scoped homepage has no Patterns link")
 	}
-	page := sharedTimelineResponse(t, client, http.MethodGet, base, "reader", "", http.StatusOK)
-	if !strings.Contains(page, `action="/projects/alpha/patterns"`) || !strings.Contains(page, "inferred") {
-		t.Fatal("scoped page has no inferred field form")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	var page string
+	for {
+		page = sharedTimelineResponse(t, client, http.MethodGet, base, "reader", "", http.StatusOK)
+		if strings.Contains(page, `action="/projects/alpha/patterns"`) && strings.Contains(page, `name="field"`) {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("scoped page never offered an inferred field form")
+		}
 	}
 
 	type match struct {
@@ -148,46 +160,41 @@ func TestScopedPatternsAndOCSFOnShippedListener(t *testing.T) {
 		Pattern string
 		Fields  []patterns.Value
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer tick.Stop()
-	var query string
-	for query == "" {
-		raw := sharedTimelineResponse(t, client, http.MethodGet, base+"/rows?"+bounds, "reader", "", http.StatusOK)
-		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
-			if line == "" {
-				continue
-			}
-			var row match
-			requireCheckpointOK(t, json.Unmarshal([]byte(line), &row))
-			if row.Row == want {
-				for _, field := range row.Fields {
-					if field.Type == patterns.Integer && field.Value == float64(23) {
-						query = bounds + "&" + url.Values{"pattern": {row.Pattern}, "field": {field.ID}, "op": {"eq"}, "value": {"23"}}.Encode()
-						break
-					}
+	var patternID, fieldID string
+	raw := sharedTimelineResponse(t, client, http.MethodGet, base+"/rows?"+bounds, "reader", "", http.StatusOK)
+	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		var row match
+		requireCheckpointOK(t, json.Unmarshal([]byte(line), &row))
+		if row.Row == want {
+			for _, field := range row.Fields {
+				if field.Type == patterns.Integer && field.Value == float64(23) {
+					patternID, fieldID = row.Pattern, field.ID
+					break
 				}
 			}
 		}
-		if query == "" {
-			select {
-			case <-tick.C:
-			case <-ctx.Done():
-				t.Fatal("learner did not return exact alpha row 23")
-			}
-		}
 	}
-	raw := sharedTimelineResponse(t, client, http.MethodGet, base+"/rows?"+query, "reader", "", http.StatusOK)
+	if patternID == "" || fieldID == "" {
+		t.Fatalf("first rows response after form appeared is missing exact alpha row 23 with integer value 23: %q", raw)
+	}
+	if !strings.Contains(page, `data-pattern="`+patternID+`"`) ||
+		!strings.Contains(page, `value="`+fieldID+`" data-type="integer"`) {
+		t.Fatal("scoped form did not offer row 23's inferred integer field")
+	}
+	query := bounds + "&" + url.Values{"pattern": {patternID}, "field": {fieldID}, "op": {"eq"}, "value": {"23"}}.Encode()
+	raw = sharedTimelineResponse(t, client, http.MethodGet, base+"/rows?"+query, "reader", "", http.StatusOK)
 	var result match
 	requireCheckpointOK(t, json.Unmarshal([]byte(raw), &result))
-	if result.Row != want {
-		t.Fatalf("filtered row = %+v, want %+v", result.Row, want)
+	if result.Row != want || result.Pattern != patternID {
+		t.Fatalf("filtered row = %+v, want %+v for pattern %s", result, want, patternID)
 	}
 	event := sharedTimelineResponse(t, client, http.MethodGet, "/projects/alpha/events?"+bounds+"&class_uid=3002&user.name=ana", "reader", "", http.StatusOK)
 	var rawEvent store.Row
 	requireCheckpointOK(t, json.Unmarshal([]byte(event), &rawEvent))
-	if rawEvent.Line != ssh {
+	if rawEvent.Line != ssh || !rawEvent.TS.Equal(eventEpoch.Add(33*time.Millisecond)) {
 		t.Fatalf("OCSF row = %+v", rawEvent)
 	}
 	sharedTimelineResponse(t, client, http.MethodPost, "/projects/alpha/query", "reader", "", http.StatusMethodNotAllowed)

@@ -1,9 +1,7 @@
 package httpapi
 
 import (
-	"errors"
 	"html/template"
-	"io/fs"
 	"log"
 	"net/http"
 	"strconv"
@@ -14,31 +12,16 @@ import (
 )
 
 var patternTemplateFuncs = template.FuncMap{
-	"rawTextChunks":    timelineRawTextChunks,
+	"rawChunks":        timelineRawChunks,
 	"rawContainsNUL":   timelineRawContainsNUL,
 	"rawPayloadChunks": timelineRawPayloadChunks,
 }
 
-var patternsPage = loadPatternsPage()
-
-func loadPatternsPage() *template.Template {
-	const path = "browser/patterns.html"
-	t := template.New("patterns.html").Funcs(patternTemplateFuncs)
-	raw, err := browserAssets.ReadFile(path)
-	switch {
-	case err == nil:
-		return template.Must(t.Parse(string(raw)))
-	case errors.Is(err, fs.ErrNotExist):
-		// The index supplies a basic view until the standalone template is
-		// present. Either template consumes the same runtime view.
-		return template.Must(t.ParseFS(browserAssets, "browser/index.html")).Lookup("patterns.html")
-	default:
-		panic(err)
-	}
-}
+var patternsPage = template.Must(template.New("patterns.html").Funcs(patternTemplateFuncs).ParseFS(browserAssets, "browser/patterns.html"))
 
 type patternsView struct {
 	Prefix, Start, End, Limit, Pattern, Field, Op, Value string
+	HasFields, PatternHasFields, IntegerField            bool
 	Patterns                                             []patterns.Template
 	Rows                                                 []patternRow
 	Status                                               string
@@ -64,7 +47,19 @@ func (a *API) renderPatterns(w http.ResponseWriter, r *http.Request, req pattern
 		}
 	}
 	if len(v.Patterns) == 0 {
-		v.Status = "No recurring patterns learned yet."
+		v.Status = "No recurring patterns learned yet. Reload to check for new patterns."
+	}
+	for _, pattern := range v.Patterns {
+		v.HasFields = v.HasFields || len(pattern.Fields) > 0
+		if pattern.ID == v.Pattern {
+			v.PatternHasFields = len(pattern.Fields) > 0
+			for _, field := range pattern.Fields {
+				if field.ID == v.Field {
+					v.IntegerField = field.Type == patterns.Integer
+					break
+				}
+			}
+		}
 	}
 	var rawBytes uint64
 	for _, row := range rows {

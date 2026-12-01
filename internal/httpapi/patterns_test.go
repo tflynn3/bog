@@ -96,13 +96,15 @@ func TestPatternsRowsMatchBeforeLimitAndPreserveRawOrder(t *testing.T) {
 		{TS: t0.Add(time.Second), Line: "dispatch attempt=10 peer=192.0.2.14 <script>"},
 		{TS: t0.Add(3 * time.Second), Line: "dispatch attempt=20 peer=192.0.2.15 <script>"},
 	})
+	// Commit another matching row after the learned snapshot was published.
+	f.rows = append(f.rows, store.Row{TS: t0, Line: "dispatch attempt=12 peer=192.0.2.16 <script>"})
 	a := NewWithPageSourceAndQueryResources(f, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
 	closeRetirementTestAPI(t, a)
 	template := f.PatternModel().Catalog()[0]
 	field := template.Fields[0].ID
 	q := url.Values{
 		"start": {"2026-01-01T00:00:00Z"}, "end": {"2026-01-01T00:00:03Z"},
-		"pattern": {template.ID}, "field": {field}, "op": {"gte"}, "value": {"10"}, "limit": {"1"},
+		"pattern": {strings.ToUpper(template.ID)}, "field": {field}, "op": {"gte"}, "value": {"10"}, "limit": {"1"},
 	}
 	get := func(path string, expected int) string {
 		t.Helper()
@@ -130,12 +132,12 @@ func TestPatternsRowsMatchBeforeLimitAndPreserveRawOrder(t *testing.T) {
 		t.Fatalf("wrong timestamp/ordinal order or half-open window: %s", body)
 	}
 	html := get(patternsPath, 200)
-	if !strings.Contains(html, "attempt (integer, inferred)") || !strings.Contains(html, "&lt;script&gt;\r\n") {
+	if !strings.Contains(html, `value="`+template.ID+`" selected`) || !strings.Contains(html, "&lt;script&gt;&#13;\n") {
 		t.Fatalf("patterns view lost inferred typing or raw escapes: %s", html)
 	}
 	q.Set("value", "21")
 	if html := get(patternsPath, 200); !strings.Contains(html, "No matching rows.") ||
-		!strings.Contains(html, `value="`+field+`" selected>attempt (integer, inferred)</option>`) {
+		!strings.Contains(html, `value="`+field+`" data-type="integer" selected>attempt (integer, inferred)</option>`) {
 		t.Fatalf("empty filter lost the selected field: %s", html)
 	}
 	q.Set("field", template.Fields[1].ID)
@@ -147,6 +149,39 @@ func TestPatternsRowsMatchBeforeLimitAndPreserveRawOrder(t *testing.T) {
 	a.MetricsHandler(func() MetricsGauges { return MetricsGauges{} })(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(w.Body.String(), "bog_patterns_lag_rows 0\n") {
 		t.Fatal("OpenMetrics output missing learner lag")
+	}
+}
+
+func TestPatternsPageReflectsLearnedCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		lines        []string
+		patternForm  bool
+		fieldControl bool
+		status       string
+	}{
+		{name: "empty", status: "No recurring patterns learned yet."},
+		{name: "one-off", lines: []string{"dispatch attempt=1"}, status: "No recurring patterns learned yet."},
+		{name: "no varying fields", lines: []string{"dispatch attempt=1", "dispatch attempt=1"}, patternForm: true, status: "No inferred fields."},
+		{name: "inferred integer", lines: []string{"dispatch attempt=1", "dispatch attempt=2"}, patternForm: true, fieldControl: true, status: "attempt (integer, inferred)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := make([]store.Row, 0, len(tc.lines))
+			for _, line := range tc.lines {
+				rows = append(rows, store.Row{TS: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Line: line})
+			}
+			source := newPatternFixture(t, rows)
+			a := NewWithPageSourceAndQueryResources(source, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+			closeRetirementTestAPI(t, a)
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, patternsPath, nil))
+			body := w.Body.String()
+			if w.Code != http.StatusOK || !strings.Contains(body, tc.status) ||
+				strings.Contains(body, `id="pattern-search-form"`) != tc.patternForm ||
+				strings.Contains(body, `name="field"`) != tc.fieldControl || strings.Contains(body, "No matching rows.") {
+				t.Fatalf("unexpected catalog response (HTTP %d): %s", w.Code, body)
+			}
+		})
 	}
 }
 

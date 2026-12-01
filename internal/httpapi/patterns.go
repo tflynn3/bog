@@ -34,14 +34,12 @@ func (a *API) registerPatterns(mux, queries *http.ServeMux, admitted http.Handle
 		mux.Handle(path, queryGET(admitted))
 	}
 	add(patternsRowsPath, false)
-	if a.hasPatternsPage() {
-		add(patternsPath, true)
-	}
+	add(patternsPath, true)
 }
 
 func (a *API) hasPatternsPage() bool {
 	_, ok := a.captures.source.(PatternSource)
-	return ok && patternsPage != nil
+	return ok
 }
 
 type patternRequest struct {
@@ -130,6 +128,8 @@ func (a *API) servePatterns(w http.ResponseWriter, r *http.Request, source Patte
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// The predicate accepts either hex case. Use catalog IDs in the form.
+	req.pattern = strings.ToLower(req.pattern)
 	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
 	serve := func(rows patternMatches, memory *queryReservation) error {
 		if html {

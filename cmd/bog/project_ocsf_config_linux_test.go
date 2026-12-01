@@ -35,7 +35,7 @@ func TestProjectOCSFConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	projectors, err := loadProjectProjectors(cfg)
+	projectors, _, err := loadProjectProjectors(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestProjectOCSFConfiguration(t *testing.T) {
 		t.Fatalf("unexpected projectors: %#v", projectors)
 	}
 	write(rules, `{"mappings":[{"pattern":"private-mapping-content"}]}`)
-	_, err = loadProjectProjectors(cfg)
+	_, _, err = loadProjectProjectors(cfg)
 	if err == nil || !strings.Contains(err.Error(), "alpha") || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), rules) {
 		t.Fatalf("unsafe or missing diagnostic: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestProjectOCSFMappingsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	projectors, err := loadProjectProjectors(cfg)
+	projectors, _, err := loadProjectProjectors(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestProjectOCSFMappingsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(storage.owners[0].compact(t.Context(), compactionJob{cutoff: 1}), boundedShutdown(storage.close)); err != nil {
+	if err := errors.Join(storage.projects[0].active.compact(t.Context(), compactionJob{cutoff: 1}), boundedShutdown(storage.close)); err != nil {
 		t.Fatal(err)
 	}
 

@@ -15,7 +15,7 @@ The bundle is a directory with exactly these regular files.
 | --- | --- |
 | `bog.backup` | Fixed 128-byte bundle metadata |
 | `bog.checkpoint` | Original [v1 checkpoint manifest envelope](../checkpoint/FORMAT.md) |
-| Each segment named in the manifest | Original [raw or dictionary checkpoint block](../checkpoint/BLOCK_FORMAT.md) |
+| Each segment named in the manifest | Original [raw, dictionary, or packed checkpoint block](../checkpoint/BLOCK_FORMAT.md) |
 | `bog.wal.tail` | Exact legacy frames in `[CoveredOffset, CommittedEnd)`, starting at file offset zero |
 
 The metadata layout is fixed. Integers are unsigned little-endian on disk.
@@ -76,7 +76,7 @@ completed image without modifying the image.
 
 Let `S ≤ 1024` be the number of segments and `B ≤ 4 MiB + 68 bytes` the
 largest encoded block. Verification, export and restore each use at most
-one encoded block buffer, bounded by `B`, and one bounded dictionary restart.
+one encoded block buffer, bounded by `B`, and one bounded compressed restart.
 Ordinal coverage uses one bit per covered row, with an upper bound derived
 from the declared v1-equivalent sizes (at most about 21.34 MiB). This bound holds even for shuffled ordinal membership
 across segments. Manifest input is capped at 256 KiB with `O(S)` parsed
@@ -87,8 +87,10 @@ These operations retain no full checkpoint or WAL history in memory.
 The restored query reader retains the segment metadata and sparse time bounds.
 Each page holds at most one 4 KiB buffer and one cursor per overlapping run,
 with a heap for their ordered merge and one transient checkpoint line up to
-the block limit. Each dictionary cursor adds an 8 KiB restart buffer. The page
-shares a single inflater and encoded restart scratch across those cursors. It scans the bounded WAL suffix once per page and keeps at
+the block limit. A v2 cursor adds an 8 KiB restart buffer. A v3 cursor
+adds up to 32 KiB of decoded columns, bounded column state, and a
+reconstructed row. The page shares codec and encoded-restart scratch
+across cursors. It scans the bounded WAL suffix once per page and keeps at
 most `limit + 1` matching tail keys and frame locations in a heap. The merge
 rereads frames only for tail rows that enter the result, caching the most
 recently decoded frame. Both passes use bounded single-frame decoding. The

@@ -78,7 +78,7 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	s.points = make([]seekPoint, 0, (count+step-1)/step)
 	s.first = b.nextOrdinal
 	search := newSearchRangeBuilder(block.Info, searchBudget)
-	b.postings = b.postings[:0]
+	b.reset()
 	var prev Position
 	i := 0
 	err := block.Walk(ctx, data, &b.scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {

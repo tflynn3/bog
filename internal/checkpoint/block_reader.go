@@ -23,12 +23,14 @@ const (
 // BlockInfo describes the encoded block and its size when represented as v1.
 type BlockInfo struct {
 	Rows, DictionaryRows int
+	PackedRows           int
 	DecodedSize          int
 	MinTime, MaxTime     time.Time
 }
 
 // BlockPosition describes where to resume decoding. A dictionary position
-// names a restart and the number of rows to skip within it.
+// or packed position names a restart and the number of rows to skip within it.
+// Positions identify rows only within the verified immutable source.
 type BlockPosition struct {
 	offset int64
 	skip   int
@@ -41,6 +43,8 @@ type BlockReader struct {
 	size       int64
 	start      BlockPosition
 	dictionary []byte
+	templates  []packedTemplate
+	numbers    []uint64
 }
 
 // OpenBlock checks the envelope and encoded payload checksum. Call Walk to
@@ -76,6 +80,22 @@ func OpenBlock(b []byte) (BlockReader, error) {
 		}
 		r.start.offset = int64(dictionaryStart + n)
 		r.Info.DictionaryRows = r.Info.Rows
+	case packedBlockVersion:
+		if len(b) < packedPrefix {
+			return BlockReader{}, errBlock
+		}
+		r.Info.DecodedSize = int(binary.LittleEndian.Uint32(b[44:48]))
+		if r.Info.DecodedSize <= len(b) {
+			return BlockReader{}, errBlock
+		}
+		var scratch BlockScratch
+		var err error
+		r.templates, r.numbers, r.start.offset, err = openPacked(b, &scratch)
+		if err != nil {
+			return BlockReader{}, err
+		}
+		r.Info.PackedRows = r.Info.Rows
+		r.Info.DictionaryRows = r.Info.Rows
 	default:
 		return BlockReader{}, errBlock
 	}
@@ -83,7 +103,7 @@ func OpenBlock(b []byte) (BlockReader, error) {
 		r.Info.Rows > (r.Info.DecodedSize-blockHeaderSize)/blockRowSize {
 		return BlockReader{}, errBlock
 	}
-	if r.Info.DictionaryRows != 0 {
+	if r.Info.DictionaryRows != 0 && r.templates == nil {
 		r.dictionary = bytes.Clone(b[dictionaryStart:r.start.offset])
 	}
 	return r, nil
@@ -102,11 +122,31 @@ type BlockCursor struct {
 	source        io.ReaderAt
 	next          BlockPosition
 	record        BlockRecord
+	hasRecord     bool
 	rawLine       int64
 	rawHeader     [blockRowSize]byte
 	restart       decodedRestart
 	dictionaryRow dictionaryRecord
+	packedID      int
+	packedValues  [packedSlots]uint64
+	packedLiteral []byte
+	columns       *packedReadColumns
 }
+
+// RestartBytes bounds the decoded bytes retained by a live cursor. Packed
+// decoding also needs one shared PackedScratchBytes reservation per scan.
+func (r *BlockReader) RestartBytes() uint64 {
+	if r.templates != nil {
+		return packedRestartBytes + (packedLaneLimit+128)*32 + 2048
+	}
+	if r.dictionary != nil {
+		return RestartBufferBytes
+	}
+	return 0
+}
+
+// PackedScratchBytes covers one shared decoder and encoded restart.
+const PackedScratchBytes = 512 << 10
 
 func (r *BlockReader) Start() BlockPosition { return r.start }
 
@@ -118,16 +158,35 @@ func (c *BlockCursor) Position() BlockPosition { return c.next }
 
 func (c *BlockCursor) AtEnd() bool { return c.next.offset == c.reader.size }
 
+// Next advances one row. Compressed cursors require scratch, which can
+// be reused sequentially across cursors. The previous record is invalidated.
 func (c *BlockCursor) Next(scratch *BlockScratch) (BlockRecord, error) {
-	if c.next.offset == c.reader.size {
+	c.hasRecord = false
+	if c.AtEnd() && c.next.skip == 0 {
 		return BlockRecord{}, io.EOF
 	}
-	if c.next.offset < c.reader.start.offset || c.next.offset > c.reader.size {
+	if c.next.offset < 0 || c.next.offset > c.reader.size ||
+		!c.reader.CanLocate(uint32(c.next.offset), uint32(c.next.skip)) {
 		return BlockRecord{}, errBlock
 	}
-	if c.reader.dictionary != nil {
-		return c.nextDictionary(scratch)
+	if c.reader.Info.DictionaryRows == 0 {
+		return c.nextRaw()
 	}
+	if scratch == nil {
+		return BlockRecord{}, errBlock
+	}
+	var row BlockRecord
+	var err error
+	if c.reader.templates != nil {
+		row, err = c.nextPacked(scratch)
+	} else {
+		row, err = c.nextDictionary(scratch)
+	}
+	c.hasRecord = err == nil
+	return row, err
+}
+
+func (c *BlockCursor) nextRaw() (BlockRecord, error) {
 	h := c.rawHeader[:]
 	if c.reader.size-c.next.offset < blockRowSize {
 		return BlockRecord{}, errBlock
@@ -142,7 +201,8 @@ func (c *BlockCursor) Next(scratch *BlockScratch) (BlockRecord, error) {
 	}
 	c.next.offset = c.rawLine + int64(record.LineBytes)
 	c.record = record
-	return c.record, nil
+	c.hasRecord = true
+	return record, nil
 }
 
 func rawRecord(h []byte, remaining int64) (BlockRecord, error) {
@@ -157,10 +217,12 @@ func rawRecord(h []byte, remaining int64) (BlockRecord, error) {
 // ReadLine overwrites dst with the last record's decoded bytes. The caller
 // supplies a slice of exactly the size reported by Next.
 func (c *BlockCursor) ReadLine(dst []byte) error {
-	if len(dst) != c.record.LineBytes {
+	if !c.hasRecord || len(dst) != c.record.LineBytes {
 		return errBlock
 	}
-	if c.reader.dictionary != nil {
+	if c.reader.templates != nil {
+		c.readPackedLine(dst)
+	} else if c.reader.dictionary != nil {
 		c.dictionaryRow.copyLine(dst, c.record.Time)
 	} else if err := readBlockAt(c.source, dst, c.rawLine); err != nil {
 		return err
@@ -184,15 +246,15 @@ func readBlockAt(src io.ReaderAt, b []byte, off int64) error {
 
 // Walk verifies the complete decoded count, size, line encoding and time
 // bounds. An optional callback can validate order and coverage or build seeks.
-// Line bytes are valid until the next callback.
+// Compressed walks require scratch. Line bytes are valid until the next callback.
 func (r BlockReader) Walk(ctx context.Context, b []byte, scratch *BlockScratch, visit func(BlockPosition, BlockRecord, []byte) error) error {
 	if int64(len(b)) != r.size {
 		return errBlock
 	}
-	if r.dictionary == nil {
+	if r.Info.DictionaryRows == 0 {
 		return r.walkRaw(ctx, b, visit)
 	}
-	return r.walkDictionary(ctx, b, scratch, visit)
+	return r.walkCompressed(ctx, b, scratch, visit)
 }
 
 // The raw in-memory path checks the original bytes directly. A malformed raw
@@ -241,7 +303,7 @@ func extendBounds(lo, hi *time.Time, t time.Time, first bool) {
 	}
 }
 
-func (r BlockReader) walkDictionary(ctx context.Context, b []byte, scratch *BlockScratch, visit func(BlockPosition, BlockRecord, []byte) error) error {
+func (r BlockReader) walkCompressed(ctx context.Context, b []byte, scratch *BlockScratch, visit func(BlockPosition, BlockRecord, []byte) error) error {
 	cur := r.Cursor(bytes.NewReader(b), r.Start())
 	var lo, hi time.Time
 	size := blockHeaderSize
@@ -295,14 +357,14 @@ func DecodeBlock(b []byte) ([]BlockRow, error) {
 
 func (r BlockReader) decodeRows(b []byte) ([]BlockRow, error) {
 	ctx := context.Background()
-	if r.dictionary == nil {
+	if r.Info.DictionaryRows == 0 {
 		if err := r.walkRaw(ctx, b, nil); err != nil {
 			return nil, err
 		}
 		return r.collectRows(ctx, b, nil)
 	}
 	var scratch BlockScratch
-	if err := r.walkDictionary(ctx, b, &scratch, nil); err != nil {
+	if err := r.walkCompressed(ctx, b, &scratch, nil); err != nil {
 		return nil, err
 	}
 	return r.collectRows(ctx, b, &scratch)

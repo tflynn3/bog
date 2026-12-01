@@ -173,7 +173,7 @@ func recoverRetained(ctx context.Context, budget *checkpoint.Budget, verify func
 	err = open(func(w *wal.Log) error {
 		s.wal = w
 		s.root, s.dir = w.Directory()
-		s.publisher = checkpoint.NewDictionaryPublisher(s.root, s.dir, budget)
+		s.publisher = checkpoint.NewPackedPublisher(s.root, s.dir, budget)
 		if err := s.recover(ctx, verify != nil); err != nil {
 			return errors.Join(err, s.catalog.Close())
 		}

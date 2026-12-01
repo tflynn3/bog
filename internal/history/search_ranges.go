@@ -25,6 +25,7 @@ type searchRangeBuilder struct {
 	target int
 	bytes  int
 	tier   store.RetainedByteGramTier
+	packed bool
 }
 
 func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBuilder {
@@ -48,6 +49,7 @@ func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBui
 		ranges: make([]searchRange, 0, (info.DecodedSize+target-1)/target),
 		target: target,
 		tier:   tier,
+		packed: info.PackedRows != 0,
 	}
 }
 
@@ -55,10 +57,10 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 	if b.target == 0 {
 		return
 	}
-	// Build new dictionary ranges only at restart boundaries so a jump
-	// can avoid inflating all the skipped restarts.
+	// V2 ranges start at restart boundaries. V3 compacts many more raw
+	// bytes per restart, so an interior position keeps pruning selective.
 	_, skip := pos.Coordinates()
-	if len(b.ranges) == 0 || (skip == 0 && b.bytes >= b.target && len(b.ranges) < cap(b.ranges)) {
+	if len(b.ranges) == 0 || ((b.packed || skip == 0) && b.bytes >= b.target && len(b.ranges) < cap(b.ranges)) {
 		b.ranges = b.ranges[:len(b.ranges)+1]
 		b.ranges[len(b.ranges)-1] = searchRange{
 			seekPoint: seekPoint{key: key, position: pos},

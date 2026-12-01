@@ -113,11 +113,12 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	}
 
 	var h scanHeap
-	// All cursors share the same bounded six- through nine-byte
-	// probes. Their scratch fits in the fixed scan reservation.
+	// All cursors share the same bounded probe scratch.
 	var probeBuffer [store.MaxRetainedByteGramProbes]uint64
-	var probes store.RetainedByteGramProbes
+	var longProbeBuffer [store.MaxLongByteGramProbes]uint64
+	var probes searchProbes
 	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
+	longWork := store.LongByteGramPreparationWork(q.Contains)
 	scratch := checkpoint.BlockScratch{Work: work}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
@@ -140,11 +141,17 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		point := s.points[max(j-1, 0)]
 		c.decoder = s.block.Cursor(&c.source, point.position)
 		if probeCount != 0 && len(s.search) != 0 {
-			if probes.Count() == 0 {
+			if probes.short.Count() == 0 {
 				if err := work.Charge(probeCount); err != nil {
 					return err
 				}
-				probes = store.PrepareRetainedByteGramProbes(probeBuffer[:], q.Contains)
+				probes.short = store.PrepareRetainedByteGramProbes(probeBuffer[:], q.Contains)
+			}
+			if len(probes.long) == 0 && longWork != 0 && s.search[0].long != nil {
+				if err := work.Charge(longWork); err != nil {
+					return err
+				}
+				probes.long = store.AppendLongByteGramProbes(longProbeBuffer[:0], q.Contains)
 			}
 			if err := work.Charge(uint64(bits.Len(uint(len(s.search))))); err != nil {
 				return err
@@ -215,7 +222,7 @@ type cursor struct {
 	ready     bool
 }
 
-func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time.Time, probes store.RetainedByteGramProbes, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
+func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time.Time, probes searchProbes, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
 	for {
 		if err := c.advance(ctx, end, probes, work, scratch); err != nil {
 			return err
@@ -226,7 +233,7 @@ func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time
 	}
 }
 
-func (c *cursor) advance(ctx context.Context, end time.Time, probes store.RetainedByteGramProbes, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
+func (c *cursor) advance(ctx context.Context, end time.Time, probes searchProbes, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -235,7 +242,7 @@ func (c *cursor) advance(ctx context.Context, end time.Time, probes store.Retain
 		return nil
 	}
 	ranges := c.source.seg.search
-	if probes.Count() != 0 && c.nextRange < len(ranges) && c.decoder.Position() == ranges[c.nextRange].position {
+	if probes.short.Count() != 0 && c.nextRange < len(ranges) && c.decoder.Position() == ranges[c.nextRange].position {
 		selected, err := c.selectRange(ctx, end, probes, work)
 		if err != nil || !selected {
 			return err

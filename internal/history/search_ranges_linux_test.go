@@ -44,6 +44,11 @@ func retainedSearchRows() []checkpoint.BlockRow {
 
 func dictionarySearchFixture(t *testing.T, rows []checkpoint.BlockRow) (string, manifest) {
 	t.Helper()
+	return compressedSearchFixture(t, rows, checkpoint.NewDictionaryPublisher)
+}
+
+func compressedSearchFixture(t *testing.T, rows []checkpoint.BlockRow, publisher func(*os.Root, *os.File, *checkpoint.Budget) *checkpoint.Publisher) (string, manifest) {
+	t.Helper()
 	dir := privateDir(t)
 	log, err := wal.Open(dir, &store.Store{})
 	requireOK(t, err)
@@ -62,7 +67,7 @@ func dictionarySearchFixture(t *testing.T, rows []checkpoint.BlockRow) (string, 
 	buf, err := root.ReadFile("bog.wal")
 	requireOK(t, err)
 	budget := checkpoint.NewBudget(checkpoint.Limits{checkpoint.StagingBytes: 8 << 20})
-	published, err := checkpoint.NewDictionaryPublisher(root, directory, budget).
+	published, err := publisher(root, directory, budget).
 		PublishCaptured(t.Context(), prefix, prefix.CommittedEnd(), nil, prefix.NextOrdinal(), hashText(buf))
 	requireOK(t, err)
 	return dir, *published
@@ -164,7 +169,7 @@ func TestRetainedSearchRanges(t *testing.T) {
 			defer cancel()
 			cancelAfterFirst := &cancelRangeCtx{Context: cancelScan, cancel: cancel, checks: 2}
 			c := cursor{source: segmentSource{seg: seg, dir: cat.current.dir}}
-			selected, err := c.selectRange(cancelAfterFirst, all.End, store.PrepareRetainedByteGramProbes(nil, absent.Contains),
+			selected, err := c.selectRange(cancelAfterFirst, all.End, searchProbes{short: store.PrepareRetainedByteGramProbes(nil, absent.Contains)},
 				store.NewQueryWork(ctx, 2+probeCount))
 			if selected || !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancel between negative ranges: selected=%t, err=%v", selected, err)
@@ -398,16 +403,22 @@ func TestRetainedRangeBitmapBudget(t *testing.T) {
 			if len(b.ranges) != tc.summaries {
 				t.Fatalf("retained %d summaries, want %d", len(b.ranges), tc.summaries)
 			}
-			var used int
+			var used, longUsed int
 			for _, r := range b.ranges {
 				got := r.filter.BitmapBytes()
 				if got != tc.backing {
 					t.Fatalf("retained %d bitmap bytes for a range, want %d", got, tc.backing)
 				}
 				used += got
+				if r.long != nil {
+					longUsed += store.LongByteGramFilterBytes
+				}
 			}
 			if used > tc.budget {
 				t.Fatalf("retained %d bitmap bytes, budget is %d", used, tc.budget)
+			}
+			if longUsed > 2*tc.budget {
+				t.Fatalf("retained %d long bitmap bytes, budget is %d", longUsed, 2*tc.budget)
 			}
 		})
 	}

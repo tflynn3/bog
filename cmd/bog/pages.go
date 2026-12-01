@@ -28,8 +28,8 @@ const aggregateScanBytes = 72 << 20
 // and temporary line copies. The remaining charge covers history seek pages,
 // both merge prefixes (including a row considered for lookahead), and positions.
 func scanBound(limit, frame, line int) uint64 {
-	// Reserve both arrays of uint64 probe positions for the WAL and history.
-	const probeBytes = 2 * 8 * store.MaxRetainedByteGramProbes
+	// Reserve the uint64 probe positions for the WAL and history scans.
+	const probeBytes = 8 * (2*store.MaxRetainedByteGramProbes + store.MaxLongByteGramProbes)
 	frame = 1 << bits.Len(uint(max(64<<10, frame)-1))
 	line = 1 << bits.Len(uint(max(256, line)-1))
 	lines := min(uint64(pageLineBytes), uint64(limit)*uint64(line))

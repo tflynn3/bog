@@ -19,8 +19,8 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 		dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector, cache: options.eventCache,
 		eventDir: options.eventDir,
 	}
-	// Each admitted generation keeps at most 4 MiB of filter bits. Divide
-	// the allowance among its segments, keeping retired generations independent.
+	// Divide the summary allowance across the segments. Each admitted
+	// generation owns up to 4 MiB of short and 8 MiB of 22-byte bitmaps.
 	var searchBudget int
 	if options.search && len(g.segments) != 0 {
 		searchBudget = generationSearchBitmapLimit / len(g.segments)

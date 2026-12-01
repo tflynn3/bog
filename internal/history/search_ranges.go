@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	searchRangeBytes            = 64 << 10
+	searchRangeBytes = 64 << 10
+	// The short bitmap allowance determines the range layout.
 	generationSearchBitmapLimit = 4 << 20
 )
 
@@ -18,14 +19,36 @@ const (
 type searchRange struct {
 	seekPoint
 	filter store.RetainedByteGramFilter
+	long   *store.LongByteGramFilter
+}
+
+type searchProbes struct {
+	short store.RetainedByteGramProbes
+	long  []uint64
+}
+
+func (r *searchRange) mayContain(probes searchProbes, work *store.QueryWork) (bool, error) {
+	if r.long != nil && len(probes.long) != 0 {
+		if err := work.Charge(uint64(len(probes.long))); err != nil {
+			return false, err
+		}
+		if !r.long.MayContain(probes.long) {
+			return false, nil
+		}
+	}
+	if err := work.Charge(probes.short.Count()); err != nil {
+		return false, err
+	}
+	return r.filter.MayContain(probes.short), nil
 }
 
 type searchRangeBuilder struct {
-	ranges []searchRange
-	target int
-	bytes  int
-	tier   store.RetainedByteGramTier
-	packed bool
+	ranges   []searchRange
+	target   int
+	bytes    int
+	tier     store.RetainedByteGramTier
+	longLeft int // Complete filters available for the first ranges.
+	packed   bool
 }
 
 func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBuilder {
@@ -34,8 +57,8 @@ func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBui
 	if limit == 0 || info.DecodedSize <= searchRangeBytes {
 		return searchRangeBuilder{}
 	}
-	// Prefer longer windows when their backing allows ranges within twice
-	// the target size. Otherwise keep the finer shorter-window coverage.
+	// Prefer longer short-filter windows when their backing allows ranges
+	// within twice the target size.
 	for candidate := store.RetainedByteGramsThroughNine; candidate > tier; candidate-- {
 		fit := budget / candidate.BitmapBytes()
 		if info.DecodedSize <= 2*searchRangeBytes*fit {
@@ -46,10 +69,11 @@ func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBui
 	limit = min(limit, info.Rows)
 	target := max(searchRangeBytes, (info.DecodedSize+limit-1)/limit)
 	return searchRangeBuilder{
-		ranges: make([]searchRange, 0, (info.DecodedSize+target-1)/target),
-		target: target,
-		tier:   tier,
-		packed: info.PackedRows != 0,
+		ranges:   make([]searchRange, 0, (info.DecodedSize+target-1)/target),
+		target:   target,
+		tier:     tier,
+		longLeft: 2 * budget / store.LongByteGramFilterBytes,
+		packed:   info.PackedRows != 0,
 	}
 }
 
@@ -62,19 +86,26 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 	_, skip := pos.Coordinates()
 	if len(b.ranges) == 0 || ((b.packed || skip == 0) && b.bytes >= b.target && len(b.ranges) < cap(b.ranges)) {
 		b.ranges = b.ranges[:len(b.ranges)+1]
-		b.ranges[len(b.ranges)-1] = searchRange{
+		r := &b.ranges[len(b.ranges)-1]
+		*r = searchRange{
 			seekPoint: seekPoint{key: key, position: pos},
 			filter:    store.NewRetainedByteGramFilter(b.tier),
 		}
+		if b.longLeft > 0 {
+			r.long = new(store.LongByteGramFilter)
+			b.longLeft--
+		}
 		b.bytes = 0
 	}
-	b.ranges[len(b.ranges)-1].filter.AddLine(line)
+	r := &b.ranges[len(b.ranges)-1]
+	r.filter.AddLine(line)
+	r.long.AddLine(line)
 	b.bytes += len(line)
 }
 
 // selectRange tests ranges before the decoder reads a header or a dictionary
 // restart. When the initial seek is inside a possible range it keeps that seek.
-func (c *cursor) selectRange(ctx context.Context, end time.Time, probes store.RetainedByteGramProbes, work *store.QueryWork) (bool, error) {
+func (c *cursor) selectRange(ctx context.Context, end time.Time, probes searchProbes, work *store.QueryWork) (bool, error) {
 	ranges := c.source.seg.search
 	i := c.nextRange
 	var candidate *searchRange
@@ -89,10 +120,11 @@ func (c *cursor) selectRange(ctx context.Context, end time.Time, probes store.Re
 		if !r.key.Time.Before(end) {
 			break
 		}
-		if err := work.Charge(probes.Count()); err != nil {
+		mayContain, err := r.mayContain(probes, work)
+		if err != nil {
 			return false, err
 		}
-		if r.filter.MayContain(probes) {
+		if mayContain {
 			candidate = r
 			break
 		}

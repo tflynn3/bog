@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,5 +104,96 @@ func TestLearnerShutdownClosesActiveCapture(t *testing.T) {
 	l.Stop()
 	if err := l.Wait(ctx); err != nil || !capture.closed || l.Model().Through() != 0 {
 		t.Fatalf("shutdown: %v, closed=%v, published=%d", err, capture.closed, l.Model().Through())
+	}
+}
+
+func TestLearnerRefreshIncludesArrivalsAfterCapture(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var head atomic.Uint64
+	head.Store(learnSliceRows)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var first *testRows
+	slots := make(chan struct{}, 1)
+	l := Start(ctx, func(ctx context.Context, _ *store.QueryWork) (CommittedRows, error) {
+		r := &testRows{head: head.Load()}
+		if first == nil {
+			first = r
+			r.beforeVisit = func() {
+				close(entered)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}
+		} else if !first.closed || len(slots) != 1 {
+			return nil, errors.New("another capture opened before the first was closed")
+		}
+		return r, nil
+	}, slots)
+	t.Cleanup(func() {
+		l.Stop()
+		shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := l.Wait(shutdown); err != nil {
+			t.Error(err)
+		}
+	})
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("learner did not open the first capture")
+	}
+	old := l.Model()
+	head.Add(3)
+	const readers = 8
+	results := make(chan *Model, readers)
+	for range readers {
+		go func() { results <- l.Refresh(ctx) }()
+	}
+	close(resume)
+	for range readers {
+		select {
+		case model := <-results:
+			if model.Through() != head.Load() {
+				t.Fatalf("refresh through %d, want %d", model.Through(), head.Load())
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if old.Through() != 0 || len(old.Catalog()) != 0 {
+		t.Fatal("the previously published model changed")
+	}
+	l.Stop()
+	if err := l.Wait(ctx); err != nil || len(slots) != 0 {
+		t.Fatalf("shutdown: %v, slots held: %d", err, len(slots))
+	}
+	if first.from != 0 || first.through != learnSliceRows {
+		t.Fatalf("first capture grew to include arrivals: %+v", first)
+	}
+}
+
+func TestLearnerRefreshDeadlineWhileCaptureSlotIsBusy(t *testing.T) {
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{}
+	l := Start(t.Context(), func(context.Context, *store.QueryWork) (CommittedRows, error) {
+		t.Error("learner acquired an occupied slot")
+		return nil, errors.New("unexpected capture")
+	}, slots)
+	defer l.Stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	if snapshot := l.Refresh(ctx); ctx.Err() != context.DeadlineExceeded || snapshot.Through() != 0 {
+		t.Fatalf("refresh: context %v, model through %d", ctx.Err(), snapshot.Through())
+	}
+	l.Stop()
+	shutdown, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := l.Wait(shutdown); err != nil {
+		t.Fatal(err)
+	}
+	if len(slots) != 1 {
+		t.Fatal("learner released a slot it never acquired")
 	}
 }

@@ -59,12 +59,37 @@ func (s *segment) indexWatchOrdinals(ctx context.Context, dir *os.File, data []b
 // ScanWatchDelta reads matching ordinals below the checkpoint boundary. Segment
 // metadata prunes consumed runs. In sparse runs only eligible rows load lines.
 func (r *Reader) ScanWatchDelta(ctx context.Context, q Query, from, through uint64, work *store.QueryWork, visit func(checkpoint.BlockRow) error) error {
+	return r.ScanWatchDeltaWithScratch(ctx, q, from, through, work, nil, visit)
+}
+
+// WatchScanScratch holds bounded decode buffers for serial delta scans. Its
+// zero value is ready to use. It holds no generation references between scans.
+type WatchScanScratch struct {
+	block      *checkpoint.BlockScratch
+	line, page []byte
+}
+
+// ScanWatchDeltaWithScratch reuses buffers across captures. The caller owns
+// scratch exclusively until the scan returns. Nil uses per-scan buffers.
+// Visited rows may be retained.
+func (r *Reader) ScanWatchDeltaWithScratch(ctx context.Context, q Query, from, through uint64, work *store.QueryWork, scratch *WatchScanScratch, visit func(checkpoint.BlockRow) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if from >= through || !q.Start.Before(q.End) {
 		return work.Charge()
 	}
+	if scratch == nil {
+		scratch = &WatchScanScratch{}
+	}
+	if scratch.block == nil {
+		block := checkpoint.NewIndexedBlockScratch(work)
+		scratch.block = &block
+	} else {
+		scratch.block.Work = work
+	}
+	defer func() { scratch.block.Work = nil }()
 	return r.withScanGeneration(func(g *generation) error {
-		scratch := checkpoint.NewIndexedBlockScratch(work)
-		var line []byte
 		for i := range g.segments {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -76,7 +101,7 @@ func (r *Reader) ScanWatchDelta(ctx context.Context, q Query, from, through uint
 			if s.last < from || s.first >= through || s.hi.Before(q.Start) || !s.lo.Before(q.End) {
 				continue
 			}
-			if err := s.scanWatchOrdinals(g.dir, q, from, through, &scratch, &line, work, visit); err != nil {
+			if err := s.scanWatchOrdinals(ctx, g.dir, q, from, through, scratch, work, visit); err != nil {
 				return err
 			}
 		}
@@ -84,30 +109,39 @@ func (r *Reader) ScanWatchDelta(ctx context.Context, q Query, from, through uint
 	})
 }
 
-func (s *segment) scanWatchOrdinals(dir *os.File, q Query, from, through uint64, scratch *checkpoint.BlockScratch, line *[]byte, work *store.QueryWork, visit func(checkpoint.BlockRow) error) (err error) {
+func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, from, through uint64, scratch *WatchScanScratch, work *store.QueryWork, visit func(checkpoint.BlockRow) error) (err error) {
 	f, err := s.openCaptured(dir)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	source := segmentSource{seg: s, dir: dir, pinned: f}
+	source := segmentSource{seg: s, dir: dir, pinned: f, page: scratch.page[:0]}
+	defer func() { scratch.page = source.page[:0] }()
 	ranges := s.watch
 	if len(ranges) == 0 {
 		ranges = []watchOrdinalRange{{start: s.block.Start(), first: s.first, last: s.last}}
 	}
+	cur := s.block.Cursor(&source, ranges[0].start)
 	for i, r := range ranges {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := work.Charge(1); err != nil {
 			return err
 		}
 		if r.last < from || r.first >= through {
 			continue
 		}
-		cur := s.block.Cursor(&source, r.start)
+		// Adjacent eligible ranges can reuse the cursor's restart buffer
+		// and columns. Seek again only when pruning leaves a gap.
+		if cur.Position() != r.start {
+			cur = s.block.Cursor(&source, r.start)
+		}
 		for !cur.AtEnd() && (i+1 == len(ranges) || cur.Position() != ranges[i+1].start) {
 			if err := work.Charge(1); err != nil {
 				return err
 			}
-			row, err := cur.Next(scratch)
+			row, err := cur.Next(scratch.block)
 			if err != nil {
 				return segmentError(s.name, err)
 			}
@@ -117,7 +151,7 @@ func (s *segment) scanWatchOrdinals(dir *os.File, q Query, from, through uint64,
 			if row.Ordinal < from || row.Ordinal >= through || row.Time.Before(q.Start) {
 				continue
 			}
-			raw, err := watchReadLine(&cur, row, line, work)
+			raw, err := watchReadLine(&cur, row, &scratch.line, work)
 			if err != nil {
 				return err
 			}

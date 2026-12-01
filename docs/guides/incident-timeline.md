@@ -57,3 +57,20 @@ curl -u analyst --get 'http://127.0.0.1:8080/projects/timeline/counts' \
 The HTML table counts matching committed rows in half-open buckets anchored at the start, with at most 120 buckets; the last ends at the requested end. Duplicate appends count separately. Project grouping includes every searchable project, even with zero counts. Field grouping includes observed values after filtering; absent fields have no series. HTTP Activity can also be grouped by `http_request.http_method`.
 
 Select a nonzero count to view original lines for that bucket and series. The drill-down checks current search grants and scans a fresh capture, so its results can differ from the earlier count as data or permissions change. It shows the newest matching lines and indicates truncation. Each project's count comes from its own capture, not a simultaneous installation-wide snapshot. Accounts without a searchable project receive 403; invalid credentials receive 401. Invalid parameters return 400, and resource or work exhaustion can return 503 without a partial table. Project and global search admission limits apply to counts and drill-downs.
+
+## Compare pattern changes
+
+In shared mode, select **Pattern changes** from the incident timeline, or open `/projects/timeline/changes`. Enter RFC3339 start, split, and end timestamps. The baseline `[start, split)` and incident `[split, end)` must be adjacent, strictly increasing, and equal in duration. For example, sign in as an account with search access and request the HTML comparison:
+
+```sh
+curl -u analyst --get 'http://127.0.0.1:8080/projects/timeline/changes' \
+  --data-urlencode 'start=2026-01-02T00:00:00Z' \
+  --data-urlencode 'split=2026-01-02T00:01:00Z' \
+  --data-urlencode 'end=2026-01-02T00:02:00Z'
+```
+
+Bog combines counts across all projects the account can search. Identical appends count separately. A **New** pattern has no baseline matches and at least five incident matches. A **Rising** pattern has a positive baseline, at least three times as many incident matches, and at least five additional matches. Results show total and per-project counts and first incident sightings. Expand **Original lines and OCSF** to inspect examples and available projections.
+
+The comparison classifies committed raw lines independently of the asynchronous pattern learner; an unclassifiable line has its own literal identity. A displayed label may be shorter than the underlying shape. Each project contributes a snapshot taken separately during the request, so the result is not a simultaneous installation-wide snapshot. An empty result means no patterns met these thresholds in those snapshots, not that no logs changed.
+
+Invalid or unequal windows return 400; invalid credentials return 401 and an account without a searchable project receives 403. Project admission limits can return 429, and exhausted shared resources or work can return 503. A failed scan fails the comparison rather than returning a partial result. See [shared mode](shared-mode.md#per-project-concurrency-limits) and [query admission](../query-admission.md) for limits.

@@ -39,7 +39,7 @@ Except for `GET /healthz`, shared routes require Basic authentication. The root 
 
 The independent `backup` account capability authorizes `POST /backups` when `-backup-dir` is configured. It does not grant access to project searches or exports. See [backup and restore](backup-restore.md#shared-installations) for an authenticated example and the bundle's contents.
 
-The shared home page also links to `GET /projects/timeline`, which searches all projects accessible to the account. `POST /projects/timeline/report` exports selected entries when the account has both search and export permission for every selected project. The shared timeline also links to `GET /projects/timeline/counts` for event counts and original-line drill-down across searchable projects. See the [incident timeline guide](incident-timeline.md#shared-project-timeline) for ordering, snapshot behavior, and [event counts](incident-timeline.md#compare-event-counts).
+The shared home page also links to `GET /projects/timeline`, which searches all projects accessible to the account. `POST /projects/timeline/report` exports selected entries when the account has both search and export permission for every selected project. The shared timeline also links to `GET /projects/timeline/counts` for event counts and original-line drill-down across searchable projects, and `GET /projects/timeline/changes` to compare patterns across adjacent windows. See the [incident timeline guide](incident-timeline.md#shared-project-timeline) for ordering, snapshot behavior, and [event counts](incident-timeline.md#compare-event-counts), and [pattern changes](incident-timeline.md#compare-pattern-changes).
 
 A missing or incorrect credential returns 401; an account without the required project grant receives 403. Project captures are scoped to the issuing account and project. Use the same account, project, and route for continuations; retire unused search captures through the project query route. The query bounds, ordering, and cursor rules in the [query capture guide](query-captures.md) also apply to project export.
 
@@ -66,7 +66,7 @@ The optional `write_concurrency` and `search_concurrency` members of a project's
 | Option | Accepted value | Operations counted |
 | --- | --- | --- |
 | `write_concurrency` | Integer from 1 to 3 | Project HTTP ingest and local file and journal follower appends. |
-| `search_concurrency` | Positive integer less than both `-query-concurrency` and 64 | Project raw, event and pattern searches, exports, timelines, Watch, reports, event counts and count drill-downs. |
+| `search_concurrency` | Positive integer less than both `-query-concurrency` and 64 | Project raw, event and pattern searches, exports, timelines, Watch, reports, event counts, count drill-downs and pattern changes. |
 
 The default `-query-concurrency` is 8, so the largest valid search limit with the default is 7. These caps leave room for other projects but do not reserve capacity: all projects still share global admission and storage resources. A cross-project timeline or report must acquire a search slot for every authorized project it scans; if any is full, the request is refused and the acquired slots are released. Slots remain held through response delivery.
 

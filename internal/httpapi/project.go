@@ -53,6 +53,7 @@ type projectHandler struct {
 	ids      []string
 	browser  http.Handler
 	status   InstallationStatusProvider
+	backup   http.Handler
 	timeline *projectTimeline
 }
 
@@ -61,6 +62,7 @@ type projectHandler struct {
 type ProjectAccount struct {
 	PasswordDigest [sha256.Size]byte
 	Monitor        bool
+	Backup         bool
 }
 
 // ProjectHandlers serves one retained project's API and live subscriptions.
@@ -91,7 +93,15 @@ func NewProjectHandlerWithStatus(policy *streampolicy.Engine, accounts map[strin
 func NewProjectHandlerWithTimeline(policy *streampolicy.Engine, accounts map[string]ProjectAccount, projects map[string]ProjectHandlers,
 	status InstallationStatusProvider, resources *ProjectResources, maxResponseBytes int, workBudget uint64,
 ) http.Handler {
+	return NewProjectHandlerWithBackup(policy, accounts, projects, status, resources, maxResponseBytes, workBudget, nil)
+}
+
+// NewProjectHandlerWithBackup adds installation backup to the shared routes.
+func NewProjectHandlerWithBackup(policy *streampolicy.Engine, accounts map[string]ProjectAccount, projects map[string]ProjectHandlers,
+	status InstallationStatusProvider, resources *ProjectResources, maxResponseBytes int, workBudget uint64, backup http.Handler,
+) http.Handler {
 	h := newProjectHandler(policy, accounts, projects, status)
+	h.backup = backup
 	h.timeline = &projectTimeline{resources: resources, maxResponseBytes: maxResponseBytes, workBudget: workBudget}
 	return h
 }
@@ -150,6 +160,15 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/":
 		h.listProjects(w, r, name, account.Monitor)
+		return
+	case "/backups":
+		if h.backup == nil {
+			http.NotFound(w, r)
+		} else if !account.Backup {
+			projectError(w, r, "forbidden", http.StatusForbidden)
+		} else {
+			h.backup.ServeHTTP(w, r)
+		}
 		return
 	case "/statusz":
 		h.serveInstallationStatus(w, r, account.Monitor)

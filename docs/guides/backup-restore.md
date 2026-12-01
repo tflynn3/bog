@@ -1,8 +1,8 @@
 # Live backup and restore
 
-Bog v2.3.0 can capture committed history while ingest continues. A backup represents a single recovery point, not subsequent writes. The server pins its captured storage until publication completes. Run the server and commands on Linux with trusted, service-owned local storage. The HTTP listener has no built-in authentication; restrict access to it, especially when enabling backup creation.
+Bog captures committed history while ingest continues. Each backup represents one recovery point, and the server pins the captured storage until publication completes. Run the server and commands on Linux with trusted, service-owned local storage.
 
-Live backup supports single-directory databases only. For a registered two-directory database, a valid `POST /backups` request returns 503 with `live backup unavailable for multi-volume database`; no bundle is created. Stopped export and upgrade verification also refuse multi-volume databases. See [local volume expansion](local-volumes.md) before expanding.
+Bog 5.0 supports live backup of a shared installation across its primary directory and its registered additional directory, if present. A shared bundle contains the committed history of every configured project, the startup account and project settings, and the exact OCSF mapping files loaded at startup. A standalone listener has no built-in authentication. Restrict access to it when enabling backup creation. Standalone live backup supports a single data directory. On a two-directory standalone database, a valid `POST /backups` returns 503 with `live backup unavailable for multi-volume database`. See [local volume expansion](local-volumes.md) for stopped command behavior.
 
 ## Create and verify a backup
 
@@ -32,6 +32,21 @@ curl -i -X POST http://127.0.0.1:8080/backups \
 
 Successful publication returns 201 and the receipt. Invalid names return 400, an oversized request 413, and a concurrent or unavailable backup 503. A publication error can return 500; if publication is uncertain, inspect and verify the destination before retrying. The server publishes through private staging and does not overwrite a completed bundle. See the [backup format](../../internal/backup/FORMAT.md) for publication and recovery details.
 
+### Shared installations
+
+Start the loopback listener with `-project-config` and `-backup-dir`. For a registered pair, also pass `-additional-data-dir` in its usual role. In the private project config, give the backup operator a password and `"backup": true`. This permission is independent of project grants, so a backup-only account can use `"grants": {}`. Missing or invalid Basic credentials receive 401, authenticated accounts without the permission receive 403, and an authorized `GET /backups` receives 405 with `Allow: POST`.
+
+Use the authenticated HTTP endpoint to create the backup. This example prompts for the operator password.
+
+```sh
+curl -i --user operator -X POST http://127.0.0.1:8080/backups \
+  -H 'Content-Type: application/json' \
+  --data '{"name":"shared-001"}'
+./bog verify-backup -backup ./backups/shared-001
+```
+
+The receipt gives one `recovery_point` and the total `rows` across all projects and directories. Keep the bundle private on both hosts. It includes the passwords stored in the project config as well as committed log data.
+
 ## Transfer and restore
 
 Copy the entire verified bundle to the destination Linux host using a trusted transfer method. Preserve the source bundle and verify the copied bundle before restoring. The destination's parent must exist on a trusted local filesystem; the destination itself must be absent or empty. For example, after copying the bundle to `./snapshot-001`:
@@ -43,6 +58,15 @@ Copy the entire verified bundle to the destination Linux host using a trusted tr
 ./bog -data-dir ./restored-data -addr 127.0.0.1:8080
 ```
 
-Compare the verification and restore receipts with the source receipt. Verification checks integrity, but checksums do not authenticate an untrusted bundle. Ensure the restored directory and its parent are accessible to the service user. A restore contains the captured committed history; arrange separately for logs that arrived after the recovery point. Start a fresh paginated query after restart or restore because cursors belong to the issuing process.
+For a shared backup, restore to a fresh service-owned 0700 directory, or supply an absent destination with an existing parent. The restore writes `projects.json` with mode 0600 and sets mapping paths to the restored copies. Use that config to start the shared listener. The original config and mapping files are unnecessary on the replacement host.
+
+```sh
+./bog restore-backup -backup ./shared-001 -dest ./restored-data
+./bog -data-dir ./restored-data -project-config ./restored-data/projects.json -addr 127.0.0.1:8080
+```
+
+For a shared backup from two registered directories, prepare a second fresh 0700 path on the desired local filesystem and add `-additional-data-dir ./restored-extra` to both commands. Use both restored paths in the same roles on subsequent starts. After an interrupted restore, retry with the same bundle and the same destinations. An incomplete restore prevents the listener from opening until publication finishes.
+
+Compare the verification and restore receipts with the source receipt. Use a trusted bundle and verify it on the destination host. Ensure the restored directories and their parents are accessible to the service user. Arrange separately for logs that arrived after the recovery point. Start a fresh paginated query after restart or restore because cursors belong to the issuing process.
 
 For startup diagnostics and disk-full recovery, see [storage operations](storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [upgrade guide](upgrade-v2.md).

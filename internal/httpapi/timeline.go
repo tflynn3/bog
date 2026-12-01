@@ -60,6 +60,11 @@ func (a *API) timeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if v.Searched {
+		release, ok := admitScopedProjectSearch(w, r)
+		if !ok {
+			return
+		}
+		defer release()
 		if !a.captures.startQuery() {
 			writeQueryError(w, ErrQueryCapacityExhausted)
 			return

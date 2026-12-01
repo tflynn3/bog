@@ -8,10 +8,10 @@ import (
 	"bog/internal/httpapi"
 )
 
-// projectWriteGate counts admitted writes, including on projects with no cap.
+// projectAdmissionGate counts admitted operations, including on projects with no cap.
 // Its limit is fixed at startup. The mutex keeps the counts and snapshots
 // consistent across HTTP requests and follower workers.
-type projectWriteGate struct {
+type projectAdmissionGate struct {
 	limit int
 
 	mu       sync.Mutex
@@ -19,15 +19,20 @@ type projectWriteGate struct {
 	refused  uint64
 }
 
-func newProjectWriteGates(cfg projectConfig) map[string]*projectWriteGate {
-	gates := make(map[string]*projectWriteGate, len(cfg.ids))
+type projectWriteGate = projectAdmissionGate
+
+func newProjectGates(cfg projectConfig) (writes, searches map[string]*projectAdmissionGate) {
+	writes = make(map[string]*projectAdmissionGate, len(cfg.ids))
+	searches = make(map[string]*projectAdmissionGate, len(cfg.ids))
 	for _, id := range cfg.ids {
-		gates[id] = &projectWriteGate{limit: int(cfg.options[id].WriteConcurrency)}
+		options := cfg.options[id]
+		writes[id] = &projectAdmissionGate{limit: int(options.WriteConcurrency)}
+		searches[id] = &projectAdmissionGate{limit: int(options.SearchConcurrency)}
 	}
-	return gates
+	return writes, searches
 }
 
-func (g *projectWriteGate) TryAcquire() bool {
+func (g *projectAdmissionGate) TryAcquire() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.limit != 0 && g.inFlight >= g.limit {
@@ -38,16 +43,16 @@ func (g *projectWriteGate) TryAcquire() bool {
 	return true
 }
 
-func (g *projectWriteGate) Release() {
+func (g *projectAdmissionGate) Release() {
 	g.mu.Lock()
 	g.inFlight--
 	g.mu.Unlock()
 }
 
-func (g *projectWriteGate) snapshot() httpapi.ProjectWriteStatus {
+func (g *projectAdmissionGate) snapshot() httpapi.ProjectAdmissionStatus {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	status := httpapi.ProjectWriteStatus{InFlight: g.inFlight, Refused: g.refused}
+	status := httpapi.ProjectAdmissionStatus{InFlight: g.inFlight, Refused: g.refused}
 	if g.limit != 0 {
 		status.Limit = new(g.limit)
 		status.AtLimit = g.inFlight >= g.limit

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -27,6 +28,71 @@ func writeProjectFixture(t *testing.T, data string, mode os.FileMode) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestProjectSearchConcurrencyConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields  string
+		global, limit int
+		invalid       bool
+	}{
+		{"omitted", "", 1, 0, false},
+		{"one below two", `"search_concurrency": 1`, 2, 1, false},
+		{"63 below 64", `"search_concurrency":63`, 64, 63, false},
+		{"63 below connection ceiling", `"search_concurrency":63`, 100, 63, false},
+		{"global has no spare slot", `"search_concurrency":1`, 1, 0, true},
+		{"equal to global", `"search_concurrency":2`, 2, 0, true},
+		{"exceeds global", `"search_concurrency":3`, 2, 0, true},
+		{"equal to connection ceiling", `"search_concurrency":64`, 100, 0, true},
+		{"exceeds connection ceiling", `"search_concurrency":65`, 100, 0, true},
+		{"zero", `"search_concurrency":0`, 2, 0, true},
+		{"negative", `"search_concurrency":-1`, 2, 0, true},
+		{"null", `"search_concurrency":null`, 2, 0, true},
+		{"decimal", `"search_concurrency":1.0`, 2, 0, true},
+		{"fraction", `"search_concurrency":1.5`, 2, 0, true},
+		{"exponent", `"search_concurrency":1e0`, 2, 0, true},
+		{"string", `"search_concurrency":"1"`, 2, 0, true},
+		{"boolean", `"search_concurrency":true`, 2, 0, true},
+		{"object", `"search_concurrency":{}`, 2, 0, true},
+		{"array", `"search_concurrency":[1]`, 2, 0, true},
+		{"leading zero", `"search_concurrency":01`, 2, 0, true},
+		{"leading plus", `"search_concurrency":+1`, 2, 0, true},
+		{"overflow", `"search_concurrency":18446744073709551616`, 2, 0, true},
+		{"duplicate decoded field", `"search_concurrency":1,"search_concurrenc\u0079":1`, 2, 0, true},
+		{"wrong case", `"Search_Concurrency":1`, 2, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fmt.Sprintf(`"project_options":{"a":{%s}},"projects":`, tc.fields)
+			data := strings.Replace(validProjectFixture, `"projects":`, options, 1)
+			path := writeProjectFixture(t, data, 0600)
+			if tc.invalid {
+				dir := privateDataDir(t)
+				// An invalid address makes any attempt to listen fail
+				// immediately with a different diagnostic.
+				err := serveProjects(t.Context(), config{
+					projectConfig: path, queryConcurrency: tc.global, dir: dir, addr: "invalid",
+				})
+				if err == nil || (err.Error() != "invalid project configuration JSON" &&
+					err.Error() != "search_concurrency must be less than both -query-concurrency and 64") {
+					t.Fatalf("expected redacted startup refusal, got %v", err)
+				}
+				if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+					t.Fatalf("invalid startup touched storage: %v, %v", entries, err)
+				}
+				return
+			}
+			cfg, err := loadProjectConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.validateSearchConcurrency(tc.global); err != nil {
+				t.Fatal(err)
+			}
+			if got := int(cfg.options["a"].SearchConcurrency); got != tc.limit || cfg.options["b"].SearchConcurrency != 0 {
+				t.Fatalf("limits = %d and %d, want %d and omitted", got, cfg.options["b"].SearchConcurrency, tc.limit)
+			}
+		})
+	}
 }
 
 func TestProjectConfigValidation(t *testing.T) {

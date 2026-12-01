@@ -74,8 +74,14 @@ func (h *projectHandler) projectTimelineReport(w http.ResponseWriter, r *http.Re
 		exports[project] = export
 	}
 
+	projects := h.searchableProjects(account)
+	release, ok := h.admitProjectSearches(w, r, projects)
+	if !ok {
+		return
+	}
+	defer release()
 	view.Shared = true
-	err := h.withProjectTimelineWindow(r.Context(), h.searchableProjects(account), view, filter,
+	err := h.withProjectTimelineWindow(r.Context(), projects, view, filter,
 		func(snapshot timelineView, memory *queryReservation, work *store.QueryWork) error {
 			if err := work.Charge(uint64(len(selected)) * (1 + cursorBlockWork(projectTimelineReportMaxID))); err != nil {
 				return err

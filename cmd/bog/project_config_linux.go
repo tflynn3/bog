@@ -32,11 +32,12 @@ type projectConfigFile struct {
 }
 
 type projectOptions struct {
-	FollowFiles      []string                `json:"follow_files"`
-	FollowJournals   []string                `json:"follow_journals"`
-	FollowJournal    projectMonitor          `json:"follow_journal"`
-	OCSFMappings     string                  `json:"ocsf_mappings"`
-	WriteConcurrency projectWriteConcurrency `json:"write_concurrency"`
+	FollowFiles       []string                 `json:"follow_files"`
+	FollowJournals    []string                 `json:"follow_journals"`
+	FollowJournal     projectMonitor           `json:"follow_journal"`
+	OCSFMappings      string                   `json:"ocsf_mappings"`
+	WriteConcurrency  projectWriteConcurrency  `json:"write_concurrency"`
+	SearchConcurrency projectSearchConcurrency `json:"search_concurrency"`
 }
 
 type projectAccount struct {
@@ -72,11 +73,34 @@ func (c *projectWriteConcurrency) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// Zero represents omission. The effective upper bound depends on the
+// listener's query concurrency and is checked before opening storage.
+type projectSearchConcurrency int
+
+func (c *projectSearchConcurrency) UnmarshalJSON(data []byte) error {
+	n, err := strconv.Atoi(string(data))
+	if err != nil || n < 1 {
+		return errors.New("search_concurrency must be a positive integer")
+	}
+	*c = projectSearchConcurrency(n)
+	return nil
+}
+
 type projectConfig struct {
 	ids      []string
 	accounts map[string]httpapi.ProjectAccount
 	policy   *streampolicy.Engine
 	options  map[string]projectOptions
+}
+
+func (c projectConfig) validateSearchConcurrency(queryConcurrency int) error {
+	ceiling := min(queryConcurrency, maxProjectConnections)
+	for _, options := range c.options {
+		if options.SearchConcurrency != 0 && int(options.SearchConcurrency) >= ceiling {
+			return fmt.Errorf("search_concurrency must be less than both -query-concurrency and %d", maxProjectConnections)
+		}
+	}
+	return nil
 }
 
 func validateProjectFlags(fs *flag.FlagSet, path string, addr string) error {

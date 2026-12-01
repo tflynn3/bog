@@ -52,7 +52,7 @@ func TestInstallationStatusProvider(t *testing.T) {
 				a.wal.Fence(syscall.EIO)
 			}
 			fsCalls, rssCalls := 0, 0
-			provider := newInstallationStatusProvider([]*retained{a, b}, nil, func() (readiness.FilesystemObservation, error) {
+			provider := newInstallationStatusProvider([]*retained{a, b}, nil, nil, func() (readiness.FilesystemObservation, error) {
 				fsCalls++
 				if tc.probeFailure {
 					return readiness.FilesystemObservation{}, syscall.EIO
@@ -87,6 +87,44 @@ func TestInstallationStatusProvider(t *testing.T) {
 				t.Fatalf("canceled snapshot: %v with %d filesystem and %d RSS probes", err, fsCalls, rssCalls)
 			}
 		})
+	}
+}
+
+func TestInstallationStatusProjectAdmissionSnapshots(t *testing.T) {
+	writes, searches := newProjectGates(projectConfig{
+		ids: []string{"a", "b"},
+		options: map[string]projectOptions{
+			"a": {WriteConcurrency: 1, SearchConcurrency: 2},
+		},
+	})
+	provider := newInstallationStatusProvider(nil, writes, searches, func() (readiness.FilesystemObservation, error) {
+		return readiness.FilesystemObservation{}, nil
+	}, func() (uint64, error) { return 0, nil })
+	if !writes["a"].TryAcquire() {
+		t.Fatal("write refused with a free slot")
+	}
+	defer writes["a"].Release()
+	for _, id := range []string{"a", "b"} {
+		for range 2 {
+			if !searches[id].TryAcquire() {
+				t.Fatalf("search in %s refused with a free slot", id)
+			}
+			defer searches[id].Release()
+		}
+	}
+	if searches["a"].TryAcquire() {
+		searches["a"].Release()
+		t.Fatal("search exceeded the configured cap")
+	}
+	snapshot, err := provider(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := snapshot.ProjectLimits["a"], snapshot.ProjectLimits["b"]
+	if a.Writes.Limit == nil || *a.Writes.Limit != 1 || !a.Writes.AtLimit || a.Writes.InFlight != 1 || a.Writes.Refused != 0 ||
+		a.Searches.Limit == nil || *a.Searches.Limit != 2 || !a.Searches.AtLimit || a.Searches.InFlight != 2 || a.Searches.Refused != 1 ||
+		b.Writes != (httpapi.ProjectAdmissionStatus{}) || b.Searches != (httpapi.ProjectAdmissionStatus{InFlight: 2}) {
+		t.Fatalf("admission snapshots = %+v", snapshot.ProjectLimits)
 	}
 }
 

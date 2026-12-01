@@ -36,6 +36,11 @@ func (a *API) timelineWithWatch(w http.ResponseWriter, r *http.Request, source T
 		a.timeline(w, r)
 		return
 	}
+	release, ok := admitScopedProjectSearch(w, r)
+	if !ok {
+		return
+	}
+	defer release()
 	if !a.captures.startQuery() {
 		writeQueryError(w, ErrQueryCapacityExhausted)
 		return
@@ -64,6 +69,13 @@ func (a *API) serveTimelineWatch(w http.ResponseWriter, r *http.Request, source 
 	if scope.project == "" && token != "" && !a.validWatchToken(token, scope) {
 		writeQueryError(w, errTimelineWatchToken)
 		return
+	}
+	if r.Method == http.MethodGet {
+		release, ok := admitScopedProjectSearch(w, r)
+		if !ok {
+			return
+		}
+		defer release()
 	}
 	if !a.captures.startQuery() {
 		writeQueryError(w, ErrQueryCapacityExhausted)

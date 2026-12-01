@@ -133,7 +133,7 @@ func (a *API) registerTimelineReport(mux, queryRoutes *http.ServeMux, admitted h
 // The outer mux selects methods before admission. The inner mux uses the
 // same admission gate for every investigation route on this issuer.
 func (a *API) registerInvestigationRoutes(mux, queryRoutes *http.ServeMux, admitted http.Handler) {
-	queryRoutes.HandleFunc("/query", a.query)
+	queryRoutes.HandleFunc("/query", withScopedProjectSearch(a.query))
 	if source, ok := a.captures.source.(TimelineWatchSource); ok && timelineWatchEnabled {
 		queryRoutes.HandleFunc("/timeline", func(w http.ResponseWriter, r *http.Request) {
 			a.timelineWithWatch(w, r, source)
@@ -156,9 +156,9 @@ func (a *API) registerInvestigationRoutes(mux, queryRoutes *http.ServeMux, admit
 	mux.Handle("/timeline", queryGET(admitted))
 	mux.HandleFunc("/query", a.queryMethods(a.observeSearch(searchRouteQuery, admitted)))
 	if source, ok := a.captures.source.(EventSource); ok {
-		queryRoutes.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+		queryRoutes.HandleFunc("/events", withScopedProjectSearch(func(w http.ResponseWriter, r *http.Request) {
 			a.events(w, r, source)
-		})
+		}))
 		mux.Handle("/events", queryGET(a.observeSearch(searchRouteEvents, admitted)))
 	}
 }
@@ -197,7 +197,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	}
 	if admission != nil {
 		if !admission.TryAcquire() {
-			projectWriteLimitReached(w, r)
+			projectLimitReached(w, r, "write")
 			return
 		}
 		defer admission.Release()

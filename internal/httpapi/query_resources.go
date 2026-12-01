@@ -76,7 +76,7 @@ func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes,
 		admitted := queryAdmissionWithSlots(project.querySlots, queries)
 		a.registerInvestigationRoutes(mux, queries, admitted)
 		a.registerTimelineReport(mux, queries, admitted)
-		queries.HandleFunc("/export", a.query)
+		queries.HandleFunc("/export", withScopedProjectSearch(a.query))
 		mux.Handle("/export", queryGET(admitted))
 		a.routes = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if projectCursorScopeFor(r.Context()).project == "" {

@@ -39,6 +39,9 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 	if err != nil {
 		return err
 	}
+	if err := cfg.validateSearchConcurrency(c.queryConcurrency); err != nil {
+		return err
+	}
 	var projectors map[string]*ingest.EventProjector
 	if load != nil {
 		projectors, err = load(cfg)
@@ -59,7 +62,7 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, boundedShutdown(storage.close))
 	}
-	writes := newProjectWriteGates(cfg)
+	writes, searches := newProjectGates(cfg)
 	follow, err := prepareProjectFollowers(cfg, storage, writes)
 	if err != nil {
 		return errors.Join(err, boundedShutdown(storage.close))
@@ -90,9 +93,12 @@ func serveProjectsWithProjectors(ctx context.Context, c config, load func(projec
 		id := cfg.ids[i]
 		api := httpapi.NewWithPageSourceAndQueryResources(owner, owner, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget, limits, shared)
 		apis = append(apis, api)
-		projects[id] = httpapi.ProjectHandlers{API: api, Tail: liveHandler(live, owner.wal), WriteAdmission: writes[id]}
+		projects[id] = httpapi.ProjectHandlers{
+			API: api, Tail: liveHandler(live, owner.wal),
+			WriteAdmission: writes[id], SearchAdmission: searches[id],
+		}
 	}
-	handler := httpapi.NewProjectHandlerWithTimeline(cfg.policy, cfg.accounts, projects, storage.statusProvider(writes),
+	handler := httpapi.NewProjectHandlerWithTimeline(cfg.policy, cfg.accounts, projects, storage.statusProvider(writes, searches),
 		shared, c.maxResponseBytes, c.queryWorkBudget)
 	closeAll := func(ctx context.Context) error {
 		var err error

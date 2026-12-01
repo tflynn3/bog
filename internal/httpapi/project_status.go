@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"html/template"
+	"io/fs"
 	"log"
 	"net/http"
 	"strconv"
@@ -32,17 +34,20 @@ type InstallationStatus struct {
 
 // ProjectLimits reports the usage of the project's admission pools.
 type ProjectLimits struct {
-	Writes ProjectWriteStatus `json:"writes"`
+	Writes   ProjectAdmissionStatus `json:"writes"`
+	Searches ProjectAdmissionStatus `json:"searches"`
 }
 
-// ProjectWriteStatus is a point-in-time write admission snapshot. A nil
+// ProjectAdmissionStatus is a point-in-time admission snapshot. A nil
 // Limit represents an uncapped project.
-type ProjectWriteStatus struct {
+type ProjectAdmissionStatus struct {
 	Limit    *int   `json:"limit"`
 	InFlight int    `json:"in_flight"`
 	AtLimit  bool   `json:"at_limit"`
 	Refused  uint64 `json:"refused"`
 }
+
+type ProjectWriteStatus = ProjectAdmissionStatus
 
 // InstallationStatusProvider gathers one snapshot for either shared view.
 type InstallationStatusProvider func(context.Context) (InstallationStatus, error)
@@ -74,7 +79,10 @@ func (h *projectHandler) serveInstallationStatus(w http.ResponseWriter, r *http.
 	}
 }
 
-var projectListPage = template.Must(template.New("projects").Parse(`<!doctype html>
+var projectListPage = parseProjectListPage()
+
+func parseProjectListPage() *template.Template {
+	page := template.Must(template.New("projects").Parse(`<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -100,15 +108,25 @@ var projectListPage = template.Must(template.New("projects").Parse(`<!doctype ht
         <dt>Resident memory (bytes)</dt><dd id="resident-memory-bytes">{{.RSS}}</dd>
         <dt>Resident memory budget (bytes)</dt><dd id="resident-memory-budget-bytes">{{.Budget}}</dd>
       </dl>
-    </section>{{end}}
+    </section>{{block "projectLimits" .ProjectLimits}}{{end}}{{end}}
   </main>
 </body>
 </html>
 `))
+	fragment, err := browserAssets.ReadFile("browser/project-limits.html")
+	if errors.Is(err, fs.ErrNotExist) {
+		return page
+	}
+	if err != nil {
+		panic(err)
+	}
+	return template.Must(page.Parse(string(fragment)))
+}
 
 type installationStatusView struct {
 	Write, RawSearch, EventSearch, Available, RSS, Budget string
 	DiskFull                                              bool
+	ProjectLimits                                         map[string]ProjectLimits
 }
 
 func renderInstallationStatus(snapshot InstallationStatus) *installationStatusView {
@@ -116,6 +134,7 @@ func renderInstallationStatus(snapshot InstallationStatus) *installationStatusVi
 		Write: browserWriteStatus(snapshot.WriteStatus), RawSearch: unavailable, EventSearch: unavailable,
 		Available: browserByteCount(snapshot.FilesystemAvailableBytes), RSS: browserByteCount(snapshot.ResidentMemoryBytes),
 		Budget: strconv.FormatUint(snapshot.ResidentMemoryBudgetBytes, 10), DiskFull: snapshot.WriteStatus == WriteDiskFull,
+		ProjectLimits: snapshot.ProjectLimits,
 	}
 	switch snapshot.RawSearchStatus {
 	case RawSearchReady:

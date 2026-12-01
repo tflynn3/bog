@@ -65,9 +65,10 @@ type ProjectAccount struct {
 
 // ProjectHandlers serves one retained project's API and live subscriptions.
 type ProjectHandlers struct {
-	API            *API
-	Tail           http.Handler
-	WriteAdmission ProjectWriteAdmission
+	API             *API
+	Tail            http.Handler
+	WriteAdmission  ProjectWriteAdmission
+	SearchAdmission ProjectAdmission
 }
 
 // NewProjectHandler exposes the exact shared-mode routes. The engine's
@@ -225,6 +226,9 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		project.Tail.ServeHTTP(w, r)
 	default:
+		if project.SearchAdmission != nil {
+			r = r.WithContext(context.WithValue(ctx, projectSearchAdmissionKey{}, project.SearchAdmission))
+		}
 		project.API.ServeHTTP(w, r)
 	}
 }

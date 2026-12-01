@@ -76,6 +76,11 @@ func (h *projectHandler) serveProjectTimeline(w http.ResponseWriter, r *http.Req
 		return
 	}
 	queryAdmissionWithSlots(h.timeline.resources.querySlots, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		release, ok := h.admitProjectSearches(w, r, projects)
+		if !ok {
+			return
+		}
+		defer release()
 		if err := h.withProjectTimelineWindow(r.Context(), projects, view, filter, render); err != nil {
 			writeQueryError(w, err)
 		}
@@ -83,7 +88,8 @@ func (h *projectHandler) serveProjectTimeline(w http.ResponseWriter, r *http.Req
 }
 
 // withProjectTimelineWindow assembles an owned, ordered window from projects
-// already authorized for search. The caller holds one shared query slot.
+// already authorized for search. The caller holds one shared query slot and
+// search admission for every project in the window.
 // The callback runs only after all scans and releases succeed. It borrows
 // the rows and can charge preparation and delivery to the same reservations
 // and work budget. The rows must not escape the callback.

@@ -127,6 +127,11 @@ func (a *API) timelineReport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	release, ok := admitScopedProjectSearch(w, r)
+	if !ok {
+		return
+	}
+	defer release()
 	if !a.captures.startQuery() {
 		writeQueryError(w, ErrQueryCapacityExhausted)
 		return

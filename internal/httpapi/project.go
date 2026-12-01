@@ -183,6 +183,11 @@ func (h *projectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.serveProjectTimeline(w, r, name)
 			return
 		}
+	case projectTimelineCountsPath:
+		if h.timeline != nil {
+			h.serveProjectTimelineCounts(w, r, name)
+			return
+		}
 	case projectTimelineReportPath:
 		if h.timeline != nil {
 			h.serveProjectTimelineReport(w, r, name)

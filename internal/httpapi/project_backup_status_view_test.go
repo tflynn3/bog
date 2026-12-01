@@ -2,7 +2,11 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"html/template"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -56,6 +60,59 @@ func TestProjectBackupStatusTemplate(t *testing.T) {
 			}
 			if strings.Contains(got, "<script>") {
 				t.Errorf("unescaped content in %s", got)
+			}
+		})
+	}
+}
+
+func TestProjectBackupStatusAccess(t *testing.T) {
+	resources := NewProjectQueryResources(QueryResourceLimits{}, 1, func() {
+		t.Error("unexpected uncertain append")
+	})
+	fixture, _ := newProjectTestHandler(t, resources, nil, nil, nil, nil)
+	projects := fixture.(*projectHandler)
+	digest := sha256.Sum256([]byte("fixture"))
+	accounts := map[string]ProjectAccount{
+		"reader":  {PasswordDigest: digest},
+		"backup":  {PasswordDigest: digest, Backup: true},
+		"monitor": {PasswordDigest: digest, Monitor: true},
+	}
+	statusCalls := 0
+	status := func(context.Context) (InstallationStatus, error) {
+		statusCalls++
+		return InstallationStatus{WriteStatus: WriteReady}, nil
+	}
+	backup := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	h := NewProjectHandlerWithBackup(projects.policy, accounts, projects.projects, status,
+		resources, DefaultQueryMaxResponseBytes, DefaultQueryWorkBudget, backup)
+	for _, tc := range []struct {
+		name, method, path, account string
+		code, calls                 int
+		want                        string
+	}{
+		{"anonymous status", http.MethodGet, "/statusz", "", http.StatusUnauthorized, 0, ""},
+		{"backup status", http.MethodGet, "/statusz", "backup", http.StatusForbidden, 0, ""},
+		{"send and search status", http.MethodGet, "/statusz", "reader", http.StatusForbidden, 0, ""},
+		{"monitor status", http.MethodGet, "/statusz", "monitor", http.StatusOK, 1, `"write_status":"ready"`},
+		{"backup operation", http.MethodPost, "/backups", "backup", http.StatusNoContent, 0, ""},
+		{"send and search home", http.MethodGet, "/", "reader", http.StatusOK, 0, `href="/projects/a/"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := statusCalls
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil)
+			if tc.account != "" {
+				req.SetBasicAuth(tc.account, "fixture")
+			}
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, req)
+			body := out.Body.String()
+			if out.Code != tc.code || statusCalls-before != tc.calls || !strings.Contains(body, tc.want) {
+				t.Fatalf("response = %d %q, status calls = %d, want %d, %q and %d calls", out.Code, body, statusCalls-before, tc.code, tc.want, tc.calls)
+			}
+			if tc.path == "/" && (strings.Contains(body, `id="latest-verified-heading"`) || strings.Contains(body, `id="latest-failure-heading"`)) {
+				t.Errorf("backup outcomes leaked to send and search account: %s", body)
 			}
 		})
 	}

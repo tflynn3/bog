@@ -56,18 +56,41 @@ func (p *patternRuntime) openPatternRows(ctx context.Context, work *store.QueryW
 
 type patternRows struct{ httpapi.TimelineWatchCapture }
 
+var _ httpapi.PatternMatchingRows = patternRows{}
+
 func (c patternRows) ScanBytes() uint64 { return c.TimelineWatchCapture.ScanBytes(false) }
 
 func (c patternRows) Visit(ctx context.Context, start, end time.Time, from, through uint64, work *store.QueryWork, visit patterns.Visitor) error {
+	return c.visit(ctx, start, end, from, through, work, history.WatchScanOptions{}, visit)
+}
+
+func (c patternRows) VisitMatching(ctx context.Context, start, end time.Time, from, through uint64, _ *patterns.Model, _ patterns.Predicate, work *store.QueryWork, observer *httpapi.PatternQueryObserver, visit patterns.Visitor) error {
+	return c.visit(ctx, start, end, from, through, work, history.WatchScanOptions{LineRead: observer.RawRowReconstructed}, visit)
+}
+
+func (c patternRows) visit(ctx context.Context, start, end time.Time, from, through uint64, work *store.QueryWork, options history.WatchScanOptions, visit patterns.Visitor) error {
 	if from > through || through > c.NextOrdinal() {
 		return errors.New("invalid committed ordinal range")
 	}
 	if from == through {
 		return ctx.Err()
 	}
-	next, err := c.Delta(ctx, httpapi.PageFilter{Start: start, End: end}, from, through, through-from, work, func(row httpapi.TimelineWatchRow) error {
+	filter := httpapi.PageFilter{Start: start, End: end}
+	deliver := func(row httpapi.TimelineWatchRow) error {
 		return visit(row.Position.Ordinal, store.Row{TS: row.Position.Time, Line: row.Line})
-	})
+	}
+	var next uint64
+	var err error
+	if watch, ok := c.TimelineWatchCapture.(*timelineWatchCapture); ok {
+		next, err = watch.delta(ctx, filter, from, through, through-from, work, options, deliver)
+	} else {
+		next, err = c.Delta(ctx, filter, from, through, through-from, work, func(row httpapi.TimelineWatchRow) error {
+			if options.LineRead != nil {
+				options.LineRead()
+			}
+			return deliver(row)
+		})
+	}
 	if err == nil && next != through {
 		return errors.New("incomplete committed ordinal range")
 	}

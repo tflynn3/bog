@@ -125,18 +125,23 @@ func (c *timelineWatchCapture) Baseline(ctx context.Context, filter httpapi.Page
 }
 
 func (c *timelineWatchCapture) Delta(ctx context.Context, filter httpapi.PageFilter, from, through, limit uint64, work *store.QueryWork, visit func(httpapi.TimelineWatchRow) error) (uint64, error) {
+	return c.delta(ctx, filter, from, through, limit, work, history.WatchScanOptions{}, visit)
+}
+
+func (c *timelineWatchCapture) delta(ctx context.Context, filter httpapi.PageFilter, from, through, limit uint64, work *store.QueryWork, options history.WatchScanOptions, visit func(httpapi.TimelineWatchRow) error) (uint64, error) {
 	if from > through || through > c.NextOrdinal() || limit == 0 {
 		return from, errors.New("invalid Watch ordinal range")
 	}
+	options.Scratch = c.scratch
 	end := from + min(through-from, limit)
 	if original := c.view.original; original != nil {
 		if from < c.view.offset {
-			if err := original.watchDelta(ctx, filter, from, min(end, c.view.offset), work, c.scratch, visit); err != nil {
+			if err := original.watchDelta(ctx, filter, from, min(end, c.view.offset), work, options, visit); err != nil {
 				return from, err
 			}
 		}
 		if end > c.view.offset {
-			err := c.view.watchDelta(ctx, filter, max(from, c.view.offset)-c.view.offset, end-c.view.offset, work, c.scratch, func(row httpapi.TimelineWatchRow) error {
+			err := c.view.watchDelta(ctx, filter, max(from, c.view.offset)-c.view.offset, end-c.view.offset, work, options, func(row httpapi.TimelineWatchRow) error {
 				row.Position.Ordinal += c.view.offset
 				return visit(row)
 			})
@@ -144,17 +149,17 @@ func (c *timelineWatchCapture) Delta(ctx context.Context, filter httpapi.PageFil
 				return from, err
 			}
 		}
-	} else if err := c.view.watchDelta(ctx, filter, from, end, work, c.scratch, visit); err != nil {
+	} else if err := c.view.watchDelta(ctx, filter, from, end, work, options, visit); err != nil {
 		return from, err
 	}
 	return end, nil
 }
 
-func (v *retainedView) watchDelta(ctx context.Context, filter httpapi.PageFilter, from, end uint64, work *store.QueryWork, scratch *history.WatchScanScratch, visit func(httpapi.TimelineWatchRow) error) error {
+func (v *retainedView) watchDelta(ctx context.Context, filter httpapi.PageFilter, from, end uint64, work *store.QueryWork, options history.WatchScanOptions, visit func(httpapi.TimelineWatchRow) error) error {
 	covered := v.point.NextOrdinal
 	if from < covered {
 		q := history.Query{Start: filter.Start, End: filter.End}
-		err := v.reader.ScanWatchDeltaWithScratch(ctx, q, from, min(covered, end), work, scratch, func(row checkpoint.BlockRow) error {
+		err := v.reader.ScanWatchDeltaWithOptions(ctx, q, from, min(covered, end), work, options, func(row checkpoint.BlockRow) error {
 			return visit(watchSourceRow(row.Ordinal, row.Row))
 		})
 		if err != nil {
@@ -163,6 +168,9 @@ func (v *retainedView) watchDelta(ctx context.Context, filter httpapi.PageFilter
 	}
 	if end > covered {
 		return v.tail.ScanWatchDelta(ctx, filter.Start, filter.End, max(covered, from), end, work, func(ordinal uint64, row store.Row) error {
+			if options.LineRead != nil {
+				options.LineRead()
+			}
 			return visit(watchSourceRow(ordinal, row))
 		})
 	}

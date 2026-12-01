@@ -73,15 +73,34 @@ type WatchScanScratch struct {
 // scratch exclusively until the scan returns. Nil uses per-scan buffers.
 // Visited rows may be retained.
 func (r *Reader) ScanWatchDeltaWithScratch(ctx context.Context, q Query, from, through uint64, work *store.QueryWork, scratch *WatchScanScratch, visit func(checkpoint.BlockRow) error) error {
+	return r.ScanWatchDeltaWithOptions(ctx, q, from, through, work, WatchScanOptions{Scratch: scratch}, visit)
+}
+
+// WatchScanOptions configures a single synchronous delta traversal.
+type WatchScanOptions struct {
+	// Scratch may be reused by the caller after the scan returns.
+	Scratch *WatchScanScratch
+	// Select runs after time and ordinal checks and before ReadLine. It may
+	// inspect the current record without advancing or retaining the cursor.
+	// It must admit inconclusive rows and charge its work to the scan budget.
+	Select func(*checkpoint.BlockCursor, checkpoint.BlockRecord) (bool, error)
+	// LineRead runs once per successful ReadLine, before visiting the row.
+	LineRead func()
+}
+
+// ScanWatchDeltaWithOptions visits the same pinned ranges as ScanWatchDelta,
+// with optional selection on the current record and observation of line reads.
+func (r *Reader) ScanWatchDeltaWithOptions(ctx context.Context, q Query, from, through uint64, work *store.QueryWork, options WatchScanOptions, visit func(checkpoint.BlockRow) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if from >= through || !q.Start.Before(q.End) {
 		return work.Charge()
 	}
-	if scratch == nil {
-		scratch = &WatchScanScratch{}
+	if options.Scratch == nil {
+		options.Scratch = &WatchScanScratch{}
 	}
+	scratch := options.Scratch
 	if scratch.block == nil {
 		block := checkpoint.NewIndexedBlockScratch(work)
 		scratch.block = &block
@@ -101,7 +120,7 @@ func (r *Reader) ScanWatchDeltaWithScratch(ctx context.Context, q Query, from, t
 			if s.last < from || s.first >= through || s.hi.Before(q.Start) || !s.lo.Before(q.End) {
 				continue
 			}
-			if err := s.scanWatchOrdinals(ctx, g.dir, q, from, through, scratch, work, visit); err != nil {
+			if err := s.scanWatchOrdinals(ctx, g.dir, q, from, through, work, options, visit); err != nil {
 				return err
 			}
 		}
@@ -109,12 +128,13 @@ func (r *Reader) ScanWatchDeltaWithScratch(ctx context.Context, q Query, from, t
 	})
 }
 
-func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, from, through uint64, scratch *WatchScanScratch, work *store.QueryWork, visit func(checkpoint.BlockRow) error) (err error) {
+func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, from, through uint64, work *store.QueryWork, options WatchScanOptions, visit func(checkpoint.BlockRow) error) (err error) {
 	f, err := s.openCaptured(dir)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
+	scratch := options.Scratch
 	source := segmentSource{seg: s, dir: dir, pinned: f, page: scratch.page[:0]}
 	defer func() { scratch.page = source.page[:0] }()
 	ranges := s.watch
@@ -151,9 +171,21 @@ func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, 
 			if row.Ordinal < from || row.Ordinal >= through || row.Time.Before(q.Start) {
 				continue
 			}
+			if options.Select != nil {
+				selected, err := options.Select(&cur, row)
+				if err != nil {
+					return err
+				}
+				if !selected {
+					continue
+				}
+			}
 			raw, err := watchReadLine(&cur, row, &scratch.line, work)
 			if err != nil {
 				return err
+			}
+			if options.LineRead != nil {
+				options.LineRead()
 			}
 			if err := visit(raw); err != nil {
 				return err

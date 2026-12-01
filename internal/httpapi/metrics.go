@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,6 +45,7 @@ func (a *API) MetricsHandler(gauges MetricsGaugeProvider) http.HandlerFunc {
 		if source, ok := a.captures.source.(PatternSource); ok {
 			body = appendGauge(body, "bog_patterns_lag_rows", source.PatternLag())
 		}
+		body = a.patternQuery.appendMetrics(body)
 		body = a.search.appendMetrics(body)
 		body = append(body, "# EOF\n"...)
 		w.Header().Set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")
@@ -54,6 +56,24 @@ func (a *API) MetricsHandler(gauges MetricsGaugeProvider) http.HandlerFunc {
 
 func appendGauge(body []byte, name string, value uint64) []byte {
 	return fmt.Appendf(body, "# TYPE %s gauge\n%s %d\n", name, name, value)
+}
+
+type patternQueryMetrics struct {
+	rawRows, fullBlocks atomic.Uint64
+}
+
+func (m *patternQueryMetrics) add(work *PatternQueryObserver) {
+	m.rawRows.Add(work.rawRows)
+	m.fullBlocks.Add(work.fullBlocks)
+}
+
+func (m *patternQueryMetrics) appendMetrics(body []byte) []byte {
+	body = appendCounter(body, "bog_pattern_query_raw_rows", m.rawRows.Load())
+	return appendCounter(body, "bog_pattern_query_full_blocks", m.fullBlocks.Load())
+}
+
+func appendCounter(body []byte, name string, value uint64) []byte {
+	return fmt.Appendf(body, "# TYPE %s counter\n%s_total %d\n", name, name, value)
 }
 
 func metricBool(value bool) uint64 {

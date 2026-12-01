@@ -143,7 +143,9 @@ func (a *API) servePatterns(w http.ResponseWriter, r *http.Request, source Patte
 		err = serve(nil, &memory)
 	} else {
 		err = a.withPatternRows(r.Context(), source, work, func(capture PatternRows, memory *queryReservation) error {
-			rows, err := matchPatternRows(r.Context(), capture, model, predicate, req, memory, work)
+			var observed PatternQueryObserver
+			rows, err := matchPatternRows(r.Context(), capture, model, predicate, req, memory, work, &observed)
+			a.patternQuery.add(&observed)
 			if err != nil {
 				return err
 			}
@@ -179,7 +181,7 @@ func (a *API) withPatternRows(ctx context.Context, source PatternSource, work *s
 	return use(capture, &memory)
 }
 
-func matchPatternRows(ctx context.Context, capture PatternRows, model *patterns.Model, predicate patterns.Predicate, req patternRequest, memory *queryReservation, work *store.QueryWork) (patternMatches, error) {
+func matchPatternRows(ctx context.Context, capture PatternRows, model *patterns.Model, predicate patterns.Predicate, req patternRequest, memory *queryReservation, work *store.QueryWork, observer *PatternQueryObserver) (patternMatches, error) {
 	if model.Through() > capture.NextOrdinal() {
 		return nil, errPageSourceContract
 	}
@@ -197,7 +199,7 @@ func matchPatternRows(ctx context.Context, capture PatternRows, model *patterns.
 		return nil, err
 	}
 	rows := make(patternMatches, 0, req.limit)
-	err := capture.Visit(ctx, req.start, req.end, 0, model.Through(), work, func(ordinal uint64, row store.Row) error {
+	visit := func(ordinal uint64, row store.Row) error {
 		position := TimelineWatchPosition{Time: row.TS, Ordinal: ordinal}
 		if err := work.Charge(1); err != nil {
 			return err
@@ -239,7 +241,16 @@ func matchPatternRows(ctx context.Context, capture PatternRows, model *patterns.
 			heap.Push(&rows, match)
 		}
 		return nil
-	})
+	}
+	var err error
+	if matching, ok := capture.(PatternMatchingRows); ok {
+		err = matching.VisitMatching(ctx, req.start, req.end, 0, model.Through(), model, predicate, work, observer, visit)
+	} else {
+		err = capture.Visit(ctx, req.start, req.end, 0, model.Through(), work, func(ordinal uint64, row store.Row) error {
+			observer.RawRowReconstructed()
+			return visit(ordinal, row)
+		})
+	}
 	if err != nil {
 		return nil, err
 	}

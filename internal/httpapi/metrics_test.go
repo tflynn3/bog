@@ -206,13 +206,46 @@ func TestMetricsMethodsAndMeasurements(t *testing.T) {
 				t.Fatalf("Content-Type = %q (%v)", out.Header().Get("Content-Type"), err)
 			}
 			metricsSamples(t, out)
-			want := tc.want + "# TYPE bog_memory_budget_bytes gauge\nbog_memory_budget_bytes 268435456\n"
+			want := tc.want + "# TYPE bog_memory_budget_bytes gauge\nbog_memory_budget_bytes 268435456\n" +
+				"# TYPE bog_pattern_query_raw_rows counter\nbog_pattern_query_raw_rows_total 0\n" +
+				"# TYPE bog_pattern_query_full_blocks counter\nbog_pattern_query_full_blocks_total 0\n"
 			gauges, _, ok := strings.Cut(out.Body.String(), "# TYPE bog_search_duration_seconds histogram\n")
 			if !ok || gauges != want || calls != 1 {
-				t.Fatalf("gauges = %q, provider calls = %d, want %q and one call", gauges, calls, want)
+				t.Fatalf("metrics prefix = %q, provider calls = %d, want %q and one call", gauges, calls, want)
 			}
 		})
 	}
+}
+
+func TestPatternQueryCountersConcurrentScrapes(t *testing.T) {
+	a := new(API)
+	const workers, scans = 8, 1000
+	var writers sync.WaitGroup
+	defer writers.Wait()
+	for range workers {
+		writers.Go(func() {
+			for range scans {
+				var observer PatternQueryObserver
+				observer.FullBlockUnpacked()
+				observer.RawRowReconstructed()
+				observer.RawRowReconstructed()
+				a.patternQuery.add(&observer)
+			}
+		})
+	}
+	var previousRows, previousBlocks float64
+	for range 30 {
+		samples := scrapeTestMetrics(t, a)
+		rows, blocks := samples["bog_pattern_query_raw_rows_total"], samples["bog_pattern_query_full_blocks_total"]
+		if rows < previousRows || blocks < previousBlocks {
+			t.Fatalf("counters fell from (%g, %g) to (%g, %g)", previousRows, previousBlocks, rows, blocks)
+		}
+		previousRows, previousBlocks = rows, blocks
+	}
+	writers.Wait()
+	samples := scrapeTestMetrics(t, a)
+	requireMetric(t, samples, "bog_pattern_query_raw_rows_total", 2*workers*scans)
+	requireMetric(t, samples, "bog_pattern_query_full_blocks_total", workers*scans)
 }
 
 func searchLabels(route searchRoute, result searchResult) string {

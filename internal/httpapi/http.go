@@ -31,6 +31,7 @@ type API struct {
 	maxResponseBytes int
 	queryWorkBudget  uint64
 	search           searchHistogram
+	patternQuery     patternQueryMetrics
 	cursorKey        [32]byte
 }
 

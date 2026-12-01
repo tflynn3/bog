@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -148,6 +149,11 @@ func TestPatternsRowsMatchBeforeLimitAndPreserveRawOrder(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "bog_patterns_lag_rows 0\n") {
 		t.Fatal("OpenMetrics output missing learner lag")
 	}
+	samples := metricsSamples(t, w)
+	// Each of the four admitted scans reconstructed four candidates, even
+	// when a filter or the result limit discarded them.
+	requireMetric(t, samples, "bog_pattern_query_raw_rows_total", 16)
+	requireMetric(t, samples, "bog_pattern_query_full_blocks_total", 0)
 }
 
 func TestPatternsAdmissionAndCaptureCleanup(t *testing.T) {
@@ -160,10 +166,11 @@ func TestPatternsAdmissionAndCaptureCleanup(t *testing.T) {
 		scan  uint64
 		slots uint64
 		want  string
+		rows  float64
 	}{
-		{"work budget", 1, 1 << 20, 1, "query work budget exhausted"},
-		{"scan budget", 1 << 20, 1, 1, ErrQueryScanCapacityExhausted.Error()},
-		{"capture budget", 1 << 20, 1 << 20, 0, ErrQueryCaptureCapacityExhausted.Error()},
+		{"work budget", 1, 1 << 20, 1, "query work budget exhausted", 1},
+		{"scan budget", 1 << 20, 1, 1, ErrQueryScanCapacityExhausted.Error(), 0},
+		{"capture budget", 1 << 20, 1 << 20, 0, ErrQueryCaptureCapacityExhausted.Error(), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := NewWithPageSourceAndQueryResources(f, nil, 1<<20, 1, tc.work,
@@ -175,8 +182,45 @@ func TestPatternsAdmissionAndCaptureCleanup(t *testing.T) {
 			if f.active.Load() != 0 || a.initResources().scan.used != 0 {
 				t.Fatal("refusal leaked a capture or scan reservation")
 			}
+			samples := scrapeTestMetrics(t, a)
+			requireMetric(t, samples, "bog_pattern_query_raw_rows_total", tc.rows)
+			requireMetric(t, samples, "bog_pattern_query_full_blocks_total", 0)
 		})
 	}
+}
+
+type matchingPatternFixture struct{ *patternFixture }
+
+func (f matchingPatternFixture) OpenPatternRows(context.Context, *store.QueryWork) (PatternRows, error) {
+	f.active.Add(1)
+	return &matchingPatternCapture{patternFixtureCapture{f.patternFixture}}, nil
+}
+
+type matchingPatternCapture struct{ patternFixtureCapture }
+
+func (c *matchingPatternCapture) VisitMatching(ctx context.Context, start, end time.Time, from, through uint64, model *patterns.Model, _ patterns.Predicate, work *store.QueryWork, observer *PatternQueryObserver, visit patterns.Visitor) error {
+	if model != c.PatternModel() || through != model.Through() {
+		return errors.New("unexpected model or ordinal boundary")
+	}
+	observer.FullBlockUnpacked() // This fixture materializes a full payload.
+	return c.Visit(ctx, start, end, from, through, work, func(ordinal uint64, row store.Row) error {
+		observer.RawRowReconstructed()
+		return visit(ordinal, row)
+	})
+}
+
+func TestPatternsMatchingSourceReportsWorkOnFailure(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	f := newPatternFixture(t, []store.Row{{TS: t0, Line: "work n=1"}, {TS: t0, Line: "work n=2"}})
+	a := NewWithPageSourceAndQueryResources(matchingPatternFixture{f}, nil, DefaultQueryMaxResponseBytes, 1, 1, DefaultQueryResourceLimits())
+	closeRetirementTestAPI(t, a)
+	out := httptest.NewRecorder()
+	path := patternsRowsPath + "?start=2026-01-01T00:00:00Z&end=2026-01-01T00:00:01Z"
+	a.ServeHTTP(out, httptest.NewRequest(http.MethodGet, path, nil))
+	assertQueryRejection(t, out, http.StatusServiceUnavailable, store.ErrQueryWorkExhausted.Error())
+	samples := scrapeTestMetrics(t, a)
+	requireMetric(t, samples, "bog_pattern_query_raw_rows_total", 1)
+	requireMetric(t, samples, "bog_pattern_query_full_blocks_total", 1)
 }
 
 func TestScopedPatternsUseProjectSearchGate(t *testing.T) {

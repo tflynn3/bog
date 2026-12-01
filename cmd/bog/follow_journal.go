@@ -32,6 +32,7 @@ type journalPosition struct {
 }
 type journalFollower struct {
 	selection string
+	project   string
 	statePath string
 	position  journalPosition
 	commit    sourceCommit
@@ -133,10 +134,39 @@ func decodeJournalRecord(b []byte) (store.Row, string, error) {
 	return row, cursor, nil
 }
 
-func (j *journalFollower) run(ctx context.Context) error {
-	args := []string{"--no-pager", "--output=json", "--all", "--follow", "--lines=all"}
+func (j *journalFollower) run(ctx context.Context) (result error) {
+	if j.project != "" {
+		defer func() {
+			if result != nil {
+				selection := "default local journal"
+				if j.selection != "" {
+					selection = fmt.Sprintf("journal file %q", j.selection)
+				}
+				result = fmt.Errorf("project %q, %s: %w", j.project, selection, result)
+			}
+		}()
+	}
+	for ctx.Err() == nil {
+		err := j.readJournal(ctx)
+		if err != nil || j.selection != "" {
+			return err
+		}
+		// In default selection, journalctl --follow can imply the current
+		// boot and --merge can include remote journals. Poll the unfiltered
+		// local selection and seek from the last durable cursor each time.
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(time.Second):
+		}
+	}
+	return nil
+}
+
+func (j *journalFollower) readJournal(ctx context.Context) error {
+	args := []string{"--no-pager", "--output=json", "--all", "--lines=all"}
 	if j.selection != "" {
-		args = append(args, "--file", j.selection)
+		args = append(args, "--follow", "--file", j.selection)
 	}
 	if j.position.Cursor != "" {
 		args = append(args, "--cursor", j.position.Cursor)
@@ -149,11 +179,15 @@ func (j *journalFollower) run(ctx context.Context) error {
 		return err
 	}
 	if err = cmd.Start(); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil
+		}
 		return fmt.Errorf("start journalctl: %w", err)
 	}
 	err = j.consume(ctx, out)
-	// Stop the child on parsing or append failure as well as cancellation.
-	if cmd.Process != nil {
+	// CommandContext handles cancellation. A reader error may leave the
+	// child blocked writing to the pipe, so stop it before waiting.
+	if err != nil {
 		if e := cmd.Process.Kill(); e != nil && !errors.Is(e, os.ErrProcessDone) {
 			err = errors.Join(err, e)
 		}
@@ -162,10 +196,22 @@ func (j *journalFollower) run(ctx context.Context) error {
 	if ctx.Err() != nil && err == nil {
 		return nil
 	}
-	if err != nil {
-		return errors.Join(err, waitErr)
+	if err == nil {
+		if waitErr == nil {
+			if j.selection == "" {
+				return nil
+			}
+			err = errors.New("journalctl exited unexpectedly")
+		} else {
+			err = fmt.Errorf("journalctl exited: %w", waitErr)
+		}
+	} else {
+		err = errors.Join(err, waitErr)
 	}
-	return fmt.Errorf("journalctl exited: %w: %s", waitErr, strings.TrimSpace(string(stderr.b)))
+	if detail := strings.TrimSpace(string(stderr.b)); detail != "" {
+		err = fmt.Errorf("%w; journalctl stderr: %s", err, detail)
+	}
+	return err
 }
 func (j *journalFollower) consume(ctx context.Context, out io.Reader) error {
 	scanner := bufio.NewScanner(out)

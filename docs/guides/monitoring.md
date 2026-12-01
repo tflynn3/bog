@@ -55,5 +55,8 @@ Curl prompts for the password. Configure the account as shown in the [shared-mod
 | `resident_memory_bytes` | Process resident memory, or `null` when unavailable. |
 | `resident_memory_budget_bytes` | Configured process memory budget. |
 | `project_limits` | Per-project write and search limits, in-flight operations, limit state, and refusal counts. |
+| `backup_schedule` | Latest verified scheduled backup and latest scheduled failure, when scheduling is enabled; otherwise `null`. |
 
 The readiness and resource measurements are installation-wide. `project_limits` is keyed by project ID; each `writes` and `searches` object has `limit`, `in_flight`, `at_limit`, and `refused`. A null limit means uncapped, and refusal counts reset on restart. See [per-project concurrency limits](shared-mode.md#per-project-concurrency-limits) for configuration and 429 responses. Shared mode does not expose standalone `/metrics`, `/ready`, or `/checkpointz`.
+
+Scheduled backup outcomes are recorded independently: a later success does not clear the latest failure. See [scheduled backups](backup-restore.md#schedule-verified-shared-backups) for setup and operational guidance.

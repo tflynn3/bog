@@ -2,7 +2,7 @@
 
 Bog captures committed history while ingest continues. Each backup represents one recovery point, and the server pins the captured storage until publication completes. Run the server and commands on Linux with trusted, service-owned local storage.
 
-Bog 5.0 supports live backup of a shared installation across its primary directory and its registered additional directory, if present. A shared bundle contains the committed history of every configured project, the startup account and project settings, and the exact OCSF mapping files loaded at startup. A standalone listener has no built-in authentication. Restrict access to it when enabling backup creation. Standalone live backup supports a single data directory. On a two-directory standalone database, a valid `POST /backups` returns 503 with `live backup unavailable for multi-volume database`. See [local volume expansion](local-volumes.md) for stopped command behavior.
+Bog supports live backup of a shared installation across its primary directory and its registered additional directory, if present. A shared bundle contains the committed history of every configured project, the startup account and project settings, and the exact OCSF mapping files loaded at startup. A standalone listener has no built-in authentication. Restrict access to it when enabling backup creation. Standalone live backup supports a single data directory. On a two-directory standalone database, a valid `POST /backups` returns 503 with `live backup unavailable for multi-volume database`. See [local volume expansion](local-volumes.md) for stopped command behavior.
 
 ## Create and verify a backup
 
@@ -46,6 +46,18 @@ curl -i --user operator -X POST http://127.0.0.1:8080/backups \
 ```
 
 The receipt gives one `recovery_point` and the total `rows` across all projects and directories. Keep the bundle private on both hosts. It includes the passwords stored in the project config as well as committed log data.
+
+## Schedule verified shared backups
+
+On a shared installation, add a positive Go duration such as `24h` to the existing server configuration. Both `-project-config` and `-backup-dir` are required; scheduling is unavailable in standalone mode. For example, using the private configuration described in the [shared-mode guide](shared-mode.md):
+
+```sh
+./bog -data-dir ./data -project-config ./projects.json -backup-dir ./backups -backup-interval 24h -addr 127.0.0.1:8080
+```
+
+The first attempt occurs after the interval, and the next interval begins after the preceding attempt finishes. Bog creates a uniquely named `scheduled-` bundle, verifies it, and compares the export and verification receipts while ingest continues. Manual and scheduled backups share one slot: a scheduled attempt is skipped if the slot is busy. Scheduled bundles are not automatically deleted; manage retention and available space yourself.
+
+A monitor can inspect the latest verified backup and latest failure independently in the shared UI or `GET /statusz`. A successful later run does not erase the previous failure. The recorded outcomes survive restart when scheduling is enabled; manual backups do not update them. Check the timestamp, row count and recovery point of the latest verified bundle, and investigate failures and server logs. See [monitoring](monitoring.md#shared-installation-status) for access and status details. Keep backups private and periodically verify a transferred bundle and test restoration on a replacement host.
 
 ## Transfer and restore
 

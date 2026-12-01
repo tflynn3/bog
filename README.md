@@ -17,7 +17,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Inspect database status, search history, and follow newly committed rows in the browser. Shared-mode monitors can view installation status and project admission counters without project access.
 - Scrape OpenMetrics for storage headroom, write readiness, memory, and search duration.
 - Expand a searchable history onto a second local directory while retaining access to older rows.
-- Back up and restore a shared installation, including both registered directories, project settings and mappings; standalone live backup supports one directory.
+- Create verified backups of a shared installation on a schedule, and restore its directories, project settings and mappings on another host; standalone live backup supports one directory.
 
 ## Quickstart
 
@@ -55,6 +55,7 @@ Build the commands with `go build ./cmd/bog`, `go build ./cmd/bog-export`, and `
 | `-project-config` | empty | Enable shared mode using a private JSON account and project configuration |
 | `-additional-data-dir` | empty | Register a second local directory for new writes; empty on first registration |
 | `-backup-dir` | empty | Enable live backup publication into this existing directory |
+| `-backup-interval` | unset | Schedule verified shared backups at a positive duration, such as `24h`; requires `-project-config` and `-backup-dir` |
 | `-addr` | `127.0.0.1:8080` | HTTP listen address |
 | `-check-storage` | `false` | Check Linux storage prerequisites and exit without serving |
 | `-follow-file` | none | Follow a timestamped application log file; repeat for multiple files |
@@ -113,7 +114,7 @@ Use a trusted, service-owned local filesystem and parent directory supporting ad
 
 To expand onto a second local directory, follow the [local volume expansion guide](docs/guides/local-volumes.md). Both registered directories are required at startup. Shared live backups cover both; standalone multi-volume live backup, stopped export, and upgrade verification are unavailable.
 
-For live backup, verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
+For live backup, scheduled verification, and restore on another host, follow the [backup and restore guide](docs/guides/backup-restore.md). For preflight, disk-full recovery, startup diagnostics, and restoring file access, see the [storage operations guide](docs/guides/storage-operations.md). For the paused-intake upgrade from v1.23.0, see the [v2.0.0 upgrade guide](docs/guides/upgrade-v2.md). For restored images see the [backup format](internal/backup/FORMAT.md) and [retained recovery contract](docs/adr/0035-tail-only-retained-recovery-contract.md).
 
 ## Documentation Index
 

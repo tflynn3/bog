@@ -21,6 +21,10 @@ type token struct {
 // Tokens retain complete values for paths, addresses and dotted identifiers.
 // Punctuation used for key/value pairs and endpoint ports is structural.
 func tokenize(line string, dst *[maxTokens]token) ([]token, bool) {
+	return lex(line, dst, false)
+}
+
+func lex(line string, dst *[maxTokens]token, routePrefixes bool) ([]token, bool) {
 	if len(line) > maxLine {
 		return nil, false
 	}
@@ -39,6 +43,15 @@ func tokenize(line string, dst *[maxTokens]token) ([]token, bool) {
 		if unicode.IsSpace(r) {
 			line = line[width:]
 			continue
+		}
+		if routePrefixes && r == '/' && n > 0 && isRequestMethod(dst[n-1].text) {
+			if prefix, suffix, rest, ok := splitRequestTarget(line); ok {
+				if !write(prefix, false) || !write(suffix, true) {
+					return nil, false
+				}
+				line = rest
+				continue
+			}
 		}
 		if r < utf8.RuneSelf && punctuation(byte(r)) {
 			if !write(line[:1], false) {
@@ -84,6 +97,35 @@ func tokenize(line string, dst *[maxTokens]token) ([]token, bool) {
 		}
 	}
 	return dst[:n], n > 0
+}
+
+func isRequestMethod(s string) bool {
+	switch s {
+	case "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH":
+		return true
+	default:
+		return false
+	}
+}
+
+// Keep the first named path segment and its trailing slash. Everything
+// after it, including path and query punctuation, occupies one capture.
+func splitRequestTarget(line string) (prefix, suffix, rest string, ok bool) {
+	end := strings.IndexFunc(line, func(r rune) bool { return r == '"' || unicode.IsSpace(r) })
+	if end < 0 {
+		end = len(line)
+	}
+	segment, _, ok := strings.Cut(line[1:end], "/")
+	if !ok || segment == "" || !letters(segment[:1]) {
+		return "", "", line, false
+	}
+	for i := range len(segment) {
+		if b := segment[i]; !letters(segment[i:i+1]) && b != '-' && b != '_' {
+			return "", "", line, false
+		}
+	}
+	split := len(segment) + 2
+	return line[:split], line[split:end], line[end:], true
 }
 
 func punctuation(b byte) bool {

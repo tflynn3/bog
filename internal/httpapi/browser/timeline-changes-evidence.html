@@ -1,0 +1,46 @@
+{{define "patternChangeEvidence"}}
+  {{if .IncludeAssets}}
+  <style>
+    .pattern-change-evidence { margin-top: .75rem; }
+    .pattern-change-evidence summary { cursor: pointer; color: #154d55; font-weight: 600; }
+    .pattern-change-example { margin-top: .75rem; padding: .875rem; border: 1px solid #d6dee3; border-radius: .375rem; }
+    .pattern-change-example h4 { margin: 0 0 .5rem; }
+    .pattern-change-example pre { margin: 0; padding: .5rem; background: #f5f7f8; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .pattern-change-example h3, .pattern-change-example p { margin: .75rem 0 0; font-size: .875rem; }
+    .pattern-change-example dl { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: .25rem 1rem; margin: .5rem 0 0; font-size: .875rem; }
+    .pattern-change-example dd { margin: 0; white-space: pre-wrap; }
+    @media (max-width: 40rem) {
+      .pattern-change-example dl { grid-template-columns: minmax(0, 1fr); }
+      .pattern-change-example dd + dt { margin-top: .25rem; }
+    }
+  </style>
+  {{end}}
+  {{if .RestoreRawLines}}
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+      for (const line of document.querySelectorAll('.pattern-change-evidence pre[data-raw-line]')) {
+        const encoded = line.dataset.rawLine.replaceAll('-', '+').replaceAll('_', '/');
+        const bytes = Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0));
+        line.textContent = decoder.decode(bytes);
+      }
+    });
+  </script>
+  {{end}}
+  {{if .Examples}}
+  <details class="pattern-change-evidence">
+    <summary>Original lines and OCSF</summary>
+    {{range .Examples}}
+    <div class="pattern-change-example" data-project="{{.Project}}">
+      <h4>Project {{.Project}}</h4>
+      {{if rawContainsNUL .Line -}}
+      <pre data-raw-line="{{range rawPayloadChunks .Line}}{{.}}{{end}}"></pre>
+      {{- else -}}
+      {{template "rawLine" .Line}}
+      {{- end}}
+      {{if .Event.ClassUID}}{{template "ocsfFields" .Event}}{{else}}<p>No OCSF projection</p>{{end}}
+    </div>
+    {{end}}
+  </details>
+  {{end}}
+{{end}}

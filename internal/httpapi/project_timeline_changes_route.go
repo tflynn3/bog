@@ -80,7 +80,7 @@ func (h *projectHandler) serveProjectTimelineChanges(w http.ResponseWriter, r *h
 		memory := queryReservation{budget: &h.timeline.resources.queries.response}
 		defer memory.release()
 		work := store.NewQueryWork(r.Context(), h.timeline.workBudget)
-		if err := h.writeTimelineChanges(w, timelineChangesView{}, &memory, work); err != nil {
+		if err := h.writeTimelineChanges(w, timelineChangesView{}, nil, &memory, work); err != nil {
 			writeTimelineRenderError(w, err)
 		}
 		return
@@ -151,21 +151,28 @@ func (h *projectHandler) compareProjectTimelinePatterns(w http.ResponseWriter, r
 		End:      window.End.Format(time.RFC3339Nano),
 		Searched: true, Changes: changes,
 	}
-	if err := h.writeTimelineChanges(w, view, &memory, work); err != nil {
+	examples, _ := comparison.evidence.(*patternChangeExamples)
+	if err := h.writeTimelineChanges(w, view, examples, &memory, work); err != nil {
 		writeTimelineRenderError(w, err)
 	}
 }
 
-func (h *projectHandler) writeTimelineChanges(w http.ResponseWriter, view timelineChangesView, memory *queryReservation, work *store.QueryWork) error {
-	// The template handles a single bounded label, project ID, formatted
-	// timestamp or count at a time. The writer charges output separately.
+func (h *projectHandler) writeTimelineChanges(w http.ResponseWriter, view timelineChangesView, examples *patternChangeExamples, memory *queryReservation, work *store.QueryWork) error {
+	page, data := timelineChangesTemplate, any(view)
+	scratchBytes := uint64(8192)
+	if examples != nil {
+		page = timelineChangesEvidenceTemplate
+		data = timelineChangesEvidenceView{view, examples.findings}
+		scratchBytes += examples.renderScratch
+	}
+	// The writer charges the buffered output separately from template scratch.
 	scratch := queryReservation{budget: memory.budget}
 	defer scratch.release()
-	if err := scratch.grow(8192); err != nil {
+	if err := scratch.grow(scratchBytes); err != nil {
 		return err
 	}
 	body := timelineBuffer{limit: h.timeline.maxResponseBytes, memory: memory, work: work}
-	if err := timelineChangesTemplate.Execute(&body, view); err != nil {
+	if err := page.Execute(&body, data); err != nil {
 		return err
 	}
 	scratch.release()

@@ -154,8 +154,8 @@ func serveProjectListener(ctx context.Context, c config, cfg projectConfig, mapp
 		scheduleSnapshot = scheduleState.snapshot
 	}
 	status := storage.statusProvider(writes, searches, scheduleSnapshot, fileFollowErrorsSnapshot(follow))
-	handler := httpapi.NewProjectHandlerWithBackup(cfg.policy, cfg.accounts, projects, status,
-		shared, c.maxResponseBytes, c.queryWorkBudget, backups)
+	handler := httpapi.NewProjectHandlerWithPatternChangeEvidence(cfg.policy, cfg.accounts, projects, status,
+		shared, c.maxResponseBytes, c.queryWorkBudget, backups, httpapi.NewPatternChangeExamples)
 	var scheduleDone <-chan struct{}
 	closeAll := func(ctx context.Context) error {
 		stopLive()

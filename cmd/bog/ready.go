@@ -21,6 +21,10 @@ func newReadyHandler(ctx context.Context, c config, s *retained, probe *os.File,
 }
 
 func newStorageHandler(ctx context.Context, c config, storage *servingStorage, probe *os.File, capacity bool) (http.Handler, *httpapi.API) {
+	return newStorageHandlerWithFileFollowStatus(ctx, c, storage, probe, capacity, nil)
+}
+
+func newStorageHandlerWithFileFollowStatus(ctx context.Context, c config, storage *servingStorage, probe *os.File, capacity bool, fileFollowErrors func() []httpapi.FileFollowError) (http.Handler, *httpapi.API) {
 	s := storage.active
 	var api *httpapi.API
 	mux := http.NewServeMux()
@@ -40,9 +44,8 @@ func newStorageHandler(ctx context.Context, c config, storage *servingStorage, p
 	status := browserStatusProvider(ctx, snapshot, func(ctx context.Context) (uint64, error) {
 		return storage.allocatedBytes(ctx, probe)
 	}, processRSS, s.checkpointStatus, storage.activePath)
-	browser := httpapi.NewBrowserHandler(status)
-	mux.Handle("/{$}", browser)
-	mux.Handle("/statusz", browser)
+	mux.Handle("/{$}", httpapi.NewBrowserHandler(status))
+	mux.Handle("/statusz", httpapi.NewDatabaseStatusHandler(status, fileFollowErrors))
 	mux.HandleFunc("/metrics", api.MetricsHandler(metricsGaugeProvider(handler.Snapshot, processRSS)))
 	mux.Handle("/tail", liveHandler(ctx, s.wal))
 	mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)

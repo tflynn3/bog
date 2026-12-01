@@ -47,19 +47,41 @@ type BrowserStatus struct {
 type BrowserStatusProvider func(context.Context) (BrowserStatus, error)
 
 func (h browserHandler) serveStatusJSON(w http.ResponseWriter, r *http.Request) {
+	serveDatabaseStatus(w, r, h.status, nil)
+}
+
+// NewDatabaseStatusHandler serves standalone /statusz with a read-only
+// snapshot of paused file followers.
+func NewDatabaseStatusHandler(status BrowserStatusProvider, fileFollowErrors func() []FileFollowError) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveDatabaseStatus(w, r, status, fileFollowErrors)
+	})
+}
+
+func serveDatabaseStatus(w http.ResponseWriter, r *http.Request, provide BrowserStatusProvider, fileFollowErrors func() []FileFollowError) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	status, err := h.status(r.Context())
+	status, err := provide(r.Context())
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	snapshot := struct {
+		DatabaseStatus
+		FileFollowErrors []FileFollowError `json:"file_follow_errors"`
+	}{DatabaseStatus: status.Database}
+	if fileFollowErrors != nil {
+		snapshot.FileFollowErrors = fileFollowErrors()
+	}
+	if snapshot.FileFollowErrors == nil {
+		snapshot.FileFollowErrors = []FileFollowError{}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(status.Database); err != nil {
+	if err := json.NewEncoder(w).Encode(snapshot); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }

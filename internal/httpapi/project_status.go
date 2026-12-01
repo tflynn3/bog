@@ -32,6 +32,7 @@ type InstallationStatus struct {
 	ResidentMemoryBudgetBytes uint64                   `json:"resident_memory_budget_bytes"`
 	ProjectLimits             map[string]ProjectLimits `json:"project_limits,omitempty"`
 	BackupSchedule            *BackupScheduleStatus    `json:"backup_schedule"`
+	FileFollowErrors          []FileFollowError        `json:"file_follow_errors"`
 }
 
 // BackupScheduleStatus tracks the two most recent outcomes independently.
@@ -93,6 +94,9 @@ func (h *projectHandler) serveInstallationStatus(w http.ResponseWriter, r *http.
 	if err != nil {
 		http.Error(w, "installation status unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	if snapshot.FileFollowErrors == nil {
+		snapshot.FileFollowErrors = []FileFollowError{}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

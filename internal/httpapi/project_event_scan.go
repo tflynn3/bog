@@ -5,14 +5,33 @@ import (
 	"errors"
 	"log"
 	"math"
+	"time"
 
+	"bog/internal/ingest"
 	"bog/internal/store"
 )
 
-// scanProjectEvents borrows one authorized project's committed view. The
+func (h *projectHandler) scanProjectEvents(ctx context.Context, id string, req EventRequest, work *store.QueryWork, visit func(EventRow) error) error {
+	return h.withProjectEventCapture(ctx, id, req, work, func(capture EventCapture, req EventRequest) error {
+		return capture.Scan(ctx, req, work, visit)
+	})
+}
+
+func (h *projectHandler) scanProjectEventValues(ctx context.Context, id string, req EventRequest, work *store.QueryWork, visit func(time.Time, ingest.OCSFEvent) error) error {
+	return h.withProjectEventCapture(ctx, id, req, work, func(capture EventCapture, req EventRequest) error {
+		if projected, ok := capture.(ProjectedEventCapture); ok {
+			return projected.ScanProjected(ctx, req, work, visit)
+		}
+		return capture.Scan(ctx, req, work, func(row EventRow) error {
+			return visit(row.Raw.TS, row.Event)
+		})
+	})
+}
+
+// withProjectEventCapture borrows one authorized project's committed view. The
 // caller owns shared query and project admission and supplies one work meter
 // for the whole request. A successful return includes capture release.
-func (h *projectHandler) scanProjectEvents(ctx context.Context, id string, req EventRequest, work *store.QueryWork, visit func(EventRow) error) (err error) {
+func (h *projectHandler) withProjectEventCapture(ctx context.Context, id string, req EventRequest, work *store.QueryWork, use func(EventCapture, EventRequest) error) (err error) {
 	api := h.projects[id].API
 	source, ok := api.captures.source.(EventSource)
 	if !ok {
@@ -60,5 +79,5 @@ func (h *projectHandler) scanProjectEvents(ctx context.Context, id string, req E
 			err = errors.Join(err, closeErr)
 		}
 	}()
-	return capture.Scan(ctx, req, work, visit)
+	return use(capture, req)
 }

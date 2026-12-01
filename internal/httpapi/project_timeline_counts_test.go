@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -145,6 +146,55 @@ func (s *countTestSource) Close() error {
 	return s.closeErr
 }
 
+type countTestProjection struct {
+	ts    time.Time
+	event ingest.OCSFEvent
+}
+
+type projectedCountTestSource struct {
+	*countTestSource
+	values                   []countTestProjection
+	projectedScans, rawScans int
+	allowRaw                 bool
+}
+
+type projectedCountTestCapture struct {
+	*projectedCountTestSource
+}
+
+func (s *projectedCountTestSource) OpenEvents(ctx context.Context, req EventRequest, work *store.QueryWork) (EventCapture, error) {
+	if _, err := s.countTestSource.OpenEvents(ctx, req, work); err != nil {
+		return nil, err
+	}
+	return projectedCountTestCapture{s}, nil
+}
+
+func (c projectedCountTestCapture) Scan(ctx context.Context, req EventRequest, work *store.QueryWork, visit func(EventRow) error) error {
+	c.rawScans++
+	if !c.allowRaw {
+		return errors.New("unexpected raw scan on projected count source")
+	}
+	return c.countTestSource.Scan(ctx, req, work, visit)
+}
+
+func (c projectedCountTestCapture) ScanProjected(_ context.Context, req EventRequest, work *store.QueryWork, visit func(time.Time, ingest.OCSFEvent) error) error {
+	c.projectedScans++
+	for _, value := range c.values {
+		if err := work.Charge(1); err != nil {
+			return err
+		}
+		if !value.ts.Before(req.Start) && value.ts.Before(req.End) && req.Filter.Matches(value.event) {
+			if err := visit(value.ts, value.event); err != nil {
+				return err
+			}
+		}
+	}
+	if c.scan != nil {
+		return c.scan(work)
+	}
+	return nil
+}
+
 func countRequestTestRow(seconds int, code int, path string) EventRow {
 	ts := time.Date(2026, 1, 2, 0, 0, seconds, 0, time.UTC)
 	return EventRow{Raw: store.Row{TS: ts}, Event: ingest.OCSFEvent{Event: ingest.Event{
@@ -218,6 +268,98 @@ func TestSharedTimelineCountRoute(t *testing.T) {
 	assertSharedTimelineDrained(t, h)
 }
 
+func TestSharedTimelineCountsProjectedAndFallback(t *testing.T) {
+	value := func(seconds, status int, uid string) countTestProjection {
+		return countTestProjection{
+			ts: time.Date(2026, 1, 2, 0, 0, seconds, 0, time.UTC),
+			event: ingest.OCSFEvent{
+				Event:      ingest.Event{ClassUID: ingest.AccountChange, Status: status},
+				ActivityID: ingest.CreateAccount,
+				UserUID:    uid,
+			},
+		}
+	}
+	row := func(v countTestProjection, line string) EventRow {
+		return EventRow{Raw: store.Row{TS: v.ts, Line: line}, Event: v.event}
+	}
+	dup := value(60, 2, "0007")
+	original := row(dup, "  original & café\t ")
+	a := &projectedCountTestSource{
+		countTestSource: &countTestSource{bound: 512, events: []EventRow{original, original}},
+		values: []countTestProjection{
+			value(-1, 2, "outside"), value(0, 2, ""), dup, dup, value(60, 1, "0007"), value(180, 2, "outside"),
+		},
+	}
+	b := &countTestSource{bound: 1024, events: []EventRow{row(value(59, 2, "0007"), "b first"), row(value(119, 2, "7"), "b second")}}
+	private := &projectedCountTestSource{countTestSource: &countTestSource{}, values: []countTestProjection{value(5, 2, "private")}}
+	h := newSharedTimelineTestHandler(t, QueryResourceLimits{Captures: 1, ScanBytes: 1024, ResponseBytes: 1 << 20},
+		1<<20, 1<<20, a, b, private)
+	query := strings.Replace(countsQuery, "class_uid=4002&group=project", "class_uid=3001&status_id=2", 1)
+
+	var drillDown string
+	for _, tc := range []struct {
+		name, suffix string
+		series       map[string][]string
+	}{
+		{"project", "&group=project", map[string][]string{"a": {"1", "2", "0"}, "b": {"1", "1", "0"}}},
+		{"exact text and missing values", "&group=user.uid", map[string][]string{"0007": {"1", "2", "0"}, "7": {"0", "1", "0"}}},
+		{"numeric status", "&group=status_id", map[string][]string{"2": {"2", "3", "0"}}},
+		{"exact text filter", "&group=status_id&user.uid=0007", map[string][]string{"2": {"1", "2", "0"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := sharedTimelineTestGet(t, h, projectTimelineCountsPath+query+tc.suffix, "reader")
+			body := out.Body.String()
+			if out.Code != http.StatusOK || strings.Count(body, "<tr data-series=") != len(tc.series) {
+				t.Fatalf("count response = %d %s", out.Code, body)
+			}
+			for series, want := range tc.series {
+				_, tail, found := strings.Cut(body, `<tr data-series="`+series+`">`)
+				seriesRow, _, closed := strings.Cut(tail, "</tr>")
+				if !found || !closed {
+					t.Fatalf("missing series %q", series)
+				}
+				cells := strings.Split(seriesRow, `<td data-count="`)[1:]
+				if len(cells) != len(want) {
+					t.Fatalf("series %q has %d cells, want %d", series, len(cells), len(want))
+				}
+				for i, cell := range cells {
+					got, _, _ := strings.Cut(cell, `"`)
+					if got != want[i] {
+						t.Errorf("series %q bucket %d = %s, want %s", series, i, got, want[i])
+					}
+				}
+				if series == "a" {
+					_, href, _ := strings.Cut(cells[1], `<a href="`)
+					link, _, _ := strings.Cut(href, `"`)
+					drillDown = html.UnescapeString(link)
+				}
+			}
+		})
+	}
+	if a.projectedScans != 4 || a.rawScans != 0 || a.opens != 4 || a.closes != 4 ||
+		b.opens != 4 || b.closes != 4 || private.opens != 0 {
+		t.Fatalf("unexpected count scans: a opens/closes %d/%d, projected/raw %d/%d, b opens/closes %d/%d, private opens %d",
+			a.opens, a.closes, a.projectedScans, a.rawScans, b.opens, b.closes, private.opens)
+	}
+	assertSharedTimelineDrained(t, h)
+
+	if drillDown == "" {
+		t.Fatal("missing project a second-bucket link")
+	}
+	a.allowRaw = true
+	out := sharedTimelineTestGet(t, h, drillDown, "reader")
+	body := out.Body.String()
+	if out.Code != http.StatusOK || strings.Count(body, "<pre>") != 2 ||
+		strings.Count(body, "<pre>  original &amp; café\t </pre>") != 2 ||
+		strings.Count(body, `datetime="2026-01-02T00:01:00Z"`) != 2 {
+		t.Fatalf("drill-down response = %d %s", out.Code, body)
+	}
+	if a.rawScans != 1 || a.projectedScans != 4 || a.opens != 5 || a.closes != 5 || b.opens != 4 || private.opens != 0 {
+		t.Fatal("drill-down did not use exactly one raw capture for project a")
+	}
+	assertSharedTimelineDrained(t, h)
+}
+
 func TestSharedTimelineCountRefusesAtomically(t *testing.T) {
 	for _, tc := range []struct {
 		name, message        string
@@ -234,7 +376,11 @@ func TestSharedTimelineCountRefusesAtomically(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &countTestSource{bound: 512, events: []EventRow{countRequestTestRow(1, 503, "/a")}}
-			b := &countTestSource{bound: 1024, closeErr: tc.closeErr, events: []EventRow{countRequestTestRow(61, 200, "/b")}}
+			row := countRequestTestRow(61, 200, "/b")
+			b := &projectedCountTestSource{
+				countTestSource: &countTestSource{bound: 1024, closeErr: tc.closeErr},
+				values:          []countTestProjection{{row.Raw.TS, row.Event}},
+			}
 			a.scan = func(work *store.QueryWork) error {
 				return work.Charge(2000)
 			}
@@ -248,8 +394,10 @@ func TestSharedTimelineCountRefusesAtomically(t *testing.T) {
 				tc.maxBytes, tc.work, a, b, &countTestSource{})
 			out := sharedTimelineTestGet(t, h, projectTimelineCountsPath+countsQuery, "reader")
 			assertQueryRejection(t, out, tc.status, tc.message)
-			if a.opens != 1 || a.closes != 1 || b.opens != tc.wantB || b.closes != tc.wantB {
-				t.Fatalf("unbalanced captures: a %d/%d, b %d/%d", a.opens, a.closes, b.opens, b.closes)
+			if a.opens != 1 || a.closes != 1 || b.opens != tc.wantB || b.closes != tc.wantB ||
+				b.projectedScans != tc.wantB || b.rawScans != 0 {
+				t.Fatalf("unexpected capture use: a %d/%d, b %d/%d, b projected/raw %d/%d",
+					a.opens, a.closes, b.opens, b.closes, b.projectedScans, b.rawScans)
 			}
 			assertSharedTimelineDrained(t, h)
 		})
@@ -262,9 +410,11 @@ func TestSharedTimelineCountCancellationReleasesAdmission(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	a := &countTestSource{}
-	b := &countTestSource{scan: func(work *store.QueryWork) error {
-		gate.wait(ctx)
-		return work.Charge()
+	b := &projectedCountTestSource{countTestSource: &countTestSource{
+		scan: func(work *store.QueryWork) error {
+			gate.wait(ctx)
+			return work.Charge()
+		},
 	}}
 	h := newSharedTimelineTestHandler(t, QueryResourceLimits{Captures: 1, ScanBytes: 1024, ResponseBytes: 1 << 20},
 		1<<20, 1<<20, a, b, &countTestSource{})
@@ -279,6 +429,9 @@ func TestSharedTimelineCountCancellationReleasesAdmission(t *testing.T) {
 	cancel()
 	waitForAdmission(t, done, "canceled event scan")
 	assertQueryRejection(t, out, http.StatusRequestTimeout, "request cancelled")
+	if b.opens != 1 || b.closes != 1 || b.projectedScans != 1 || b.rawScans != 0 {
+		t.Fatalf("unexpected capture use on cancellation: %d/%d, projected/raw %d/%d", b.opens, b.closes, b.projectedScans, b.rawScans)
+	}
 	assertSharedTimelineDrained(t, h)
 
 	b.scan = nil

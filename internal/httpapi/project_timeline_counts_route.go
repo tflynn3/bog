@@ -170,7 +170,7 @@ func (h *projectHandler) serveProjectTimelineCounts(w http.ResponseWriter, r *ht
 					return
 				}
 			}
-			if err := h.scanProjectEvents(r.Context(), id, req.events, work, counts.visitor(req, project)); err != nil {
+			if err := h.scanProjectEventValues(r.Context(), id, req.events, work, counts.visitor(req, project)); err != nil {
 				writeEventSourceError(w, err)
 				return
 			}

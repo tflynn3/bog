@@ -11,8 +11,8 @@ import (
 
 var ErrEventIndexUnavailable = errors.New("event index unavailable")
 
-// EventSource supplies a single pinned view of committed event postings and
-// their raw rows. HTTP owns a successful capture until it calls Close.
+// EventSource supplies a single pinned view of committed events. HTTP owns a
+// successful capture until it calls Close.
 type EventSource interface {
 	OpenEvents(context.Context, EventRequest, *store.QueryWork) (EventCapture, error)
 }
@@ -24,8 +24,8 @@ type EventSourceAvailability interface {
 }
 
 // EventSourceScanBound describes the peak source and encoding scratch for a
-// request without taking a pin or doing I/O. OpenEvents checks the reservation
-// again against the pinned view before Scan allocates that scratch.
+// request across supported scan methods, without taking a pin or doing I/O.
+// OpenEvents checks the reservation again against the pinned view.
 type EventSourceScanBound interface {
 	EventScanBytes(EventRequest) uint64
 }
@@ -51,4 +51,14 @@ type EventCapture interface {
 	// A visitor borrows the row and projection for the duration of the call.
 	Scan(context.Context, EventRequest, *store.QueryWork, func(EventRow) error) error
 	Close() error
+}
+
+// ProjectedEventCapture optionally serves consumers that only need the ingest
+// timestamp and typed OCSF fields. ScanProjected visits the same matches as
+// Scan using the capture's active mapping, with the same ordering, limits,
+// work accounting and error semantics. The visitor borrows the projection
+// for one call.
+type ProjectedEventCapture interface {
+	EventCapture
+	ScanProjected(context.Context, EventRequest, *store.QueryWork, func(time.Time, ingest.OCSFEvent) error) error
 }

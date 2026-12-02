@@ -61,17 +61,24 @@ type PreparedReplacement struct {
 }
 
 func (l *Log) PrepareReplacement(ctx context.Context, a Authority, predecessor string) (*PreparedReplacement, error) {
-	return l.prepareReplacement(ctx, a, predecessor, false)
+	if a.SuffixSHA256 == "" {
+		return nil, os.ErrInvalid
+	}
+	return l.prepareReplacement(ctx, a, predecessor, nil, false)
 }
 
-// PrepareActiveReplacement can reuse an already writable tail while the
-// backlog is growing. A bounded covered prefix may stay in the inode until
-// the next rebase. Captured views keep their own frame and posting ranges.
-func (l *Log) PrepareActiveReplacement(ctx context.Context, a Authority, predecessor string) (*PreparedReplacement, error) {
-	return l.prepareReplacement(ctx, a, predecessor, true)
+// PrepareCapturedReplacement verifies and hashes the remainder of the same
+// capture used to build the checkpoint. It also stages any newer committed
+// frames. An active advance can keep a bounded covered prefix in the inode.
+func (l *Log) PrepareCapturedReplacement(ctx context.Context, a Authority, predecessor string, capture *Capture, active bool) (*PreparedReplacement, error) {
+	if capture == nil {
+		return nil, os.ErrInvalid
+	}
+	a.SuffixSHA256 = ""
+	return l.prepareReplacement(ctx, a, predecessor, capture, active)
 }
 
-func (l *Log) prepareReplacement(ctx context.Context, a Authority, predecessor string, active bool) (_ *PreparedReplacement, err error) {
+func (l *Log) prepareReplacement(ctx context.Context, a Authority, predecessor string, capture *Capture, active bool) (_ *PreparedReplacement, err error) {
 	l.mu.Lock()
 	if err := l.admissionError(); err != nil {
 		l.mu.Unlock()
@@ -84,6 +91,17 @@ func (l *Log) prepareReplacement(ctx context.Context, a Authority, predecessor s
 		a.CommittedEnd < a.CoveredOffset || a.CommittedEnd > l.committed.end {
 		l.mu.Unlock()
 		return nil, ErrReplacementStale
+	}
+	if capture != nil {
+		file := capture.lease.file
+		file.mu.Lock()
+		live := !capture.lease.released
+		file.mu.Unlock()
+		if !live || file != l.captures || capture.lease.events != file.events || capture.lease.sequence != selected.Sequence ||
+			a.CommittedEnd != capture.CommittedEnd() || a.CommittedOrdinal != capture.NextOrdinal() {
+			l.mu.Unlock()
+			return nil, ErrReplacementStale
+		}
 	}
 	l.initCond()
 	l.replacing = true
@@ -154,11 +172,13 @@ func (l *Log) prepareReplacement(ctx context.Context, a Authority, predecessor s
 func (p *PreparedReplacement) prepareSuffix(ctx context.Context, prefixEnd int64, prefixDigest string, prefixOrdinal uint64) error {
 	p.sum = sha256.New().(hash.Cloner)
 	p.a.CommittedEnd, p.a.CommittedOrdinal = p.a.CoveredOffset, p.a.NextOrdinal
-	if err := p.extend(ctx, p.source, prefixEnd, prefixOrdinal); err != nil {
-		return err
-	}
-	if prefixDigest != hex.EncodeToString(p.sum.Sum(nil)) {
-		return errors.New("replacement WAL suffix differs from verified suffix")
+	if prefixDigest != "" {
+		if err := p.extend(ctx, p.source, prefixEnd, prefixOrdinal); err != nil {
+			return err
+		}
+		if prefixDigest != hex.EncodeToString(p.sum.Sum(nil)) {
+			return errors.New("replacement WAL suffix differs from verified suffix")
+		}
 	}
 	if err := p.extend(ctx, p.source, p.source.CommittedEnd(), p.source.NextOrdinal()); err != nil {
 		return err

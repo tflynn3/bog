@@ -100,6 +100,114 @@ func TestPreparedReplacementCopiesWholeFrameRuns(t *testing.T) {
 	}
 }
 
+func TestCapturedCheckpointVerifiesBothSidesOfCutoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		corrupt int
+	}{
+		{name: "intact", corrupt: -1},
+		{name: "covered frame changed", corrupt: 0},
+		{name: "suffix frame changed", corrupt: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+			payload, rows := testBatch(t, "before")
+			for range 2 {
+				if err := l.Append(payload, rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+			capture := mustCapture(t, l)
+			cutoff, ok := capture.Cutoff(1)
+			if !ok {
+				t.Fatal("missing first whole-frame boundary")
+			}
+			start := int64(len(magic))
+			original := make([]byte, cutoff-start)
+			if _, err := capture.ReadAt(original, start); err != nil {
+				t.Fatal(err)
+			}
+			if tc.corrupt >= 0 {
+				// A valid length and CRC cannot replace the committed digest.
+				mutated := bytes.Clone(original)
+				line := bytes.Index(mutated, []byte("before"))
+				if line < frameHeader {
+					t.Fatal("missing fixture line")
+				}
+				copy(mutated[line:], "forged")
+				binary.LittleEndian.PutUint32(mutated[8:], crc32.Checksum(mutated[frameHeader:], table))
+				binary.LittleEndian.PutUint32(mutated[12:], crc32.Checksum(mutated[:12], table))
+				if _, err := l.f.(*os.File).WriteAt(mutated, start+int64(tc.corrupt)*int64(len(mutated))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var visited int
+			visit := func(first uint64, got []store.Row) error {
+				if first != 0 || !slices.Equal(got, rows) {
+					t.Errorf("prefix at %d: %+v", first, got)
+				}
+				visited++
+				return nil
+			}
+			if _, err := capture.ScanCheckpointPrefix(ctx, start, cutoff-1, 0, 1, visit); err == nil || visited != 0 {
+				t.Fatalf("accepted split frame: %v, %d visits", err, visited)
+			}
+			digest, err := capture.ScanCheckpointPrefix(ctx, start, cutoff, 0, 1, visit)
+			if tc.corrupt == 0 {
+				if err == nil || !strings.Contains(err.Error(), "differs from committed frame") || visited != 0 {
+					t.Fatalf("accepted changed prefix: %v, %d visits", err, visited)
+				}
+				return
+			}
+			if err != nil || digest != sha256.Sum256(original) || visited != 1 {
+				t.Fatalf("prefix digest=%x visits=%d err=%v", digest, visited, err)
+			}
+			a := Authority{
+				Sequence: 1, Generation: strings.Repeat("a", 64),
+				CoveredOffset: cutoff, NextOrdinal: 1,
+				CommittedEnd: capture.CommittedEnd(), CommittedOrdinal: capture.NextOrdinal(),
+			}
+			p, err := l.PrepareCapturedReplacement(ctx, a, "", capture, false)
+			if tc.corrupt == 1 {
+				if err == nil || !strings.Contains(err.Error(), "differs from committed frame") || p != nil {
+					t.Fatalf("accepted changed suffix: %v, %v", p, err)
+				}
+				if _, err := l.ReadAuthority(); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("refusal changed authority: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := p.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			r := l.BeginReplacement()
+			_, err = r.SelectPrepared(ctx, p, nil, nil)
+			r.Close()
+			if err := errors.Join(err, p.Close()); err != nil {
+				t.Fatal(err)
+			}
+			a.Sequence++
+			if rejected, err := l.PrepareCapturedReplacement(ctx, a, a.Generation, capture, false); !errors.Is(err, ErrReplacementStale) {
+				if rejected != nil {
+					err = errors.Join(err, rejected.Close())
+				}
+				t.Fatalf("accepted superseded capture: %v", err)
+			}
+			selected, err := l.ReadAuthority()
+			if err != nil || selected.SuffixSHA256 != fmt.Sprintf("%x", sha256.Sum256(original)) ||
+				selected.NextOrdinal != 1 || selected.CommittedOrdinal != 2 {
+				t.Fatalf("selected authority = %+v, %v", selected, err)
+			}
+		})
+	}
+}
+
 func TestPreparedReplacementReconcilesAppends(t *testing.T) {
 	for _, extra := range []int{1, replacementDeltaFrames + 1} {
 		t.Run(fmt.Sprintf("delta_%d", extra), func(t *testing.T) {

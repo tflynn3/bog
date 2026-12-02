@@ -302,6 +302,14 @@ func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *
 	build := trace.StartRegion(ctx, "checkpoint.build-segments")
 	err = a.buildSegments(m, next, scan)
 	build.End()
+	// The builder's decoded input and encoder scratch have no role in
+	// validation or selection. Let them drain before successor indexes
+	// reserve their own buffers.
+	if a.packed.z != nil {
+		err = errors.Join(err, a.packed.z.Close())
+	}
+	a.packed = packedEncoder{}
+	a.scratch = nil
 	if err != nil {
 		return nil, err
 	}

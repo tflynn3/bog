@@ -215,7 +215,7 @@ func TestRecoveryViewConsumesEntireSuffix(t *testing.T) {
 	}
 }
 
-func TestScanPreparedViewJoinsReader(t *testing.T) {
+func TestScanPreparedPrefixJoinsReader(t *testing.T) {
 	rejected := errors.New("declined batch")
 	for _, tc := range []struct {
 		name    string
@@ -247,7 +247,11 @@ func TestScanPreparedViewJoinsReader(t *testing.T) {
 			cutoff := point.CoveredOffset + int64(len(frame))*10
 			ordinal := point.NextOrdinal * 11
 			visited := point.NextOrdinal
-			consumed, remaining, err := scanPreparedView(t.Context(), view, point, cutoff, ordinal, func(first uint64, rows []store.Row) error {
+			scan := func(ctx context.Context, visit func(uint64, []store.Row) error) ([32]byte, error) {
+				consumed, _, err := scanView(ctx, view, point, cutoff, ordinal, visit)
+				return consumed, err
+			}
+			consumed, err := scanPreparedPrefix(t.Context(), scan, func(first uint64, rows []store.Row) error {
 				if first != visited || uint64(len(rows)) != point.NextOrdinal {
 					t.Errorf("batch at %d has %d rows, expected next ordinal %d", first, len(rows), visited)
 				}
@@ -257,9 +261,8 @@ func TestScanPreparedViewJoinsReader(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) || !input.closed {
 				t.Fatalf("scan error = %v, want %v; reader closed=%t", err, tc.wantErr, input.closed)
 			}
-			if err == nil && (visited != ordinal || consumed != sha256.Sum256(view.suffix[:len(frame)*10]) ||
-				remaining != sha256.Sum256(view.suffix[len(frame)*10:])) {
-				t.Fatalf("wrong consumed or remaining extent at ordinal %d", visited)
+			if err == nil && (visited != ordinal || consumed != sha256.Sum256(view.suffix[:len(frame)*10])) {
+				t.Fatalf("wrong consumed extent at ordinal %d", visited)
 			}
 		})
 	}

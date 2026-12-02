@@ -1,8 +1,10 @@
 package wal
 
 import (
+	"bufio"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -94,6 +96,7 @@ type Capture struct{ lease *captureLease }
 type captureLease struct {
 	file     *captureFile
 	boundary captureBoundary
+	sequence uint64
 	frames   []Frame
 	events   *eventTail
 	eventEnd int64
@@ -156,7 +159,7 @@ func (l *Log) captureLocked() *Capture {
 	}
 	f.mu.Unlock()
 	return &Capture{lease: &captureLease{
-		file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds, times: f.times,
+		file: f, boundary: l.committed, sequence: l.authority.Sequence, frames: l.frames, bounds: l.bounds, times: f.times,
 		events: events, eventEnd: eventEnd,
 	}}
 }
@@ -170,6 +173,65 @@ func (c *Capture) Cutoff(ordinal uint64) (int64, bool) {
 		return 0, false
 	}
 	return c.lease.frames[i].End, true
+}
+
+// ScanCheckpointPrefix validates a whole-frame range against this capture's
+// committed metadata. The digest covers the exact bytes passed to the decoder.
+// A caller must discard staged rows if any frame or the visitor fails.
+func (c *Capture) ScanCheckpointPrefix(ctx context.Context, start, end int64, first, next uint64,
+	visit func(uint64, []store.Row) error,
+) ([32]byte, error) {
+	var digest [32]byte
+	if start < max(int64(len(magic)), c.lease.file.base) || end > c.CommittedEnd() || start >= end || first >= next {
+		return digest, os.ErrInvalid
+	}
+	err := c.withCaptureFile(func(input io.ReaderAt) error {
+		frames := c.lease.frames
+		i := sort.Search(len(frames), func(i int) bool { return frames[i].End > start })
+		reader := bufio.NewReaderSize(io.NewSectionReader(input, start, end-start), 64<<10)
+		sum := sha256.New()
+		var header [frameHeader]byte
+		var payload []byte
+		for pos, ordinal := start, first; ; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if pos == end && ordinal == next {
+				sum.Sum(digest[:0])
+				return nil
+			}
+			if i >= len(frames) {
+				return fmt.Errorf("checkpoint range is missing a committed frame at %d", pos)
+			}
+			f := &frames[i]
+			if f.Start != pos || f.End > end || f.FirstOrdinal != ordinal || f.NextOrdinal > next {
+				return fmt.Errorf("checkpoint range splits a committed frame at %d", pos)
+			}
+			if err := readFrame(reader, pos, f.End, &header, &payload); err != nil {
+				return err
+			}
+			if int64(len(payload))+frameHeader != f.End-pos || sha256.Sum256(payload) != f.payloadDigest {
+				return fmt.Errorf("checkpoint WAL frame differs from committed frame at %d", pos)
+			}
+			rows := make([]store.Row, 0, int(f.NextOrdinal-ordinal))
+			if err := store.VisitDecoded(payload, func(row store.Row) error {
+				rows = append(rows, row)
+				return nil
+			}); err != nil {
+				return err
+			}
+			if uint64(len(rows)) != f.NextOrdinal-ordinal {
+				return fmt.Errorf("checkpoint WAL ordinal mismatch at %d", pos)
+			}
+			sum.Write(header[:])
+			sum.Write(payload)
+			if err := visit(ordinal, rows); err != nil {
+				return err
+			}
+			pos, ordinal = f.End, f.NextOrdinal
+		}
+	})
+	return digest, err
 }
 
 // CheckpointOrdinal returns the newest whole frame ending by offset. If

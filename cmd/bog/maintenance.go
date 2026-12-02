@@ -26,12 +26,14 @@ var errCompactionUnavailable = errors.New("compaction unavailable")
 const maintenanceInterval = 50 * time.Millisecond
 const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
+const maintenanceActiveInterval = 150 * time.Millisecond
 
 // idleObservation belongs exclusively to the maintenance worker.
 type idleObservation struct {
 	ordinal        uint64
 	since          time.Time
 	thresholdSince time.Time
+	lastActive     time.Time
 }
 
 // Give active writers a bounded period to clear a burst before starting an
@@ -52,7 +54,7 @@ func (o *idleObservation) thresholdDue(now time.Time, threshold, deferForBurst b
 
 func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold bool) bool {
 	if ordinal <= covered {
-		*o = idleObservation{}
+		o.ordinal, o.since, o.thresholdSince = 0, time.Time{}, time.Time{}
 		return false
 	}
 	if o.since.IsZero() || o.ordinal != ordinal {
@@ -174,7 +176,11 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	}
 	s.mu.Unlock()
 	if err == nil {
-		*idle = idleObservation{}
+		if job.active {
+			*idle = idleObservation{lastActive: time.Now()}
+		} else {
+			*idle = idleObservation{}
+		}
 		s.progressMu.Lock()
 		close(s.progress)
 		s.progress = make(chan struct{})
@@ -221,7 +227,14 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
 	if threshold && last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval {
 		size := c.CommittedEnd() - covered
-		cutoff = c.CheckpointOrdinal(covered, covered+activeCheckpointBytes(size))
+		if size < wal.MaxTailBytes/2 && now.Sub(idle.lastActive) < maintenanceActiveInterval {
+			// Repeated preparations compete with the writers and reread
+			// much of the same suffix. Let a modest backlog accumulate
+			// after an active advance. Large and idle tails bypass this.
+			due = false
+		} else {
+			cutoff = c.CheckpointOrdinal(covered, covered+activeCheckpointBytes(size))
+		}
 	}
 	if err := c.Release(); err != nil {
 		log.Printf("release WAL maintenance observation: %v", err)
@@ -234,12 +247,12 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 }
 
 func activeCheckpointBytes(tailBytes int64) int64 {
-	// Publish a short first prefix, then cover more of each growing backlog
-	// to reduce how often maintenance has to hash and copy the same suffix.
-	// Turn toward a full advance once the suffix reaches a quarter of
-	// capacity, leaving time to stage it before append admission blocks.
-	pressure := 3 * (tailBytes - wal.MaxTailBytes/4)
-	return min(tailBytes, max(1<<20, (tailBytes-2*checkpointBytes)/8, pressure))
+	// Short active advances keep coverage moving without competing for
+	// long stretches of the next set of commits. At half capacity, turn
+	// toward a full advance while there is still room for concurrent writes.
+	pressure := 3 * (tailBytes - wal.MaxTailBytes/2)
+	prefix := min(8<<20, max(1<<20, (tailBytes-2*checkpointBytes)/16))
+	return min(tailBytes, max(prefix, pressure))
 }
 
 // An unordered suffix can require a full re-scan for each certified page.

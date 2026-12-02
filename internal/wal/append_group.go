@@ -161,6 +161,9 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	}
 	l.publishLive(group)
 	l.mu.Unlock()
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "wal.committed", "ordinal=%d end=%d frames=%d", ordinal, next, len(group))
+	}
 	return "commit", nil
 }
 

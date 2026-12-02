@@ -23,10 +23,10 @@ func TestActiveCheckpointBytes(t *testing.T) {
 	}{
 		{"small tail", 512 << 10, 512 << 10},
 		{"active burst", 16 << 20, 1 << 20},
-		{"growing backlog", 64 << 20, 4 << 20},
-		{"growing pressure", wal.MaxTailBytes / 4, 8 << 20},
-		{"sustained pressure", wal.MaxTailBytes / 3, wal.MaxTailBytes / 4},
-		{"full observed boundary", 3 * wal.MaxTailBytes / 8, 3 * wal.MaxTailBytes / 8},
+		{"growing backlog", 64 << 20, 2 << 20},
+		{"active prefix ceiling", wal.MaxTailBytes / 2, 8 << 20},
+		{"sustained pressure", 5 * wal.MaxTailBytes / 8, 3 * wal.MaxTailBytes / 8},
+		{"full observed boundary", 3 * wal.MaxTailBytes / 4, 3 * wal.MaxTailBytes / 4},
 		{"high water", wal.MaxTailBytes, wal.MaxTailBytes},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -161,21 +161,19 @@ func TestCheckpointPreparationRefusalLeavesPredecessor(t *testing.T) {
 	if !ok {
 		t.Fatal("missing first committed frame boundary")
 	}
-	digest, err := rangeDigest(capture, cutoff, old.CommittedEnd)
-	requireCheckpointOK(t, err)
 	ticket, err := s.catalog.ReserveReplacement(ctx)
 	requireCheckpointOK(t, err)
 	defer ticket.Close()
 	point := checkpoint.RecoveryPoint{
 		Generation: [32]byte{1}, CoveredOffset: cutoff, NextOrdinal: 2,
-		CommittedEnd: old.CommittedEnd, CommittedOrdinal: old.CommittedOrdinal, SuffixSHA256: digest,
+		CommittedEnd: old.CommittedEnd, CommittedOrdinal: old.CommittedOrdinal,
 	}
 	if point.CommittedEnd-point.CoveredOffset < 8<<20 {
 		t.Fatal("fixture does not exercise concurrent suffix preparation")
 	}
 	lock, err := checkpoint.LockPublication(s.dir, true)
 	requireCheckpointOK(t, err)
-	selected, err := s.prepareCheckpoint(ctx, ticket, point, old.Sequence+1, hex.EncodeToString(s.current.ID[:]), time.Now(), false)
+	selected, err := s.prepareCheckpoint(ctx, ticket, point, old.Sequence+1, hex.EncodeToString(s.current.ID[:]), time.Now(), capture, false)
 	requireCheckpointOK(t, lock.Close())
 	if selected || err == nil || errors.Is(err, wal.ErrUncertain) {
 		t.Fatalf("missing successor selected=%t, err=%v", selected, err)

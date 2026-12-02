@@ -11,6 +11,7 @@ import (
 
 	"bog/internal/checkpoint"
 	"bog/internal/history"
+	"bog/internal/store"
 	"bog/internal/wal"
 )
 
@@ -47,12 +48,6 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 		return err
 	}
 	defer ticket.Close()
-	if view.name == ordinaryManifest {
-		view.point.SuffixSHA256, err = rangeDigest(view.tail, view.point.CoveredOffset, view.point.CommittedEnd)
-		if err != nil {
-			return err
-		}
-	}
 	selectAt := time.Now().Add(job.delay)
 	predecessor := ""
 	if view.name != ordinaryManifest {
@@ -64,10 +59,14 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	}
 	var selected bool
 	var closeErr error
-	published, err := s.publisher.PublishPreparedRecoveryView(ctx, &view.recoveryView, cutoff, job.cutoff,
-		func(ctx context.Context, point checkpoint.RecoveryPoint) error {
+	published, err := s.publisher.PublishPreparedRecoveryView(ctx, view, cutoff, job.cutoff,
+		func(ctx context.Context, generation [32]byte) error {
+			point := checkpoint.RecoveryPoint{
+				Generation: generation, CoveredOffset: cutoff, NextOrdinal: job.cutoff,
+				CommittedEnd: view.tail.CommittedEnd(), CommittedOrdinal: view.tail.NextOrdinal(),
+			}
 			var selectErr error
-			selected, selectErr = s.prepareCheckpoint(ctx, ticket, point, sequence, predecessor, selectAt, job.active)
+			selected, selectErr = s.prepareCheckpoint(ctx, ticket, point, sequence, predecessor, selectAt, view.tail, job.active)
 			if selected {
 				closeErr = selectErr
 				return nil
@@ -93,20 +92,20 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	return errors.Join(err, closeErr)
 }
 
+func (v *retainedView) ScanCheckpointPrefix(ctx context.Context, cutoff int64, ordinal uint64, visit func(uint64, []store.Row) error) ([32]byte, error) {
+	return v.tail.ScanCheckpointPrefix(ctx, v.point.CoveredOffset, cutoff, v.point.NextOrdinal, ordinal, visit)
+}
+
 func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replacement, point checkpoint.RecoveryPoint,
-	sequence uint64, predecessor string, selectAt time.Time, active bool,
+	sequence uint64, predecessor string, selectAt time.Time, capture *wal.Capture, active bool,
 ) (selected bool, err error) {
 	a := wal.Authority{
 		Sequence: sequence, Generation: hex.EncodeToString(point.Generation[:]), CoveredOffset: point.CoveredOffset,
 		NextOrdinal: point.NextOrdinal, CommittedEnd: point.CommittedEnd, CommittedOrdinal: point.CommittedOrdinal,
-		SuffixSHA256: hex.EncodeToString(point.SuffixSHA256[:]),
 	}
 	prepare := func(ctx context.Context) (*wal.PreparedReplacement, error) {
 		defer trace.StartRegion(ctx, "checkpoint.prepare-suffix").End()
-		if active {
-			return s.wal.PrepareActiveReplacement(ctx, a, predecessor)
-		}
-		return s.wal.PrepareReplacement(ctx, a, predecessor)
+		return s.wal.PrepareCapturedReplacement(ctx, a, predecessor, capture, active)
 	}
 	var prepared *wal.PreparedReplacement
 	defer func() {

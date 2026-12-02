@@ -130,12 +130,7 @@ func checkViewPoint(point RecoveryPoint, maxBytes uint64) error {
 // to visit ends at cutoff. Splitting the decoder there enforces a whole frame
 // boundary and lets the owner bind the remainder when selecting the successor.
 func scanView(ctx context.Context, view RecoveryView, point RecoveryPoint, cutoff int64, ordinal uint64,
-	visit func(uint64, []store.Row) error) ([32]byte, [32]byte, error) {
-	return scanViewSuffix(ctx, view, point, cutoff, ordinal, visit, false)
-}
-
-func scanViewSuffix(ctx context.Context, view RecoveryView, point RecoveryPoint, cutoff int64, ordinal uint64,
-	visit func(uint64, []store.Row) error, validateRemainderAtSelection bool) (consumed, remaining [32]byte, err error) {
+	visit func(uint64, []store.Row) error) (consumed, remaining [32]byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return consumed, remaining, err
 	}
@@ -166,15 +161,7 @@ func scanViewSuffix(ctx context.Context, view RecoveryView, point RecoveryPoint,
 	consumed = [32]byte(whole.Sum(nil))
 	part := sha256.New()
 	source = io.TeeReader(in, io.MultiWriter(whole, part))
-	if validateRemainderAtSelection {
-		// The live owner checks the remaining frame digests and ordinal
-		// boundaries while preparing the replacement. Hash the exact
-		// captured bytes here to bind the prepared suffix to this attempt.
-		if _, err := io.CopyN(io.Discard, source, point.CommittedEnd-cutoff); err != nil {
-			return consumed, remaining, err
-		}
-		next = point.CommittedOrdinal
-	} else if err := replay(cutoff, point.CommittedEnd, nil); err != nil {
+	if err := replay(cutoff, point.CommittedEnd, nil); err != nil {
 		return consumed, remaining, err
 	}
 	if err := requireEnd(in); err != nil {
@@ -189,32 +176,34 @@ func scanViewSuffix(ctx context.Context, view RecoveryView, point RecoveryPoint,
 // Decode ahead of the packed block writer for large advances. Keep at most
 // one queued whole frame, preserve append order and join the reader before
 // settling publication or releasing the view.
-func scanPreparedView(ctx context.Context, view RecoveryView, point RecoveryPoint, cutoff int64, ordinal uint64,
+type scanCheckpointPrefix func(context.Context, func(uint64, []store.Row) error) ([32]byte, error)
+
+func scanPreparedPrefix(ctx context.Context, scan scanCheckpointPrefix,
 	visit func(uint64, []store.Row) error,
-) ([32]byte, [32]byte, error) {
+) ([32]byte, error) {
 	type batch struct {
 		first uint64
 		rows  []store.Row
 	}
 	type result struct {
-		consumed, remaining [32]byte
-		err                 error
+		consumed [32]byte
+		err      error
 	}
 	scanCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	batches := make(chan batch, 1)
 	done := make(chan result, 1)
 	go func() {
-		consumed, remaining, err := scanViewSuffix(scanCtx, view, point, cutoff, ordinal, func(first uint64, rows []store.Row) error {
+		consumed, err := scan(scanCtx, func(first uint64, rows []store.Row) error {
 			select {
 			case batches <- batch{first, rows}:
 				return nil
 			case <-scanCtx.Done():
 				return scanCtx.Err()
 			}
-		}, true)
+		})
 		close(batches)
-		done <- result{consumed, remaining, err}
+		done <- result{consumed, err}
 	}()
 	var err error
 	for b := range batches {
@@ -224,7 +213,7 @@ func scanPreparedView(ctx context.Context, view RecoveryView, point RecoveryPoin
 		}
 	}
 	r := <-done
-	return r.consumed, r.remaining, errors.Join(err, r.err)
+	return r.consumed, errors.Join(err, r.err)
 }
 
 // ErrSelectionUnchanged marks a selector refusal that left the predecessor
@@ -242,20 +231,35 @@ var ErrSelectionUnchanged = errors.New("checkpoint selector left authority uncha
 // A returned manifest means selection succeeded, even if cleanup failed.
 func (p *Publisher) PublishRecoveryView(ctx context.Context, view RecoveryView, cutoff int64, ordinal uint64,
 	selectSuccessor func(context.Context, RecoveryPoint) error) (*Manifest, error) {
-	return p.publishRecoveryView(ctx, view, cutoff, ordinal, selectSuccessor, false)
+	return p.publishRecoveryView(ctx, view, cutoff, ordinal, selectSuccessor, nil)
 }
 
-// PublishPreparedRecoveryView is for a live, pinned catalog. The selector
-// must validate and pin the installed generation, and verify the captured
-// suffix frame boundaries and ordinals before changing authority. The
-// predecessor's immutable files are still checked against its manifest.
-func (p *Publisher) PublishPreparedRecoveryView(ctx context.Context, view RecoveryView, cutoff int64, ordinal uint64,
-	selectSuccessor func(context.Context, RecoveryPoint) error) (*Manifest, error) {
-	return p.publishRecoveryView(ctx, view, cutoff, ordinal, selectSuccessor, true)
+// LiveRecoveryView binds checkpoint input to the WAL owner's per-frame
+// commit metadata. ScanCheckpointPrefix verifies the exact frame extent from
+// Point's covered boundary and returns its byte digest after the scan.
+type LiveRecoveryView interface {
+	RecoveryView
+	ScanCheckpointPrefix(context.Context, int64, uint64, func(uint64, []store.Row) error) ([32]byte, error)
+}
+
+// PublishPreparedRecoveryView stages a generation from the verified prefix.
+// The caller keeps its paired pins and must verify the remaining frames of
+// the same capture, validate and pin the installed generation, and durably
+// select both together. The callback receives the installed manifest ID.
+func (p *Publisher) PublishPreparedRecoveryView(ctx context.Context, view LiveRecoveryView, cutoff int64, ordinal uint64,
+	selectSuccessor func(context.Context, [32]byte) error) (*Manifest, error) {
+	if view == nil || selectSuccessor == nil {
+		return nil, errors.New("prepared checkpoint publication requires a view and selector")
+	}
+	return p.publishRecoveryView(ctx, view, cutoff, ordinal, func(ctx context.Context, point RecoveryPoint) error {
+		return selectSuccessor(ctx, point.Generation)
+	}, func(ctx context.Context, visit func(uint64, []store.Row) error) ([32]byte, error) {
+		return view.ScanCheckpointPrefix(ctx, cutoff, ordinal, visit)
+	})
 }
 
 func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, cutoff int64, ordinal uint64,
-	selectSuccessor func(context.Context, RecoveryPoint) error, prepared bool) (_ *Manifest, err error) {
+	selectSuccessor func(context.Context, RecoveryPoint) error, scanPrefix scanCheckpointPrefix) (_ *Manifest, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -287,6 +291,7 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 	}
 	var old *Manifest
 	verification := trace.StartRegion(ctx, "checkpoint.verify-predecessor")
+	prepared := scanPrefix != nil
 	if prepared {
 		old, err = readViewManifest(ctx, view, point)
 		if err == nil {
@@ -309,10 +314,13 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 	return pub.publishGeneration(ctx, m, &ordinal, func(visit func(uint64, []store.Row) error) error {
 		var consumed, remaining [32]byte
 		var err error
-		if prepared && pub.packed && point.CommittedEnd-point.CoveredOffset >= 32<<20 && runtime.GOMAXPROCS(0) >= 4 {
-			consumed, remaining, err = scanPreparedView(ctx, view, point, cutoff, ordinal, visit)
-		} else {
-			consumed, remaining, err = scanViewSuffix(ctx, view, point, cutoff, ordinal, visit, prepared)
+		switch {
+		case !prepared:
+			consumed, remaining, err = scanView(ctx, view, point, cutoff, ordinal, visit)
+		case pub.packed && cutoff-point.CoveredOffset >= 32<<20 && runtime.GOMAXPROCS(0) >= 4:
+			consumed, err = scanPreparedPrefix(ctx, scanPrefix, visit)
+		default:
+			consumed, err = scanPrefix(ctx, visit)
 		}
 		m.Advance.ConsumedSHA256 = hex.EncodeToString(consumed[:])
 		successor.SuffixSHA256 = remaining

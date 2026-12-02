@@ -6,6 +6,37 @@ import (
 	"testing"
 )
 
+func TestDecodeSpacedIngest(t *testing.T) {
+	const stamp = `"2026-01-02T00:00:00.100Z"`
+	for _, tc := range []struct {
+		name, ts, raw, line string
+		invalid             bool
+	}{
+		{name: "plain", ts: stamp, raw: `"plain text"`, line: "plain text"},
+		{name: "empty", ts: stamp, raw: `""`},
+		{name: "quotes and Unicode", ts: stamp, raw: `"GET \"/雪\"\n"`, line: "GET \"/雪\"\n"},
+		{name: "escaped timestamp", ts: `"2026-01-02T00:00:00.100\u005a"`, raw: `"fallback"`, line: "fallback"},
+		{name: "unpaired surrogate", ts: stamp, raw: `"\uD800"`, invalid: true},
+		{name: "duplicate field", ts: stamp, raw: `"first", "line": "second"`, invalid: true},
+		{name: "trailing data", ts: stamp, raw: `"value"} {"line": "extra"`, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `{"ts": ` + tc.ts + `, "line": ` + tc.raw + "}\n"
+			rows, err := DecodeIngest([]byte(input))
+			if tc.invalid {
+				if err == nil || rows != nil {
+					t.Fatalf("invalid row accepted: %v %v", rows, err)
+				}
+				return
+			}
+			wantTS, errTS := ParseTime(stamp[1 : len(stamp)-1])
+			if err != nil || errTS != nil || len(rows) != 1 || rows[0] != (Row{TS: wantTS, Line: tc.line}) {
+				t.Fatalf("ingest = %v %v, want %s and %q", rows, err, wantTS, tc.line)
+			}
+		})
+	}
+}
+
 func TestDecodeIngestSurrogateCompatibility(t *testing.T) {
 	for _, tc := range []struct {
 		name, value, line string

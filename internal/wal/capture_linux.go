@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -194,10 +193,8 @@ func (c *Capture) ScanCheckpointPrefix(ctx context.Context, start, end int64, fi
 	err := c.withCaptureFile(func(input io.ReaderAt) error {
 		frames := c.lease.frames
 		i := sort.Search(len(frames), func(i int) bool { return frames[i].End > start })
-		reader := bufio.NewReaderSize(io.NewSectionReader(input, start, end-start), 64<<10)
 		sum := sha256.New()
-		var header [frameHeader]byte
-		var payload []byte
+		var data []byte
 		for pos, ordinal := start, first; ; i++ {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -213,14 +210,19 @@ func (c *Capture) ScanCheckpointPrefix(ctx context.Context, start, end int64, fi
 			if f.Start != pos || f.End > end || f.FirstOrdinal != ordinal || f.NextOrdinal > next {
 				return fmt.Errorf("checkpoint range splits a committed frame at %d", pos)
 			}
-			if err := readFrame(reader, pos, f.End, &header, &payload); err != nil {
+			size := int(f.End - pos)
+			if size <= frameHeader || size > store.MaxBatch+frameHeader {
+				return fmt.Errorf("invalid checkpoint frame extent at %d", pos)
+			}
+			if cap(data) < size {
+				data = make([]byte, size, min(store.MaxBatch+frameHeader, max(size, 2*cap(data))))
+			}
+			data = data[:size]
+			if err := f.readVerified(input, data); err != nil {
 				return err
 			}
-			if int64(len(payload))+frameHeader != f.End-pos || sha256.Sum256(payload) != f.payloadDigest {
-				return fmt.Errorf("checkpoint WAL frame differs from committed frame at %d", pos)
-			}
 			rows := make([]store.Row, 0, int(f.NextOrdinal-ordinal))
-			if err := store.VisitDecoded(payload, func(row store.Row) error {
+			if err := store.VisitDecoded(data[frameHeader:], func(row store.Row) error {
 				rows = append(rows, row)
 				return nil
 			}); err != nil {
@@ -229,8 +231,7 @@ func (c *Capture) ScanCheckpointPrefix(ctx context.Context, start, end int64, fi
 			if uint64(len(rows)) != f.NextOrdinal-ordinal {
 				return fmt.Errorf("checkpoint WAL ordinal mismatch at %d", pos)
 			}
-			sum.Write(header[:])
-			sum.Write(payload)
+			sum.Write(data)
 			if err := visit(ordinal, rows); err != nil {
 				return err
 			}

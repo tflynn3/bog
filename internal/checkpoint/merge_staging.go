@@ -71,6 +71,9 @@ func (a *publicationAttempt) replaceBlock(slot int, rows []BlockRow) error {
 	if old.reusableRoom() == 0 {
 		return fmt.Errorf("%w: staged segment cannot be reused", ErrIntegrity)
 	}
+	if err := a.finishStagedFiles(true); err != nil {
+		return err
+	}
 	// Until retirement is durable, both reservations belong to the attempt.
 	// An error aborts the build before intent; cleanup can discard either
 	// name without consulting a slot table or replaying the replacement.

@@ -283,6 +283,47 @@ func TestFrameSearchPrunesBeforeReadAndChecksCandidates(t *testing.T) {
 	}
 }
 
+func TestReadWholeFrameVerifiesHeaderAndPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		corrupt int64
+	}{
+		{"header", 8},
+		{"payload", frameHeader},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+			payload, rows := testBatch(t, strings.Repeat("query text ", 8<<10))
+			if err := l.Append(payload, rows); err != nil {
+				t.Fatal(err)
+			}
+			query := func(l *Log) {
+				t.Helper()
+				c := mustCapture(t, l)
+				got, err := c.ReadWholeFrame(t.Context(), rows[0].TS, rows[0].TS.Add(time.Second), 1, len(payload), nil)
+				defer got.Release()
+				if err != nil || got.Rows != 1 || string(got.Payload()) != string(payload) {
+					t.Fatalf("whole frame rows=%d size=%d err=%v", got.Rows, len(got.Payload()), err)
+				}
+			}
+			query(l)
+			closeLog(t, l)
+			l = openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+			query(l)
+			c := mustCapture(t, l)
+			if n, err := l.f.(*os.File).WriteAt([]byte{'!'}, c.lease.frames[0].Start+tc.corrupt); n != 1 || err != nil {
+				t.Fatalf("corrupt frame: wrote %d, %v", n, err)
+			}
+			got, err := c.ReadWholeFrame(t.Context(), rows[0].TS, rows[0].TS.Add(time.Second), 1, len(payload), nil)
+			defer got.Release()
+			if err == nil || !strings.Contains(err.Error(), "differs from committed frame") || got.Payload() != nil {
+				t.Fatalf("accepted changed frame: rows=%d err=%v", got.Rows, err)
+			}
+		})
+	}
+}
+
 func TestFrameSearchRequiresExactLongLiteral(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	// Each nine-byte window is present in the frame, across two rows.

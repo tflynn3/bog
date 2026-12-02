@@ -61,6 +61,7 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		if err != nil {
 			return "authority_preparation", err
 		}
+		a.CommittedEnd, a.CommittedOrdinal = next, ordinal
 	}
 	synced := make(chan walGroupIO, 1)
 	var walWritten, recordWritten chan struct{}
@@ -81,24 +82,27 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		}
 		synced <- walGroupIO{"wal_sync", l.syncGroupWAL()}
 	}()
-	if digest != nil {
-		for _, req := range group {
-			// The SHA-256 hash writes cannot fail. Compute the committed
-			// suffix digest while the kernel is writing and syncing.
-			digest.Write(req.header[:])
-			digest.Write(req.payload)
-		}
-		a.CommittedEnd, a.CommittedOrdinal = next, ordinal
-		var sum [32]byte
-		a.SuffixSHA256 = hex.EncodeToString(digest.Sum(sum[:0]))
-	}
 	var staged chan groupRecord
 	if l.root != nil {
 		// The derived spool is private until publication. Prepare the
 		// marker while admitted requests finish their indexes and while
 		// the WAL flushes. All three must succeed before selection.
 		staged = make(chan groupRecord, 1)
-		go func(a Authority) { staged <- l.stageGroupRecord(a, next, recordWritten, walWritten) }(a)
+		go func() {
+			if digest != nil {
+				region := trace.StartRegion(context.Background(), "wal.authority-digest")
+				for _, req := range group {
+					// The SHA-256 hash writes cannot fail. Hash in parallel
+					// with the raw write and the private posting spool.
+					digest.Write(req.header[:])
+					digest.Write(req.payload)
+				}
+				var sum [32]byte
+				a.SuffixSHA256 = hex.EncodeToString(digest.Sum(sum[:0]))
+				region.End()
+			}
+			staged <- l.stageGroupRecord(a, next, recordWritten, walWritten)
+		}()
 	}
 	abort := func(cause error) error {
 		if result := <-synced; result.err != nil {
@@ -301,7 +305,9 @@ func (l *Log) stageGroupRecord(a Authority, offset int64, written chan<- struct{
 		// can make them durable in one journal transaction. The staged
 		// record remains private until both syncs succeed.
 		<-walWritten
+		region := trace.StartRegion(context.Background(), "wal.authority-sync")
 		name, err = l.syncStaged(name, f)
+		region.End()
 	}
 	return groupRecord{name, target, walGroupIO{"marker_preparation", err}}
 }
@@ -372,6 +378,8 @@ func writePostingVectors(f eventSpool, batch [][]byte, offset int64) error {
 			vectors[i].SetLen(len(data))
 		}
 		for remaining := vectors[:len(batch)]; len(remaining) > 0; {
+			// Linux takes two native words here. On 64-bit the low
+			// word already carries the entire file offset.
 			high := uintptr(uint64(offset) >> (bits.UintSize - 1) >> 1)
 			n, _, err := syscall.Syscall6(syscall.SYS_PWRITEV, disk.Fd(), uintptr(unsafe.Pointer(&remaining[0])),
 				uintptr(len(remaining)), uintptr(offset), high, 0)

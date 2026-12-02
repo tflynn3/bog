@@ -62,14 +62,32 @@ func appendWireFields(dst, stamp, raw []byte) []byte {
 }
 
 func wireFields(record []byte) (stamp, raw []byte, compact, ok bool) {
-	fields, prefix := bytes.CutPrefix(record, []byte(wireTimestamp))
-	if prefix && bytes.HasSuffix(fields, []byte(`"}`)) {
-		stamp, raw, ok = bytes.Cut(fields[:len(fields)-2], []byte(wireLine))
-		compact = true
+	stamp, quoted, compact, ok := encoderWireFields(record)
+	if ok {
+		raw = quoted[1 : len(quoted)-1]
 	} else {
 		stamp, raw, ok = spacedWireFields(record)
 	}
 	return stamp, raw, compact, ok && timestampFormat(string(stamp)) && stamp[len(stamp)-1] == 'Z' && canonicalQueryString(raw)
+}
+
+// encoderWireFields recognizes the two layouts commonly emitted by JSON
+// encoders. The caller validates each string's contents before using it.
+func encoderWireFields(record []byte) (stamp, quoted []byte, compact, ok bool) {
+	if !bytes.HasSuffix(record, []byte(`"}`)) {
+		return nil, nil, false, false
+	}
+	fields, compact := bytes.CutPrefix(record, []byte(wireTimestamp))
+	separator := `","line":`
+	if !compact {
+		fields, ok = bytes.CutPrefix(record, []byte(`{"ts": "`))
+		if !ok {
+			return nil, nil, false, false
+		}
+		separator = `", "line": `
+	}
+	stamp, quoted, ok = bytes.Cut(fields[:len(fields)-1], []byte(separator))
+	return stamp, quoted, compact, ok && len(quoted) >= 2 && quoted[0] == '"'
 }
 
 // This path accepts the whitespace produced by ordinary JSON encoders.

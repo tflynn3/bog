@@ -51,13 +51,14 @@ func (p *publication) writeNew(name string, data []byte) (err error) {
 }
 
 type publicationAttempt struct {
-	pub        *publication
-	ctx        context.Context
-	files      []stagedBlock
-	scratch    []byte
-	installing bool
-	packed     packedEncoder
-	manifest   *ownedSegment
+	pub         *publication
+	ctx         context.Context
+	files       []stagedBlock
+	scratch     []byte
+	installing  bool
+	packed      packedEncoder
+	manifest    *ownedSegment
+	pendingSync []*os.File
 }
 
 type publication struct {
@@ -280,11 +281,17 @@ func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *
 		return nil, err
 	}
 	a := publicationAttempt{pub: p, ctx: ctx}
+	if p.packed {
+		a.pendingSync = make([]*os.File, 0, 8)
+	}
 	manifestPending := false
 	if p.stage != nil {
 		p.stage.pending = true
 	}
 	defer func() {
+		if closeErr := a.finishStagedFiles(false); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
 		if manifestPending {
 			return
 		}
@@ -309,6 +316,9 @@ func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *
 	}
 	build := trace.StartRegion(ctx, "checkpoint.build-segments")
 	err = a.buildSegments(m, next, scan)
+	if err == nil {
+		err = a.finishStagedFiles(true)
+	}
 	build.End()
 	// The builder's decoded input and encoder scratch have no role in
 	// validation or selection. Let them drain before successor indexes

@@ -138,6 +138,86 @@ func TestEventPostingsFollowCommittedFrames(t *testing.T) {
 	}
 }
 
+func TestEventPostingVectorsAcrossFourGiB(t *testing.T) {
+	const boundary = int64(1) << 32
+	for _, tc := range []struct {
+		name   string
+		offset int64
+	}{
+		{"crosses", boundary - walEventPostingSize},
+		{"at", boundary},
+		{"above", boundary + 2*walEventPostingSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.CreateTemp(t.TempDir(), "postings")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := f.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			prefix := bytes.Repeat([]byte{0xce}, 8*walEventPostingSize)
+			if _, err := f.WriteAt(prefix, 0); err != nil {
+				t.Fatal(err)
+			}
+			guard := bytes.Repeat([]byte{0xa7}, walEventPostingSize)
+			if _, err := f.WriteAt(guard, tc.offset-int64(len(guard))); err != nil {
+				t.Fatal(err)
+			}
+			writer := eventTailWriter{tail: &eventTail{file: f}}
+			var vectors [][]byte
+			for i, count := range []int{2, 1, 3} {
+				frame := Frame{FirstOrdinal: uint64(i * 10), NextOrdinal: uint64(i*10 + count)}
+				postings := make([]ingest.Posting, count)
+				for j := range postings {
+					postings[j] = ingest.Posting{
+						Key: uint64(i*10 + j + 1), Ordinal: uint64(j),
+						Seconds: -51, Nanos: uint32(j), Offset: uint32(j * 125), Aux: 125, Check: 42,
+					}
+				}
+				vector := make([]byte, count*walEventPostingSize)
+				if err := encodeFrameEventPostings(vector, &frame, postings); err != nil {
+					t.Fatal(err)
+				}
+				vectors = append(vectors, vector)
+			}
+			if err := writer.writePreparedGroup(vectors, tc.offset); err != nil {
+				t.Fatal(err)
+			}
+			offset := tc.offset
+			for i, vector := range vectors {
+				frame := Frame{FirstOrdinal: uint64(i * 10), NextOrdinal: uint64(i*10 + len(vector)/walEventPostingSize), eventBase: offset}
+				for j := range len(vector) / walEventPostingSize {
+					got, err := readFrameEventPosting(f, &frame, j)
+					want := ingest.Posting{
+						Key: uint64(i*10 + j + 1), Ordinal: uint64(i*10 + j),
+						Seconds: -51, Nanos: uint32(j), Offset: uint32(j * 125), Aux: 125, Check: 42,
+					}
+					if err != nil || got != want {
+						t.Fatalf("posting at %d, index %d = %+v, %v, want %+v", offset, j, got, err, want)
+					}
+				}
+				offset += int64(len(vector))
+			}
+			for _, earlier := range []struct {
+				offset int64
+				want   []byte
+			}{{0, prefix}, {tc.offset - int64(len(guard)), guard}} {
+				got := make([]byte, len(earlier.want))
+				if _, err := f.ReadAt(got, earlier.offset); err != nil || !bytes.Equal(got, earlier.want) {
+					t.Fatalf("earlier bytes at %d = %x, %v", earlier.offset, got, err)
+				}
+			}
+			stat, err := f.Stat()
+			if err != nil || stat.Size() != offset {
+				t.Fatalf("spool end = %v, %v, want %d", stat, err, offset)
+			}
+		})
+	}
+}
+
 func TestEventIndexRecoveryClassification(t *testing.T) {
 	createFull := &os.PathError{Op: "openat", Path: "spool", Err: syscall.ENOSPC}
 	closeFailed := errors.New("spool close failed")

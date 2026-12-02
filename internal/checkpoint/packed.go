@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"strconv"
 	"time"
 
@@ -423,12 +424,19 @@ func (c *BlockCursor) packedRow() (BlockRecord, error) {
 }
 
 func decimalDigits(v uint64) int {
-	n := 1
-	for v >= 10 {
-		v /= 10
-		n++
+	// Estimate log10 from the bit length, then correct at the power of ten.
+	// 1233/4096 approximates log10(2) for the entire uint64 range.
+	p := bits.Len64(v) * 1233 >> 12
+	if v < decimalPowers[p] {
+		return p
 	}
-	return n
+	return p + 1
+}
+
+var decimalPowers = [...]uint64{
+	0, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+	10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+	1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000,
 }
 
 func (c *BlockCursor) readPackedLine(dst []byte) {

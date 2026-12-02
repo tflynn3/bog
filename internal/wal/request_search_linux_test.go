@@ -44,8 +44,10 @@ func TestWALRequestSearchPublicationAndRetarget(t *testing.T) {
 	current := mustCapture(t, l)
 	for _, capture := range []*Capture{committed, current} {
 		hits := 0
+		var timing RequestScanTiming
 		err := capture.ScanRequests(t.Context(), time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
-			filter, key, store.NewQueryWork(t.Context(), 1<<20), func(ord uint64, row store.Row) error {
+			filter, key, store.NewQueryWork(t.Context(), 1<<20), RequestScanOptions{Timing: &timing},
+			func(ord uint64, row store.Row) error {
 				if ord == 1 && row.Line == line && filter.Matches(row.Line) {
 					hits++
 				}
@@ -53,6 +55,9 @@ func TestWALRequestSearchPublicationAndRetarget(t *testing.T) {
 			})
 		if err != nil || hits != 1 {
 			t.Fatalf("captured suffix = %d hits, %v", hits, err)
+		}
+		if timing.Uncovered != 0 || timing.Read <= 0 || timing.Decode <= 0 {
+			t.Fatalf("indexed scan timing = %+v", timing)
 		}
 	}
 	if got := requestFrameCount.Load(); got != baseline+1 {
@@ -97,8 +102,10 @@ func TestWALRequestSearchBudgetFallback(t *testing.T) {
 		t.Fatal("frame budget did not preserve empty coverage and use fallback")
 	}
 	var hits int
+	var timing RequestScanTiming
 	err := c.ScanRequests(t.Context(), time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
-		filter, filter.Key(), nil, func(ordinal uint64, row store.Row) error {
+		filter, filter.Key(), nil, RequestScanOptions{Timing: &timing},
+		func(ordinal uint64, row store.Row) error {
 			hits++
 			if ordinal != 1 || row.Line != "service=api request_id=x" {
 				t.Fatalf("fallback visited %d: %v", ordinal, row)
@@ -107,6 +114,9 @@ func TestWALRequestSearchBudgetFallback(t *testing.T) {
 		})
 	if err != nil || hits != 1 {
 		t.Fatalf("fallback hits = %d, %v", hits, err)
+	}
+	if timing.Uncovered <= 0 || timing.Read != 0 || timing.Decode != 0 {
+		t.Fatalf("fallback scan timing = %+v", timing)
 	}
 }
 
@@ -135,7 +145,7 @@ func TestWALRequestLocatorsValidateAndRecover(t *testing.T) {
 			t.Fatalf("request locators = %+v", locs)
 		}
 		var hits []store.Row
-		err := c.ScanRequests(t.Context(), start, end, filter, key, store.NewQueryWork(t.Context(), 512),
+		err := c.ScanRequests(t.Context(), start, end, filter, key, store.NewQueryWork(t.Context(), 512), RequestScanOptions{},
 			func(ordinal uint64, row store.Row) error {
 				if ordinal != uint64(len(hits)+1) {
 					t.Fatalf("ordinal = %d, want %d", ordinal, len(hits)+1)
@@ -159,7 +169,7 @@ func TestWALRequestLocatorsValidateAndRecover(t *testing.T) {
 	if after := check(c); after != before {
 		t.Fatalf("recovered locator = %v, want %v", after, before)
 	}
-	if err := c.ScanRequests(t.Context(), start, end, ingest.RequestFilter{Service: "incorrect", RequestID: "x"}, key, nil,
+	if err := c.ScanRequests(t.Context(), start, end, ingest.RequestFilter{Service: "incorrect", RequestID: "x"}, key, nil, RequestScanOptions{},
 		func(uint64, store.Row) error { t.Fatal("candidate without exact predicates"); return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -167,10 +177,11 @@ func TestWALRequestLocatorsValidateAndRecover(t *testing.T) {
 	if n, err := l.f.(*os.File).WriteAt([]byte("!"), offset); n != 1 || err != nil {
 		t.Fatalf("alter candidate: %d, %v", n, err)
 	}
-	if err := c.ScanRequests(t.Context(), start, end, filter, key, nil, func(uint64, store.Row) error {
-		t.Fatal("returned corrupt request row")
-		return nil
-	}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+	if err := c.ScanRequests(t.Context(), start, end, filter, key, nil, RequestScanOptions{},
+		func(uint64, store.Row) error {
+			t.Fatal("returned corrupt request row")
+			return nil
+		}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("changed request row error = %v", err)
 	}
 }
@@ -295,7 +306,7 @@ func BenchmarkRequestSearchFrame(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				var hits int
-				err := c.ScanRequests(b.Context(), stamp, end, filter, key, store.NewQueryWork(b.Context(), 1<<20),
+				err := c.ScanRequests(b.Context(), stamp, end, filter, key, store.NewQueryWork(b.Context(), 1<<20), RequestScanOptions{},
 					func(_ uint64, _ store.Row) error { hits++; return nil })
 				if err != nil || hits != 1 {
 					b.Fatalf("hits = %d, %v", hits, err)

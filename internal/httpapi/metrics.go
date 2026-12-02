@@ -176,8 +176,23 @@ type searchHistogramSeries struct {
 }
 
 type searchHistogram struct {
-	mu     sync.Mutex
-	series [len(searchRoutes)][len(searchResults)]searchHistogramSeries
+	mu           sync.Mutex
+	series       [len(searchRoutes)][len(searchResults)]searchHistogramSeries
+	requestNanos [len(requestSearchPhaseNames)]atomic.Uint64
+}
+
+var requestSearchPhaseNames = [...]string{
+	"capture", "scan", "wal_uncovered", "wal_read", "wal_decode", "retained_uncovered", "retained_decode",
+}
+
+func (h *searchHistogram) recordRequestPhases(p *RequestSearchPhases) {
+	for i, elapsed := range [...]time.Duration{
+		p.Capture, p.Scan, p.WALUncovered, p.WALRead, p.WALDecode, p.RetainedUncovered, p.RetainedDecode,
+	} {
+		if elapsed != 0 {
+			h.requestNanos[i].Add(uint64(elapsed))
+		}
+	}
 }
 
 func (h *searchHistogram) observe(route searchRoute, result searchResult, elapsed time.Duration) {
@@ -217,6 +232,12 @@ func (h *searchHistogram) appendMetrics(body []byte) []byte {
 			body = fmt.Appendf(body, name+"_count{route=%q,result=%q} %d\n", route, result, s.count)
 			body = fmt.Appendf(body, name+"_sum{route=%q,result=%q} %g\n", route, result, s.sum)
 		}
+	}
+	const phaseName = "bog_request_search_phase_seconds"
+	body = append(body, "# TYPE "+phaseName+" counter\n"...)
+	for i, phase := range requestSearchPhaseNames {
+		elapsed := float64(h.requestNanos[i].Load()) / float64(time.Second)
+		body = fmt.Appendf(body, phaseName+"_total{phase=%q} %g\n", phase, elapsed)
 	}
 	return body
 }

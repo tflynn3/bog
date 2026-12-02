@@ -69,7 +69,8 @@ func (s *segmentRequests) add(pos checkpoint.BlockPosition, row checkpoint.Block
 			}
 			next := make([]requestEntry, len(s.entries), size)
 			copy(next, s.entries)
-			s.release()
+			// Locator growth leaves the verified row cache intact.
+			liveRequestEntries.Add(-int64(cap(s.entries)))
 			s.entries = next
 		}
 		s.entries = append(s.entries, requestEntry{key, offset, skip})
@@ -120,11 +121,30 @@ func (g *generation) releaseRequestIndexes() {
 	}
 }
 
+// RequestScanTiming records wall time spent in the retained request lookup.
+type RequestScanTiming struct {
+	Uncovered, Decode time.Duration
+}
+
+type RequestScanOptions struct {
+	// CanWin tests a lower bound in timestamp and local append ordinal
+	// order. Its cutoff can only move earlier as rows are visited.
+	CanWin func(time.Time, uint64) bool
+	Timing *RequestScanTiming
+}
+
+func (o RequestScanOptions) canWin(ts time.Time, ordinal uint64) bool {
+	return o.CanWin == nil || o.CanWin(ts, ordinal)
+}
+
 // ScanRequests visits exact matches on the pinned generation. Segments can
 // overlap in time, so the caller orders the combined results by time and ordinal.
 func (r *Reader) ScanRequests(ctx context.Context, start, end time.Time, filter ingest.RequestFilter, key uint64,
-	work *store.QueryWork, visit func(uint64, store.Row) error,
+	work *store.QueryWork, opts RequestScanOptions, visit func(uint64, store.Row) error,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return r.withScanGeneration(func(g *generation) error {
 		var scratch *checkpoint.BlockScratch
 		defer func() {
@@ -136,6 +156,18 @@ func (r *Reader) ScanRequests(ctx context.Context, start, end time.Time, filter 
 				}
 			}
 		}()
+		acquireScratch := func() *checkpoint.BlockScratch {
+			if scratch == nil {
+				select {
+				case scratch = <-requestBlockScratch:
+				default:
+					decoder := checkpoint.NewIndexedBlockScratch(work)
+					scratch = &decoder
+				}
+				scratch.Work = work
+			}
+			return scratch
+		}
 		var line []byte
 		for i := range g.segments {
 			if err := ctx.Err(); err != nil {
@@ -146,6 +178,13 @@ func (r *Reader) ScanRequests(ctx context.Context, start, end time.Time, filter 
 			}
 			s := &g.segments[i]
 			if s.hi.Before(start) || !s.lo.Before(end) {
+				continue
+			}
+			lower := s.lo
+			if lower.Before(start) {
+				lower = start
+			}
+			if !opts.canWin(lower, s.first) {
 				continue
 			}
 			var candidates []requestEntry
@@ -162,16 +201,7 @@ func (r *Reader) ScanRequests(ctx context.Context, start, end time.Time, filter 
 				}
 				candidates = entries[first:]
 			}
-			if scratch == nil && s.block.Info.DictionaryRows != 0 {
-				select {
-				case scratch = <-requestBlockScratch:
-				default:
-					decoder := checkpoint.NewIndexedBlockScratch(work)
-					scratch = &decoder
-				}
-				scratch.Work = work
-			}
-			if err := s.scanRequests(ctx, g, start, end, filter, key, candidates, scratch, &line, work, visit); err != nil {
+			if err := s.scanRequests(ctx, g, start, end, filter, key, candidates, acquireScratch, &line, work, opts, visit); err != nil {
 				return err
 			}
 		}
@@ -180,9 +210,13 @@ func (r *Reader) ScanRequests(ctx context.Context, start, end time.Time, filter 
 }
 
 func (s *segment) scanRequests(ctx context.Context, g *generation, start, end time.Time, filter ingest.RequestFilter, key uint64,
-	candidates []requestEntry, scratch *checkpoint.BlockScratch, line *[]byte, work *store.QueryWork,
+	candidates []requestEntry, acquireScratch func() *checkpoint.BlockScratch, line *[]byte, work *store.QueryWork, opts RequestScanOptions,
 	visit func(uint64, store.Row) error,
 ) (err error) {
+	if opts.Timing != nil && !s.requests.covered {
+		started := time.Now()
+		defer func() { opts.Timing.Uncovered += time.Since(started) }()
+	}
 	f, err := s.openCaptured(g.dir)
 	if err != nil {
 		return err
@@ -202,6 +236,18 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 		}
 	}
 	cursor := s.block.Cursor(&source, pos)
+	var scratch *checkpoint.BlockScratch
+	visitMatch := func(ordinal uint64, row store.Row) (stop bool, err error) {
+		if !filter.Matches(row.Line) {
+			return false, nil
+		}
+		if err := visit(ordinal, row); err != nil {
+			return false, err
+		}
+		// A hit can tighten the cutoff. The rest of this segment is
+		// ordered after the hit, including rows at the same timestamp.
+		return !opts.canWin(row.TS, ordinal), nil
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -226,17 +272,15 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 				// openCaptured checked the identity of the block from
 				// which these exact bytes were verified and cached.
 				hit := cache[i]
-				if !hit.row.TS.Before(end) {
+				if !hit.row.TS.Before(end) || !opts.canWin(hit.row.TS, hit.ordinal) {
 					return nil
 				}
 				if !hit.row.TS.Before(start) {
 					if err := work.Charge(uint64(len(hit.row.Line))); err != nil {
 						return err
 					}
-					if filter.Matches(hit.row.Line) {
-						if err := visit(hit.ordinal, hit.row); err != nil {
-							return err
-						}
+					if stop, err := visitMatch(hit.ordinal, hit.row); stop || err != nil {
+						return err
 					}
 				}
 				continue
@@ -249,7 +293,17 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 		} else if s.requests.covered || cursor.AtEnd() {
 			return nil
 		}
+		var started time.Time
+		if opts.Timing != nil && s.requests.covered {
+			started = time.Now()
+		}
+		if scratch == nil && s.block.Info.DictionaryRows != 0 {
+			scratch = acquireScratch()
+		}
 		row, err := cursor.Next(scratch)
+		if !started.IsZero() {
+			opts.Timing.Decode += time.Since(started)
+		}
 		if err != nil {
 			if errors.Is(err, store.ErrQueryWorkExhausted) {
 				return err
@@ -259,7 +313,7 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 			}
 			return segmentError(s.name, err)
 		}
-		if !row.Time.Before(end) {
+		if !row.Time.Before(end) || !opts.canWin(row.Time, row.Ordinal) {
 			return nil
 		}
 		if row.Time.Before(start) {
@@ -272,15 +326,19 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 			*line = make([]byte, 0, min(s.maxLineBytes, max(row.LineBytes, 2*cap(*line))))
 		}
 		*line = (*line)[:row.LineBytes]
-		if err := cursor.ReadLine(*line); err != nil {
+		if !started.IsZero() {
+			started = time.Now()
+		}
+		err = cursor.ReadLine(*line)
+		if !started.IsZero() {
+			opts.Timing.Decode += time.Since(started)
+		}
+		if err != nil {
 			return segmentError(s.name, err)
 		}
 		if ingest.MayHaveRequestFields(*line) {
-			text := string(*line)
-			if filter.Matches(text) {
-				if err := visit(row.Ordinal, store.Row{TS: row.Time, Line: text}); err != nil {
-					return err
-				}
+			if stop, err := visitMatch(row.Ordinal, store.Row{TS: row.Time, Line: string(*line)}); stop || err != nil {
+				return err
 			}
 		}
 	}

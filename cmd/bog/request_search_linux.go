@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"bog/internal/checkpoint"
+	"bog/internal/history"
 	"bog/internal/httpapi"
 	"bog/internal/store"
+	"bog/internal/wal"
 )
 
 func (s *retained) OpenRequestSearch(ctx context.Context) (httpapi.RequestSearchCapture, error) {
@@ -22,6 +24,12 @@ func (s *volumeSource) OpenRequestSearch(ctx context.Context) (httpapi.RequestSe
 	return openRequestSearch(ctx, s.pin, s.active)
 }
 
+// requestSearchCapture pairs the verified retained generation with the durable
+// WAL prefix selected by the same publication. Both sources apply the same exact
+// predicate to original rows in [Start, End). Indexes only cover their own
+// captured frames or segments; incomplete coverage requires scanning raw rows.
+// The combined prefix is ordered by timestamp and global append ordinal. A
+// candidate may be skipped only if it cannot precede the worst retained result.
 type requestSearchCapture struct {
 	view  *retainedView
 	owner *retained
@@ -76,31 +84,63 @@ func (c *requestSearchCapture) Scan(ctx context.Context, req httpapi.RequestSear
 		return err
 	}
 	key := req.Filter.Key()
+	phases := httpapi.RequestSearchPhasesFromContext(ctx)
+	var tailTiming wal.RequestScanTiming
+	var historyTiming history.RequestScanTiming
+	if phases != nil {
+		defer func() {
+			phases.WALUncovered += tailTiming.Uncovered
+			phases.WALRead += tailTiming.Read
+			phases.WALDecode += tailTiming.Decode
+			phases.RetainedUncovered += historyTiming.Uncovered
+			phases.RetainedDecode += historyTiming.Decode
+		}()
+	}
 	var prefix tailPrefix
 	mergeWork := uint64(2*bits.Len(uint(req.Limit)) + 1)
 	for _, v := range []*retainedView{c.view.original, c.view} {
 		if v == nil {
 			continue
 		}
+		canWin := func(ts time.Time, ordinal uint64) bool {
+			ordinal += v.offset
+			if len(prefix.rows) == req.Limit {
+				last := prefix.rows[0]
+				ordered := ts.Compare(last.Row.TS)
+				return ordered < 0 || ordered == 0 && ordinal < last.Ordinal
+			}
+			if prefix.more {
+				ordered := ts.Compare(prefix.excluded.Time)
+				return ordered < 0 || ordered == 0 && ordinal < prefix.excluded.Ordinal
+			}
+			return true
+		}
 		add := func(ordinal uint64, row store.Row) error {
 			if err := work.Charge(mergeWork); err != nil {
 				return err
 			}
-			prefix.addBounded(checkpoint.BlockRow{Ordinal: v.offset + ordinal, Row: row}, req.Limit, responseBytes)
+			candidate := checkpoint.BlockRow{Ordinal: v.offset + ordinal, Row: row}
+			if req.Limit == 1 {
+				// Both sources check the current boundary before visiting.
+				if len(prefix.rows) == 0 {
+					prefix.rows = append(prefix.rows, candidate)
+				} else {
+					prefix.rows[0] = candidate
+				}
+			} else {
+				prefix.addBounded(candidate, req.Limit, responseBytes)
+			}
 			return nil
 		}
-		if err := v.tail.ScanRequests(ctx, req.Start, req.End, req.Filter, key, work, add); err != nil {
+		tailOpts := wal.RequestScanOptions{CanWin: canWin}
+		historyOpts := history.RequestScanOptions{CanWin: canWin}
+		if phases != nil {
+			tailOpts.Timing, historyOpts.Timing = &tailTiming, &historyTiming
+		}
+		if err := v.tail.ScanRequests(ctx, req.Start, req.End, req.Filter, key, work, tailOpts, add); err != nil {
 			return err
 		}
-		end := req.End
-		if len(prefix.rows) == req.Limit {
-			// Keep timestamp ties eligible so lower append ordinals can
-			// still displace the last result.
-			if next := prefix.rows[0].Row.TS.Add(time.Nanosecond); next.Before(end) {
-				end = next
-			}
-		}
-		if err := v.reader.ScanRequests(ctx, req.Start, end, req.Filter, key, work, add); err != nil {
+		if err := v.reader.ScanRequests(ctx, req.Start, req.End, req.Filter, key, work, historyOpts, add); err != nil {
 			return err
 		}
 	}

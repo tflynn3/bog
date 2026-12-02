@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -152,6 +153,7 @@ func TestRequestSearchCaptureThroughReplacement(t *testing.T) {
 	check(held, old, tie)
 	check(fresh, backfill, old, tie)
 	req.Limit = 1
+	check(held, old) // The live row has the same timestamp and a higher ordinal.
 	check(fresh, backfill)
 
 	// Even with a later oversized row, the first fitting row is the prefix.
@@ -161,6 +163,68 @@ func TestRequestSearchCaptureThroughReplacement(t *testing.T) {
 	t.Cleanup(func() { requireCheckpointOK(t, oversized.Close()) })
 	req.Start, req.Limit = ts, 10
 	check(oversized, old, tie)
+}
+
+func TestRequestSearchLimitDuringIntake(t *testing.T) {
+	ctx := t.Context()
+	s, err := openRetained(privateDataDir(t))
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		requireCheckpointOK(t, s.close(cleanup))
+	})
+	const fields = "service=api request_id=trace "
+	ts := packedJourneyStart
+	early := store.Row{TS: ts, Line: fields + "retained earlier"}
+	tied := store.Row{TS: ts.Add(time.Second), Line: fields + "retained tie"}
+	post := func(rows ...store.Row) error {
+		return s.Append(encodePackedJourneyBatch(rows), rows)
+	}
+	requireCheckpointOK(t, post(early, tied))
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 2}))
+	live := store.Row{TS: tied.TS, Line: fields + "live tie"}
+	requireCheckpointOK(t, post(live))
+
+	held, err := s.OpenRequestSearch(ctx)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, held.Close()) }()
+
+	// Force exact fallback in a frame with multiple service values. The
+	// matched row is a backfill, even though it arrived after the live tie.
+	backfill := store.Row{TS: ts.Add(-time.Second), Line: fields + "service=a service=b service=c service=d service=e service=f service=g service=h"}
+	done := make(chan error, 1)
+	go func() {
+		done <- post(store.Row{TS: tied.TS.Add(time.Second), Line: fields + "later"}, backfill)
+	}()
+	wait := sync.OnceValue(func() error { return <-done })
+	defer func() { requireCheckpointOK(t, wait()) }()
+	check := func(c httpapi.RequestSearchCapture, start time.Time, requestID string, want ...store.Row) {
+		t.Helper()
+		req := httpapi.RequestSearch{Start: start, End: ts.Add(3 * time.Second), Limit: 1,
+			Filter: ingest.RequestFilter{Service: "api", RequestID: requestID}}
+		var got []store.Row
+		work := store.NewQueryWork(ctx, 4096)
+		requireCheckpointOK(t, c.Scan(ctx, req, 1024, work, func(row store.Row) error {
+			got = append(got, row)
+			return nil
+		}))
+		if !slices.Equal(got, want) {
+			t.Fatalf("request %s from %v got %v, want %v", requestID, start, got, want)
+		}
+	}
+	check(held, backfill.TS, "trace", early)
+	check(held, tied.TS, "trace", tied)
+	check(held, backfill.TS, "absent")
+	requireCheckpointOK(t, wait())
+	fresh, err := s.OpenRequestSearch(ctx)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, fresh.Close()) }()
+	check(fresh, backfill.TS, "trace", backfill)
+	check(fresh, ts, "trace", early)
+	check(fresh, tied.TS, "trace", tied)
+	check(fresh, backfill.TS, "absent")
+	check(held, backfill.TS, "trace", early)
 }
 
 func TestRequestSearchAcrossVolumes(t *testing.T) {
@@ -191,6 +255,15 @@ func TestRequestSearchAcrossVolumes(t *testing.T) {
 	}))
 	if want := []store.Row{backfill, before, after}; !slices.Equal(got, want) {
 		t.Fatalf("paired trace = %v, want %v", got, want)
+	}
+	req.Start, req.Limit = before.TS, 1
+	got = nil
+	requireCheckpointOK(t, capture.Scan(ctx, req, 1024, store.NewQueryWork(ctx, 1<<20), func(row store.Row) error {
+		got = append(got, row)
+		return nil
+	}))
+	if want := []store.Row{before}; !slices.Equal(got, want) {
+		t.Fatalf("paired trace at equal timestamps = %v, want %v", got, want)
 	}
 }
 

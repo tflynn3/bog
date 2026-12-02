@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bog/internal/ingest"
@@ -53,6 +54,46 @@ func TestParseRequestSearch(t *testing.T) {
 			}
 		})
 	}
+}
+
+type requestTimingSource struct {
+	requestTestSource
+}
+
+func (s *requestTimingSource) OpenRequestSearch(context.Context) (RequestSearchCapture, error) {
+	time.Sleep(2 * time.Millisecond)
+	return s, nil
+}
+
+func (*requestTimingSource) Scan(ctx context.Context, _ RequestSearch, _ int, _ *store.QueryWork, _ func(store.Row) error) error {
+	phases := RequestSearchPhasesFromContext(ctx)
+	phases.WALRead = time.Millisecond
+	phases.WALDecode = time.Millisecond
+	phases.RetainedDecode = 4 * time.Millisecond
+	time.Sleep(6 * time.Millisecond)
+	return nil
+}
+
+func TestRequestSearchPhaseMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &requestTimingSource{requestTestSource{legacyPageSource: &legacyPageSource{store: &store.Store{}}}}
+		a := NewWithPageSourceAndQueryResources(s, nil, 4096, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+		closeRetirementTestAPI(t, a)
+		for range 2 {
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, validRequestSearchURL, nil))
+			if w.Code != http.StatusOK || w.Body.Len() != 0 {
+				t.Fatalf("request search returned %d %q", w.Code, w.Body)
+			}
+		}
+		samples := scrapeTestMetrics(t, a)
+		for phase, seconds := range map[string]float64{
+			"capture": 0.004, "scan": 0.012, "wal_uncovered": 0, "wal_read": 0.002,
+			"wal_decode": 0.002, "retained_uncovered": 0, "retained_decode": 0.008,
+		} {
+			requireMetric(t, samples, "bog_request_search_phase_seconds_total{phase="+strconv.Quote(phase)+"}", seconds)
+		}
+	})
 }
 
 type requestTestSource struct {

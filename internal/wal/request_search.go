@@ -139,11 +139,23 @@ func (i *requestFrameIndex) candidates(key uint64) []requestLocator {
 	return i.entries[first:]
 }
 
+// RequestScanTiming records wall time spent in the WAL request lookup.
+type RequestScanTiming struct {
+	Uncovered, Read, Decode time.Duration
+}
+
+type RequestScanOptions struct {
+	// CanWin tests a lower bound in timestamp and local append ordinal
+	// order. Its cutoff can only move earlier as rows are visited.
+	CanWin func(time.Time, uint64) bool
+	Timing *RequestScanTiming
+}
+
 // ScanRequests verifies candidate rows from one captured WAL prefix. A frame
 // whose coverage could not be proved still takes the original checksum and
 // decode path.
 func (c *Capture) ScanRequests(ctx context.Context, start, end time.Time, filter ingest.RequestFilter, key uint64,
-	work *store.QueryWork, visit func(uint64, store.Row) error,
+	work *store.QueryWork, opts RequestScanOptions, visit func(uint64, store.Row) error,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -158,6 +170,9 @@ func (c *Capture) ScanRequests(ctx context.Context, start, end time.Time, filter
 				return err
 			}
 			if row.TS.Before(start) || !row.TS.Before(end) {
+				return nil
+			}
+			if opts.CanWin != nil && !opts.CanWin(row.TS, ordinal) {
 				return nil
 			}
 			if err := work.Charge(uint64(len(row.Line))); err != nil {
@@ -180,6 +195,13 @@ func (c *Capture) ScanRequests(ctx context.Context, start, end time.Time, filter
 			if frame.MaxTime.Before(start) || !frame.MinTime.Before(end) {
 				continue
 			}
+			lower := frame.MinTime
+			if lower.Before(start) {
+				lower = start
+			}
+			if opts.CanWin != nil && !opts.CanWin(lower, frame.FirstOrdinal) {
+				continue
+			}
 			if frame.requests != nil {
 				if err := work.Charge(uint64(bits.Len(uint(len(frame.requests.entries))))); err != nil {
 					return err
@@ -188,24 +210,19 @@ func (c *Capture) ScanRequests(ctx context.Context, start, end time.Time, filter
 					if loc.key != key {
 						break
 					}
-					if err := frame.readRequest(input, loc, &payload, work, match); err != nil {
+					// Locators for a key are in ordinal order. Even when
+					// frame timestamps are unordered, lower bounds can
+					// only increase as these ordinals advance.
+					if opts.CanWin != nil && !opts.CanWin(lower, frame.FirstOrdinal+uint64(loc.ordinal)) {
+						break
+					}
+					if err := frame.readRequest(input, loc, &payload, work, opts.Timing, match); err != nil {
 						return err
 					}
 				}
 				continue
 			}
-			if err := work.Charge(uint64(frame.End-frame.Start)/16, frame.NextOrdinal-frame.FirstOrdinal); err != nil {
-				return err
-			}
-			if err := readFrame(io.NewSectionReader(input, frame.Start, frame.End-frame.Start), frame.Start, frame.End, &header, &payload); err != nil {
-				return err
-			}
-			next := frame.FirstOrdinal
-			if err := store.VisitDecoded(payload, func(row store.Row) error {
-				ordinal := next
-				next++
-				return match(ordinal, row)
-			}); err != nil {
+			if err := frame.scanUncoveredRequests(input, &header, &payload, work, opts.Timing, match); err != nil {
 				return err
 			}
 		}
@@ -213,7 +230,28 @@ func (c *Capture) ScanRequests(ctx context.Context, start, end time.Time, filter
 	})
 }
 
-func (f Frame) readRequest(input io.ReaderAt, loc requestLocator, payload *[]byte, work *store.QueryWork,
+func (f Frame) scanUncoveredRequests(input io.ReaderAt, header *[frameHeader]byte, payload *[]byte, work *store.QueryWork,
+	timing *RequestScanTiming, visit func(uint64, store.Row) error,
+) error {
+	if timing != nil {
+		started := time.Now()
+		defer func() { timing.Uncovered += time.Since(started) }()
+	}
+	if err := work.Charge(uint64(f.End-f.Start)/16, f.NextOrdinal-f.FirstOrdinal); err != nil {
+		return err
+	}
+	if err := readFrame(io.NewSectionReader(input, f.Start, f.End-f.Start), f.Start, f.End, header, payload); err != nil {
+		return err
+	}
+	next := f.FirstOrdinal
+	return store.VisitDecoded(*payload, func(row store.Row) error {
+		ordinal := next
+		next++
+		return visit(ordinal, row)
+	})
+}
+
+func (f Frame) readRequest(input io.ReaderAt, loc requestLocator, payload *[]byte, work *store.QueryWork, timing *RequestScanTiming,
 	visit func(uint64, store.Row) error,
 ) error {
 	available := f.End - f.Start - frameHeader
@@ -229,15 +267,36 @@ func (f Frame) readRequest(input io.ReaderAt, loc requestLocator, payload *[]byt
 	}
 	data := (*payload)[:n]
 	at := f.Start + frameHeader + int64(loc.offset)
-	if n, err := input.ReadAt(data, at); err != nil {
+	var started time.Time
+	if timing != nil {
+		started = time.Now()
+	}
+	n, err := input.ReadAt(data, at)
+	if timing != nil {
+		timing.Read += time.Since(started)
+	}
+	if err != nil {
 		return err
-	} else if n != len(data) {
+	}
+	if n != len(data) {
 		return io.ErrUnexpectedEOF
+	}
+	if timing != nil {
+		started = time.Now()
 	}
 	if crc32.Checksum(data, table) != loc.check {
 		return errors.New("WAL request row checksum mismatch")
 	}
-	return store.VisitDecoded(data, func(row store.Row) error {
-		return visit(f.FirstOrdinal+uint64(loc.ordinal), row)
+	var row store.Row
+	err = store.VisitDecoded(data, func(decoded store.Row) error {
+		row = decoded
+		return nil
 	})
+	if timing != nil {
+		timing.Decode += time.Since(started)
+	}
+	if err != nil {
+		return err
+	}
+	return visit(f.FirstOrdinal+uint64(loc.ordinal), row)
 }

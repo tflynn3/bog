@@ -18,6 +18,21 @@ type RequestSearch struct {
 	Limit      int
 }
 
+// RequestSearchPhases accumulates elapsed work for a single synchronous scan.
+// The command adapter records storage phases before returning to HTTP.
+type RequestSearchPhases struct {
+	Capture, Scan                     time.Duration
+	WALUncovered, WALRead, WALDecode  time.Duration
+	RetainedUncovered, RetainedDecode time.Duration
+}
+
+type requestSearchPhasesKey struct{}
+
+func RequestSearchPhasesFromContext(ctx context.Context) *RequestSearchPhases {
+	p, _ := ctx.Value(requestSearchPhasesKey{}).(*RequestSearchPhases)
+	return p
+}
+
 // RequestSearchSource pins one retained generation and its committed tail.
 type RequestSearchSource interface {
 	OpenRequestSearch(context.Context) (RequestSearchCapture, error)
@@ -83,8 +98,12 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 	scan := queryReservation{budget: &resources.scan}
 	defer scan.release()
 
-	ctx := r.Context()
+	var phases RequestSearchPhases
+	defer a.search.recordRequestPhases(&phases)
+	ctx := context.WithValue(r.Context(), requestSearchPhasesKey{}, &phases)
+	started := time.Now()
 	capture, err := source.OpenRequestSearch(ctx)
+	phases.Capture = time.Since(started)
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -106,6 +125,7 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 	response := a.newQueryResponse()
 	defer response.release()
 	visited := 0
+	started = time.Now()
 	err = capture.Scan(ctx, req, a.maxResponseBytes, work, func(row store.Row) error {
 		visited++
 		if visited > req.Limit {
@@ -120,6 +140,7 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 		}
 		return errRequestResponseFull
 	})
+	phases.Scan = time.Since(started)
 	if err == nil || err == errRequestResponseFull {
 		err = response.reserveDelivery(work)
 	}

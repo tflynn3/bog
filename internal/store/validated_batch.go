@@ -11,7 +11,10 @@ import (
 type ValidatedBatch struct {
 	payload []byte
 	rows    []Row
+	spans   []recordSpan
 }
+
+type recordSpan struct{ start, end uint32 }
 
 // ValidatedBatchAppender is the ingest operation for a batch already decoded
 // by the request handler. Success confirms durable, query-visible publication.
@@ -43,17 +46,25 @@ func DecodeBorrowedValidatedBatch(payload []byte) (ValidatedBatch, error) {
 	}
 	// Reserve the ordinary batch size once. Blank lines are legal, so
 	// cap the estimate before allocating row storage.
-	rows := make([]Row, 0, min(1024, bytes.Count(payload, []byte{'\n'})+1))
-	rows, err := decodeBatch(rows, payload, true)
-	if err != nil {
+	capacity := min(1024, bytes.Count(payload, []byte{'\n'})+1)
+	b := ValidatedBatch{
+		payload: payload,
+		rows:    make([]Row, 0, capacity),
+		spans:   make([]recordSpan, 0, capacity),
+	}
+	if err := visitBatch(payload, true, func(row Row, offset int, line []byte) error {
+		b.rows = append(b.rows, row)
+		b.spans = append(b.spans, recordSpan{uint32(offset), uint32(offset + len(line))})
+		return nil
+	}); err != nil {
 		return ValidatedBatch{}, err
 	}
-	if cap(rows)-len(rows) > 3 {
+	if cap(b.rows)-len(b.rows) > 3 {
 		// Blank physical lines can make the estimate much larger than
 		// the canonical rows that live delivery may keep.
-		rows = append(make([]Row, 0, len(rows)), rows...)
+		b.rows = append(make([]Row, 0, len(b.rows)), b.rows...)
 	}
-	return ValidatedBatch{payload: payload, rows: rows}, nil
+	return b, nil
 }
 
 // Rows returns a copy of the canonical rows in input order.
@@ -68,4 +79,15 @@ func (b ValidatedBatch) Payload() []byte { return bytes.Clone(b.payload) }
 // lifetime of the batch, and the decoded rows can outlive the batch.
 func (b ValidatedBatch) Borrow() ([]byte, []Row) {
 	return b.payload[:len(b.payload):len(b.payload)], b.rows[:len(b.rows):len(b.rows)]
+}
+
+// RecordCount returns the number of validated records, or zero for an invalid batch.
+func (b ValidatedBatch) RecordCount() int { return len(b.rows) }
+
+// Record returns the original bytes of row i and their byte offset in the
+// payload. Line separators and blank records are excluded. The bytes follow
+// the same immutability and lifetime rules as Borrow.
+func (b ValidatedBatch) Record(i int) (int, []byte) {
+	span := b.spans[i]
+	return int(span.start), b.payload[span.start:span.end:span.end]
 }

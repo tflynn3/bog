@@ -186,9 +186,9 @@ type eventTailWriter struct {
 	dirty     bool
 }
 
-func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) error {
+func (w *eventTailWriter) index(f *Frame, payload []byte, batch *preparedBatch) error {
 	var err error
-	w.rows, f.eventRowBytes, err = collectFramePostings(w.ctx, w.projector, w.rows[:0], payload, rows, f.NextOrdinal-f.FirstOrdinal, 0)
+	w.rows, f.eventRowBytes, err = collectFramePostings(w.ctx, w.projector, w.rows[:0], payload, batch, f.NextOrdinal-f.FirstOrdinal, 0)
 	if err != nil {
 		return err
 	}
@@ -202,11 +202,14 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 // The speculative limit bounds per-request backing independently. A zero
 // limit is used for the owner's scratch for one store.MaxBatch frame.
 func collectFramePostings(ctx context.Context, projector *ingest.EventProjector, postings []ingest.Posting,
-	payload []byte, rows []store.Row, count uint64, limit int,
+	payload []byte, batch *preparedBatch, count uint64, limit int,
 ) ([]ingest.Posting, int, error) {
 	var ordinal uint64
 	var rowBytes int
 	add := func(row store.Row, off int, line []byte) error {
+		if ordinal >= count {
+			return errors.New("event index frame ordinal mismatch")
+		}
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -217,32 +220,40 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 			postings = event.AppendPostings(postings, row.TS, ordinal,
 				uint32(off), uint32(len(line)), crc32.Checksum(line, table))
 		}
+		ordinal++
+		if limit != 0 && len(postings) > limit {
+			return errPreparedPostingsLimit
+		}
 		return nil
 	}
-	for remaining := payload; len(remaining) > 0; {
-		off := len(payload) - len(remaining)
-		var line []byte
-		line, remaining, _ = bytes.Cut(remaining, []byte{'\n'})
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
+	switch {
+	case batch == nil:
+		if err := store.VisitDecodedRecords(payload, add); err != nil {
+			return postings, 0, err
 		}
-		if rows == nil {
-			if err := store.VisitDecoded(line, func(row store.Row) error { return add(row, off, line) }); err != nil {
-				return postings, 0, err
+	case batch.records.RecordCount() != 0:
+		for i, row := range batch.rows {
+			off, line := batch.records.Record(i)
+			if err := add(row, off, line); err != nil {
+				return nil, 0, err
 			}
-		} else {
-			// Append already checked exact row/payload parity.
-			if ordinal >= uint64(len(rows)) {
+		}
+	default:
+		for remaining := payload; len(remaining) > 0; {
+			off := len(payload) - len(remaining)
+			var line []byte
+			line, remaining, _ = bytes.Cut(remaining, []byte{'\n'})
+			if len(bytes.TrimSpace(line)) == 0 {
+				continue
+			}
+			// The legacy appender checked exact row/payload parity.
+			if ordinal >= uint64(len(batch.rows)) {
 				return postings, 0, errors.New("event index frame ordinal mismatch")
 			}
-			if err := add(rows[ordinal], off, line); err != nil {
+			if err := add(batch.rows[ordinal], off, line); err != nil {
 				return postings, 0, err
 			}
 		}
-		if limit != 0 && len(postings) > limit {
-			return nil, 0, errPreparedPostingsLimit
-		}
-		ordinal++
 	}
 	if ordinal != count {
 		return postings, 0, errors.New("event index frame ordinal mismatch")

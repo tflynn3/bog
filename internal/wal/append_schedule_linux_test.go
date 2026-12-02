@@ -149,8 +149,8 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 		wait      time.Duration
 		peak      int
 	}{
-		{"idle peers", 0, refillWindow, 1},
-		{"active peers", 1, refillWindow, 8},
+		{"idle peers", 0, refillQuiet, 1},
+		{"active peers", 1, refillQuiet, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -186,14 +186,72 @@ func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 			elapsed <- time.Since(start)
 		}()
 		synctest.Wait()
-		const refill = 4 * time.Millisecond
-		time.Sleep(refill)
+		const gap = 3 * refillQuiet / 4
+		for range 5 {
+			time.Sleep(gap)
+			l.mu.Lock()
+			l.queue = append(l.queue, req)
+			l.wakeGroup()
+			l.mu.Unlock()
+			synctest.Wait()
+		}
+		if got := <-elapsed; got != 5*gap {
+			t.Fatalf("group dispatched after %v, want %v", got, 5*gap)
+		}
+	})
+}
+
+func TestFullGroupGivesLatePeersTimeToRefill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8, lastSize: 8}
+		elapsed := make(chan time.Duration, 1)
+		go func() {
+			var timer *time.Timer
+			l.mu.Lock()
+			start := time.Now()
+			l.coalesce(&timer)
+			l.mu.Unlock()
+			elapsed <- time.Since(start)
+		}()
+		synctest.Wait()
+		const refillTime = 4 * time.Millisecond
+		time.Sleep(refillTime)
 		l.mu.Lock()
 		l.queue = append(l.queue, req, req, req, req, req)
 		l.wakeGroup()
 		l.mu.Unlock()
-		if got := <-elapsed; got != refill {
-			t.Fatalf("group dispatched after %v, want %v", got, refill)
+		if got := <-elapsed; got != refillTime {
+			t.Fatalf("group dispatched after %v, want %v", got, refillTime)
+		}
+	})
+}
+
+func TestLargeBatchRefillStopsAtAbsoluteDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+		l := &Log{queue: []*appendRequest{req}, appendPeak: maxGroup}
+		elapsed := make(chan time.Duration, 1)
+		go func() {
+			var timer *time.Timer
+			l.mu.Lock()
+			start := time.Now()
+			l.coalesce(&timer)
+			l.mu.Unlock()
+			elapsed <- time.Since(start)
+		}()
+		synctest.Wait()
+		const gap = 700 * time.Microsecond
+		for range refillWindow / gap {
+			time.Sleep(gap)
+			l.mu.Lock()
+			l.queue = append(l.queue, req)
+			l.wakeGroup()
+			l.mu.Unlock()
+			synctest.Wait()
+		}
+		if got := <-elapsed; got != refillWindow {
+			t.Fatalf("group dispatched after %v, want %v", got, refillWindow)
 		}
 	})
 }

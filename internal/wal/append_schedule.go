@@ -14,6 +14,7 @@ const (
 	maxGroup     = 16
 	groupWindow  = 400 * time.Microsecond
 	refillWindow = 6 * time.Millisecond
+	refillQuiet  = time.Millisecond
 	writerIdle   = 5 * time.Millisecond
 )
 
@@ -95,6 +96,7 @@ func (l *Log) beginPreparation() (prepareOptions, error) {
 	}
 	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= writerIdle {
 		l.appendPeak = 0
+		l.lastSize = 0
 	}
 	l.preparing++
 	l.appendPeak = max(l.appendPeak, l.preparing+len(l.queue)+l.committing)
@@ -204,6 +206,7 @@ func (l *Log) run() {
 		}
 		l.committing = 0
 		l.lastGroup = outcome.At
+		l.lastSize = len(group)
 		if len(group) == 1 && len(l.queue) == 0 && l.preparing == 0 {
 			l.appendPeak = 1
 		}
@@ -218,28 +221,33 @@ func (l *Log) run() {
 
 // A lone writer proceeds immediately. During a burst, use the observed
 // number of concurrent writers to let peers finish preparation or refill
-// their queues after the previous acknowledgment. Keep one deadline for
-// the whole group. The caller holds mu, but not ioMu.
+// their queues after the previous acknowledgment. Preserve the full refill
+// window for a healthy large group. When a group was already underfilled,
+// wait briefly and extend the wait only while peers keep joining. The caller
+// holds mu without taking ioMu.
 func (l *Log) coalesce(timer **time.Timer) {
 	goal := min(l.appendPeak, maxGroup)
-	window := groupWindow
-	if goal >= 4 && l.queue[0].frame.End >= 64<<10 {
-		// Large requests refill at different speeds as peers receive their
-		// ACKs, send bodies, and prepare frames. Give even a previously
-		// complete group time to refill. Dispatch immediately when all
-		// peers are ready to avoid turning a short skew into split syncs.
-		window = refillWindow
-	}
 	if !l.shouldCoalesce(goal) {
 		return
 	}
 	if l.groupWake == nil {
 		l.groupWake = make(chan struct{}, 1)
 	}
+	wait := groupWindow
+	refill := goal >= 4 && l.queue[0].frame.End >= 64<<10
+	trackProgress := refill && l.lastSize < goal-1
+	if refill {
+		wait = refillWindow
+		if trackProgress {
+			wait = refillQuiet
+		}
+	}
+	stopAt := time.Now().Add(refillWindow)
+	ready := len(l.queue)
 	if *timer == nil {
-		*timer = time.NewTimer(window)
+		*timer = time.NewTimer(wait)
 	} else {
-		(*timer).Reset(window)
+		(*timer).Reset(wait)
 	}
 	defer (*timer).Stop()
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
@@ -247,15 +255,18 @@ func (l *Log) coalesce(timer **time.Timer) {
 		select {
 		case <-(*timer).C:
 			l.mu.Lock()
-			if window == refillWindow && l.preparing == 0 && l.admissionError() == nil {
-				// A completed refill window with no preparations in
-				// progress can also mean the burst has shrunk. Let the
-				// next arrivals establish the new level of concurrency.
+			if refill && len(l.queue) == 1 && l.preparing == 0 && l.admissionError() == nil {
+				// Give the next burst a fresh concurrency estimate when
+				// a lone writer refills with no competing preparations.
 				l.appendPeak = len(l.queue)
 			}
 			return
 		case <-l.groupWake:
 			l.mu.Lock()
+			if trackProgress && len(l.queue) > ready {
+				ready = len(l.queue)
+				(*timer).Reset(min(refillQuiet, time.Until(stopAt)))
+			}
 		}
 	}
 }

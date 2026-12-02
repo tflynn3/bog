@@ -149,6 +149,35 @@ func TestActiveCheckpointBytes(t *testing.T) {
 	}
 }
 
+func TestActiveCheckpointPacesRepeatedSuffixReads(t *testing.T) {
+	started := time.Unix(1, 0)
+	idle := idleObservation{
+		lastActive:     started,
+		activeCooldown: 100 * time.Millisecond,
+		activeReadEnd:  32 << 20,
+		activeReadSize: 24 << 20,
+	}
+	const covered = 8 << 20
+	for _, tc := range []struct {
+		name     string
+		end      int64
+		physical int64
+		frames   int
+		want     int64
+	}{
+		{"reread would dominate", 55 << 20, 55 << 20, 100, 0},
+		{"enough new bytes", 56 << 20, 56 << 20, 100, 1 << 20},
+		{"physical pressure", 55 << 20, wal.TailRebaseBytes, 100, 2 << 20},
+		{"frame pressure", 55 << 20, 55 << 20, wal.MaxLiveFrames * 3 / 4, 47 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := idle.activeBytes(started.Add(time.Second), covered, tc.end, tc.physical, tc.frames); got != tc.want {
+				t.Fatalf("active cutoff bytes = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestActiveCheckpointRetainsTailAcrossRestart(t *testing.T) {
 	ctx := t.Context()
 	dir := privateDataDir(t)

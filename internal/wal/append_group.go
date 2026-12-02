@@ -207,7 +207,7 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 		}
 		count = 0
 		f.eventIPs = eventIPSummary{}
-		if err := events.index(f, req.payload, req.rows); err != nil {
+		if err := events.index(f, req.payload, &req.preparedBatch); err != nil {
 			return err
 		}
 	}

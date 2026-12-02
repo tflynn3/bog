@@ -45,6 +45,7 @@ type Log struct {
 	appendPeak int
 	committing int
 	lastGroup  time.Time
+	lastSize   int
 	running    bool
 	f          file
 	s          *store.Store

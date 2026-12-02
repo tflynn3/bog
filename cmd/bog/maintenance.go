@@ -16,10 +16,11 @@ import (
 )
 
 type compactionJob struct {
-	cutoff     uint64
-	delay      time.Duration
-	active     bool
-	suffixRead int64
+	cutoff      uint64
+	delay       time.Duration
+	active      bool
+	suffixRead  int64
+	observedEnd int64
 }
 
 var errCompactionUnavailable = errors.New("compaction unavailable")
@@ -41,6 +42,8 @@ type idleObservation struct {
 	thresholdSince time.Time
 	lastActive     time.Time
 	activeCooldown time.Duration
+	activeReadEnd  int64
+	activeReadSize int64
 }
 
 // Give active writers a bounded period to clear a burst before starting an
@@ -68,6 +71,16 @@ func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold 
 		o.ordinal, o.since = ordinal, now
 	}
 	return threshold || now.Sub(o.since) >= maintenanceIdleInterval
+}
+
+func (o *idleObservation) activeBytes(now time.Time, covered, end, physical int64, frames int) int64 {
+	if physical < wal.TailRebaseBytes && frames < wal.MaxLiveFrames*3/4 &&
+		end-o.activeReadEnd < o.activeReadSize {
+		// A small advance mostly verifies surviving bytes. Wait until
+		// more bytes are new than were read on the last attempt.
+		return 0
+	}
+	return activeCheckpointBytes(end-covered, physical, frames, now.Sub(o.lastActive), o.activeCooldown)
 }
 
 func (s *retained) signalMaintenance() {
@@ -183,6 +196,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 		idle.lastActive = time.Now()
 		readCost := time.Duration(job.suffixRead) * time.Second / maintenanceSuffixBytesPerSecond
 		idle.activeCooldown = max(2*idle.lastActive.Sub(started), readCost)
+		idle.activeReadEnd, idle.activeReadSize = job.observedEnd, job.suffixRead
 	}
 	s.mu.Lock()
 	if s.requested == job.cutoff {
@@ -192,7 +206,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	s.mu.Unlock()
 	if err == nil {
 		if job.active {
-			*idle = idleObservation{lastActive: idle.lastActive, activeCooldown: idle.activeCooldown}
+			idle.ordinal, idle.since, idle.thresholdSince = 0, time.Time{}, time.Time{}
 		} else {
 			*idle = idleObservation{}
 		}
@@ -244,8 +258,9 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
 	var suffixRead int64
+	end := c.CommittedEnd()
 	if due && threshold && active {
-		size := activeCheckpointBytes(c.CommittedEnd()-covered, physical, frames, now.Sub(idle.lastActive), idle.activeCooldown)
+		size := idle.activeBytes(now, covered, end, physical, frames)
 		due = size > 0
 		if due {
 			cutoff = c.CheckpointOrdinal(covered, covered+size)
@@ -253,7 +268,7 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 			// cutoff to a whole frame.
 			offset, ok := c.Cutoff(cutoff)
 			if ok {
-				suffixRead = c.CommittedEnd() - offset
+				suffixRead = end - offset
 			}
 		}
 	}
@@ -264,7 +279,7 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		return compactionJob{}
 	}
 	s.running, s.requested = true, cutoff
-	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal, suffixRead: suffixRead}
+	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal, suffixRead: suffixRead, observedEnd: end}
 }
 
 func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldown time.Duration) int64 {

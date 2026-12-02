@@ -40,13 +40,20 @@ func (f *Frame) add(row store.Row, last *time.Time) error {
 	if f.NextOrdinal == ^uint64(0) {
 		return errors.New("WAL ordinal overflow")
 	}
-	if f.FirstOrdinal == f.NextOrdinal || ts.Before(f.MinTime) {
-		f.MinTime = ts
-	}
-	if f.FirstOrdinal == f.NextOrdinal || ts.After(f.MaxTime) {
+	switch {
+	case f.FirstOrdinal == f.NextOrdinal:
+		f.MinTime, f.MaxTime, f.Ordered = ts, ts, true
+	case f.Ordered && !ts.Before(*last):
 		f.MaxTime = ts
+	default:
+		if ts.Before(f.MinTime) {
+			f.MinTime = ts
+		}
+		if ts.After(f.MaxTime) {
+			f.MaxTime = ts
+		}
+		f.Ordered = false
 	}
-	f.Ordered = f.FirstOrdinal == f.NextOrdinal || f.Ordered && !ts.Before(*last)
 	*last = ts
 	f.MaxLineBytes = max(f.MaxLineBytes, len(row.Line))
 	f.NextOrdinal++

@@ -31,6 +31,7 @@ var errPreparedPostingsLimit = errors.New("WAL prepared posting limit")
 type preparedBatch struct {
 	payload   []byte
 	rows      []store.Row
+	records   store.ValidatedBatch
 	header    [frameHeader]byte
 	frame     Frame
 	postings  []byte
@@ -97,7 +98,7 @@ func prepareValidatedFrames(validated store.ValidatedBatch, opts prepareOptions)
 	if len(rows) == 0 {
 		return preparedBatch{}, errors.New("invalid WAL batch: empty batch")
 	}
-	batch := preparedBatch{payload: payload, rows: rows, options: opts, liveBytes: liveBackingBytes(payload)}
+	batch := preparedBatch{payload: payload, rows: rows, records: validated, options: opts, liveBytes: liveBackingBytes(payload)}
 	var last time.Time
 	for _, row := range rows {
 		batch.liveBytes += liveRowBytes + len(row.Line)
@@ -137,7 +138,7 @@ func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
 	if batch.options.events {
 		scratch := preparedPostingScratch.Get().(*[maxPreparedPostings + ingest.MaxEventPostings]ingest.Posting)
 		defer preparedPostingScratch.Put(scratch)
-		postings, rowBytes, err := collectFramePostings(nil, batch.options.projector, scratch[:0], batch.payload, batch.rows, f.NextOrdinal, maxPreparedPostings)
+		postings, rowBytes, err := collectFramePostings(nil, batch.options.projector, scratch[:0], batch.payload, &batch, f.NextOrdinal, maxPreparedPostings)
 		switch {
 		case err == errPreparedPostingsLimit:
 			batch.options.events = false

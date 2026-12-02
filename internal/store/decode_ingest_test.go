@@ -14,7 +14,10 @@ func TestDecodeSpacedIngest(t *testing.T) {
 	}{
 		{name: "plain", ts: stamp, raw: `"plain text"`, line: "plain text"},
 		{name: "empty", ts: stamp, raw: `""`},
+		{name: "quoted paths", ts: stamp, raw: `"GET \"/雪\" C:\\tmp\\file"`, line: "GET \"/雪\" C:\\tmp\\file"},
 		{name: "quotes and Unicode", ts: stamp, raw: `"GET \"/雪\"\n"`, line: "GET \"/雪\"\n"},
+		{name: "all escapes", ts: stamp, raw: `"\\\"\/\b\f\n\r\t\u2028"`, line: "\\\"/\b\f\n\r\t\u2028"},
+		{name: "invalid escape", ts: stamp, raw: `"invalid\\\"\q"`, invalid: true},
 		{name: "escaped timestamp", ts: `"2026-01-02T00:00:00.100\u005a"`, raw: `"fallback"`, line: "fallback"},
 		{name: "unpaired surrogate", ts: stamp, raw: `"\uD800"`, invalid: true},
 		{name: "duplicate field", ts: stamp, raw: `"first", "line": "second"`, invalid: true},

@@ -52,6 +52,28 @@ func TestValidatedBatchOwnsPayloadAndRows(t *testing.T) {
 	if !bytes.Equal(batch.Payload(), []byte(input)) || !slices.Equal(batch.Rows(), []Row{row, row}) {
 		t.Fatalf("batch changed: payload %q, rows %+v", batch.Payload(), batch.Rows())
 	}
+	var offsets []int
+	var records []string
+	if err := VisitDecodedRecords([]byte(input), func(got Row, offset int, raw []byte) error {
+		if got != row {
+			t.Errorf("decoded record at %d = %+v, want %+v", offset, got, row)
+		}
+		offsets = append(offsets, offset)
+		records = append(records, string(raw))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(offsets, []int{1, strings.LastIndex(input, line)}) ||
+		!slices.Equal(records, []string{" " + line + "\r", line}) || batch.RecordCount() != len(records) {
+		t.Fatalf("record positions = %v, bytes = %q", offsets, records)
+	}
+	for i, want := range records {
+		offset, raw := batch.Record(i)
+		if offset != offsets[i] || string(raw) != want || len(raw) != cap(raw) {
+			t.Fatalf("record %d = %d, %q, cap %d, want %d, %q", i, offset, raw, cap(raw), offsets[i], want)
+		}
+	}
 }
 
 func TestBorrowedBatchRowsSurviveBufferReuse(t *testing.T) {

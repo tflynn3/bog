@@ -20,6 +20,7 @@ const MaxBatch = 4 << 20
 const DecodedLineSlack = 4 << 10
 
 var errBatchTooLarge = errors.New("batch too large")
+var errEmptyBatch = errors.New("empty batch")
 var latestQueryEnd = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
 
 func ParseTime(s string) (time.Time, error) {
@@ -95,7 +96,7 @@ func decodeAppend(rows []Row, data []byte) ([]Row, error) {
 }
 
 func decodeBatch(rows []Row, data []byte, ingest bool) ([]Row, error) {
-	err := visitBatch(data, ingest, func(row Row) error {
+	err := visitBatch(data, ingest, func(row Row, _ int, _ []byte) error {
 		rows = append(rows, row)
 		return nil
 	})
@@ -108,10 +109,23 @@ func decodeBatch(rows []Row, data []byte, ingest bool) ([]Row, error) {
 // VisitDecoded validates and visits the rows in a committed WAL payload.
 // The caller discards partial results if validation or the visitor fails.
 func VisitDecoded(data []byte, visit func(Row) error) error {
-	return visitBatch(data, false, visit)
+	return visitBatch(data, false, func(row Row, _ int, _ []byte) error {
+		return visit(row)
+	})
 }
 
-func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
+// VisitDecodedRecords checks and visits rows with their original NDJSON byte
+// spans. Empty data visits zero records. The caller checks coverage and
+// discards partial results when validation or the visitor fails.
+func VisitDecodedRecords(data []byte, visit func(Row, int, []byte) error) error {
+	err := visitBatch(data, false, visit)
+	if err == errEmptyBatch {
+		return nil
+	}
+	return err
+}
+
+func visitBatch(data []byte, ingest bool, visit func(Row, int, []byte) error) error {
 	if len(data) > MaxBatch {
 		return errBatchTooLarge
 	}
@@ -126,7 +140,7 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 	if len(data) >= DecodedLineSlack {
 		arena = &text
 	}
-	for number := 1; len(data) > 0; number++ {
+	for number, offset, size := 1, 0, len(data); len(data) > 0; number, offset = number+1, size-len(data) {
 		line, rest, _ := bytes.Cut(data, []byte{'\n'})
 		data = rest
 		if !validUTF8 && !utf8.Valid(line) {
@@ -142,13 +156,13 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 			}
 			return err
 		}
-		if err := visit(row); err != nil {
+		if err := visit(row, offset, line); err != nil {
 			return err
 		}
 		seen = true
 	}
 	if !seen {
-		return errors.New("empty batch")
+		return errEmptyBatch
 	}
 	return nil
 }
@@ -186,8 +200,15 @@ func compactRow(row []byte, arena *strings.Builder) (ts []byte, line string, ok 
 		return nil, "", false
 	}
 	value := raw[1 : len(raw)-1]
-	if jsonPlainPrefix(value) != len(value) {
+	if first := jsonPlainPrefix(value); first != len(value) {
 		var scratch [256]byte
+		if len(value) <= len(scratch) {
+			// Ordinary log quoting only escapes quotes and backslashes.
+			// Reuse the checked prefix and fall back for all other escapes.
+			if text, ok := unquoteLogText(scratch[:0], value, first); ok {
+				return stamp, batchLine(arena, text), true
+			}
+		}
 		text, err := jsontext.AppendUnquote(scratch[:0], raw)
 		if err != nil {
 			return nil, "", false
@@ -195,6 +216,22 @@ func compactRow(row []byte, arena *strings.Builder) (ts []byte, line string, ok 
 		return stamp, batchLine(arena, text), true
 	}
 	return stamp, batchLine(arena, value), true
+}
+
+func unquoteLogText(dst, text []byte, plain int) ([]byte, bool) {
+	for {
+		dst = append(dst, text[:plain]...)
+		text = text[plain:]
+		if len(text) == 0 {
+			return dst, true
+		}
+		if len(text) < 2 || text[0] != '\\' || (text[1] != '"' && text[1] != '\\') {
+			return nil, false
+		}
+		dst = append(dst, text[1])
+		text = text[2:]
+		plain = jsonPlainPrefix(text)
+	}
 }
 
 // Rows in one batch frequently share a UTC calendar second. Validate the

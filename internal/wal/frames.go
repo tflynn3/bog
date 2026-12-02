@@ -31,6 +31,7 @@ type Frame struct {
 	eventCount    int
 	eventRowBytes int
 	search        *frameSearchSummary
+	requests      *requestFrameIndex
 }
 
 func (f *Frame) add(row store.Row, last *time.Time) error {
@@ -92,8 +93,11 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 		// VisitDecoded supplies validated rows. Keep the summary private
 		// until the complete frame passes validation.
 		var last time.Time
+		var requests requestFrameMask
+		completeRequests := search != nil && i < MaxLiveFrames
 		if err := store.VisitDecoded(payload, func(row store.Row) error {
 			frame.search.addLine(row.Line)
+			completeRequests = completeRequests && requests.add(row.Line)
 			return frame.add(row, &last)
 		}); err != nil {
 			return fmt.Errorf("invalid WAL payload at %d: %w", pos, err)
@@ -107,6 +111,10 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 			if err := events.index(&frame, payload, nil); err != nil {
 				return err
 			}
+		}
+		if completeRequests {
+			frame.requests = requests.publish()
+			search.attachRequest(frame.requests)
 		}
 		ordinal = frame.NextOrdinal
 		return index(frame)

@@ -89,6 +89,7 @@ func (g *generation) release() error {
 	if g.refs.Add(-1) != 0 {
 		return nil
 	}
+	g.releaseRequestIndexes()
 	err := errors.Join(g.releasePin(), g.dir.Close())
 	if g.charge != nil {
 		g.charge.Release()

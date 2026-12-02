@@ -110,10 +110,14 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 	}
 	if batch.options.search {
 		f.search = reserveFrameSearch()
-		if f.search != nil {
-			for _, row := range batch.rows {
-				f.search.addLine(row.Line)
-			}
+		var requests requestFrameMask
+		complete := true
+		for _, row := range batch.rows {
+			f.search.addLine(row.Line)
+			complete = complete && requests.add(row.Line)
+		}
+		if complete {
+			f.requests = requests.publish()
 		}
 	}
 	return batch, nil
@@ -121,5 +125,6 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 
 func (b *preparedBatch) release() {
 	b.frame.search.release()
+	b.frame.requests.release()
 	*b = preparedBatch{}
 }

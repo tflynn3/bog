@@ -40,6 +40,7 @@ type segmentIndexBuilder struct {
 	dir         *os.File
 	nextOrdinal uint64
 	events      bool
+	requests    bool
 	projector   *ingest.EventProjector
 	cache       func() (*os.File, error)
 	eventDir    *os.File

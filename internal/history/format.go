@@ -31,14 +31,15 @@ type seekPoint struct {
 }
 
 type segment struct {
-	name   string
-	digest [sha256.Size]byte
-	stat   os.FileInfo
-	lo, hi time.Time // Inclusive verified timestamp bounds.
-	points []seekPoint
-	search []searchRange
-	block  checkpoint.BlockReader
-	events segmentEvents
+	name     string
+	digest   [sha256.Size]byte
+	stat     os.FileInfo
+	lo, hi   time.Time // Inclusive verified timestamp bounds.
+	points   []seekPoint
+	search   []searchRange
+	block    checkpoint.BlockReader
+	events   segmentEvents
+	requests segmentRequests
 
 	// Verified ordinal bounds also prune disjoint Watch delta scans.
 	first, last  uint64 // Inclusive ordinal bounds.
@@ -201,6 +202,7 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 	}
 	data := make([]byte, maxSize)
 	if err := g.validate(ctx, m, data, options); err != nil {
+		g.releaseRequestIndexes()
 		return nil, nil, err
 	}
 	var packed bool

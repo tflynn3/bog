@@ -144,6 +144,11 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	if err != nil {
 		return Generation{}, false, err
 	}
+	defer func() {
+		if !installed {
+			next.releaseRequestIndexes()
+		}
+	}()
 	if startupID != nil && next.info.ID != *startupID {
 		return Generation{}, false, fmt.Errorf("%w: startup manifest identity changed", ErrIntegrity)
 	}

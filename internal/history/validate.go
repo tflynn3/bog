@@ -18,7 +18,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	var total uint64
 	builder := segmentIndexBuilder{
 		dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector, cache: options.eventCache,
-		eventDir: options.eventDir,
+		eventDir: options.eventDir, requests: options.search,
 	}
 	// Divide the summary allowance across the segments. Each admitted
 	// generation owns up to 4 MiB of short and 8 MiB of 22-byte bitmaps.
@@ -91,6 +91,7 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	s.points = make([]seekPoint, 0, (count+step-1)/step)
 	s.first = b.nextOrdinal
 	search := newSearchRangeBuilder(block.Info, searchBudget)
+	s.requests.covered = b.requests
 	b.reset()
 	var prev Position
 	orderedOrdinals := true
@@ -106,6 +107,7 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 			s.points = append(s.points, seekPoint{key: key, position: pos})
 		}
 		search.add(key, pos, line)
+		s.requests.add(pos, line)
 		if buildEvents {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -126,6 +128,7 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	}
 	s.lo, s.hi = block.Info.MinTime, block.Info.MaxTime
 	s.search = search.ranges
+	s.requests.finish()
 	// A strictly increasing run whose span equals its count already proves
 	// local uniqueness. Backfilled runs still use the exact bitmap checks.
 	s.dense = orderedOrdinals && s.last-s.first == uint64(count-1)

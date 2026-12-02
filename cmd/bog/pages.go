@@ -292,6 +292,10 @@ func (t *tailPrefix) omit(row checkpoint.BlockRow) {
 }
 
 func (t *tailPrefix) add(row checkpoint.BlockRow, limit int) {
+	t.addBounded(row, limit, pageLineBytes)
+}
+
+func (t *tailPrefix) addBounded(row checkpoint.BlockRow, limit, lineBytes int) {
 	if t.more {
 		ordered := row.Row.TS.Compare(t.excluded.Time)
 		if ordered > 0 || ordered == 0 && row.Ordinal >= t.excluded.Ordinal {
@@ -304,7 +308,7 @@ func (t *tailPrefix) add(row checkpoint.BlockRow, limit int) {
 	}
 	heap.Push(t, row)
 	t.bytes += len(row.Row.Line)
-	for len(t.rows) > limit || len(t.rows) > 1 && t.bytes > pageLineBytes {
+	for len(t.rows) > limit || len(t.rows) > 1 && t.bytes > lineBytes {
 		last := heap.Pop(t).(checkpoint.BlockRow)
 		t.bytes -= len(last.Row.Line)
 		t.omit(last)

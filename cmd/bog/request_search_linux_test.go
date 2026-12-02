@@ -1,0 +1,190 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"bog/internal/httpapi"
+	"bog/internal/ingest"
+	"bog/internal/store"
+)
+
+func TestRequestSearchAcknowledgedAndRecovered(t *testing.T) {
+	t.Setenv("BOG_CAPACITY_CONTROL", "1")
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	binary := filepath.Join(t.TempDir(), "bog")
+	if out, err := exec.CommandContext(ctx, "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build bog: %v\n%s", err, out)
+	}
+	addr, client := startupTestAddress(t)
+	t.Cleanup(client.http.CloseIdleConnections)
+	dir := privateDataDir(t)
+	start := func() *child {
+		t.Helper()
+		p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "")
+		boot, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		waitForCrashTestHealth(t, boot, client, p, addr.Port)
+		return p
+	}
+	post := func(rows ...store.Row) {
+		t.Helper()
+		client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, rows)), http.StatusNoContent)
+	}
+	stamp := packedJourneyStart
+	end := stamp.Add(3 * time.Second)
+	old := store.Row{TS: stamp, Line: "service=api request_id=r-7 stage=old"}
+	access := store.Row{TS: stamp.Add(2 * time.Second), Line: `192.0.2.5 - - [02/Jan/2026:00:00:02 +0000] "GET /v1?service=api&request_id=r%2D7 HTTP/1.1" 200 17`}
+	late := store.Row{TS: access.TS, Line: "service=api request_id=r-7 stage=late café"}
+	early := store.Row{TS: stamp.Add(time.Second), Line: "service=api request_id=r-7 stage=early"}
+	excess := store.Row{TS: early.TS, Line: "service=a service=b service=c service=d service=e service=f service=g service=h service=api request_id=r-7"}
+	p := start()
+	post(old, access)
+	client.expectResponseContext(t, ctx, http.MethodPost, "/_capacity/compaction?cutoff=2&action=start", "", http.StatusOK)
+	checkpointRows := func() uint64 {
+		h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+		return decodeCheckpointStatus(t, h, body).Rows
+	}
+	waitPackedCondition(t, ctx, func() bool { return checkpointRows() == 2 })
+	post(late, early, excess,
+		store.Row{TS: early.TS, Line: "service=api request_id=r-70"},
+		store.Row{TS: early.TS, Line: "service=worker request_id=r-7"},
+		store.Row{TS: early.TS, Line: "service=api request_id=R-7"},
+		store.Row{TS: end, Line: "service=api request_id=r-7 stage=end"})
+	check := func() {
+		t.Helper()
+		q := url.Values{
+			"start": {stamp.Format(time.RFC3339Nano)}, "end": {end.Format(time.RFC3339Nano)},
+			"service": {"api"}, "request_id": {"r-7"}, "limit": {"10"},
+		}
+		h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/query/requests?"+q.Encode(), "", http.StatusOK)
+		if h.Get("Content-Type") != "application/x-ndjson" {
+			t.Fatalf("Content-Type = %q", h.Get("Content-Type"))
+		}
+		want := []store.Row{old, early, excess, access, late}
+		if got, err := store.Decode(body); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("trace = %v, %v, want %v", got, err, want)
+		}
+		q.Set("request_id", "missing")
+		_, body = client.expectResponseContext(t, ctx, http.MethodGet, "/query/requests?"+q.Encode(), "", http.StatusOK)
+		if len(body) != 0 {
+			t.Fatalf("request miss returned %q", body)
+		}
+	}
+	check()
+	if got := checkpointRows(); got != 2 {
+		t.Fatalf("trace must see committed WAL rows while checkpoint remains at 2, got %d", got)
+	}
+	client.http.CloseIdleConnections()
+	err := p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("expected SIGKILL exit, got %v", err)
+	}
+	if status, ok := exit.Sys().(syscall.WaitStatus); !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("wrong crash exit: %v", exit)
+	}
+	p = start()
+	check()
+	requireCheckpointOK(t, p.signalAndWait(t, syscall.SIGTERM, 4*time.Second))
+}
+
+func TestRequestSearchCaptureThroughReplacement(t *testing.T) {
+	ctx := t.Context()
+	s, err := openRetained(privateDataDir(t))
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		requireCheckpointOK(t, s.close(cleanup))
+	})
+	row := func(ts time.Time, stage string) store.Row {
+		return store.Row{TS: ts, Line: "service=api request_id=trace " + stage}
+	}
+	ts := packedJourneyStart
+	old, tie, backfill := row(ts, "old"), row(ts, "tie"), row(ts.Add(-time.Second), "backfill")
+	post := func(rows ...store.Row) {
+		t.Helper()
+		requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+	}
+	post(old)
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 1}))
+	post(tie)
+	held, err := s.OpenRequestSearch(ctx)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, held.Close()) })
+	post(backfill)
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 3}))
+	fresh, err := s.OpenRequestSearch(ctx)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, fresh.Close()) })
+	req := httpapi.RequestSearch{Start: backfill.TS, End: ts.Add(time.Second), Limit: 10,
+		Filter: ingest.RequestFilter{Service: "api", RequestID: "trace"}}
+	check := func(c httpapi.RequestSearchCapture, want ...store.Row) {
+		t.Helper()
+		var got []store.Row
+		work := store.NewQueryWork(ctx, 1<<20)
+		requireCheckpointOK(t, c.Scan(ctx, req, 1024, work, func(row store.Row) error {
+			got = append(got, row)
+			return nil
+		}))
+		if !slices.Equal(got, want) {
+			t.Fatalf("capture got %v, want %v", got, want)
+		}
+	}
+	check(held, old, tie)
+	check(fresh, backfill, old, tie)
+	req.Limit = 1
+	check(fresh, backfill)
+
+	// Even with a later oversized row, the first fitting row is the prefix.
+	post(row(ts, strings.Repeat("large", 1200)))
+	oversized, err := s.OpenRequestSearch(ctx)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, oversized.Close()) })
+	req.Start, req.Limit = ts, 10
+	check(oversized, old, tie)
+}
+
+func TestRequestSearchAcrossVolumes(t *testing.T) {
+	ctx := t.Context()
+	a, b := privateDataDir(t), privateDataDir(t)
+	before := store.Row{TS: packedJourneyStart, Line: "service=api request_id=id original"}
+	after := store.Row{TS: before.TS, Line: "service=api request_id=id additional"}
+	backfill := store.Row{TS: before.TS.Add(-time.Second), Line: "service=api request_id=id backfill"}
+	original, err := openRetained(a)
+	requireCheckpointOK(t, err)
+	err = original.Append(encodeCheckpointBatch(t, []store.Row{before}), []store.Row{before})
+	requireCheckpointOK(t, errors.Join(err, closeStartupStorage(original)))
+
+	pair, err := openExpandedStorage(ctx, a, b, nil)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, pair.close(ctx)) }()
+	later := []store.Row{after, backfill}
+	requireCheckpointOK(t, pair.active.Append(encodeCheckpointBatch(t, later), later))
+	capture, err := pair.source.OpenRequestSearch(ctx)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, capture.Close()) }()
+	req := httpapi.RequestSearch{Start: backfill.TS, End: before.TS.Add(time.Second), Limit: 10,
+		Filter: ingest.RequestFilter{Service: "api", RequestID: "id"}}
+	var got []store.Row
+	requireCheckpointOK(t, capture.Scan(ctx, req, 1024, store.NewQueryWork(ctx, 1<<20), func(row store.Row) error {
+		got = append(got, row)
+		return nil
+	}))
+	if want := []store.Row{backfill, before, after}; !slices.Equal(got, want) {
+		t.Fatalf("paired trace = %v, want %v", got, want)
+	}
+}

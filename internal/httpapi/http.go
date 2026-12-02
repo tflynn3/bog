@@ -116,6 +116,7 @@ func (a *API) handler(concurrency int) http.Handler {
 	admitted := queryAdmission(concurrency, queryRoutes)
 	a.registerInvestigationRoutes(mux, queryRoutes, admitted)
 	a.registerTimelineReport(mux, queryRoutes, admitted)
+	a.registerRequestSearch(mux, queryRoutes, admitted)
 	return mux
 }
 

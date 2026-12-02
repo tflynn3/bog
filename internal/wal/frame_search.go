@@ -24,6 +24,7 @@ var frameSearchBytes atomic.Int64
 // references, and the last tail or capture releases them.
 type frameSearch struct {
 	summaries []*frameSearchSummary
+	requests  []*requestFrameIndex
 }
 
 type frameSearchSummary struct {
@@ -115,6 +116,10 @@ func (s *frameSearch) release() {
 		summary.release()
 	}
 	s.summaries = nil
+	for _, index := range s.requests {
+		index.release()
+	}
+	s.requests = nil
 }
 
 // MayContain tests positions prepared by store.PrepareRetainedByteGramProbes. False

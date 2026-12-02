@@ -27,6 +27,7 @@ type servingStorage struct {
 
 type servingSearchSource interface {
 	httpapi.PageSource
+	httpapi.RequestSearchSource
 	httpapi.PageSourceScanBound
 	httpapi.EventSource
 	httpapi.EventSourceAvailability

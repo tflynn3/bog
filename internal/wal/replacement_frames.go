@@ -30,6 +30,7 @@ func reuseSuffix(ctx context.Context, input io.ReaderAt, a Authority, source *ca
 		}
 		ordinal, checked = f.NextOrdinal, i+1
 		search.retain(f.search)
+		search.retainRequest(f.requests)
 		return nil
 	})
 	if err != nil {

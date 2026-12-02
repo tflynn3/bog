@@ -37,6 +37,7 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	if tail == nil || tail.search == nil {
 		for i := range group {
 			prepared[i].search = nil
+			prepared[i].requests = nil
 		}
 	}
 	var events *eventTailWriter
@@ -117,6 +118,10 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 			if frame.search != nil {
 				tail.search.attach(frame.search)
 				group[i].frame.search = nil
+			}
+			if frame.requests != nil {
+				tail.search.attachRequest(frame.requests)
+				group[i].frame.requests = nil
 			}
 			l.addFrame(frame)
 		}

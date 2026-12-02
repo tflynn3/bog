@@ -33,6 +33,7 @@ func newStorageHandlerForSource(ctx context.Context, c config, storage *servingS
 	var api *httpapi.API
 	mux := http.NewServeMux()
 	// Readiness observes the retained appender's WAL outcome and index state.
+	// The serving wrapper supplies the paired or single-owner query captures.
 	handler := readiness.NewHandlerForDirectory(ctx, probe, s, func(appender readiness.Appender) http.Handler {
 		api = httpapi.NewWithPageSourceAndQueryResources(source, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
 			httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: 64})

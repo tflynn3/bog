@@ -1,0 +1,226 @@
+package history
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"io"
+	"math/bits"
+	"slices"
+	"sort"
+	"sync/atomic"
+	"time"
+
+	"bog/internal/checkpoint"
+	"bog/internal/ingest"
+	"bog/internal/store"
+)
+
+const (
+	maxSegmentRequestEntries = 8192
+	maxLiveRequestEntries    = (2 << 20) / 16
+)
+
+var liveRequestEntries atomic.Int64
+
+// Keep one idle indexed decoder warm. Concurrent decoders belong to
+// admitted scans and share the same per-request scratch bound.
+var requestBlockScratch = make(chan *checkpoint.BlockScratch, 1)
+
+type requestEntry struct {
+	key          uint64
+	offset, skip uint32
+}
+
+// This disposable index belongs to the generation's verified block. Coverage
+// is all or nothing per segment, including when staging runs out of allowance.
+type segmentRequests struct {
+	entries []requestEntry
+	covered bool
+}
+
+func (s *segmentRequests) add(pos checkpoint.BlockPosition, line []byte) {
+	if !s.covered || !ingest.MayHaveRequestFields(line) {
+		return
+	}
+	offset, skip := pos.Coordinates()
+	s.covered = ingest.RequestKeys(string(line), func(key uint64) bool {
+		if len(s.entries) == cap(s.entries) {
+			size := max(16, 2*cap(s.entries))
+			if size > maxSegmentRequestEntries {
+				return false
+			}
+			if liveRequestEntries.Add(int64(size)) > maxLiveRequestEntries {
+				liveRequestEntries.Add(-int64(size))
+				return false
+			}
+			next := make([]requestEntry, len(s.entries), size)
+			copy(next, s.entries)
+			s.release()
+			s.entries = next
+		}
+		s.entries = append(s.entries, requestEntry{key, offset, skip})
+		return true
+	})
+	if !s.covered {
+		s.release()
+	}
+}
+
+func (s *segmentRequests) finish() {
+	slices.SortFunc(s.entries, func(a, b requestEntry) int {
+		return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.offset, b.offset), cmp.Compare(a.skip, b.skip))
+	})
+	s.entries = slices.Compact(s.entries)
+}
+
+func (s *segmentRequests) release() {
+	liveRequestEntries.Add(-int64(cap(s.entries)))
+	s.entries = nil
+}
+
+func (g *generation) releaseRequestIndexes() {
+	for i := range g.segments {
+		g.segments[i].requests.release()
+	}
+}
+
+// ScanRequests visits exact matches on the pinned generation. Segments can
+// overlap in time, so the caller orders the combined results by time and ordinal.
+func (r *Reader) ScanRequests(ctx context.Context, start, end time.Time, filter ingest.RequestFilter, key uint64,
+	work *store.QueryWork, visit func(uint64, store.Row) error,
+) error {
+	return r.withScanGeneration(func(g *generation) error {
+		var scratch *checkpoint.BlockScratch
+		defer func() {
+			if scratch != nil {
+				scratch.Work = nil
+				select {
+				case requestBlockScratch <- scratch:
+				default:
+				}
+			}
+		}()
+		var line []byte
+		for i := range g.segments {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := work.Charge(1); err != nil {
+				return err
+			}
+			s := &g.segments[i]
+			if s.hi.Before(start) || !s.lo.Before(end) {
+				continue
+			}
+			var candidates []requestEntry
+			if s.requests.covered {
+				entries := s.requests.entries
+				if err := work.Charge(uint64(bits.Len(uint(len(entries))) + 1)); err != nil {
+					return err
+				}
+				first, found := slices.BinarySearchFunc(entries, key, func(e requestEntry, key uint64) int {
+					return cmp.Compare(e.key, key)
+				})
+				if !found {
+					continue
+				}
+				candidates = entries[first:]
+			}
+			if scratch == nil && s.block.Info.DictionaryRows != 0 {
+				select {
+				case scratch = <-requestBlockScratch:
+				default:
+					decoder := checkpoint.NewIndexedBlockScratch(work)
+					scratch = &decoder
+				}
+				scratch.Work = work
+			}
+			if err := s.scanRequests(ctx, g, start, end, filter, key, candidates, scratch, &line, work, visit); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *segment) scanRequests(ctx context.Context, g *generation, start, end time.Time, filter ingest.RequestFilter, key uint64,
+	candidates []requestEntry, scratch *checkpoint.BlockScratch, line *[]byte, work *store.QueryWork,
+	visit func(uint64, store.Row) error,
+) (err error) {
+	f, err := s.openCaptured(g.dir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	source := segmentSource{seg: s, pinned: f}
+	pos := s.block.Start()
+	if !s.requests.covered && s.lo.Before(start) {
+		if err := work.Charge(uint64(bits.Len(uint(len(s.points))))); err != nil {
+			return err
+		}
+		i := sort.Search(len(s.points), func(i int) bool {
+			return !s.points[i].key.Time.Before(start)
+		})
+		if i > 0 {
+			pos = s.points[i-1].position
+		}
+	}
+	cursor := s.block.Cursor(&source, pos)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := work.Charge(1); err != nil {
+			return err
+		}
+		if len(candidates) != 0 {
+			entry := candidates[0]
+			if entry.key != key {
+				return nil
+			}
+			candidates = candidates[1:]
+			// Keep the decoded restart when adjacent candidates share it.
+			pos := s.block.PositionAt(entry.offset, entry.skip)
+			if cursor.Position() != pos {
+				cursor = s.block.Cursor(&source, pos)
+			}
+		} else if s.requests.covered || cursor.AtEnd() {
+			return nil
+		}
+		row, err := cursor.Next(scratch)
+		if err != nil {
+			if errors.Is(err, store.ErrQueryWorkExhausted) {
+				return err
+			}
+			if err == io.EOF {
+				return corrupt(s.name, "request locator outside block")
+			}
+			return segmentError(s.name, err)
+		}
+		if !row.Time.Before(end) {
+			return nil
+		}
+		if row.Time.Before(start) {
+			continue
+		}
+		if err := work.Charge(uint64(row.LineBytes)); err != nil {
+			return err
+		}
+		if cap(*line) < row.LineBytes {
+			*line = make([]byte, 0, min(s.maxLineBytes, max(row.LineBytes, 2*cap(*line))))
+		}
+		*line = (*line)[:row.LineBytes]
+		if err := cursor.ReadLine(*line); err != nil {
+			return segmentError(s.name, err)
+		}
+		if ingest.MayHaveRequestFields(*line) {
+			text := string(*line)
+			if filter.Matches(text) {
+				if err := visit(row.Ordinal, store.Row{TS: row.Time, Line: text}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}

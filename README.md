@@ -110,7 +110,23 @@ For exact request tracing, see the [request search guide](docs/guides/request-se
 
 ## Browser UI
 
-The root page shows health, write and event-search status, checkpoint compression, memory and disk measurements. Its Patterns page discovers recurring log shapes and lets you filter inferred fields; see [pattern search](docs/guides/pattern-search.md) for coverage and limits. It supports raw history search with next-page navigation, OCSF event filters and details, and a live tail of new committed rows. The Incident timeline searches an exact user, host, or request ID across supported lines, shows surrounding raw context, and offers pivots and Watch. Select entries and download an offline HTML incident report for handoff. See the [incident timeline guide](docs/guides/incident-timeline.md) for matching rules, reports, and limits. During event-index recovery the status indicates that raw search remains available. In standalone mode the UI uses the same unauthenticated listener as the API. In shared mode, authenticated users can search one timeline across all projects for which they have search access. Reports require both search and export permission for every selected project. Shared pattern changes compare equal baseline and incident windows across searchable projects, with original-line examples and available OCSF fields. Shared event counts group events into time buckets by project or projected field, with links to original lines; see [event counts](docs/guides/incident-timeline.md#compare-event-counts). Accounts with the independent monitor capability also see installation status.
+Open <http://127.0.0.1:8080/> on the standalone listener. The UI offers:
+
+| Task | Where to start |
+| --- | --- |
+| Search raw history or follow new commits | Search and live tail on the home page |
+| Find recurring shapes and inferred fields | [Patterns](docs/guides/pattern-search.md) |
+| Filter mapped events and inspect original lines | [OCSF event search](docs/guides/ocsf-events.md) |
+| Investigate a user, host, or request across time | [Incident timeline](docs/guides/incident-timeline.md), including Watch and downloadable HTML reports |
+| Check disk, memory, writes, and event-search status | Home page and [monitoring](docs/guides/monitoring.md) |
+
+Raw search remains available while the event index recovers. In shared mode,
+authenticated users can investigate across projects for which they have search
+permission. Reports also require export permission for every selected project.
+The shared timeline can compare event counts and highlight new or sharply
+rising patterns across searchable projects. Monitor accounts can view installation
+status independently of project access. Standalone UI access is unauthenticated;
+use a trusted network or an authenticated access layer.
 
 ## Storage & Recovery
 
@@ -122,18 +138,15 @@ For v7.1.0 typed packing, fixture-specific capacity measurements, counters, and 
 
 ## Documentation Index
 
-- [HTTP and OCSF API](docs/guides/http-api.md) for request and response contracts
-- [Shared mode](docs/guides/shared-mode.md) for project configuration, permissions, and per-project admission limits
-- [Incident timeline](docs/guides/incident-timeline.md) for browser investigation and matching rules
-- [Source following](docs/guides/source-following.md) for application files and Linux journals
-- [OCSF event search](docs/guides/ocsf-events.md) for audit, SSH, HTTP, and source IP filters; [local mappings](docs/guides/ocsf-mappings.md) for custom formats and live shared-project updates
-- [Local volume expansion](docs/guides/local-volumes.md) for two-directory setup and limitations
-- [Backup and restore](docs/guides/backup-restore.md), [storage operations and recovery](docs/guides/storage-operations.md), [v2.0.0 upgrade](docs/guides/upgrade-v2.md), [shared v6.0.0 upgrade](docs/guides/upgrade-v6.md), and [monitoring](docs/guides/monitoring.md)
-- [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
-- [Packed checkpoints and event projections](docs/guides/packed-checkpoints.md) for storage and observability
-- [Query captures and retirement](docs/guides/query-captures.md)
-- [Request search](docs/guides/request-search.md) for exact service and request ID tracing
-- [Searching raw logs for incident markers](docs/guides/raw-search.md) and [inferred pattern search](docs/guides/pattern-search.md)
-- [Ingest and retries](docs/guides/ingest.md) for durable acknowledgments, concurrent writes, and ambiguous outcomes; [staged keyed retry design](docs/ingest-retries.md)
-- [Exporter](cmd/bog-export/README.md) and [backup verifier](cmd/bog-verify/README.md)
-- [System architecture](docs/architecture/SYSTEM.md) and [architecture decisions](docs/adr/0001-single-writer-retained-history.md)
+Start with the [operator guide index](docs/guides/operator-guide.md) for setup,
+monitoring, recovery, and upgrades. The guides below cover specific workflows.
+
+| Topic | Guides |
+| --- | --- |
+| Ingest and sources | [Ingest and retries](docs/guides/ingest.md), [source following](docs/guides/source-following.md) |
+| Search | [HTTP and OCSF API](docs/guides/http-api.md), [raw search](docs/guides/raw-search.md), [request search](docs/guides/request-search.md), [pattern search](docs/guides/pattern-search.md) |
+| Pagination and limits | [Query captures](docs/guides/query-captures.md), [pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), [query admission](docs/query-admission.md) |
+| Event investigation | [OCSF events](docs/guides/ocsf-events.md), [local mappings](docs/guides/ocsf-mappings.md), [incident timeline](docs/guides/incident-timeline.md) |
+| Storage | [Local volumes](docs/guides/local-volumes.md), [packed checkpoints](docs/guides/packed-checkpoints.md), [backup and restore](docs/guides/backup-restore.md) |
+| Commands | [Exporter](cmd/bog-export/README.md), [backup verifier](cmd/bog-verify/README.md) |
+| Internals | [System architecture](docs/architecture/SYSTEM.md), [architecture decisions](docs/adr/0001-single-writer-retained-history.md), [staged keyed retry design](docs/ingest-retries.md) |

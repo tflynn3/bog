@@ -12,6 +12,7 @@ import (
 const (
 	maxLiveSubscribers = 4
 	maxLiveQueueBytes  = 8 << 20
+	maxLiveDrainBytes  = 64 << 10
 	// Charge backing storage and allocation overhead as well as line bytes.
 	// The queue budget accommodates any individual valid ingest batch.
 	liveBatchBytes = 128
@@ -24,9 +25,8 @@ var (
 )
 
 // LiveSubscription delivers the suffix published after registration, in global
-// append ordinal order. It has one Next consumer, and Close may run concurrently.
-// Overflow terminates delivery and discards queued rows. Call Close to release
-// the slot even after Next returns an error.
+// append ordinal order. It has one consumer, and Close may run concurrently.
+// Overflow discards queued rows. Call Close to release the subscriber slot.
 type LiveSubscription struct {
 	log *Log
 
@@ -34,7 +34,8 @@ type LiveSubscription struct {
 	wake       chan struct{}
 	head, tail *liveBatch
 	row        int
-	bytes      int
+	queued     int
+	inFlight   int
 	err        error
 }
 
@@ -63,39 +64,61 @@ func (l *Log) SubscribeLive() (*LiveSubscription, error) {
 	return s, nil
 }
 
-// Next waits for the next row, cancellation, or termination. Cancellation of
-// the call leaves the subscription open. Close returns io.EOF to Next.
-func (s *LiveSubscription) Next(ctx context.Context) (store.Row, error) {
+// NextBatch waits for at least one row, then drains into dst without waiting
+// for more. dst must be nonempty. A batch fits the destination and drain byte
+// limit, with the first row exempt from the byte limit to allow large records.
+// The consumer must finish using and clear the rows before calling again.
+// A new call releases the previous delivery's charge even if it is canceled.
+func (s *LiveSubscription) NextBatch(ctx context.Context, dst []store.Row) (int, error) {
+	if len(dst) == 0 {
+		return 0, io.ErrShortBuffer
+	}
+	s.log.mu.Lock()
+	s.inFlight = 0
 	for {
-		s.log.mu.Lock()
 		if err := ctx.Err(); err != nil {
 			s.log.mu.Unlock()
-			return store.Row{}, err
+			return 0, err
 		}
 		if s.err != nil {
 			s.log.mu.Unlock()
-			return store.Row{}, s.err
+			return 0, s.err
 		}
-		if batch := s.head; batch != nil {
-			row := batch.rows[s.row]
-			s.row++
-			if s.row == len(batch.rows) {
-				s.row = 0
-				s.bytes -= batch.bytes
-				s.head = batch.next
-				if s.head == nil {
-					s.tail = nil
+		if s.head != nil {
+			n, bytes := 0, 0
+			for n < len(dst) && s.head != nil {
+				batch := s.head
+				row := batch.rows[s.row]
+				size := liveRowBytes + len(row.Line)
+				if n != 0 && size > maxLiveDrainBytes-bytes {
+					break
+				}
+				dst[n] = row
+				n++
+				bytes += size
+				s.row++
+				if s.row == len(batch.rows) {
+					s.row = 0
+					// A partial head stays fully charged while its backing
+					// storage is shared between this delivery and the queue.
+					s.queued -= batch.bytes
+					s.inFlight += batch.bytes
+					s.head = batch.next
+					if s.head == nil {
+						s.tail = nil
+					}
 				}
 			}
 			s.log.mu.Unlock()
-			return row, nil
+			return n, nil
 		}
 		s.log.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return store.Row{}, ctx.Err()
+			return 0, ctx.Err()
 		case <-s.wake:
 		}
+		s.log.mu.Lock()
 	}
 }
 
@@ -103,6 +126,7 @@ func (s *LiveSubscription) Close() {
 	s.log.mu.Lock()
 	defer s.log.mu.Unlock()
 	s.end(io.EOF)
+	s.inFlight = 0
 	delete(s.log.live, s)
 }
 
@@ -112,7 +136,7 @@ func (s *LiveSubscription) end(err error) {
 	}
 	s.err = err
 	s.head, s.tail = nil, nil
-	s.row, s.bytes = 0, 0
+	s.row, s.queued = 0, 0
 	close(s.wake)
 }
 
@@ -123,25 +147,30 @@ func (l *Log) publishLive(group []*appendRequest) {
 		return
 	}
 	for _, req := range group {
-		size := liveBatchBytes + liveRowBytes*len(req.rows)
+		var textBytes int
 		for _, row := range req.rows {
-			size += len(row.Line)
+			textBytes += len(row.Line)
 		}
+		size := liveBatchBytes + liveRowBytes*len(req.rows) + textBytes
 		var rows []store.Row
 		for s := range l.live {
 			if s.err != nil {
 				continue
 			}
-			if size > maxLiveQueueBytes-s.bytes {
+			if size > maxLiveQueueBytes-s.queued-s.inFlight {
 				s.end(ErrLiveOverflow)
 				continue
 			}
 			if rows == nil {
 				rows = make([]store.Row, len(req.rows))
+				var lines strings.Builder
+				lines.Grow(textBytes)
 				for i, row := range req.rows {
 					// Append callers may reuse their slice and pass strings
-					// backed by larger buffers. Own just the published text.
-					rows[i] = store.Row{TS: row.TS.UTC(), Line: strings.Clone(row.Line)}
+					// backed by larger buffers. Copy the text once per batch.
+					start := lines.Len()
+					lines.WriteString(row.Line)
+					rows[i] = store.Row{TS: row.TS.UTC(), Line: lines.String()[start:]}
 				}
 			}
 			node := &liveBatch{rows: rows, bytes: size}
@@ -151,10 +180,12 @@ func (l *Log) publishLive(group []*appendRequest) {
 				s.tail.next = node
 			}
 			s.tail = node
-			s.bytes += size
-			select {
-			case s.wake <- struct{}{}:
-			default:
+			s.queued += size
+			if s.head == node {
+				select {
+				case s.wake <- struct{}{}:
+				default:
+				}
 			}
 		}
 		if rows == nil { // All subscribers have terminated.

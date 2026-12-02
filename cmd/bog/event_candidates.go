@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math/bits"
+	"runtime/trace"
 
 	"bog/internal/history"
 	"bog/internal/httpapi"
@@ -26,10 +27,14 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		return nil
 	}
 	key := req.Filter.IndexKey()
+	filter := req.Filter
+	selectiveText := filter.ClassUID == ingest.Authentication && filter.User != "" ||
+		filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
 	scratch := history.AcquireEventCandidateScratch()
 	defer scratch.Release()
 	var runs eventHeap
 	addView := func(view *retainedView, offset uint64) error {
+		defer trace.StartRegion(ctx, "events candidate planning").End()
 		add := func(run ingest.EventRun) error {
 			cursor, err := run.Candidates(ctx, key, req.Start, req.End, work)
 			if err != nil {
@@ -43,6 +48,9 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		}
 		if err := view.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, add); err != nil {
 			return err
+		}
+		if selectiveText && filter.SourceIP == "" {
+			return view.reader.EventQueryRuns(ctx, req.Start, req.End, key, work, scratch, add)
 		}
 		return view.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
 	}
@@ -63,7 +71,7 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 			return err
 		}
 		first := &runs[0]
-		row, match, err := first.match(req.Filter, work)
+		row, match, err := first.match(ctx, req.Filter, work)
 		if err != nil {
 			return err
 		}
@@ -103,22 +111,27 @@ type eventCandidate struct {
 	projector *ingest.EventProjector
 }
 
-func (c *eventCandidate) match(filter ingest.OCSFFilter, work *store.QueryWork) (httpapi.EventRow, bool, error) {
+func (c *eventCandidate) match(ctx context.Context, filter ingest.OCSFFilter, work *store.QueryWork) (httpapi.EventRow, bool, error) {
 	run := c.cursor.Run
 	if run.Project != nil {
 		event, err := run.Project(c.posting, work)
 		if err != nil || !filter.Matches(event) {
 			return httpapi.EventRow{}, false, err
 		}
-		row, err := run.Load(c.posting, work)
+		row, err := c.rawLine(ctx, work)
 		return httpapi.EventRow{Raw: row, Event: event}, err == nil, err
 	}
-	row, err := run.Load(c.posting, work)
+	row, err := c.rawLine(ctx, work)
 	if err != nil {
 		return httpapi.EventRow{}, false, err
 	}
 	event, ok, err := c.projector.ProjectWithWork(row.Line, work)
 	return httpapi.EventRow{Raw: row, Event: event}, ok && filter.Matches(event), err
+}
+
+func (c *eventCandidate) rawLine(ctx context.Context, work *store.QueryWork) (store.Row, error) {
+	defer trace.StartRegion(ctx, "events raw line").End()
+	return c.cursor.Run.Load(c.posting, work)
 }
 
 type eventHeap []eventCandidate

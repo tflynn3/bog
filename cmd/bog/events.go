@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"runtime/trace"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -20,10 +21,11 @@ var (
 
 // Event scans hold one candidate per overlapping run and retrieve one row at
 // a time. Include heap growth, run closures, per-record WAL JSON decoding,
-// retained posting and raw restart scratch, and response encoder scratch.
+// retained postings (including short-window locators), raw restart scratch,
+// and response encoder scratch.
 // Typed field backing is charged alongside the raw line backing.
 func eventScanBound(projector *ingest.EventProjector, frames, segments, rowBytes, lineBytes int) uint64 {
-	return (1 << 20) + uint64(frames+segments)*768 + uint64(rowBytes)*8 + uint64(lineBytes)*2 +
+	return (1 << 20) + uint64(frames)*768 + uint64(segments)*1152 + uint64(rowBytes)*8 + uint64(lineBytes)*2 +
 		projector.ScanScratchBytes()
 }
 
@@ -53,24 +55,35 @@ func (s *retained) OpenEvents(ctx context.Context, req httpapi.EventRequest, wor
 func openRetainedEvents(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork,
 	available func() error, pin func(context.Context) (*retainedView, error), owner *retained,
 ) (httpapi.EventCapture, error) {
+	capture, err := pinEventCapture(ctx, work, available, pin, owner)
+	if err != nil {
+		return nil, err
+	}
+	if capture.view.eventScanBytes() > req.ScanBytes {
+		return nil, errors.Join(httpapi.ErrQueryScanCapacityExhausted, capture.Close())
+	}
+	return capture, nil
+}
+
+func pinEventCapture(ctx context.Context, work *store.QueryWork, available func() error,
+	pin func(context.Context) (*retainedView, error), owner *retained,
+) (*eventCapture, error) {
 	if err := available(); err != nil {
 		return nil, err
 	}
 	if err := work.Charge(1); err != nil {
 		return nil, err
 	}
+	region := trace.StartRegion(ctx, "events capture")
 	view, err := pin(ctx)
+	region.End()
 	if errors.Is(err, checkpoint.ErrExhausted) {
 		return nil, errors.Join(httpapi.ErrQueryCaptureCapacityExhausted, err)
 	}
 	if err != nil {
 		return nil, err
 	}
-	capture := &eventCapture{owner: owner, view: view}
-	if view.eventScanBytes() > req.ScanBytes {
-		return nil, errors.Join(httpapi.ErrQueryScanCapacityExhausted, capture.Close())
-	}
-	return capture, nil
+	return &eventCapture{owner: owner, view: view}, nil
 }
 
 func (v *retainedView) eventScanBytes() uint64 {

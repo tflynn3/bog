@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"runtime/trace"
 	"strconv"
 	"unicode/utf8"
 
@@ -137,6 +138,8 @@ func writeEventSourceError(w http.ResponseWriter, err error) {
 }
 
 func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource) {
+	ctx := r.Context()
+	defer trace.StartRegion(ctx, "events request").End()
 	req, err := parseEvents(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -157,7 +160,6 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 	resources := a.initResources()
 	admission := eventAdmission{scan: queryReservation{budget: &resources.scan}}
 	defer admission.release()
-	ctx := r.Context()
 	work := store.NewQueryWork(ctx, a.queryWorkBudget)
 	capture, err := admission.open(ctx, source, &req, work, func() (func(), error) {
 		slot, err := a.captures.reserve(resources.captures)
@@ -197,5 +199,6 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 		writeQueryError(w, err)
 		return
 	}
+	defer trace.StartRegion(ctx, "events response delivery").End()
 	response.write(w, "")
 }

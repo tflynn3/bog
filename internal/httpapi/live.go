@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
@@ -10,15 +11,22 @@ import (
 	"bog/internal/store"
 )
 
-// LiveSubscription provides committed rows in publication order. Next must
-// unblock when its context is canceled. The handler owns Close after admission.
+// LiveSubscription provides committed rows in publication order. NextBatch
+// waits for the first row, fills at most len(dst) rows without waiting for
+// more, and unblocks on cancellation. Rows are borrowed until the next call.
+// The handler owns Close after admission.
 type LiveSubscription interface {
-	Next(context.Context) (store.Row, error)
+	NextBatch(context.Context, []store.Row) (int, error)
 	Close()
 }
 
-// Leave time for HTTP and retained storage to drain after a stalled live write.
-const liveWriteTimeout = time.Second
+const (
+	liveBatchRows     = 512
+	liveBufferBytes   = 64 << 10
+	liveFlushInterval = 10 * time.Millisecond
+	// Leave time for HTTP and storage to drain after a stalled write.
+	liveWriteTimeout = time.Second
+)
 
 // NewLiveHandler streams newly published rows as SSE messages. The ready event
 // acknowledges a successful subscription. Cancel lifetime before HTTP drain.
@@ -58,44 +66,72 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		writeLiveString(w, "event: ready\ndata: {}\n\n")
 		flushLive(stream)
+		clearLiveWriteDeadline(stream)
 
-		enc := json.NewEncoder(w)
+		output := bufio.NewWriterSize(w, liveBufferBytes)
+		enc := json.NewEncoder(output)
 		enc.SetEscapeHTML(false)
+		var rows [liveBatchRows]store.Row
 		for {
-			row, err := sub.Next(ctx)
-			setLiveWriteDeadline(stream)
+			n, err := sub.NextBatch(ctx, rows[:])
+			now := time.Now()
+			setLiveWriteDeadline(stream, now.Add(liveWriteTimeout))
 			if err != nil {
 				// net/http still writes the end of the response on return.
 				return
 			}
-			writeLiveString(w, "data: ")
-			if err := enc.Encode(row); err != nil {
-				panic(http.ErrAbortHandler)
+			nextFlush := now.Add(liveFlushInterval)
+			for i, row := range rows[:n] {
+				if ctx.Err() != nil {
+					break
+				}
+				writeLiveString(output, "data: ")
+				if err := enc.Encode(row); err != nil {
+					panic(http.ErrAbortHandler)
+				}
+				writeLiveString(output, "\n")
+				if i%64 == 63 && time.Now().After(nextFlush) {
+					flushLiveBatch(output, stream)
+					nextFlush = time.Now().Add(liveFlushInterval)
+				}
 			}
-			writeLiveString(w, "\n")
-			flushLive(stream)
+			// Flush the final bytes even when the source is now idle.
+			flushLiveBatch(output, stream)
+			clear(rows[:n])
+			if ctx.Err() != nil {
+				return
+			}
+			clearLiveWriteDeadline(stream)
 		}
 	})
 }
 
-func setLiveWriteDeadline(stream *http.ResponseController) {
-	if err := stream.SetWriteDeadline(time.Now().Add(liveWriteTimeout)); err != nil {
+func setLiveWriteDeadline(stream *http.ResponseController, deadline time.Time) {
+	if err := stream.SetWriteDeadline(deadline); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }
 
-func writeLiveString(w http.ResponseWriter, text string) {
-	if _, err := io.WriteString(w, text); err != nil {
+func writeLiveString(w io.Writer, text string) {
+	if n, err := io.WriteString(w, text); err != nil || n != len(text) {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func flushLiveBatch(output *bufio.Writer, stream *http.ResponseController) {
+	if err := output.Flush(); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	flushLive(stream)
 }
 
 func flushLive(stream *http.ResponseController) {
 	if err := stream.Flush(); err != nil {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func clearLiveWriteDeadline(stream *http.ResponseController) {
 	// An idle stream may outlive the server's ordinary WriteTimeout.
-	if err := stream.SetWriteDeadline(time.Time{}); err != nil {
-		panic(http.ErrAbortHandler)
-	}
+	setLiveWriteDeadline(stream, time.Time{})
 }

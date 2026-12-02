@@ -79,6 +79,34 @@ func TestLiveHandlerFlushesReadyAndDrainedBatch(t *testing.T) {
 	waitForAdmission(t, source.closed, "drained stream to close")
 }
 
+func TestAppendLiveRowRoundTrip(t *testing.T) {
+	zone := time.FixedZone("test offset", 1*60*60+30*60)
+	stamp := time.Date(2026, 1, 2, 3, 4, 5, 6, zone)
+	for _, line := range []string{
+		"",
+		"  <tag>&雪\r\n\t\u2028\x00  ",
+		strings.Repeat("a", liveBufferBytes) + " \"end\"",
+	} {
+		want := store.Row{TS: stamp, Line: line}
+		got, err := appendLiveRow([]byte("prefix"), want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, ok := strings.CutPrefix(string(got), "prefixdata: ")
+		if !ok || !strings.HasSuffix(data, "\n\n") || strings.Count(data, "\n") != 2 {
+			t.Fatal("invalid SSE frame")
+		}
+		var row store.Row
+		if err := json.Unmarshal([]byte(data), &row); err != nil || !row.TS.Equal(stamp) || row.Line != line {
+			t.Fatalf("SSE row failed round-trip: time=%s, line bytes=%d, error=%v", row.TS, len(row.Line), err)
+		}
+	}
+	invalid := store.Row{TS: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}
+	if _, err := appendLiveRow(nil, invalid); err == nil {
+		t.Fatal("encoded a timestamp outside RFC3339")
+	}
+}
+
 func TestLiveHandlerStream(t *testing.T) {
 	lifetime, stop := context.WithCancel(t.Context())
 	source := &testLiveSource{make(chan store.Row, 3), make(chan struct{})}

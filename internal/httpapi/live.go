@@ -3,7 +3,7 @@ package httpapi
 import (
 	"bufio"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"io"
 	"net/http"
 	"time"
@@ -69,8 +69,7 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		clearLiveWriteDeadline(stream)
 
 		output := bufio.NewWriterSize(w, liveBufferBytes)
-		enc := json.NewEncoder(output)
-		enc.SetEscapeHTML(false)
+		var record []byte
 		var rows [liveBatchRows]store.Row
 		for {
 			n, err := sub.NextBatch(ctx, rows[:])
@@ -85,11 +84,16 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 				if ctx.Err() != nil {
 					break
 				}
-				writeLiveString(output, "data: ")
-				if err := enc.Encode(row); err != nil {
+				record, err = appendLiveRow(record[:0], row)
+				if err != nil {
 					panic(http.ErrAbortHandler)
 				}
-				writeLiveString(output, "\n")
+				if n, err := output.Write(record); err != nil || n != len(record) {
+					panic(http.ErrAbortHandler)
+				}
+				if cap(record) > liveBufferBytes {
+					record = nil
+				}
 				if i%64 == 63 && time.Now().After(nextFlush) {
 					flushLiveBatch(output, stream)
 					nextFlush = time.Now().Add(liveFlushInterval)
@@ -104,6 +108,20 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 			clearLiveWriteDeadline(stream)
 		}
 	})
+}
+
+func appendLiveRow(dst []byte, row store.Row) ([]byte, error) {
+	dst = append(dst, `data: {"ts":"`...)
+	dst, err := row.TS.AppendText(dst)
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, `","line":`...)
+	dst, err = jsontext.AppendQuote(dst, row.Line)
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, "}\n\n"...), nil
 }
 
 func setLiveWriteDeadline(stream *http.ResponseController, deadline time.Time) {

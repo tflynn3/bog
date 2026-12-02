@@ -194,10 +194,7 @@ func (l *Log) coalesce(timer **time.Timer) {
 }
 
 func (l *Log) shouldCoalesce() bool {
-	// Four ready batches amortize the barriers. Release them immediately
-	// when no batch is actively preparing, even if earlier groups were larger.
-	return l.admissionError() == nil && len(l.queue) < min(l.appendPeak, maxGroup) &&
-		(len(l.queue) < 4 || l.preparing != 0)
+	return l.admissionError() == nil && len(l.queue) < min(l.appendPeak, maxGroup)
 }
 
 // wakeGroup is called with mu held. A full channel already carries a wakeup.

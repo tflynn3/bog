@@ -1,10 +1,16 @@
 package wal
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
+	"hash/crc32"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -14,6 +20,85 @@ import (
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+func TestPreparedReplacementCopiesWholeFrameRuns(t *testing.T) {
+	log := new(Log)
+	var encoded []byte
+	var frames []Frame
+	for _, line := range []string{
+		strings.Repeat("a", replacementCopyBytes/2),
+		strings.Repeat("b", replacementCopyBytes/3),
+		strings.Repeat("c", replacementCopyBytes+1),
+		"after the oversized frame",
+	} {
+		payload, rows := testBatch(t, line)
+		b, err := log.prepareBatch(payload, rows, prepareOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := b.frame
+		f.Start, f.End = int64(len(encoded)), int64(len(encoded))+f.End
+		f.FirstOrdinal, f.NextOrdinal = uint64(len(frames)), uint64(len(frames)+1)
+		encoded = append(encoded, b.header[:]...)
+		encoded = append(encoded, b.payload...)
+		frames = append(frames, f)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func([]byte) []byte
+		want   string
+	}{
+		{name: "exact bytes"},
+		{name: "short read", mutate: func(b []byte) []byte { return b[:len(b)-1] }, want: "EOF"},
+		{name: "bad header", mutate: func(b []byte) []byte { b[0] ^= 1; return b }, want: "header checksum"},
+		{name: "payload changed despite valid CRC", mutate: func(b []byte) []byte {
+			b[frameHeader] ^= 1
+			binary.LittleEndian.PutUint32(b[8:], crc32.Checksum(b[frameHeader:frames[0].End], table))
+			binary.LittleEndian.PutUint32(b[12:], crc32.Checksum(b[:12], table))
+			return b
+		}, want: "differs from committed frame"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.Create(filepath.Join(t.TempDir(), "tail"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := f.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			p := PreparedReplacement{writer: f, sum: sha256.New().(hash.Cloner), buffer: make([]byte, replacementCopyBytes)}
+			input := encoded
+			if tc.mutate != nil {
+				input = tc.mutate(bytes.Clone(encoded))
+			}
+			err = p.copyFrames(t.Context(), bytes.NewReader(input), frames, 0, 0, int64(len(encoded)), uint64(len(frames)))
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("copy returned %v, want %q", err, tc.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(f.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256(encoded)
+			if !bytes.Equal(got, encoded) || !bytes.Equal(p.sum.Sum(nil), digest[:]) {
+				t.Fatal("replacement changed the framed bytes or their digest")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if err := p.copyFrames(ctx, bytes.NewReader(input), frames, 0, 0, int64(len(encoded)), uint64(len(frames))); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled copy: %v", err)
+			}
+		})
+	}
+}
 
 func TestPreparedReplacementReconcilesAppends(t *testing.T) {
 	for _, extra := range []int{1, replacementDeltaFrames + 1} {

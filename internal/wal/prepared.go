@@ -28,12 +28,13 @@ var errPreparedPostingsLimit = errors.New("WAL prepared posting limit")
 // Preparation needs no file, tail pin, offset, or global ordinal. Only the
 // owner can consume these artifacts and transfer the summary to a live tail.
 type preparedBatch struct {
-	payload  []byte
-	rows     []store.Row
-	header   [frameHeader]byte
-	frame    Frame
-	postings []byte
-	options  prepareOptions
+	payload   []byte
+	rows      []store.Row
+	header    [frameHeader]byte
+	frame     Frame
+	postings  []byte
+	options   prepareOptions
+	liveBytes int
 }
 
 type prepareOptions struct {
@@ -55,11 +56,8 @@ func (l *Log) prepareOptions() prepareOptions {
 }
 
 func (l *Log) prepareBatch(payload []byte, rows []store.Row, opts prepareOptions) (preparedBatch, error) {
-	batch := preparedBatch{payload: payload, rows: rows, options: opts}
-	if l.s != nil {
-		// Use the same canonical rows for store publication and recovery.
-		batch.rows = nil
-	}
+	batch := preparedBatch{payload: payload, options: opts,
+		rows: make([]store.Row, 0, min(len(rows), 1024)), liveBytes: liveBatchBytes}
 	f := &batch.frame
 	var last time.Time
 	err := store.VisitDecoded(payload, func(row store.Row) error {
@@ -70,9 +68,10 @@ func (l *Log) prepareBatch(payload []byte, rows []store.Row, opts prepareOptions
 		if !row.TS.Equal(rows[i].TS) || row.Line != rows[i].Line {
 			return fmt.Errorf("WAL batch row %d differs from payload", i)
 		}
-		if l.s != nil {
-			batch.rows = append(batch.rows, row)
-		}
+		// The decoded rows own their strings. Never retain an Append caller's
+		// slice or a line that might be a substring of a much larger allocation.
+		batch.rows = append(batch.rows, row)
+		batch.liveBytes += liveRowBytes + len(row.Line)
 		return f.add(row, &last)
 	})
 	if err != nil {
@@ -89,9 +88,10 @@ func (l *Log) prepareValidatedBatch(validated store.ValidatedBatch, opts prepare
 	if len(rows) == 0 {
 		return preparedBatch{}, errors.New("invalid WAL batch: empty batch")
 	}
-	batch := preparedBatch{payload: validated.Payload(), rows: rows, options: opts}
+	batch := preparedBatch{payload: validated.Payload(), rows: rows, options: opts, liveBytes: liveBatchBytes}
 	var last time.Time
 	for _, row := range rows {
+		batch.liveBytes += liveRowBytes + len(row.Line)
 		if err := batch.frame.add(row, &last); err != nil {
 			return preparedBatch{}, err
 		}

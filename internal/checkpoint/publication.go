@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/trace"
 	"slices"
 	"strings"
 	"syscall"
@@ -298,7 +299,10 @@ func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *
 	if err := p.root.Chmod(stageDir, 0700); err != nil {
 		return nil, err
 	}
-	if err := a.buildSegments(m, next, scan); err != nil {
+	build := trace.StartRegion(ctx, "checkpoint.build-segments")
+	err = a.buildSegments(m, next, scan)
+	build.End()
+	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {

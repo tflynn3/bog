@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/trace"
 	"syscall"
 
 	"bog/internal/store"
@@ -138,8 +139,8 @@ func scanViewSuffix(ctx context.Context, view RecoveryView, point RecoveryPoint,
 	}
 	defer func() { err = errors.Join(err, r.Close()) }()
 	in := recoveryReader{ctx, r}
-	whole, part := sha256.New(), sha256.New()
-	source := io.TeeReader(in, io.MultiWriter(whole, part))
+	whole := sha256.New()
+	source := io.TeeReader(in, whole)
 	next := point.NextOrdinal
 	replay := func(start, end int64, visit func(uint64, []store.Row) error) error {
 		return scanFrames(ctx, source, start, end, next, func(_, _ int64, first uint64, rows []store.Row) error {
@@ -156,8 +157,9 @@ func scanViewSuffix(ctx context.Context, view RecoveryView, point RecoveryPoint,
 	if next != ordinal {
 		return consumed, remaining, fmt.Errorf("%w: checkpoint cutoff ordinal mismatch", ErrIntegrity)
 	}
-	consumed = [32]byte(part.Sum(nil))
-	part.Reset()
+	consumed = [32]byte(whole.Sum(nil))
+	part := sha256.New()
+	source = io.TeeReader(in, io.MultiWriter(whole, part))
 	if validateRemainderAtSelection {
 		// The live owner checks the remaining frame digests and ordinal
 		// boundaries while preparing the replacement. Hash the exact
@@ -237,6 +239,7 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 		return nil, err
 	}
 	var old *Manifest
+	verification := trace.StartRegion(ctx, "checkpoint.verify-predecessor")
 	if prepared {
 		old, err = readViewManifest(ctx, view, point)
 		if err == nil {
@@ -245,6 +248,7 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 	} else {
 		old, err = pub.validateViewGeneration(ctx, view, point)
 	}
+	verification.End()
 	if err != nil {
 		return nil, err
 	}

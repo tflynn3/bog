@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"runtime/trace"
 	"sync"
 	"syscall"
 
@@ -178,12 +180,14 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 		options.eventDir, options.eventCache = cache.dir, nil
 	}
 	var next *generation
+	verification := trace.StartRegion(ctx, "checkpoint.verify-successor")
 	if reuse {
 		next, err = loadAppendSuccessor(ctx, dir, info, name, options, c.current)
 	}
 	if err == nil && next == nil {
 		next, _, err = loadGeneration(ctx, dir, name, options)
 	}
+	verification.End()
 	if err != nil {
 		return Generation{}, false, err
 	}
@@ -364,44 +368,21 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 			s.events.projection.dir = dir
 		}
 	}
-	data := make([]byte, maxSize)
+	first := len(prev.segments)
+	searchBudget := min(generationSearchBitmapLimit/len(m.Segments),
+		max(0, generationSearchBitmapLimit-reusedSearchBudget)/(len(m.Segments)-first))
 	builder := segmentIndexBuilder{
 		dir: dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: options.projector,
 		budget: options.budget, eventDir: options.eventDir, requests: options.search,
 	}
-	searchBudget := min(generationSearchBitmapLimit/len(m.Segments),
-		max(0, generationSearchBitmapLimit-reusedSearchBudget)/(len(m.Segments)-len(prev.segments)))
-	// New segments derive from a bounded WAL suffix. Shared segments already
-	// prove exact coverage of [0, base.NextOrdinal).
-	ordinals := make([]byte, (m.NextOrdinal-base.NextOrdinal+7)/8)
+	if err := verifyAppendSegments(ctx, g.segments[first:], m.Segments[first:], builder, maxSize, searchBudget, base.NextOrdinal); err != nil {
+		return nil, err
+	}
+
 	total := base.NextOrdinal
-	for i := len(prev.segments); i < len(g.segments); i++ {
-		s, meta := &g.segments[i], m.Segments[i]
-		b := data[:meta.Size]
-		if err := builder.prepare(ctx, s, meta, b, true, searchBudget); err != nil {
-			return nil, err
-		}
-		builder.reset()
-		if s.first < base.NextOrdinal {
-			return nil, corrupt(meta.Name, "new segment overlaps predecessor ordinals")
-		}
+	for i := first; i < len(g.segments); i++ {
+		s := &g.segments[i]
 		count := s.block.Info.Rows
-		if s.dense {
-			for ord := s.first; ord <= s.last; ord++ {
-				if !markOrdinal(ordinals, ord-base.NextOrdinal) {
-					return nil, corrupt(meta.Name, "duplicate append ordinal")
-				}
-			}
-		} else if err := s.markOrdinals(ctx, bytes.NewReader(b), &builder.scratch, ordinals, base.NextOrdinal, m.NextOrdinal); err != nil {
-			return nil, err
-		} else {
-			s.dense = s.last-s.first == uint64(count-1)
-		}
-		if options.search && count > 1 {
-			if err := s.indexWatchOrdinals(ctx, dir, b, &builder.scratch); err != nil {
-				return nil, err
-			}
-		}
 		total += uint64(count)
 		if s.events.count != 0 {
 			g.info.EventSegments++
@@ -421,6 +402,86 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 	}
 	keep = true
 	return g, nil
+}
+
+// Large advances spend most of their preparation time building independent
+// indexes. Allow one extra scratch buffer and index builder for those jobs.
+// Workers write distinct sidecars. They join before the catalog can select
+// the successor or release any of its resources.
+func verifyAppendSegments(ctx context.Context, segments []segment, metas []checkpoint.Segment,
+	builder segmentIndexBuilder, maxSize, searchBudget int, base uint64,
+) error {
+	// Shared segments already prove [0, base). Serialize only access to the
+	// new ordinal bitmap so duplicates spanning workers are detected too.
+	ordinals := make([]byte, (builder.nextOrdinal-base+7)/8)
+	var ordinalMu sync.Mutex
+	prepare := func(ctx context.Context, segments []segment, metas []checkpoint.Segment) error {
+		builder := builder
+		data := make([]byte, maxSize)
+		for i, meta := range metas {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			s := &segments[i]
+			b := data[:meta.Size]
+			if err := builder.prepare(ctx, s, meta, b, true, searchBudget); err != nil {
+				return err
+			}
+			builder.reset()
+			if s.first < base {
+				return corrupt(meta.Name, "new segment overlaps predecessor ordinals")
+			}
+			ordinalMu.Lock()
+			err := verifyAppendOrdinals(ctx, s, b, &builder.scratch, ordinals, base, builder.nextOrdinal)
+			ordinalMu.Unlock()
+			if err != nil {
+				return err
+			}
+			if builder.requests && s.block.Info.Rows > 1 {
+				if err := s.indexWatchOrdinals(ctx, builder.dir, b, &builder.scratch); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if len(segments) < 32 || builder.nextOrdinal-base < 256<<10 || runtime.GOMAXPROCS(0) < 4 {
+		return prepare(ctx, segments, metas)
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	split := len(segments) / 2
+	done := make(chan error, 1)
+	go func() {
+		err := prepare(workCtx, segments[split:], metas[split:])
+		if err != nil {
+			cancel()
+		}
+		done <- err
+	}()
+	err := prepare(workCtx, segments[:split], metas[:split])
+	if err != nil {
+		cancel()
+	}
+	return errors.Join(err, <-done)
+}
+
+func verifyAppendOrdinals(ctx context.Context, s *segment, data []byte, scratch *checkpoint.BlockScratch,
+	bitmap []byte, base, end uint64,
+) error {
+	if s.dense {
+		for ord := s.first; ord <= s.last; ord++ {
+			if !markOrdinal(bitmap, ord-base) {
+				return corrupt(s.name, "duplicate append ordinal")
+			}
+		}
+		return nil
+	}
+	if err := s.markOrdinals(ctx, bytes.NewReader(data), scratch, bitmap, base, end); err != nil {
+		return err
+	}
+	s.dense = s.last-s.first == uint64(s.block.Info.Rows-1)
+	return nil
 }
 
 // Each generation keeps its own allowance for the immutable backing. If

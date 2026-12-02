@@ -6,19 +6,27 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
+	"hash/crc32"
 	"io"
 	"os"
+	"runtime/trace"
 	"sort"
+	"syscall"
+
+	"bog/internal/store"
 )
 
 // Limit the work added to the writer fence by commits made during staging.
 const (
 	replacementDeltaBytes  = 8 << 20
 	replacementDeltaFrames = 64
+	replacementCopyBytes   = 1 << 20
+	replacementWriteback   = 16 << 20
 )
 
 var ErrReplacementStale = errors.New("WAL checkpoint predecessor changed")
@@ -42,6 +50,8 @@ type PreparedReplacement struct {
 	frames      []Frame
 	bounds      frameBounds
 	buffer      []byte
+	writeback   int64
+	noWriteback bool
 	guard       string
 	installed   bool
 	uncertain   bool
@@ -111,7 +121,6 @@ func (l *Log) PrepareReplacement(ctx context.Context, a Authority, predecessor s
 		p.events = &eventTailWriter{tail: p.reader.events}
 	}
 	p.sum = sha256.New().(hash.Cloner)
-	p.buffer = make([]byte, 128<<10)
 	p.a.CommittedEnd, p.a.CommittedOrdinal = a.CoveredOffset, a.NextOrdinal
 	if err := p.extend(ctx, p.source, prefixEnd, prefixOrdinal); err != nil {
 		return nil, err
@@ -122,7 +131,7 @@ func (l *Log) PrepareReplacement(ctx context.Context, a Authority, predecessor s
 	if err := p.extend(ctx, p.source, p.source.CommittedEnd(), p.source.NextOrdinal()); err != nil {
 		return nil, err
 	}
-	if err := p.writer.Sync(); err != nil {
+	if err := p.sync(ctx); err != nil {
 		return nil, err
 	}
 	if err := l.dir.Sync(); err != nil {
@@ -142,36 +151,13 @@ func (p *PreparedReplacement) extend(ctx context.Context, c *Capture, end int64,
 	if len(p.frames)+j-i > MaxLiveFrames {
 		return ErrCapacity
 	}
-	// Validate exact committed frames while copying once. readFrame checks
-	// the header and CRC, and the owner digest binds the payload to metadata.
-	dst := io.MultiWriter(p.writer, p.sum)
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "checkpoint.copy-suffix", "bytes=%d frames=%d committed=%d", end-start, j-i, ordinal)
+	}
+	defer trace.StartRegion(ctx, "checkpoint.copy-suffix").End()
 	return c.withCaptureFile(func(input io.ReaderAt) error {
-		var header [frameHeader]byte
-		var payload []byte
-		r := io.NewSectionReader(input, start, end-start)
-		for _, frame := range all[i:j] {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if frame.Start != start || frame.FirstOrdinal != next || frame.End > end {
-				return errors.New("replacement suffix is discontinuous")
-			}
-			if err := readFrame(r, start, frame.End, &header, &payload); err != nil {
-				return err
-			}
-			if frame.End-start != frameHeader+int64(len(payload)) || sha256.Sum256(payload) != frame.payloadDigest {
-				return fmt.Errorf("copied WAL frame differs from committed frame at %d", start)
-			}
-			if err := writeAll(dst, header[:]); err != nil {
-				return err
-			}
-			if err := writeAll(dst, payload); err != nil {
-				return err
-			}
-			start, next = frame.End, frame.NextOrdinal
-		}
-		if start != end || next != ordinal {
-			return errors.New("copied WAL suffix boundary mismatch")
+		if err := p.copyFrames(ctx, input, all[i:j], start, next, end, ordinal); err != nil {
+			return err
 		}
 		first := len(p.frames)
 		p.frames = append(p.frames, all[i:j]...)
@@ -194,6 +180,102 @@ func (p *PreparedReplacement) extend(ctx context.Context, c *Capture, end int64,
 		p.a.CommittedEnd, p.a.CommittedOrdinal = end, ordinal
 		return nil
 	})
+}
+
+// Read and write whole-frame runs to keep large suffix rebases sequential.
+// The CRC and published payload digest still bind each frame to its metadata.
+func (p *PreparedReplacement) copyFrames(ctx context.Context, input io.ReaderAt, frames []Frame,
+	start int64, next uint64, end int64, ordinal uint64,
+) error {
+	for len(frames) != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		count := 1
+		for count < len(frames) && frames[count].End-start <= replacementCopyBytes {
+			count++
+		}
+		size := frames[count-1].End - start
+		if size < frameHeader || size > end-start || size > max(replacementCopyBytes, store.MaxBatch+frameHeader) {
+			return errors.New("invalid replacement suffix extent")
+		}
+		if int(size) > len(p.buffer) {
+			p.buffer = make([]byte, max(replacementCopyBytes, int(size)))
+		}
+		chunk := p.buffer[:size]
+		n, err := input.ReadAt(chunk, start)
+		if err != nil {
+			return err
+		}
+		if n != len(chunk) {
+			return io.ErrUnexpectedEOF
+		}
+		part := chunk
+		for _, frame := range frames[:count] {
+			length := frame.End - start
+			if frame.Start != start || frame.FirstOrdinal != next || length < frameHeader || length > int64(len(part)) {
+				return errors.New("replacement suffix is discontinuous")
+			}
+			n, err := framePayloadLength(part[:frameHeader], start, frame.End)
+			if err != nil {
+				return err
+			}
+			payload := part[frameHeader:length]
+			if n != len(payload) || crc32.Checksum(payload, table) != binary.LittleEndian.Uint32(part[8:]) ||
+				sha256.Sum256(payload) != frame.payloadDigest {
+				return fmt.Errorf("copied WAL frame differs from committed frame at %d", start)
+			}
+			part = part[length:]
+			start, next = frame.End, frame.NextOrdinal
+		}
+		if err := writeAll(p.writer, chunk); err != nil {
+			return err
+		}
+		if err := writeAll(p.sum, chunk); err != nil {
+			return err
+		}
+		if err := p.startWriteback(start - p.a.CoveredOffset); err != nil {
+			return err
+		}
+		frames = frames[count:]
+	}
+	if start != end || next != ordinal {
+		return errors.New("copied WAL suffix boundary mismatch")
+	}
+	return nil
+}
+
+func (p *PreparedReplacement) startWriteback(end int64) error {
+	if p.noWriteback || end-p.writeback < replacementWriteback {
+		return nil
+	}
+	// Linux SYNC_FILE_RANGE_WRITE starts writeback while subsequent chunks
+	// are read and checked. The final file and directory syncs still decide
+	// durability, including on filesystems without range writeback.
+	const write = 2
+	for {
+		switch err := syscall.SyncFileRange(int(p.writer.Fd()), p.writeback, end-p.writeback, write); err {
+		case nil:
+			p.writeback = end
+			return nil
+		case syscall.EINTR:
+			continue
+		case syscall.ENOSYS, syscall.EOPNOTSUPP, syscall.EINVAL:
+			p.noWriteback = true
+			return nil
+		default:
+			return fmt.Errorf("start replacement WAL writeback: %w", err)
+		}
+	}
+}
+
+func (p *PreparedReplacement) sync(ctx context.Context) error {
+	defer trace.StartRegion(ctx, "checkpoint.sync-suffix").End()
+	if err := p.writer.Sync(); err != nil {
+		return err
+	}
+	p.writeback = p.a.CommittedEnd - p.a.CoveredOffset
+	return nil
 }
 
 // Select runs under the writer fence and publishes only a bounded delta.
@@ -219,7 +301,7 @@ func (r *Replacement) SelectPrepared(ctx context.Context, p *PreparedReplacement
 		if err := p.extend(ctx, c, c.CommittedEnd(), c.NextOrdinal()); err != nil {
 			return RetiredTail{}, err
 		}
-		if err := p.writer.Sync(); err != nil {
+		if err := p.sync(ctx); err != nil {
 			return RetiredTail{}, err
 		}
 	}
@@ -263,7 +345,7 @@ func (p *PreparedReplacement) CatchUp(ctx context.Context) (err error) {
 		p.selected = true // A failed copy cannot be resumed.
 		return err
 	}
-	if err := p.writer.Sync(); err != nil {
+	if err := p.sync(ctx); err != nil {
 		p.selected = true
 		return err
 	}

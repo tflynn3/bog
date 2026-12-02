@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strings"
+	"runtime/trace"
 
 	"bog/internal/store"
 )
@@ -141,39 +141,26 @@ func (s *LiveSubscription) end(err error) {
 }
 
 // publishLive runs under mu, after durable commit and ordinal publication.
-// It only copies and links queued rows and signals waiters without blocking.
+// Preparation already owns the canonical rows and computes their charges.
+// Publication only links batches and signals waiters.
 func (l *Log) publishLive(group []*appendRequest) {
 	if len(l.live) == 0 {
 		return
 	}
 	for _, req := range group {
-		var textBytes int
-		for _, row := range req.rows {
-			textBytes += len(row.Line)
-		}
-		size := liveBatchBytes + liveRowBytes*len(req.rows) + textBytes
-		var rows []store.Row
+		size := req.liveBytes
 		for s := range l.live {
 			if s.err != nil {
 				continue
 			}
 			if size > maxLiveQueueBytes-s.queued-s.inFlight {
+				if trace.IsEnabled() {
+					trace.Logf(context.Background(), "wal.live-overflow", "queued=%d in-flight=%d incoming=%d", s.queued, s.inFlight, size)
+				}
 				s.end(ErrLiveOverflow)
 				continue
 			}
-			if rows == nil {
-				rows = make([]store.Row, len(req.rows))
-				var lines strings.Builder
-				lines.Grow(textBytes)
-				for i, row := range req.rows {
-					// Append callers may reuse their slice and pass strings
-					// backed by larger buffers. Copy the text once per batch.
-					start := lines.Len()
-					lines.WriteString(row.Line)
-					rows[i] = store.Row{TS: row.TS.UTC(), Line: lines.String()[start:]}
-				}
-			}
-			node := &liveBatch{rows: rows, bytes: size}
+			node := &liveBatch{rows: req.rows, bytes: size}
 			if s.tail == nil {
 				s.head = node
 			} else {
@@ -188,8 +175,12 @@ func (l *Log) publishLive(group []*appendRequest) {
 				}
 			}
 		}
-		if rows == nil { // All subscribers have terminated.
-			return
+	}
+	if trace.IsEnabled() {
+		for s := range l.live {
+			if s.err == nil {
+				trace.Logf(context.Background(), "wal.live-queue", "queued=%d in-flight=%d", s.queued, s.inFlight)
+			}
 		}
 	}
 }

@@ -23,6 +23,18 @@ func TestCoalescingCollectsPeersWithoutIOFence(t *testing.T) {
 			l.queue = append(l.queue, &appendRequest{}, &appendRequest{})
 			l.wakeGroup()
 		}, 0},
+		{"refilling writers join a ready group", func(l *Log) {
+			l.mu.Lock()
+			l.appendPeak = 8
+			l.queue = append(l.queue, &appendRequest{}, &appendRequest{}, &appendRequest{})
+			l.wakeGroup()
+			l.mu.Unlock()
+			time.Sleep(groupWindow / 2)
+			l.mu.Lock()
+			l.queue = append(l.queue, &appendRequest{}, &appendRequest{}, &appendRequest{}, &appendRequest{})
+			l.wakeGroup()
+			l.mu.Unlock()
+		}, groupWindow / 2},
 		{"fenced", func(l *Log) { l.Fence(syscall.EIO) }, 0},
 		{"closed", func(l *Log) {
 			if err := l.Close(); err != nil {

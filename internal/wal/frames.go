@@ -60,15 +60,9 @@ func readFrame(input io.Reader, pos, end int64, header *[frameHeader]byte, paylo
 	if _, err := io.ReadFull(input, header[:]); err != nil {
 		return fmt.Errorf("read committed frame header at %d: %w", pos, err)
 	}
-	n := binary.LittleEndian.Uint32(header[:])
-	if crc32.Checksum(header[:12], table) != binary.LittleEndian.Uint32(header[12:]) {
-		return fmt.Errorf("invalid WAL header checksum at %d", pos)
-	}
-	if n == 0 || n > store.MaxBatch || binary.LittleEndian.Uint32(header[4:]) != ^n {
-		return fmt.Errorf("invalid WAL header at %d", pos)
-	}
-	if int64(n) > end-pos-frameHeader {
-		return fmt.Errorf("incomplete committed frame payload at %d", pos)
+	n, err := framePayloadLength(header[:], pos, end)
+	if err != nil {
+		return err
 	}
 	if cap(*payload) < int(n) {
 		*payload = make([]byte, n, min(store.MaxBatch, max(int(n), 2*cap(*payload))))
@@ -81,6 +75,20 @@ func readFrame(input io.Reader, pos, end int64, header *[frameHeader]byte, paylo
 		return fmt.Errorf("invalid WAL checksum at %d", pos)
 	}
 	return nil
+}
+
+func framePayloadLength(header []byte, pos, end int64) (int, error) {
+	n := binary.LittleEndian.Uint32(header)
+	if crc32.Checksum(header[:12], table) != binary.LittleEndian.Uint32(header[12:]) {
+		return 0, fmt.Errorf("invalid WAL header checksum at %d", pos)
+	}
+	if n == 0 || n > store.MaxBatch || binary.LittleEndian.Uint32(header[4:]) != ^n {
+		return 0, fmt.Errorf("invalid WAL header at %d", pos)
+	}
+	if int64(n) > end-pos-frameHeader {
+		return 0, fmt.Errorf("incomplete committed frame payload at %d", pos)
+	}
+	return int(n), nil
 }
 
 func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordinal uint64,

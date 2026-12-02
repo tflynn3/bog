@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -219,12 +218,8 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	threshold := idle.thresholdDue(now, checkpointDue(c, covered), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
 	if threshold && last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval {
-		// Bound the first publication's encoding latency during sustained
-		// intake, then grow the cutoff as the remaining tail grows.
 		size := c.CommittedEnd() - covered
-		if size < wal.MaxTailBytes/2 {
-			cutoff = c.CheckpointOrdinal(covered, covered+max(8<<20, size/4))
-		}
+		cutoff = c.CheckpointOrdinal(covered, covered+activeCheckpointBytes(size))
 	}
 	if err := c.Release(); err != nil {
 		log.Printf("release WAL maintenance observation: %v", err)
@@ -236,6 +231,14 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	return compactionJob{cutoff: cutoff}
 }
 
+func activeCheckpointBytes(tailBytes int64) int64 {
+	// Keep the first advances short. Above a quarter of the admitted tail,
+	// grow toward a full checkpoint at half capacity, where copying the
+	// same backlog again costs more than packing a larger prefix.
+	pressure := 2 * (tailBytes - wal.MaxTailBytes/4)
+	return min(tailBytes, max(4<<20, tailBytes/8, pressure))
+}
+
 // An unordered suffix can require a full re-scan for each certified page.
 // Move it into seekable history sooner to bound repeated WAL decoding.
 func checkpointDue(c *wal.Capture, covered int64) bool {
@@ -244,135 +247,6 @@ func checkpointDue(c *wal.Capture, covered int64) bool {
 		byteLimit = unorderedCheckpointBytes
 	}
 	return c.CommittedEnd()-covered >= byteLimit || c.FrameCount() >= checkpointFrames
-}
-
-func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
-	if !s.EventIndexReady() {
-		return errCompactionUnavailable
-	}
-	s.mu.Lock()
-	if len(s.retired) >= maxRetired-1 {
-		s.mu.Unlock()
-		return checkpoint.ErrExhausted
-	}
-	view, err := s.pinLocked(ctx)
-	sequence := s.ordinal + 1
-	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, view.close()) }()
-	cutoff, ok := view.tail.Cutoff(job.cutoff)
-	if !ok || job.cutoff <= view.point.NextOrdinal {
-		return errors.New("compaction cutoff is outside committed frame boundaries")
-	}
-	ticket, err := s.catalog.ReserveReplacement(ctx)
-	if err != nil {
-		return err
-	}
-	defer ticket.Close()
-	if view.name == ordinaryManifest {
-		view.point.SuffixSHA256, err = rangeDigest(view.tail, view.point.CoveredOffset, view.point.CommittedEnd)
-		if err != nil {
-			return err
-		}
-	}
-	var pruneUnselectedIndexes bool
-	defer func() {
-		if pruneUnselectedIndexes {
-			err = errors.Join(err, s.pruneEventIndexes(context.WithoutCancel(ctx)))
-		}
-	}()
-	// Explicit observation schedules small replacements in a bounded window
-	// so a status poll and overlapping ingest can observe admitted work.
-	selectAt := time.Now().Add(job.delay)
-	var closeErr error
-	published, err := s.publisher.PublishPreparedRecoveryView(ctx, &view.recoveryView, cutoff, job.cutoff,
-		func(ctx context.Context, point checkpoint.RecoveryPoint) error {
-			pruneUnselectedIndexes = true
-			installed := false
-			err := ticket.WithPreparedSuccessor(ctx, s.dir, point.Generation, func(pin func() error, install func() history.Generation) (err error) {
-				if remaining := time.Until(selectAt); remaining > 0 {
-					timer := time.NewTimer(remaining)
-					defer timer.Stop()
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-timer.C:
-					}
-				}
-				a := wal.Authority{
-					Sequence: sequence, Generation: hex.EncodeToString(point.Generation[:]), CoveredOffset: point.CoveredOffset,
-					NextOrdinal: point.NextOrdinal, CommittedEnd: point.CommittedEnd, CommittedOrdinal: point.CommittedOrdinal,
-					SuffixSHA256: hex.EncodeToString(point.SuffixSHA256[:]),
-				}
-				predecessor := ""
-				if view.name != ordinaryManifest {
-					predecessor = hex.EncodeToString(view.point.Generation[:])
-				}
-				if predecessor != "" {
-					if err := pin(); err != nil {
-						return err
-					}
-					pin = nil
-				}
-				prepared, err := s.wal.PrepareReplacement(ctx, a, predecessor)
-				if err != nil {
-					return err
-				}
-				defer func() { err = errors.Join(err, prepared.Close()) }()
-				for attempts := 0; ; attempts++ {
-					installed, err = s.publishPreparedCheckpoint(ctx, prepared, pin, install, point, sequence)
-					if !errors.Is(err, wal.ErrReplacementDelta) || attempts == 2 {
-						break
-					}
-					if err = prepared.CatchUp(ctx); err != nil {
-						break
-					}
-				}
-				return err
-			})
-			if installed {
-				closeErr = err
-				return nil
-			}
-			if errors.Is(err, wal.ErrUncertain) {
-				s.wal.Fence(err)
-				return err
-			}
-			return errors.Join(checkpoint.ErrSelectionUnchanged, err)
-		})
-	if !errors.Is(err, wal.ErrUncertain) && errors.Is(err, checkpoint.ErrPublicationUncertain) {
-		s.cleanupPending = true
-	}
-	if published != nil || errors.Is(err, wal.ErrUncertain) {
-		pruneUnselectedIndexes = false
-	}
-	return errors.Join(err, closeErr)
-}
-
-func (s *retained) publishPreparedCheckpoint(ctx context.Context, prepared *wal.PreparedReplacement,
-	pin func() error, install func() history.Generation, point checkpoint.RecoveryPoint, sequence uint64,
-) (bool, error) {
-	replacement := s.wal.BeginReplacement()
-	defer replacement.Close()
-	region := trace.StartRegion(ctx, "checkpoint.writer-fence")
-	defer region.End()
-	tail, err := replacement.SelectPrepared(ctx, prepared, pin, s.mu.Lock)
-	if tail.Drained == nil {
-		if err == nil {
-			err = fmt.Errorf("%w: replacement did not return the predecessor", wal.ErrUncertain)
-			s.wal.Fence(err)
-		}
-		return false, err
-	}
-	defer s.mu.Unlock()
-	old := retiredGeneration{s.current, s.manifest, tail, s.manifest == ordinaryManifest}
-	s.current, s.manifest = install(), checkpoint.GenerationManifestName(point.Generation)
-	s.retired = append(s.retired, old)
-	s.ordinal = sequence
-	s.running, s.failed = false, nil
-	return true, err
 }
 
 func drained(ch <-chan struct{}) bool {
@@ -409,6 +283,7 @@ func (s *retained) reclaim(ctx context.Context) error {
 	if len(retired) == 0 || name == ordinaryManifest || ctx.Err() != nil {
 		return ctx.Err()
 	}
+	defer trace.StartRegion(ctx, "checkpoint.reclaim").End()
 	if err := s.catalog.ReclaimSelected(ctx, s.dir, current); err != nil {
 		return err
 	}

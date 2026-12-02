@@ -97,7 +97,7 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 		completeRequests := search != nil && i < MaxLiveFrames
 		if err := store.VisitDecoded(payload, func(row store.Row) error {
 			frame.search.addLine(row.Line)
-			completeRequests = completeRequests && requests.add(int(frame.NextOrdinal-ordinal), row.Line)
+			completeRequests = completeRequests && requests.add(int(frame.NextOrdinal-ordinal), row)
 			return frame.add(row, &last)
 		}); err != nil {
 			return fmt.Errorf("invalid WAL payload at %d: %w", pos, err)

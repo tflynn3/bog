@@ -84,7 +84,7 @@ func TestWALRequestSearchBudgetFallback(t *testing.T) {
 	filter := ingest.RequestFilter{Service: "api", RequestID: "x"}
 	raw := []byte(`{"ts":"2026-01-01T00:00:00Z","line":"service=api request_id=x"}`)
 	builder := newRequestFrameBuilder(raw)
-	if !builder.add(0, "service=api request_id=x") {
+	if !builder.add(0, store.Row{TS: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Line: "service=api request_id=x"}) {
 		t.Fatal("simple pair did not fit")
 	}
 	for requestFrameCount.Load() < requestFrameLimit {
@@ -183,6 +183,71 @@ func TestWALRequestLocatorsValidateAndRecover(t *testing.T) {
 			return nil
 		}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("changed request row error = %v", err)
+	}
+}
+
+func TestWALRequestLocatorBoundsWithUnorderedTimestamps(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	const fields = "service=api request_id=x "
+	ts := time.Date(2500, 1, 1, 0, 0, 0, 1, time.UTC)
+	oversized := fields + strings.Repeat("a", 2048)
+	var payload []byte
+	for _, row := range []store.Row{
+		{TS: ts.Add(10 * time.Nanosecond), Line: oversized},
+		{TS: ts.Add(time.Nanosecond), Line: oversized},
+		{TS: ts, Line: fields + "first"},
+		{TS: ts, Line: oversized},
+		{TS: ts.Add(-time.Nanosecond), Line: oversized},
+	} {
+		payload = fmt.Appendf(payload, "{\"ts\":%q,\"line\":%q}\n", row.TS.Format(time.RFC3339Nano), row.Line)
+	}
+	batch, err := store.DecodeValidatedBatch(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AppendValidated(batch); err != nil {
+		t.Fatal(err)
+	}
+	c := mustCapture(t, l)
+	ctx := t.Context()
+	filter := ingest.RequestFilter{Service: "api", RequestID: "x"}
+	for _, tc := range []struct {
+		name           string
+		end, firstRead time.Time
+	}{
+		{"exclusive end", ts.Add(time.Nanosecond), ts},
+		{"cutoff from retained history", ts.Add(time.Second), ts.Add(10 * time.Nanosecond)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cutoff := tc.end
+			var calls int
+			opts := RequestScanOptions{
+				BeforeFirstIndexedRead: func(candidate time.Time) error {
+					calls++
+					if !candidate.Equal(tc.firstRead) {
+						t.Fatalf("first candidate time = %v, want %v", candidate, tc.firstRead)
+					}
+					cutoff = ts.Add(time.Nanosecond)
+					return nil
+				},
+				CanWin: func(candidate time.Time, _ uint64) bool {
+					return candidate.Before(cutoff)
+				},
+			}
+			var hits []uint64
+			err := c.ScanRequests(ctx, ts, tc.end, filter, filter.Key(), store.NewQueryWork(ctx, 512), opts,
+				func(ordinal uint64, row store.Row) error {
+					if row != (store.Row{TS: ts, Line: fields + "first"}) {
+						t.Fatalf("winning row = %v", row)
+					}
+					hits = append(hits, ordinal)
+					cutoff = row.TS // Higher ordinals at this timestamp lose.
+					return nil
+				})
+			if err != nil || !slices.Equal(hits, []uint64{2}) || calls != 1 {
+				t.Fatalf("hits = %v, first read callbacks = %d, err = %v", hits, calls, err)
+			}
+		})
 	}
 }
 

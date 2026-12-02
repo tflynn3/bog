@@ -114,7 +114,7 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 		complete := true
 		for i, row := range batch.rows {
 			f.search.addLine(row.Line)
-			complete = complete && requests.add(i, row.Line)
+			complete = complete && requests.add(i, row)
 		}
 		if complete {
 			f.requests = requests.publish()

@@ -21,7 +21,8 @@ import (
 const (
 	requestFrameLimit      = 4096
 	requestEntriesPerFrame = 256
-	requestEntryLimit      = 16 << 10
+	// A locator takes at most 40 bytes. Keep the existing 384 KiB allowance.
+	requestEntryLimit = (384 << 10) / 40
 )
 
 var (
@@ -37,7 +38,13 @@ type requestFrameIndex struct {
 
 type requestLocator struct {
 	key                          uint64
+	second                       int64
 	ordinal, offset, size, check uint32
+	nanos                        uint32
+}
+
+func (loc requestLocator) time() time.Time {
+	return time.Unix(loc.second, int64(loc.nanos)).UTC()
 }
 
 type requestFrameBuilder struct {
@@ -52,9 +59,9 @@ func newRequestFrameBuilder(payload []byte) requestFrameBuilder {
 
 // Locate the original NDJSON only for rows that supply keys. The validated
 // row sequence skips blank lines, so their physical offsets can differ.
-func (b *requestFrameBuilder) add(ordinal int, line string) bool {
+func (b *requestFrameBuilder) add(ordinal int, row store.Row) bool {
 	var loc requestLocator
-	return ingest.RequestKeys(line, func(key uint64) bool {
+	return ingest.RequestKeys(row.Line, func(key uint64) bool {
 		if len(b.entries) == requestEntriesPerFrame {
 			return false
 		}
@@ -69,7 +76,8 @@ func (b *requestFrameBuilder) add(ordinal int, line string) bool {
 				b.next++
 				if b.next-1 == ordinal {
 					loc = requestLocator{ordinal: uint32(ordinal), offset: uint32(offset),
-						size: uint32(len(raw)), check: crc32.Checksum(raw, table)}
+						size: uint32(len(raw)), check: crc32.Checksum(raw, table),
+						second: row.TS.Unix(), nanos: uint32(row.TS.Nanosecond())}
 					break
 				}
 			}
@@ -148,7 +156,10 @@ type RequestScanOptions struct {
 	// CanWin tests a lower bound in timestamp and local append ordinal
 	// order. Its cutoff can only move earlier as rows are visited.
 	CanWin func(time.Time, uint64) bool
-	Timing *RequestScanTiming
+	// BeforeFirstIndexedRead can establish an earlier cutoff before any
+	// row is read. An uncovered frame may read rows first, disabling the hook.
+	BeforeFirstIndexedRead func(time.Time) error
+	Timing                 *RequestScanTiming
 }
 
 // ScanRequests verifies candidate rows from one captured WAL prefix. A frame
@@ -185,6 +196,7 @@ func (c *Capture) ScanRequests(ctx context.Context, start, end time.Time, filter
 		}
 		var header [frameHeader]byte
 		var payload []byte
+		beforeRead := opts.BeforeFirstIndexedRead
 		for _, frame := range frames {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -216,12 +228,30 @@ func (c *Capture) ScanRequests(ctx context.Context, start, end time.Time, filter
 					if opts.CanWin != nil && !opts.CanWin(lower, frame.FirstOrdinal+uint64(loc.ordinal)) {
 						break
 					}
+					if err := work.Charge(1); err != nil {
+						return err
+					}
+					ts := loc.time()
+					ordinal := frame.FirstOrdinal + uint64(loc.ordinal)
+					if ts.Before(start) || !ts.Before(end) || opts.CanWin != nil && !opts.CanWin(ts, ordinal) {
+						continue
+					}
+					if beforeRead != nil {
+						if err := beforeRead(ts); err != nil {
+							return err
+						}
+						beforeRead = nil
+						if opts.CanWin != nil && !opts.CanWin(ts, ordinal) {
+							continue
+						}
+					}
 					if err := frame.readRequest(input, loc, &payload, work, opts.Timing, match); err != nil {
 						return err
 					}
 				}
 				continue
 			}
+			beforeRead = nil
 			if err := frame.scanUncoveredRequests(input, &header, &payload, work, opts.Timing, match); err != nil {
 				return err
 			}
@@ -258,7 +288,7 @@ func (f Frame) readRequest(input io.ReaderAt, loc requestLocator, payload *[]byt
 	if loc.size == 0 || int64(loc.offset)+int64(loc.size) > available || uint64(loc.ordinal) >= f.NextOrdinal-f.FirstOrdinal {
 		return errors.New("WAL request locator outside frame")
 	}
-	if err := work.Charge(1, uint64(loc.size)); err != nil {
+	if err := work.Charge(uint64(loc.size)); err != nil {
 		return err
 	}
 	n := int(loc.size)
@@ -297,6 +327,9 @@ func (f Frame) readRequest(input io.ReaderAt, loc requestLocator, payload *[]byt
 	}
 	if err != nil {
 		return err
+	}
+	if row.TS.Unix() != loc.second || uint32(row.TS.Nanosecond()) != loc.nanos {
+		return errors.New("WAL request row timestamp differs from locator")
 	}
 	return visit(f.FirstOrdinal+uint64(loc.ordinal), row)
 }

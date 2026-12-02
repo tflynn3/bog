@@ -137,11 +137,28 @@ func (c *requestSearchCapture) Scan(ctx context.Context, req httpapi.RequestSear
 		if phases != nil {
 			tailOpts.Timing, historyOpts.Timing = &tailTiming, &historyTiming
 		}
+		scanHistory := func(start, end time.Time) error {
+			return v.reader.ScanRequests(ctx, start, end, req.Filter, key, work, historyOpts, add)
+		}
+		historyStart := req.Start
+		if req.Limit == 1 && v.reader.Generation().Boundary.NextOrdinal != 0 {
+			tailOpts.BeforeFirstIndexedRead = func(ts time.Time) error {
+				// At equal timestamps the checkpoint precedes the tail in
+				// append order. Give this part of history the first chance
+				// to establish the cutoff, without opening a WAL row.
+				historyStart = ts.Add(time.Nanosecond)
+				return scanHistory(req.Start, historyStart)
+			}
+		}
 		if err := v.tail.ScanRequests(ctx, req.Start, req.End, req.Filter, key, work, tailOpts, add); err != nil {
 			return err
 		}
-		if err := v.reader.ScanRequests(ctx, req.Start, req.End, req.Filter, key, work, historyOpts, add); err != nil {
-			return err
+		// A candidate hash collision or an unordered tail can leave this
+		// part of history in contention. Scan only the unvisited range.
+		if historyStart.Before(req.End) && canWin(historyStart, 0) {
+			if err := scanHistory(historyStart, req.End); err != nil {
+				return err
+			}
 		}
 	}
 	if err := work.Charge(uint64(len(prefix.rows)) * mergeWork); err != nil {

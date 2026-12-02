@@ -183,8 +183,10 @@ func TestRequestSearchLimitDuringIntake(t *testing.T) {
 	}
 	requireCheckpointOK(t, post(early, tied))
 	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 2}))
-	live := store.Row{TS: tied.TS, Line: fields + "live tie"}
-	requireCheckpointOK(t, post(live))
+	// The frame starts before the checkpoint hits. Its time bounds cannot
+	// prune this losing row, whose read alone would exceed the query budget.
+	live := store.Row{TS: tied.TS, Line: fields + strings.Repeat("live tie ", 1024)}
+	requireCheckpointOK(t, post(store.Row{TS: ts, Line: "unrelated earlier row"}, live))
 
 	held, err := s.OpenRequestSearch(ctx)
 	requireCheckpointOK(t, err)

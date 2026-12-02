@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"bog/internal/checkpoint"
+	"bog/internal/ingest"
 )
 
 func (g *generation) validate(ctx context.Context, m manifest, buf []byte, options validationOptions) error {
@@ -110,6 +111,9 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 				return err
 			}
 			b.addEvent(pos, row, line)
+			if i+1 == projectionCapacitySample {
+				b.reserveProjectionCapacity(count)
+			}
 		}
 		s.first = min(s.first, key.Ordinal)
 		s.last = max(s.last, key.Ordinal)
@@ -126,6 +130,30 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	// local uniqueness. Backfilled runs still use the exact bitmap checks.
 	s.dense = orderedOrdinals && s.last-s.first == uint64(count-1)
 	return nil
+}
+
+const projectionCapacitySample = 512
+
+// Estimate capacity from the first 512 rows. Segments with a substantial
+// mapped fraction can otherwise allocate and copy several posting and
+// projection arrays before the sidecar is written. Cap the estimate for
+// larger legacy blocks and keep incremental growth below 12.5% mapped.
+func (b *segmentIndexBuilder) reserveProjectionCapacity(rows int) {
+	if len(b.projections) < projectionCapacitySample/8 {
+		return
+	}
+	const maxEstimatedRows = 16 << 10
+	rows = min(rows, maxEstimatedRows)
+	if n := len(b.projections) * rows / projectionCapacitySample; n > cap(b.projections) {
+		projections := make([]projectedRow, len(b.projections), n)
+		copy(projections, b.projections)
+		b.projections = projections
+	}
+	if n := len(b.postings) * rows / projectionCapacitySample; n > cap(b.postings) {
+		postings := make([]ingest.Posting, len(b.postings), n)
+		copy(postings, b.postings)
+		b.postings = postings
+	}
 }
 
 func (s *segment) markOrdinals(ctx context.Context, source io.ReaderAt, scratch *checkpoint.BlockScratch, bits []byte, lo, hi uint64) error {

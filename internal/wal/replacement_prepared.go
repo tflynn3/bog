@@ -30,6 +30,10 @@ const (
 	retainedPrefixBytes    = MaxTailBytes / 2
 )
 
+// TailRebaseBytes is the physical size at which a prepared replacement
+// copies the surviving suffix to a fresh inode instead of reusing the tail.
+const TailRebaseBytes = MaxTailBytes * 3 / 4
+
 var ErrReplacementStale = errors.New("WAL checkpoint predecessor changed")
 
 // ErrReplacementDelta means staging is valid but more committed frames
@@ -123,7 +127,7 @@ func (l *Log) prepareReplacement(ctx context.Context, a Authority, predecessor s
 		}
 	}
 	if active && selected.Version == 2 && a.CoveredOffset-selected.TailBase <= retainedPrefixBytes &&
-		p.source.CommittedEnd()-selected.TailBase < MaxTailBytes*3/4 {
+		p.source.TailBytes() < TailRebaseBytes {
 		p.a.Version, p.a.Tail, p.a.TailBase = selected.Version, selected.Tail, selected.TailBase
 		p.a.TailDevice, p.a.TailInode = selected.TailDevice, selected.TailInode
 		if err := p.prepareSuffix(ctx, prefixEnd, prefixDigest, prefixOrdinal); err != nil {

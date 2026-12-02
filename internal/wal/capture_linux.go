@@ -175,6 +175,12 @@ func (c *Capture) Cutoff(ordinal uint64) (int64, bool) {
 	return c.lease.frames[i].End, true
 }
 
+// TailBytes counts physical WAL payload space, including any covered prefix
+// left in the inode by a checkpoint that reused the tail.
+func (c *Capture) TailBytes() int64 {
+	return c.CommittedEnd() - max(int64(len(magic)), c.lease.file.base)
+}
+
 // ScanCheckpointPrefix validates a whole-frame range against this capture's
 // committed metadata. The digest covers the exact bytes passed to the decoder.
 // A caller must discard staged rows if any frame or the visitor fails.

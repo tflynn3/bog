@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -12,25 +14,30 @@ import (
 	"time"
 
 	"bog/internal/checkpoint"
+	"bog/internal/history"
 	"bog/internal/store"
 	"bog/internal/wal"
 )
 
 func TestActiveCheckpointBytes(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		tail, want int64
+		name             string
+		suffix, physical int64
+		frames           int
+		since            time.Duration
+		want             int64
 	}{
-		{"small tail", 512 << 10, 512 << 10},
-		{"active burst", 16 << 20, 1 << 20},
-		{"growing backlog", 64 << 20, 2 << 20},
-		{"active prefix ceiling", wal.MaxTailBytes / 2, 8 << 20},
-		{"sustained pressure", 5 * wal.MaxTailBytes / 8, 3 * wal.MaxTailBytes / 8},
-		{"full observed boundary", 3 * wal.MaxTailBytes / 4, 3 * wal.MaxTailBytes / 4},
-		{"high water", wal.MaxTailBytes, wal.MaxTailBytes},
+		{"small tail", 512 << 10, 512 << 10, 1, maintenanceActiveInterval, 512 << 10},
+		{"active burst", 16 << 20, 16 << 20, 120, maintenanceActiveInterval, 1 << 20},
+		{"growing backlog", 64 << 20, 64 << 20, 460, maintenanceActiveInterval, 2 << 20},
+		{"paced between advances", 64 << 20, 64 << 20, 460, maintenanceActiveInterval - time.Nanosecond, 0},
+		{"active prefix ceiling", wal.MaxTailBytes / 2, wal.MaxTailBytes / 2, 1400, maintenanceActiveInterval, 2 << 20},
+		{"rebase with short covered prefix", 256 << 20, wal.TailRebaseBytes, 1850, 0, 64 << 20},
+		{"rebase with long covered prefix", 140 << 20, wal.TailRebaseBytes, 1050, 0, 2 << 20},
+		{"frame pressure bypasses pacing", 16 << 20, 16 << 20, wal.MaxLiveFrames * 3 / 4, 0, 16 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := activeCheckpointBytes(tc.tail); got != tc.want {
+			if got := activeCheckpointBytes(tc.suffix, tc.physical, tc.frames, tc.since); got != tc.want {
 				t.Fatalf("active cutoff bytes = %d, want %d", got, tc.want)
 			}
 		})
@@ -82,6 +89,13 @@ func TestActiveCheckpointRetainsTailAcrossRestart(t *testing.T) {
 	if active.Tail != predecessor.Tail || active.TailBase != predecessor.TailBase || active.NextOrdinal != 2 {
 		t.Fatalf("active checkpoint did not select new coverage on the same tail: %+v", active)
 	}
+	current, err := s.wal.Capture(ctx)
+	requireCheckpointOK(t, err)
+	physical := current.TailBytes()
+	requireCheckpointOK(t, current.Release())
+	if physical != old.TailBytes() || physical <= active.CommittedEnd-active.CoveredOffset {
+		t.Fatalf("physical tail bytes = %d, before = %d, uncovered = %d", physical, old.TailBytes(), active.CommittedEnd-active.CoveredOffset)
+	}
 	if got := tailLines(old); !slices.Equal(got, []string{"covered by active checkpoint", "first suffix row"}) {
 		t.Fatalf("old capture rows: %v", got)
 	}
@@ -111,6 +125,69 @@ func TestActiveCheckpointRetainsTailAcrossRestart(t *testing.T) {
 	requireCheckpointOK(t, s.reclaim(ctx))
 	if _, err := s.root.Stat(active.Tail); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rebased tail survived pin drain: %v", err)
+	}
+}
+
+func TestCheckpointRejectsChangedPinnedPredecessor(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*testing.T, string)
+	}{
+		{"missing segment", func(t *testing.T, name string) {
+			requireCheckpointOK(t, os.Remove(name))
+		}},
+		{"different inode with identical bytes", func(t *testing.T, name string) {
+			b, err := os.ReadFile(name)
+			requireCheckpointOK(t, err)
+			requireCheckpointOK(t, os.WriteFile(name+".replacement", b, 0600))
+			requireCheckpointOK(t, os.Rename(name+".replacement", name))
+		}},
+		{"same inode and mtime with changed bytes", func(t *testing.T, name string) {
+			info, err := os.Stat(name)
+			requireCheckpointOK(t, err)
+			b, err := os.ReadFile(name)
+			requireCheckpointOK(t, err)
+			b[len(b)-1] ^= 1
+			requireCheckpointOK(t, os.WriteFile(name, b, 0600))
+			requireCheckpointOK(t, os.Chtimes(name, info.ModTime(), info.ModTime()))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := privateDataDir(t)
+			s, err := openRetained(dir)
+			requireCheckpointOK(t, err)
+			defer func() { requireCheckpointOK(t, s.close(context.Background())) }()
+			payload := []byte(`{"ts":"2026-01-02T00:00:00Z","line":"checkpoint identity"}`)
+			batch, err := store.DecodeValidatedBatch(payload)
+			requireCheckpointOK(t, err)
+			requireCheckpointOK(t, s.AppendValidatedContext(ctx, batch))
+			requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 1}))
+			requireCheckpointOK(t, s.reclaim(ctx))
+			requireCheckpointOK(t, s.AppendValidatedContext(ctx, batch))
+			before, err := s.wal.ReadAuthority()
+			requireCheckpointOK(t, err)
+			manifestBytes, err := os.ReadFile(filepath.Join(dir, s.manifest))
+			requireCheckpointOK(t, err)
+			m, _, err := checkpoint.DecodeManifest(manifestBytes)
+			requireCheckpointOK(t, err)
+			tc.change(t, filepath.Join(dir, m.Segments[0].Name))
+
+			err = s.compact(ctx, compactionJob{cutoff: 2})
+			if !errors.Is(err, history.ErrIntegrity) {
+				t.Fatalf("compact = %v, want integrity failure", err)
+			}
+			after, err := s.wal.ReadAuthority()
+			requireCheckpointOK(t, err)
+			if after != before || s.checkpointStatus().Rows != 1 {
+				t.Fatalf("checkpoint changed: authority=%+v status=%+v", after, s.checkpointStatus())
+			}
+			got, err := os.ReadFile(filepath.Join(dir, s.manifest))
+			requireCheckpointOK(t, err)
+			if !bytes.Equal(got, manifestBytes) {
+				t.Fatal("failed publication changed the selected manifest")
+			}
+		})
 	}
 }
 

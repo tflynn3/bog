@@ -26,7 +26,7 @@ var errCompactionUnavailable = errors.New("compaction unavailable")
 const maintenanceInterval = 50 * time.Millisecond
 const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
-const maintenanceActiveInterval = 150 * time.Millisecond
+const maintenanceActiveInterval = 350 * time.Millisecond
 
 // idleObservation belongs exclusively to the maintenance worker.
 type idleObservation struct {
@@ -220,20 +220,19 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	cutoff := endOrdinal
 	now := time.Now()
 	covered := s.current.Boundary.CoveredOffset
+	physical := c.TailBytes()
+	frames := c.FrameCount()
 	last := s.wal.LastCommitOutcome()
-	deferForBurst := last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval &&
-		c.CommittedEnd()-covered < 2*checkpointBytes && c.FrameCount() < checkpointFrames
-	threshold := idle.thresholdDue(now, checkpointDue(c, covered), deferForBurst)
+	active := last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval
+	deferForBurst := active && physical < wal.TailRebaseBytes &&
+		c.CommittedEnd()-covered < 2*checkpointBytes && frames < checkpointFrames
+	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
-	if threshold && last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval {
-		size := c.CommittedEnd() - covered
-		if size < wal.MaxTailBytes/2 && now.Sub(idle.lastActive) < maintenanceActiveInterval {
-			// Repeated preparations compete with the writers and reread
-			// much of the same suffix. Let a modest backlog accumulate
-			// after an active advance. Large and idle tails bypass this.
-			due = false
-		} else {
-			cutoff = c.CheckpointOrdinal(covered, covered+activeCheckpointBytes(size))
+	if due && threshold && active {
+		size := activeCheckpointBytes(c.CommittedEnd()-covered, physical, frames, now.Sub(idle.lastActive))
+		due = size > 0
+		if due {
+			cutoff = c.CheckpointOrdinal(covered, covered+size)
 		}
 	}
 	if err := c.Release(); err != nil {
@@ -246,13 +245,22 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal}
 }
 
-func activeCheckpointBytes(tailBytes int64) int64 {
-	// Short active advances keep coverage moving without competing for
-	// long stretches of the next set of commits. At half capacity, turn
-	// toward a full advance while there is still room for concurrent writes.
-	pressure := 3 * (tailBytes - wal.MaxTailBytes/2)
-	prefix := min(8<<20, max(1<<20, (tailBytes-2*checkpointBytes)/16))
-	return min(tailBytes, max(prefix, pressure))
+func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast time.Duration) int64 {
+	if frames >= wal.MaxLiveFrames*3/4 {
+		return suffix
+	}
+	// A reused inode still charges its covered bytes. At the WAL's
+	// rebase watermark, cover enough new bytes to bring the copied suffix
+	// below half capacity without waiting to pack the entire captured tail.
+	if physical >= wal.TailRebaseBytes {
+		return min(suffix, max(2<<20, suffix-wal.MaxTailBytes/2))
+	}
+	// Repeated preparations compete with writers and reread much of the
+	// same suffix. Pace small advances while the tail still has room.
+	if sinceLast < maintenanceActiveInterval {
+		return 0
+	}
+	return min(suffix, max(1<<20, min(2<<20, (suffix-2*checkpointBytes)/16)))
 }
 
 // An unordered suffix can require a full re-scan for each certified page.

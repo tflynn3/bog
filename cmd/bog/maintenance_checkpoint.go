@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"runtime/trace"
 	"time"
@@ -94,6 +95,10 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 
 func (v *retainedView) ScanCheckpointPrefix(ctx context.Context, cutoff int64, ordinal uint64, visit func(uint64, []store.Row) error) ([32]byte, error) {
 	return v.tail.ScanCheckpointPrefix(ctx, v.point.CoveredOffset, cutoff, v.point.NextOrdinal, ordinal, visit)
+}
+
+func (v *retainedView) VerifyCheckpointPredecessor(ctx context.Context, dir *os.File, id [32]byte, manifest *checkpoint.Manifest) error {
+	return v.reader.VerifyCheckpointPredecessor(ctx, dir, id, manifest)
 }
 
 func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replacement, point checkpoint.RecoveryPoint,

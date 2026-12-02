@@ -124,6 +124,49 @@ func (r *Replacement) WithPreparedSuccessor(ctx context.Context, dir *os.File, i
 	return err
 }
 
+// VerifyCheckpointPredecessor binds the publisher's manifest and directory to
+// this reader's validated generation. The caller holds the publication lock.
+func (r *Reader) VerifyCheckpointPredecessor(ctx context.Context, dir *os.File, id [32]byte, m *checkpoint.Manifest) error {
+	if dir == nil || m == nil {
+		return os.ErrInvalid
+	}
+	return r.withScanGeneration(func(g *generation) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := dir.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(g.dirInfo, info) || g.info.ID != GenerationID(id) ||
+			g.info.Boundary.CoveredOffset != m.CoveredOffset || g.info.Boundary.NextOrdinal != m.NextOrdinal ||
+			len(g.segments) != len(m.Segments) {
+			return fmt.Errorf("%w: manifest does not match pinned predecessor", ErrIntegrity)
+		}
+		for i, meta := range m.Segments {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			s := &g.segments[i]
+			if err := s.checkManifestEntry(meta); err != nil {
+				return err
+			}
+			if err := s.checkIdentity(dir); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	})
+}
+
+func (s *segment) checkManifestEntry(meta checkpoint.Segment) error {
+	sum, ok := parseDigest(meta.SHA256)
+	if !ok || s.name != meta.Name || s.digest != sum || s.stat.Size() != meta.Size || meta.CheckBlock(s.block.Info) != nil {
+		return corrupt(meta.Name, "manifest changed shared segment metadata")
+	}
+	return nil
+}
+
 func (r *Replacement) install(ctx context.Context, name string, open directoryOpener, expectedID *GenerationID, startup, reuse bool,
 	selectAndInstall func(func() error, func() Generation) error,
 ) (_ Generation, _ bool, err error) {
@@ -260,8 +303,7 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 
 // loadAppendSuccessor checks for an unchanged prefix of segments followed by
 // new segments containing only the newly covered ordinals. The caller holds
-// the catalog replace lock and the publisher has verified the predecessor
-// bytes in this directory. Returns nil for a layout that requires a full walk.
+// the catalog replace lock. Returns nil for a layout that requires a full walk.
 func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, name string,
 	options validationOptions, prev *generation,
 ) (_ *generation, err error) {
@@ -301,29 +343,22 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		sum, ok := parseDigest(meta.SHA256)
-		if !ok {
-			return nil, corrupt(meta.Name, "invalid segment checksum")
-		}
 		s := &g.segments[i]
 		if i >= len(prev.segments) {
+			sum, ok := parseDigest(meta.SHA256)
+			if !ok {
+				return nil, corrupt(meta.Name, "invalid segment checksum")
+			}
 			*s = segment{name: meta.Name, digest: sum}
 			maxSize = max(maxSize, int(meta.Size))
 			continue
 		}
 		old := &prev.segments[i]
-		if old.digest != sum || meta.Size != old.stat.Size() || meta.CheckBlock(old.block.Info) != nil {
-			return nil, corrupt(meta.Name, "successor changed shared segment metadata")
-		}
-		f, stat, err := openRegular(dir, meta.Name)
-		if err != nil {
-			return nil, segmentError(meta.Name, err)
-		}
-		if err := f.Close(); err != nil {
+		if err := old.checkManifestEntry(meta); err != nil {
 			return nil, err
 		}
-		if !sameSegment(old.stat, stat) {
-			return nil, corrupt(meta.Name, "shared segment file changed")
+		if err := old.checkIdentity(dir); err != nil {
+			return nil, err
 		}
 		for _, index := range []struct {
 			dir  *os.File

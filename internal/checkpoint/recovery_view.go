@@ -242,6 +242,13 @@ type LiveRecoveryView interface {
 	ScanCheckpointPrefix(context.Context, int64, uint64, func(uint64, []store.Row) error) ([32]byte, error)
 }
 
+// livePredecessorVerifier is implemented by a view paired with a validated
+// history pin. It must check every referenced file in the publication
+// directory against the identities recorded when that generation was read.
+type livePredecessorVerifier interface {
+	VerifyCheckpointPredecessor(context.Context, *os.File, [32]byte, *Manifest) error
+}
+
 // PublishPreparedRecoveryView stages a generation from the verified prefix.
 // The caller keeps its paired pins and must verify the remaining frames of
 // the same capture, validate and pin the installed generation, and durably
@@ -295,7 +302,11 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 	if prepared {
 		old, err = readViewManifest(ctx, view, point)
 		if err == nil {
-			err = pub.verifyViewSegments(ctx, old)
+			if pinned, ok := view.(livePredecessorVerifier); ok {
+				err = pinned.VerifyCheckpointPredecessor(ctx, pub.dir, point.Generation, old)
+			} else {
+				err = pub.verifyViewSegments(ctx, old)
+			}
 		}
 	} else {
 		old, err = pub.validateViewGeneration(ctx, view, point)

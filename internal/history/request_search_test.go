@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -130,9 +131,116 @@ func TestRequestSearchCacheSurvivesLocatorGrowth(t *testing.T) {
 	if !slices.Equal(seen, []uint64{0, 1}) || timing.Decode <= 0 || timing.Uncovered != 0 {
 		t.Fatalf("mixed cached and decoded scan saw %v with timing %+v", seen, timing)
 	}
+	// The cache's identity check cannot authorize opening a different file
+	// when a later candidate needs a decode.
+	name := filepath.Join(dir, held.gen.segments[0].name)
+	data, err := os.ReadFile(name)
+	requireOK(t, err)
+	err = held.ScanRequests(ctx, epoch, epoch.Add(time.Second), filter, filter.Key(), nil, opts, func(ord uint64, _ store.Row) error {
+		if ord != 0 {
+			t.Fatal("returned an uncached row from a changed source")
+		}
+		requireOK(t, os.Rename(name, name+".old"))
+		writeFile(t, name, data)
+		return nil
+	})
+	if !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("changed source during mixed scan returned %v", err)
+	}
 	requireOK(t, held.Close())
 	requireOK(t, cat.Close())
 	if liveRequestEntries.Load() != baseline || liveCachedRequests.Load() != cached {
 		t.Fatal("request index or cache capacity leaked after release")
+	}
+}
+
+func TestRequestSearchRejectsChangedCachedSource(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, name string)
+	}{
+		{"missing", func(t *testing.T, name string) {
+			requireOK(t, os.Remove(name))
+		}},
+		{"new inode with identical bytes", func(t *testing.T, name string) {
+			data, err := os.ReadFile(name)
+			requireOK(t, err)
+			requireOK(t, os.Rename(name, name+".old"))
+			requireOK(t, os.WriteFile(name, data, 0600))
+		}},
+		{"symlink to original inode", func(t *testing.T, name string) {
+			requireOK(t, os.Rename(name, name+".old"))
+			requireOK(t, os.Symlink(filepath.Base(name)+".old", name))
+		}},
+		{"additional hard link", func(t *testing.T, name string) {
+			requireOK(t, os.Link(name, name+".link"))
+		}},
+		{"unsafe permissions", func(t *testing.T, name string) {
+			requireOK(t, os.Chmod(name, 0660))
+		}},
+		{"same size and modification time", func(t *testing.T, name string) {
+			info, err := os.Stat(name)
+			requireOK(t, err)
+			data, err := os.ReadFile(name)
+			requireOK(t, err)
+			data[len(data)-1] ^= 1
+			requireOK(t, os.WriteFile(name, data, info.Mode().Perm()))
+			// A write on the same filesystem clock tick can keep ctime
+			// unchanged. Exercise ctime independently of size and mtime.
+			deadline := time.Now().Add(time.Second)
+			for {
+				requireOK(t, os.Chtimes(name, info.ModTime(), info.ModTime()))
+				current, err := os.Stat(name)
+				requireOK(t, err)
+				if changeTime(current.Sys().(*syscall.Stat_t)) != changeTime(info.Sys().(*syscall.Stat_t)) {
+					break
+				}
+				if !time.Now().Before(deadline) {
+					t.Fatal("filesystem did not advance change time")
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			want := row(epoch, 0, "service=api request_id=cached")
+			dir, _ := segmentFixture(t, [][]checkpoint.BlockRow{{want}})
+			var cat Catalog
+			cleanup(t, cat.Close)
+			_, err := cat.Replace(ctx, dir)
+			requireOK(t, err)
+			r, err := cat.AcquireCurrent()
+			requireOK(t, err)
+			cleanup(t, r.Close)
+			s := &r.gen.segments[0]
+			if !s.requests.covered || len(s.requests.cache) != 1 {
+				t.Fatal("expected a cached match")
+			}
+			filter := ingest.RequestFilter{Service: "api", RequestID: "cached"}
+			scan := func(visit func(uint64, store.Row) error) error {
+				return r.ScanRequests(ctx, epoch, epoch.Add(time.Second), filter, filter.Key(), nil, RequestScanOptions{}, visit)
+			}
+			visited := false
+			requireOK(t, scan(func(ordinal uint64, got store.Row) error {
+				if ordinal != want.Ordinal || got != want.Row || visited {
+					t.Fatalf("unexpected cached result %d %+v", ordinal, got)
+				}
+				visited = true
+				return nil
+			}))
+			if !visited {
+				t.Fatal("expected one cached result")
+			}
+
+			tc.change(t, filepath.Join(dir, s.name))
+			err = scan(func(uint64, store.Row) error {
+				t.Fatal("returned a cached row from a changed source")
+				return nil
+			})
+			if !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("changed source returned %v, want ErrIntegrity", err)
+			}
+		})
 	}
 }

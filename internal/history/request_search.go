@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/bits"
+	"os"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -217,12 +218,14 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 		started := time.Now()
 		defer func() { opts.Timing.Uncovered += time.Since(started) }()
 	}
-	f, err := s.openCaptured(g.dir)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	source := segmentSource{seg: s, pinned: f}
+	var f *os.File
+	defer func() {
+		if f != nil {
+			err = errors.Join(err, f.Close())
+		}
+	}()
+	var source *segmentSource
+	checkedCache := false
 	pos := s.block.Start()
 	if !s.requests.covered && s.lo.Before(start) {
 		if err := work.Charge(uint64(bits.Len(uint(len(s.points))))); err != nil {
@@ -235,7 +238,7 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 			pos = s.points[i-1].position
 		}
 	}
-	cursor := s.block.Cursor(&source, pos)
+	var cursor *checkpoint.BlockCursor
 	var scratch *checkpoint.BlockScratch
 	visitMatch := func(ordinal uint64, row store.Row) (stop bool, err error) {
 		if !filter.Matches(row.Line) {
@@ -269,8 +272,12 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 				return cmp.Or(cmp.Compare(row.offset, entry.offset), cmp.Compare(row.skip, entry.skip))
 			})
 			if found {
-				// openCaptured checked the identity of the block from
-				// which these exact bytes were verified and cached.
+				if f == nil && !checkedCache {
+					if err := s.checkCachedRequestSource(g.dir); err != nil {
+						return err
+					}
+					checkedCache = true
+				}
 				hit := cache[i]
 				if !hit.row.TS.Before(end) || !opts.canWin(hit.row.TS, hit.ordinal) {
 					return nil
@@ -285,13 +292,23 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 				}
 				continue
 			}
-			// Keep the decoded restart when adjacent candidates share it.
-			pos := s.block.PositionAt(entry.offset, entry.skip)
-			if cursor.Position() != pos {
-				cursor = s.block.Cursor(&source, pos)
-			}
-		} else if s.requests.covered || cursor.AtEnd() {
+			pos = s.block.PositionAt(entry.offset, entry.skip)
+		} else if s.requests.covered || cursor != nil && cursor.AtEnd() {
 			return nil
+		}
+		// Open and check the actual descriptor before reading uncached
+		// rows, even if a cached row already checked the directory entry.
+		if f == nil {
+			f, err = s.openCaptured(g.dir)
+			if err != nil {
+				return err
+			}
+			source = &segmentSource{seg: s, pinned: f}
+			decoder := s.block.Cursor(source, pos)
+			cursor = &decoder
+		} else if s.requests.covered && cursor.Position() != pos {
+			// Keep the decoded restart when adjacent candidates share it.
+			*cursor = s.block.Cursor(source, pos)
 		}
 		var started time.Time
 		if opts.Timing != nil && s.requests.covered {

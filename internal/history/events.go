@@ -437,41 +437,10 @@ func (s eventSegmentSource) ReadAt(b []byte, off int64) (n int, err error) {
 	return f.ReadAt(b, off)
 }
 
-type eventLineReader struct {
-	source  segmentSource
-	cursor  checkpoint.BlockCursor
-	scratch *checkpoint.BlockScratch
-}
-
 func (s eventSegmentSource) load(p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
 	source := segmentSource{seg: s.seg, dir: s.dir}
 	cur := s.seg.block.Cursor(&source, s.seg.block.PositionAt(p.Offset, p.Aux))
 	return readEventLine(s.seg.name, &cur, p, work, scratch)
-}
-
-func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (store.Row, error) {
-	if r.scratch == nil {
-		scratch := checkpoint.NewIndexedBlockScratch(work)
-		r.scratch = &scratch
-	}
-	r.scratch.Work = work
-	if r.source.seg == s.seg && s.seg.block.Info.DictionaryRows != 0 {
-		offset, skip := r.cursor.Position().Coordinates()
-		if offset == p.Offset && skip <= p.Aux {
-			if err := work.Charge(uint64(p.Aux - skip)); err != nil {
-				return store.Row{}, err
-			}
-			for ; skip < p.Aux; skip++ {
-				if _, err := r.cursor.Next(r.scratch); err != nil {
-					return store.Row{}, err
-				}
-			}
-			return readEventLine(s.seg.name, &r.cursor, p, work, r.scratch)
-		}
-	}
-	r.source = segmentSource{seg: s.seg, dir: s.dir}
-	r.cursor = s.seg.block.Cursor(&r.source, s.seg.block.PositionAt(p.Offset, p.Aux))
-	return readEventLine(s.seg.name, &r.cursor, p, work, r.scratch)
 }
 
 func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
@@ -501,17 +470,18 @@ func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting
 func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
-	return r.eventCandidateRuns(ctx, start, end, nil, work, scratch, visit)
+	return r.eventCandidateRuns(ctx, start, end, 0, nil, work, scratch, visit)
 }
 
-// EventQueryRuns supplies candidates for one fixed key and time range.
-func (r *Reader) EventQueryRuns(ctx context.Context, start, end time.Time, key uint64, work *store.QueryWork,
+// EventQueryRuns supplies candidates for one fixed text filter, its posting
+// key, and a time range. Short windows can compare projected keys directly.
+func (r *Reader) EventQueryRuns(ctx context.Context, start, end time.Time, key uint64, filter ingest.EventFilter, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
-	return r.eventCandidateRuns(ctx, start, end, &key, work, scratch, visit)
+	return r.eventCandidateRuns(ctx, start, end, key, &filter, work, scratch, visit)
 }
 
-func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, key *uint64, work *store.QueryWork,
+func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, key uint64, filter *ingest.EventFilter, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
 	r.mu.Lock()
@@ -553,8 +523,8 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 			run.ReadCandidate = postings.readCandidate
 			run.Project = postings.project
 			run.ReadPosting = postings.readPosting
-			if key != nil && events.projection.dense {
-				if err := postings.pruneByTime(ctx, &run, *key, start, end); err != nil {
+			if filter != nil && events.projection.dense {
+				if err := postings.pruneByTime(ctx, &run, key, *filter, start, end); err != nil {
 					return fmt.Errorf("search segment %s: %w", s.name, err)
 				}
 				if run.Count == 0 {

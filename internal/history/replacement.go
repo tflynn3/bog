@@ -1,7 +1,9 @@
 package history
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"syscall"
 
 	"bog/internal/checkpoint"
+	"bog/internal/store"
 )
 
 type directoryOpener func() (*os.File, os.FileInfo, error)
@@ -64,12 +67,12 @@ func (r *Replacement) ReplacePinned(ctx context.Context, dir *os.File) (Generati
 func (r *Replacement) ReplaceSelected(ctx context.Context, dir *os.File, id GenerationID) (Generation, error) {
 	g, _, err := r.install(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
 		return openPinnedDirectory(dir)
-	}, &id, false, nil)
+	}, &id, false, false, nil)
 	return g, err
 }
 
 func (r *Replacement) replace(ctx context.Context, name string, open directoryOpener) (Generation, error) {
-	g, _, err := r.install(ctx, name, open, nil, false, nil)
+	g, _, err := r.install(ctx, name, open, nil, false, false, nil)
 	return g, err
 }
 
@@ -89,7 +92,7 @@ func (c *Catalog) InstallStartup(ctx context.Context, dir *os.File, id Generatio
 	if ordinary {
 		name = manifestName
 	}
-	return r.install(ctx, name, func() (*os.File, os.FileInfo, error) { return openPinnedDirectory(dir) }, &id, true, nil)
+	return r.install(ctx, name, func() (*os.File, os.FileInfo, error) { return openPinnedDirectory(dir) }, &id, true, false, nil)
 }
 
 // WithPreparedSelected verifies the successor under the caller's checkpoint
@@ -101,11 +104,26 @@ func (r *Replacement) WithPreparedSelected(ctx context.Context, dir *os.File, id
 ) error {
 	_, _, err := r.install(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
 		return openPinnedDirectory(dir)
-	}, &id, false, selectAndInstall)
+	}, &id, false, false, selectAndInstall)
 	return err
 }
 
-func (r *Replacement) install(ctx context.Context, name string, open directoryOpener, expectedID *GenerationID, startup bool,
+// WithPreparedSuccessor validates an installed candidate under the checkpoint
+// publication lock. An append-only candidate can reuse pinned, verified
+// predecessor indexes. The callback must pin before selecting the successor.
+func (r *Replacement) WithPreparedSuccessor(ctx context.Context, dir *os.File, id GenerationID,
+	selectAndInstall func(pin func() error, install func() Generation) error,
+) error {
+	if selectAndInstall == nil {
+		return os.ErrInvalid
+	}
+	_, _, err := r.install(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
+		return openPinnedDirectory(dir)
+	}, &id, false, true, selectAndInstall)
+	return err
+}
+
+func (r *Replacement) install(ctx context.Context, name string, open directoryOpener, expectedID *GenerationID, startup, reuse bool,
 	selectAndInstall func(func() error, func() Generation) error,
 ) (_ Generation, _ bool, err error) {
 	r.mu.Lock()
@@ -159,7 +177,13 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	if cache := c.mapping.cache; cache != nil {
 		options.eventDir, options.eventCache = cache.dir, nil
 	}
-	next, _, err := loadGeneration(ctx, dir, name, options)
+	var next *generation
+	if reuse {
+		next, err = loadAppendSuccessor(ctx, dir, info, name, options, c.current)
+	}
+	if err == nil && next == nil {
+		next, _, err = loadGeneration(ctx, dir, name, options)
+	}
 	if err != nil {
 		return Generation{}, false, err
 	}
@@ -229,4 +253,188 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 		err = errors.Join(err, prev.release())
 	}
 	return next.info, noSpace, err
+}
+
+// loadAppendSuccessor checks for an unchanged prefix of segments followed by
+// new segments containing only the newly covered ordinals. The caller holds
+// the catalog replace lock and the publisher has verified the predecessor
+// bytes in this directory. Returns nil for a layout that requires a full walk.
+func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, name string,
+	options validationOptions, prev *generation,
+) (_ *generation, err error) {
+	if prev == nil || !os.SameFile(info, prev.dirInfo) || options.eventCache != nil || options.eventDir != nil ||
+		options.projector.MappingIdentity() != prev.projector.MappingIdentity() {
+		return nil, nil
+	}
+	m, id, err := readManifest(dir, name)
+	if err != nil {
+		return nil, err
+	}
+	base := prev.info.Boundary
+	if m.Advance == nil || m.Advance.Generation != hex.EncodeToString(prev.info.ID[:]) ||
+		m.Advance.CoveredOffset != base.CoveredOffset || m.Advance.NextOrdinal != base.NextOrdinal ||
+		len(m.Segments) <= len(prev.segments) || m.NextOrdinal-base.NextOrdinal > ordinalsPerPage {
+		return nil, nil
+	}
+	for i := range prev.segments {
+		if m.Segments[i].Name != prev.segments[i].name {
+			return nil, nil
+		}
+	}
+	g := &generation{
+		dir: dir, drained: make(chan struct{}), segments: make([]segment, len(m.Segments)),
+		projector: options.projector, stagingBudget: options.budget, info: prev.info,
+	}
+	g.info.ID, g.info.Drained = id, g.drained
+	g.info.Boundary = Boundary{CoveredOffset: m.CoveredOffset, NextOrdinal: m.NextOrdinal}
+	keep := false
+	defer func() {
+		if !keep {
+			g.releaseRequestIndexes()
+		}
+	}()
+	var maxSize, reusedSearchBudget int
+	for i, meta := range m.Segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sum, ok := parseDigest(meta.SHA256)
+		if !ok {
+			return nil, corrupt(meta.Name, "invalid segment checksum")
+		}
+		s := &g.segments[i]
+		if i >= len(prev.segments) {
+			*s = segment{name: meta.Name, digest: sum}
+			maxSize = max(maxSize, int(meta.Size))
+			continue
+		}
+		old := &prev.segments[i]
+		if old.digest != sum || meta.Size != old.stat.Size() || meta.CheckBlock(old.block.Info) != nil {
+			return nil, corrupt(meta.Name, "successor changed shared segment metadata")
+		}
+		f, stat, err := openRegular(dir, meta.Name)
+		if err != nil {
+			return nil, segmentError(meta.Name, err)
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		if !sameSegment(old.stat, stat) {
+			return nil, corrupt(meta.Name, "shared segment file changed")
+		}
+		for _, index := range []struct {
+			dir  *os.File
+			name string
+			stat os.FileInfo
+		}{
+			{old.events.dir, old.name + eventIndexSuffix, old.events.stat},
+			{old.events.projection.dir, old.events.projection.name, old.events.projection.stat},
+		} {
+			if index.stat == nil {
+				continue
+			}
+			f, stat, err := openRegular(index.dir, index.name)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil // Rebuild a missing derived index through full validation.
+			}
+			if err != nil {
+				return nil, segmentError(index.name, err)
+			}
+			if err := f.Close(); err != nil {
+				return nil, err
+			}
+			if !sameSegment(index.stat, stat) {
+				return nil, nil
+			}
+		}
+		*s = *old
+		s.requests = shareSegmentRequests(old.requests)
+		var short, long int
+		for _, summary := range s.search {
+			short += summary.filter.BitmapBytes()
+			if summary.long != nil {
+				long += store.LongByteGramFilterBytes
+			}
+		}
+		reusedSearchBudget += max(short, long/2)
+		if s.events.dir == prev.dir {
+			s.events.dir = dir
+		}
+		if s.events.projection.dir == prev.dir {
+			s.events.projection.dir = dir
+		}
+	}
+	data := make([]byte, maxSize)
+	builder := segmentIndexBuilder{
+		dir: dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: options.projector,
+		budget: options.budget, eventDir: options.eventDir, requests: options.search,
+	}
+	searchBudget := min(generationSearchBitmapLimit/len(m.Segments),
+		max(0, generationSearchBitmapLimit-reusedSearchBudget)/(len(m.Segments)-len(prev.segments)))
+	// New segments derive from a bounded WAL suffix. Shared segments already
+	// prove exact coverage of [0, base.NextOrdinal).
+	ordinals := make([]byte, (m.NextOrdinal-base.NextOrdinal+7)/8)
+	total := base.NextOrdinal
+	for i := len(prev.segments); i < len(g.segments); i++ {
+		s, meta := &g.segments[i], m.Segments[i]
+		b := data[:meta.Size]
+		if err := builder.prepare(ctx, s, meta, b, true, searchBudget); err != nil {
+			return nil, err
+		}
+		builder.reset()
+		if s.first < base.NextOrdinal {
+			return nil, corrupt(meta.Name, "new segment overlaps predecessor ordinals")
+		}
+		count := s.block.Info.Rows
+		if s.dense {
+			for ord := s.first; ord <= s.last; ord++ {
+				if !markOrdinal(ordinals, ord-base.NextOrdinal) {
+					return nil, corrupt(meta.Name, "duplicate append ordinal")
+				}
+			}
+		} else if err := s.markOrdinals(ctx, bytes.NewReader(b), &builder.scratch, ordinals, base.NextOrdinal, m.NextOrdinal); err != nil {
+			return nil, err
+		} else {
+			s.dense = s.last-s.first == uint64(count-1)
+		}
+		if options.search && count > 1 {
+			if err := s.indexWatchOrdinals(ctx, dir, b, &builder.scratch); err != nil {
+				return nil, err
+			}
+		}
+		total += uint64(count)
+		if s.events.count != 0 {
+			g.info.EventSegments++
+		}
+		g.info.MaxLineBytes = max(g.info.MaxLineBytes, s.maxLineBytes)
+		if g.info.PackedRows == 0 && s.block.Info.PackedRows != 0 {
+			g.info.RestartBytes += checkpoint.PackedScratchBytes
+		}
+		g.info.DictionaryRows += uint64(s.block.Info.DictionaryRows)
+		g.info.PackedRows += uint64(s.block.Info.PackedRows)
+		g.info.DecodedBytes += uint64(s.block.Info.DecodedSize)
+		g.info.StoredBytes += uint64(s.stat.Size())
+		g.info.RestartBytes += s.block.RestartBytes()
+	}
+	if total != m.NextOrdinal {
+		return nil, fmt.Errorf("%w: checkpoint row count differs from manifest", ErrIntegrity)
+	}
+	keep = true
+	return g, nil
+}
+
+// Each generation keeps its own allowance for the immutable backing. If
+// overlapping pins exhaust the optional allowance, exact request scans work.
+func shareSegmentRequests(s segmentRequests) segmentRequests {
+	n := int64(cap(s.entries))
+	if liveRequestEntries.Add(n) > maxLiveRequestEntries {
+		liveRequestEntries.Add(-n)
+		return segmentRequests{}
+	}
+	n = int64(cap(s.cache))
+	if liveCachedRequests.Add(n) > maxLiveCachedRequests {
+		liveCachedRequests.Add(-n)
+		s.cache = nil
+	}
+	return s
 }

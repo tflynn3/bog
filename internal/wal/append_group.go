@@ -1,12 +1,16 @@
 package wal
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"math"
+	"os"
+	"runtime/trace"
+	"syscall"
 )
 
 func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
@@ -54,8 +58,9 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 			f := &prepared[i]
 			var err error
 			if req.options.events && req.options.projector.MappingIdentity() == events.projector.MappingIdentity() {
-				err = events.write(f, req.postings)
+				err = events.writePrepared(f, req.postings)
 			} else {
+				f.eventIPs = eventIPSummary{}
 				err = events.index(f, req.payload, req.rows)
 			}
 			if err != nil {
@@ -85,25 +90,16 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 			}
 		}
 	}
-	if err := l.f.Sync(); err != nil {
-		return "wal_sync", l.rollback(err)
+	if digest != nil {
+		a.CommittedEnd, a.CommittedOrdinal = next, ordinal
+		var sum [32]byte
+		a.SuffixSHA256 = hex.EncodeToString(digest.Sum(sum[:0]))
 	}
-	if l.root != nil {
-		var operation string
-		var err error
-		if digest != nil {
-			a.CommittedEnd, a.CommittedOrdinal = next, ordinal
-			a.SuffixSHA256 = hex.EncodeToString(digest.Sum(nil))
-			operation, err = l.selectAuthority(a)
-		} else {
-			operation, err = l.commit(next)
+	if operation, err := l.commitGroup(a, next); err != nil {
+		if !errors.Is(err, ErrUncertain) {
+			err = l.rollback(err)
 		}
-		if err != nil {
-			if !errors.Is(err, ErrUncertain) {
-				err = l.rollback(err)
-			}
-			return operation, err
-		}
+		return operation, err
 	}
 	if l.s != nil {
 		for _, req := range group {
@@ -134,6 +130,59 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	return "commit", nil
 }
 
+func (l *Log) syncGroupWAL() error {
+	region := trace.StartRegion(context.Background(), "wal.sync")
+	defer region.End()
+	if f, ok := l.f.(*os.File); ok {
+		// Appends need durable data and file size. Directory entries are
+		// synced when installed, and later metadata changes are immaterial.
+		for {
+			err := syscall.Fdatasync(int(f.Fd()))
+			if err != syscall.EINTR {
+				return err
+			}
+		}
+	}
+	return l.f.Sync()
+}
+
+// The staged marker and WAL can be synced independently. The staged name is
+// ignored by recovery. Only rename it after both syncs have completed, then
+// sync the directory before acknowledging the group.
+func (l *Log) commitGroup(a Authority, offset int64) (string, error) {
+	if l.root == nil {
+		return "wal_sync", l.syncGroupWAL()
+	}
+	target := markerName
+	marker := commitMarker(offset)
+	data := marker[:]
+	if a.Version != 0 {
+		var err error
+		data, err = encodeAuthority(a)
+		if err != nil {
+			return "authority_preparation", err
+		}
+		target = AuthorityName
+	}
+	synced := make(chan error, 1)
+	go func() { synced <- l.syncGroupWAL() }()
+	stage := trace.StartRegion(context.Background(), "wal.authority-stage")
+	name, stageErr := l.writeStaged(markerStagePrefix, data)
+	stage.End()
+	if syncErr := <-synced; syncErr != nil {
+		if name != "" {
+			stageErr = errors.Join(stageErr, l.removeStage(name))
+		}
+		return "wal_sync", errors.Join(syncErr, stageErr)
+	}
+	if stageErr != nil {
+		return "marker_preparation", stageErr
+	}
+	region := trace.StartRegion(context.Background(), "wal.authority-select")
+	defer region.End()
+	return l.installCommitRecord(name, target)
+}
+
 func (l *Log) rollback(cause error) error {
 	if err := l.f.Truncate(l.offset); err != nil {
 		return errors.Join(ErrUncertain, cause, fmt.Errorf("truncate WAL: %w", err))
@@ -145,4 +194,25 @@ func (l *Log) rollback(cause error) error {
 		return errors.Join(ErrUncertain, cause, fmt.Errorf("seek truncated WAL: %w", err))
 	}
 	return cause
+}
+
+func (w *eventTailWriter) writePrepared(f *Frame, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	w.dirty = true
+	n, err := w.tail.file.WriteAt(data, w.next)
+	if err != nil {
+		cause := fmt.Errorf("write WAL event postings: %w", err)
+		if errors.Is(err, syscall.ENOSPC) {
+			return eventSpoolNoSpace{cause}
+		}
+		return cause
+	}
+	if n != len(data) {
+		return io.ErrShortWrite
+	}
+	f.eventBase, f.eventCount = w.next, n/walEventPostingSize
+	w.next += int64(n)
+	return nil
 }

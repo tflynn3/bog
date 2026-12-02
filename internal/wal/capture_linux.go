@@ -96,6 +96,7 @@ type captureLease struct {
 	boundary captureBoundary
 	frames   []Frame
 	events   *eventTail
+	eventEnd int64
 	bounds   frameBounds
 	times    frameTimeIndex
 	released bool // protected by file.mu
@@ -149,8 +150,15 @@ func (l *Log) captureLocked() *Capture {
 	f.refs++
 	events := f.events
 	events.retain()
+	var eventEnd int64
+	if events != nil {
+		eventEnd = events.end
+	}
 	f.mu.Unlock()
-	return &Capture{lease: &captureLease{file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds, times: f.times, events: events}}
+	return &Capture{lease: &captureLease{
+		file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds, times: f.times,
+		events: events, eventEnd: eventEnd,
+	}}
 }
 
 // Cutoff locates an exact whole-frame boundary in the captured tail.
@@ -162,6 +170,18 @@ func (c *Capture) Cutoff(ordinal uint64) (int64, bool) {
 		return 0, false
 	}
 	return c.lease.frames[i].End, true
+}
+
+// CheckpointOrdinal returns the newest whole frame ending by offset. If
+// even the first uncovered frame is larger, it returns that frame's end.
+func (c *Capture) CheckpointOrdinal(covered, offset int64) uint64 {
+	frames := c.lease.frames
+	first := sort.Search(len(frames), func(i int) bool { return frames[i].End > covered })
+	if first == len(frames) {
+		return c.NextOrdinal()
+	}
+	last := sort.Search(len(frames), func(i int) bool { return frames[i].End > offset })
+	return frames[max(first, last-1)].NextOrdinal
 }
 
 func (c *Capture) framesInRange(start, end time.Time, work *store.QueryWork) ([]Frame, error) {

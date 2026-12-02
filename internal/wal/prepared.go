@@ -1,11 +1,13 @@
 package wal
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"hash/maphash"
 	"time"
 
 	"bog/internal/ingest"
@@ -16,6 +18,11 @@ import (
 // use the WAL owner's single-frame scratch, as do stale mapping preparations.
 const maxPreparedPostings = 4096
 
+// A large frame can spend more time constructing disposable byte-gram
+// summaries than validating rows. During concurrent ingest, favor smaller
+// summaries and use the existing exact, time-pruned scan for larger frames.
+const maxContendedGramRows = 256
+
 var errPreparedPostingsLimit = errors.New("WAL prepared posting limit")
 
 // Preparation needs no file, tail pin, offset, or global ordinal. Only the
@@ -25,12 +32,13 @@ type preparedBatch struct {
 	rows     []store.Row
 	header   [frameHeader]byte
 	frame    Frame
-	postings []ingest.Posting
+	postings []byte
 	options  prepareOptions
 }
 
 type prepareOptions struct {
 	search, events bool
+	contended      bool
 	projector      *ingest.EventProjector
 }
 
@@ -39,6 +47,7 @@ func (l *Log) prepareOptions() prepareOptions {
 	var opts prepareOptions
 	if tail := l.captures; tail != nil {
 		opts.search = tail.search != nil
+		opts.contended = l.appendPeak > 1
 		opts.events = tail.events != nil
 		opts.projector = l.projector
 	}
@@ -100,20 +109,32 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 	binary.LittleEndian.PutUint32(batch.header[8:], crc32.Checksum(batch.payload, table))
 	binary.LittleEndian.PutUint32(batch.header[12:], crc32.Checksum(batch.header[:12], table))
 	if batch.options.events {
-		var err error
-		batch.postings, f.eventRowBytes, err = collectFramePostings(nil, batch.options.projector, nil, batch.payload, batch.rows, f.NextOrdinal, maxPreparedPostings)
-		if err == errPreparedPostingsLimit {
+		postings, rowBytes, err := collectFramePostings(nil, batch.options.projector, nil, batch.payload, batch.rows, f.NextOrdinal, maxPreparedPostings)
+		switch {
+		case err == errPreparedPostingsLimit:
 			batch.options.events = false
-		} else if err != nil {
+		case err != nil:
 			return preparedBatch{}, err
+		case len(postings) > 0:
+			var encoded bytes.Buffer
+			encoded.Grow(len(postings) * walEventPostingSize)
+			if err := writeFrameEventPostings(&encoded, f, postings); err != nil {
+				return preparedBatch{}, err
+			}
+			batch.postings, f.eventRowBytes = encoded.Bytes(), rowBytes
 		}
 	}
 	if batch.options.search {
-		f.search = reserveFrameSearch()
+		if !batch.options.contended || len(batch.rows) <= maxContendedGramRows {
+			f.search = reserveFrameSearch()
+		}
 		requests := newRequestFrameBuilder(batch.payload)
 		complete := true
+		var grams gramChunkCache
 		for i, row := range batch.rows {
-			f.search.addLine(row.Line)
+			if f.search != nil {
+				grams.add(f.search, row.Line)
+			}
 			complete = complete && requests.add(i, row)
 		}
 		if complete {
@@ -127,4 +148,28 @@ func (b *preparedBatch) release() {
 	b.frame.search.release()
 	b.frame.requests.release()
 	*b = preparedBatch{}
+}
+
+// Long runs of common text produce the same bitmap bits. Skip exact duplicate
+// chunks within a frame. Eight bytes of overlap cover every indexed window,
+// including those that cross a chunk boundary. Collisions only cost work.
+type gramChunkCache [512]string
+
+var gramChunkSeed = maphash.MakeSeed()
+
+func (c *gramChunkCache) add(summary *frameSearchSummary, line string) {
+	const size, overlap = 32, 8
+	for len(line) > overlap {
+		chunk := line[:min(size, len(line))]
+		slot := maphash.String(gramChunkSeed, chunk) % uint64(len(c))
+		if c[slot] != chunk {
+			c[slot] = chunk
+			summary.addLine(chunk)
+		}
+		if len(line) <= size {
+			return
+		}
+		line = line[size-overlap:]
+	}
+	summary.addLine(line)
 }

@@ -89,18 +89,22 @@ func (p *publication) validateViewGeneration(ctx context.Context, view RecoveryV
 	if err := validateManifestBlocks(ctx, *m, view.OpenSegment, nil); err != nil {
 		return nil, err
 	}
+	return m, p.verifyViewSegments(ctx, m)
+}
+
+func (p *publication) verifyViewSegments(ctx context.Context, m *Manifest) error {
 	// Ensure the immutable files referenced by the successor are present in
 	// the owned directory, even when the view opens them through another pin.
 	var scratch [32 << 10]byte
 	for _, s := range m.Segments {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		if err := verifyPreviousSegment(p.dir, s, &scratch); err != nil {
-			return nil, fmt.Errorf("%w: validate installed segment %s: %w", ErrIntegrity, s.Name, err)
+			return fmt.Errorf("%w: validate installed segment %s: %w", ErrIntegrity, s.Name, err)
 		}
 	}
-	return m, nil
+	return nil
 }
 
 func checkViewPoint(point RecoveryPoint, maxBytes uint64) error {
@@ -119,7 +123,12 @@ func checkViewPoint(point RecoveryPoint, maxBytes uint64) error {
 // to visit ends at cutoff. Splitting the decoder there enforces a whole frame
 // boundary and lets the owner bind the remainder when selecting the successor.
 func scanView(ctx context.Context, view RecoveryView, point RecoveryPoint, cutoff int64, ordinal uint64,
-	visit func(uint64, []store.Row) error) (consumed, remaining [32]byte, err error) {
+	visit func(uint64, []store.Row) error) ([32]byte, [32]byte, error) {
+	return scanViewSuffix(ctx, view, point, cutoff, ordinal, visit, false)
+}
+
+func scanViewSuffix(ctx context.Context, view RecoveryView, point RecoveryPoint, cutoff int64, ordinal uint64,
+	visit func(uint64, []store.Row) error, validateRemainderAtSelection bool) (consumed, remaining [32]byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return consumed, remaining, err
 	}
@@ -149,7 +158,15 @@ func scanView(ctx context.Context, view RecoveryView, point RecoveryPoint, cutof
 	}
 	consumed = [32]byte(part.Sum(nil))
 	part.Reset()
-	if err := replay(cutoff, point.CommittedEnd, nil); err != nil {
+	if validateRemainderAtSelection {
+		// The live owner checks the remaining frame digests and ordinal
+		// boundaries while preparing the replacement. Hash the exact
+		// captured bytes here to bind the prepared suffix to this attempt.
+		if _, err := io.CopyN(io.Discard, source, point.CommittedEnd-cutoff); err != nil {
+			return consumed, remaining, err
+		}
+		next = point.CommittedOrdinal
+	} else if err := replay(cutoff, point.CommittedEnd, nil); err != nil {
 		return consumed, remaining, err
 	}
 	if err := requireEnd(in); err != nil {
@@ -175,7 +192,21 @@ var ErrSelectionUnchanged = errors.New("checkpoint selector left authority uncha
 // RecoverRecoveryView resolves uncertain selection or interrupted cleanup.
 // A returned manifest means selection succeeded, even if cleanup failed.
 func (p *Publisher) PublishRecoveryView(ctx context.Context, view RecoveryView, cutoff int64, ordinal uint64,
-	selectSuccessor func(context.Context, RecoveryPoint) error) (_ *Manifest, err error) {
+	selectSuccessor func(context.Context, RecoveryPoint) error) (*Manifest, error) {
+	return p.publishRecoveryView(ctx, view, cutoff, ordinal, selectSuccessor, false)
+}
+
+// PublishPreparedRecoveryView is for a live, pinned catalog. The selector
+// must validate and pin the installed generation, and verify the captured
+// suffix frame boundaries and ordinals before changing authority. The
+// predecessor's immutable files are still checked against its manifest.
+func (p *Publisher) PublishPreparedRecoveryView(ctx context.Context, view RecoveryView, cutoff int64, ordinal uint64,
+	selectSuccessor func(context.Context, RecoveryPoint) error) (*Manifest, error) {
+	return p.publishRecoveryView(ctx, view, cutoff, ordinal, selectSuccessor, true)
+}
+
+func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, cutoff int64, ordinal uint64,
+	selectSuccessor func(context.Context, RecoveryPoint) error, prepared bool) (_ *Manifest, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -205,7 +236,15 @@ func (p *Publisher) PublishRecoveryView(ctx context.Context, view RecoveryView, 
 	if err := CheckPublication(p.dir); err != nil {
 		return nil, err
 	}
-	old, err := pub.validateViewGeneration(ctx, view, point)
+	var old *Manifest
+	if prepared {
+		old, err = readViewManifest(ctx, view, point)
+		if err == nil {
+			err = pub.verifyViewSegments(ctx, old)
+		}
+	} else {
+		old, err = pub.validateViewGeneration(ctx, view, point)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -214,9 +253,10 @@ func (p *Publisher) PublishRecoveryView(ctx context.Context, view RecoveryView, 
 	successor := RecoveryPoint{CoveredOffset: cutoff, NextOrdinal: ordinal, CommittedEnd: point.CommittedEnd,
 		CommittedOrdinal: point.CommittedOrdinal}
 	pub.stage = &p.stage
+	pub.selectionValidatesBlocks = prepared
 	pub.dictionary, pub.packed = p.dictionary, p.packed
 	return pub.publishGeneration(ctx, m, &ordinal, func(visit func(uint64, []store.Row) error) error {
-		consumed, remaining, err := scanView(ctx, view, point, cutoff, ordinal, visit)
+		consumed, remaining, err := scanViewSuffix(ctx, view, point, cutoff, ordinal, visit, prepared)
 		m.Advance.ConsumedSHA256 = hex.EncodeToString(consumed[:])
 		successor.SuffixSHA256 = remaining
 		return err

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/trace"
 	"syscall"
 	"time"
 
@@ -22,9 +23,9 @@ type compactionJob struct {
 
 var errCompactionUnavailable = errors.New("compaction unavailable")
 
-const maintenanceInterval = 250 * time.Millisecond
+const maintenanceInterval = 50 * time.Millisecond
 const maintenanceIdleInterval = 2 * time.Second
-const maintenanceBurstGrace = time.Second
+const maintenanceBurstGrace = 50 * time.Millisecond
 
 // idleObservation belongs exclusively to the maintenance worker.
 type idleObservation struct {
@@ -185,7 +186,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 		s.fatal <- fmt.Errorf("retained authority requires recovery: %w", err)
 		return false
 	}
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && !errors.Is(err, wal.ErrReplacementStale) && !errors.Is(err, wal.ErrReplacementDelta) {
 		log.Printf("advance retained history: %v", err)
 	}
 	return true
@@ -217,6 +218,14 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		c.CommittedEnd()-covered < 2*checkpointBytes && c.FrameCount() < checkpointFrames
 	threshold := idle.thresholdDue(now, checkpointDue(c, covered), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
+	if threshold && last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval {
+		// Bound the first publication's encoding latency during sustained
+		// intake, then grow the cutoff as the remaining tail grows.
+		size := c.CommittedEnd() - covered
+		if size < wal.MaxTailBytes/2 {
+			cutoff = c.CheckpointOrdinal(covered, covered+max(8<<20, size/4))
+		}
+	}
 	if err := c.Release(); err != nil {
 		log.Printf("release WAL maintenance observation: %v", err)
 	}
@@ -278,11 +287,11 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	// so a status poll and overlapping ingest can observe admitted work.
 	selectAt := time.Now().Add(job.delay)
 	var closeErr error
-	published, err := s.publisher.PublishRecoveryView(ctx, &view.recoveryView, cutoff, job.cutoff,
+	published, err := s.publisher.PublishPreparedRecoveryView(ctx, &view.recoveryView, cutoff, job.cutoff,
 		func(ctx context.Context, point checkpoint.RecoveryPoint) error {
 			pruneUnselectedIndexes = true
 			installed := false
-			err := ticket.WithPreparedSelected(ctx, s.dir, point.Generation, func(pin func() error, install func() history.Generation) error {
+			err := ticket.WithPreparedSuccessor(ctx, s.dir, point.Generation, func(pin func() error, install func() history.Generation) (err error) {
 				if remaining := time.Until(selectAt); remaining > 0 {
 					timer := time.NewTimer(remaining)
 					defer timer.Stop()
@@ -301,25 +310,26 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 				if view.name != ordinaryManifest {
 					predecessor = hex.EncodeToString(view.point.Generation[:])
 				}
-				replacement := s.wal.BeginReplacement()
-				defer replacement.Close()
-				// Readers keep pinning the predecessor through tail staging
-				// and sync. The lock covers the paired in-memory handoff.
-				tail, err := replacement.SelectWithPublication(ctx, a, predecessor, pin, s.mu.Lock)
-				if tail.Drained == nil {
-					if err == nil {
-						err = fmt.Errorf("%w: replacement did not return the predecessor", wal.ErrUncertain)
-						s.wal.Fence(err)
+				if predecessor != "" {
+					if err := pin(); err != nil {
+						return err
 					}
+					pin = nil
+				}
+				prepared, err := s.wal.PrepareReplacement(ctx, a, predecessor)
+				if err != nil {
 					return err
 				}
-				defer s.mu.Unlock()
-				old := retiredGeneration{s.current, s.manifest, tail, s.manifest == ordinaryManifest}
-				s.current, s.manifest = install(), checkpoint.GenerationManifestName(point.Generation)
-				s.retired = append(s.retired, old)
-				s.ordinal = sequence
-				s.running, s.failed = false, nil
-				installed = true
+				defer func() { err = errors.Join(err, prepared.Close()) }()
+				for attempts := 0; ; attempts++ {
+					installed, err = s.publishPreparedCheckpoint(ctx, prepared, pin, install, point, sequence)
+					if !errors.Is(err, wal.ErrReplacementDelta) || attempts == 2 {
+						break
+					}
+					if err = prepared.CatchUp(ctx); err != nil {
+						break
+					}
+				}
 				return err
 			})
 			if installed {
@@ -339,6 +349,30 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 		pruneUnselectedIndexes = false
 	}
 	return errors.Join(err, closeErr)
+}
+
+func (s *retained) publishPreparedCheckpoint(ctx context.Context, prepared *wal.PreparedReplacement,
+	pin func() error, install func() history.Generation, point checkpoint.RecoveryPoint, sequence uint64,
+) (bool, error) {
+	replacement := s.wal.BeginReplacement()
+	defer replacement.Close()
+	region := trace.StartRegion(ctx, "checkpoint.writer-fence")
+	defer region.End()
+	tail, err := replacement.SelectPrepared(ctx, prepared, pin, s.mu.Lock)
+	if tail.Drained == nil {
+		if err == nil {
+			err = fmt.Errorf("%w: replacement did not return the predecessor", wal.ErrUncertain)
+			s.wal.Fence(err)
+		}
+		return false, err
+	}
+	defer s.mu.Unlock()
+	old := retiredGeneration{s.current, s.manifest, tail, s.manifest == ordinaryManifest}
+	s.current, s.manifest = install(), checkpoint.GenerationManifestName(point.Generation)
+	s.retired = append(s.retired, old)
+	s.ordinal = sequence
+	s.running, s.failed = false, nil
+	return true, err
 }
 
 func drained(ch <-chan struct{}) bool {

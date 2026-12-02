@@ -40,6 +40,7 @@ type Log struct {
 	cond       *sync.Cond
 	queue      []*appendRequest
 	preparing  int
+	replacing  bool
 	groupWake  chan struct{}
 	appendPeak int
 	committing int
@@ -102,7 +103,7 @@ func (l *Log) Close() error {
 	l.wakeGroup()
 	l.closeLive(io.EOF)
 	l.cond.Broadcast()
-	for l.running || l.preparing != 0 {
+	for l.running || l.preparing != 0 || l.replacing {
 		l.cond.Wait()
 	}
 	l.mu.Unlock()

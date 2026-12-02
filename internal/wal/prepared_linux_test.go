@@ -239,3 +239,50 @@ func TestPreparedPostingLimitFallsBackToOwner(t *testing.T) {
 		t.Fatal("owner omitted rows or postings from a dense batch")
 	}
 }
+
+func TestContendedPreparationUsesExactScanForLargeFrame(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	var payload []byte
+	for i := range maxContendedGramRows + 1 {
+		payload = fmt.Appendf(payload, "{\"ts\":\"%s\",\"line\":\"row-%03d\"}\n",
+			start.Add(time.Duration(i)*time.Millisecond).Format(time.RFC3339Nano), i)
+	}
+	validated, err := store.DecodeValidatedBatch(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	free, err := l.beginPreparation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, err := l.beginPreparation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, prepErr := l.prepareValidatedBatch(validated, busy)
+	uncontended, checkErr := l.prepareValidatedBatch(validated, free)
+	defer uncontended.release()
+	abandoned := errors.New("test released preparation slot")
+	if err := l.finishPreparation(preparedBatch{}, abandoned); !errors.Is(err, abandoned) {
+		t.Error(err)
+	}
+	if err := l.finishPreparation(batch, prepErr); err != nil {
+		t.Fatal(err)
+	}
+	c := mustCapture(t, l)
+	if checkErr != nil || uncontended.frame.search == nil || c.lease.frames[0].search != nil {
+		t.Fatalf("expected optional bitmap only for the uncontended batch: %v", checkErr)
+	}
+	var got []store.Row
+	err = c.ScanLiteral(t.Context(), start, start.Add(time.Second), "row-256", nil, nil, func(ordinal uint64, row store.Row) error {
+		if ordinal != 256 {
+			t.Errorf("match ordinal = %d, want 256", ordinal)
+		}
+		got = append(got, row)
+		return nil
+	})
+	if err != nil || !slices.Equal(got, validated.Rows()[256:257]) {
+		t.Fatalf("exact fallback = %v, %v", got, err)
+	}
+}

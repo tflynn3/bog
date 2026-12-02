@@ -19,6 +19,7 @@ type packedEncoder struct {
 	z       *zstd.Encoder
 	encoded []byte
 	writer  typedRestartWriter
+	plan    typedBlockPlan
 }
 
 type packedCandidate struct {
@@ -28,6 +29,52 @@ type packedCandidate struct {
 type packedValue struct {
 	value uint64
 	upper uint16
+}
+
+// The dictionary pass caches its parsed rows for the restart writer, including
+// retries at a smaller restart target. Larger blocks fall back to parsing
+// once the bounded cache fills.
+type typedBlockPlan struct {
+	rows   []typedRowPlan
+	values []packedValue
+}
+
+type typedRowPlan struct {
+	candidate *packedCandidate
+	start     int
+	count     int
+}
+
+const (
+	maxTypedPlanRows   = 24 << 10
+	maxTypedPlanValues = 192 << 10
+)
+
+func (p *typedBlockPlan) reset() {
+	clear(p.rows)
+	p.rows = p.rows[:0]
+	p.values = p.values[:0]
+}
+
+func (p *typedBlockPlan) add(i int, candidate *packedCandidate, values []packedValue) {
+	if candidate == nil {
+		values = nil
+	}
+	if len(p.rows) != i || i == maxTypedPlanRows || len(p.values)+len(values) > maxTypedPlanValues {
+		return
+	}
+	if len(p.rows) == cap(p.rows) {
+		next := make([]typedRowPlan, len(p.rows), min(maxTypedPlanRows, max(64, 2*cap(p.rows))))
+		copy(next, p.rows)
+		p.rows = next
+	}
+	if len(p.values)+len(values) > cap(p.values) {
+		next := make([]packedValue, len(p.values), min(maxTypedPlanValues, max(256, 2*cap(p.values))))
+		copy(next, p.values)
+		p.values = next
+	}
+	p.rows = append(p.rows, typedRowPlan{candidate, len(p.values), len(values)})
+	p.values = append(p.values, values...)
 }
 
 // typedShape recognizes canonical IPv4 and spans of decimal and hex digits.
@@ -172,7 +219,9 @@ func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size
 	if len(rows) < 16 {
 		return nil, nil
 	}
-	ids, templates, groups, dict, err := typedDictionary(ctx, rows, version == groupedBlockVersion)
+	e.plan.reset()
+	defer e.plan.reset()
+	ids, templates, groups, dict, err := typedDictionary(ctx, rows, version == groupedBlockVersion, &e.plan)
 	if err != nil {
 		return nil, err
 	}
@@ -200,14 +249,14 @@ func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size
 			// conservative limit if the encoded columns exceed 32 KiB.
 			target *= 4
 		}
-		chunk, count := e.writer.encode(rows[at:], ids, templates, groups, plain[:0], target, version == groupedBlockVersion)
+		chunk, count := e.writer.encode(rows[at:], at, &e.plan, ids, templates, groups, plain[:0], target, version == groupedBlockVersion)
 		if len(chunk) > packedRestartBytes && version == groupedBlockVersion {
 			// Scale the estimate to the observed density, then guarantee
 			// progress with the worst-case budget if the trial still fails.
 			target = max(packedRestartBytes, target*packedRestartBytes/len(chunk)*9/10)
-			chunk, count = e.writer.encode(rows[at:], ids, templates, groups, chunk[:0], target, true)
+			chunk, count = e.writer.encode(rows[at:], at, &e.plan, ids, templates, groups, chunk[:0], target, true)
 			if len(chunk) > packedRestartBytes {
-				chunk, count = e.writer.encode(rows[at:], ids, templates, groups, chunk[:0], packedRestartBytes, true)
+				chunk, count = e.writer.encode(rows[at:], at, &e.plan, ids, templates, groups, chunk[:0], packedRestartBytes, true)
 			}
 		}
 		if count == 0 || len(chunk) > packedRestartBytes {
@@ -238,7 +287,7 @@ func (e *packedEncoder) compress(b []byte) []byte {
 	return b
 }
 
-func typedDictionary(ctx context.Context, rows []BlockRow, grouped bool) (map[string]*packedCandidate, []string, []uint16, []byte, error) {
+func typedDictionary(ctx context.Context, rows []BlockRow, grouped bool, plan *typedBlockPlan) (map[string]*packedCandidate, []string, []uint16, []byte, error) {
 	ids := make(map[string]*packedCandidate)
 	var shape [2048]byte
 	var values [packedSlots]packedValue
@@ -249,16 +298,19 @@ func typedDictionary(ctx context.Context, rows []BlockRow, grouped bool) (map[st
 				return nil, nil, nil, nil, err
 			}
 		}
-		key, _, ok := typedShape(row.Row.Line, shape[:0], &values)
-		if !ok {
-			continue
+		key, slots, ok := typedShape(row.Row.Line, shape[:0], &values)
+		var c *packedCandidate
+		if ok {
+			c = ids[string(key)]
+			if c != nil {
+				c.count++
+			} else if len(ids) < packedCandidateLimit && keyBytes+len(key) <= packedCandidateBytes {
+				c = &packedCandidate{count: 1}
+				ids[string(key)] = c
+				keyBytes += len(key)
+			}
 		}
-		if c := ids[string(key)]; c != nil {
-			c.count++
-		} else if len(ids) < packedCandidateLimit && keyBytes+len(key) <= packedCandidateBytes {
-			ids[string(key)] = &packedCandidate{count: 1}
-			keyBytes += len(key)
-		}
+		plan.add(i, c, values[:slots])
 	}
 	shapes := make([]string, 0, len(ids))
 	for key, candidate := range ids {
@@ -352,7 +404,7 @@ type typedRestartWriter struct {
 	lane     []byte
 }
 
-func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandidate, templates []string, layout []uint16, chunk []byte, target int, grouped bool) ([]byte, int) {
+func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBlockPlan, ids map[string]*packedCandidate, templates []string, layout []uint16, chunk []byte, target int, grouped bool) ([]byte, int) {
 	clear(w.groups[:])
 	w.values, w.meta = w.values[:0], w.meta[:0]
 	for i := range w.metadata {
@@ -363,13 +415,23 @@ func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandi
 	var sec, nano int64
 	var ordinal uint64
 	size, count, lanes, groups := 14, 0, 0, 0
-	for _, row := range rows[:min(len(rows), packedRestartRows)] {
+	for i, row := range rows[:min(len(rows), packedRestartRows)] {
 		line := row.Row.Line
-		key, slots, ok := typedShape(line, shape[:0], &values)
-		id := 0
-		if ok {
-			if c := ids[string(key)]; c != nil {
-				id = c.id
+		id, slots := 0, 0
+		var parsed []packedValue
+		if at := firstRow + i; at < len(plan.rows) {
+			p := plan.rows[at]
+			if p.candidate != nil {
+				id, slots = p.candidate.id, p.count
+				parsed = plan.values[p.start : p.start+p.count]
+			}
+		} else {
+			key, count, ok := typedShape(line, shape[:0], &values)
+			if ok {
+				if c := ids[string(key)]; c != nil {
+					id, slots = c.id, count
+					parsed = values[:count]
+				}
 			}
 		}
 		nextSec, nextNano := row.Row.TS.Unix(), int64(row.Row.TS.Nanosecond())
@@ -416,7 +478,7 @@ func (w *typedRestartWriter) encode(rows []BlockRow, ids map[string]*packedCandi
 			}
 			g.last = link
 			if id != 0 {
-				w.values = append(w.values, values[:slots]...)
+				w.values = append(w.values, parsed...)
 			}
 		}
 		size += growth

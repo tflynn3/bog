@@ -38,14 +38,14 @@ func reuseSuffix(ctx context.Context, input io.ReaderAt, a Authority, source *ca
 		return nil, errors.New("copied WAL suffix ordinal mismatch")
 	}
 	if events != nil {
-		if err := copySuffixPostings(ctx, frames, source.events, events, buffer); err != nil {
+		if err := copySuffixPostings(ctx, frames, source, events, buffer); err != nil {
 			return nil, err
 		}
 	}
 	return frames, nil
 }
 
-func copySuffixPostings(ctx context.Context, frames []Frame, source *eventTail, events *eventTailWriter, buffer []byte) error {
+func copySuffixPostings(ctx context.Context, frames []Frame, source *captureLease, events *eventTailWriter, buffer []byte) error {
 	var start, end int64
 	for i := range frames {
 		f := &frames[i]
@@ -58,22 +58,22 @@ func copySuffixPostings(ctx context.Context, frames []Frame, source *eventTail, 
 		if f.eventBase != end {
 			return errors.New("committed suffix postings are discontinuous")
 		}
-		f.eventBase -= start
+		f.eventBase += events.next - start
 		end += int64(f.eventCount) * walEventPostingSize
 	}
 	if end == start {
 		return nil
 	}
-	if source == nil || end != source.end {
-		return errors.New("committed suffix postings do not reach the spool boundary")
+	if source.events == nil || end > source.eventEnd {
+		return errors.New("committed suffix postings exceed the captured spool")
 	}
-	dst := &eventTailOffset{file: events.tail.file}
+	dst := &eventTailOffset{file: events.tail.file, next: events.next}
 	for pos := start; pos < end; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		size := min(end-pos, 1<<20)
-		written, err := io.CopyBuffer(dst, io.NewSectionReader(source.file, pos, size), buffer)
+		written, err := io.CopyBuffer(dst, io.NewSectionReader(source.events.file, pos, size), buffer)
 		if err != nil {
 			return fmt.Errorf("copy WAL suffix postings: %w", err)
 		}

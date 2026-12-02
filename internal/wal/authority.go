@@ -175,18 +175,23 @@ func (l *Log) selectAuthority(a Authority) (string, error) {
 }
 
 func (l *Log) selectAuthorityWithPrepare(a Authority, prepare func() error) (string, error) {
-	if err := a.validate(); err != nil {
-		return "authority_preparation", err
-	}
-	p, err := json.Marshal(a)
-	if err != nil {
-		return "authority_preparation", err
-	}
-	data, err := json.Marshal(authorityEnvelope{p, fmt.Sprintf("%x", sha256.Sum256(p))})
+	data, err := encodeAuthority(a)
 	if err != nil {
 		return "authority_preparation", err
 	}
 	return l.commitRecordWithPrepare(AuthorityName, data, prepare)
+}
+
+func encodeAuthority(a Authority) ([]byte, error) {
+	if err := a.validate(); err != nil {
+		return nil, err
+	}
+	p, err := json.Marshal(a)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(p)
+	return json.Marshal(authorityEnvelope{p, hex.EncodeToString(sum[:])})
 }
 
 // OpenSelected validates the exact selected tail before any suffix truncation.
@@ -387,7 +392,6 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 			err = errors.Join(err, l.removeStage(a.Tail), l.dir.Sync())
 		}
 	}()
-	size := a.CommittedEnd - a.TailBase
 	if verifiedEnd < a.CoveredOffset || verifiedEnd > a.CommittedEnd {
 		return RetiredTail{}, errors.New("invalid verified suffix end")
 	}
@@ -482,32 +486,42 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 	if err := l.dir.Sync(); err != nil {
 		return RetiredTail{}, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := l.installTailAuthority(ctx, a, guard, prepare); err != nil {
 		return RetiredTail{}, err
 	}
-	if _, err := l.selectAuthorityWithPrepare(a, prepare); err != nil {
-		return RetiredTail{}, err
-	}
-	if guard != "" {
-		if err := renameNoReplace(l.dir, guard, authorityRequired); err != nil {
-			return RetiredTail{}, errors.Join(ErrUncertain, err)
-		}
-		if err := l.dir.Sync(); err != nil {
-			return RetiredTail{}, errors.Join(ErrUncertain, err)
-		}
-	}
-
 	if beforePublish != nil {
 		beforePublish()
 	}
+	reader.search = search
+	installed = true
+	return l.publishTail(a, f, reader, sum, frames, bounds)
+}
+
+func (l *Log) installTailAuthority(ctx context.Context, a Authority, guard string, prepare func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := l.selectAuthorityWithPrepare(a, prepare); err != nil {
+		return err
+	}
+	if guard != "" {
+		if err := renameNoReplace(l.dir, guard, authorityRequired); err != nil {
+			return errors.Join(ErrUncertain, err)
+		}
+		if err := l.dir.Sync(); err != nil {
+			return errors.Join(ErrUncertain, err)
+		}
+	}
+	return nil
+}
+
+func (l *Log) publishTail(a Authority, f *os.File, reader *captureFile, sum hash.Cloner, frames []Frame, bounds frameBounds) (RetiredTail, error) {
 	l.mu.Lock()
 	old, oldReader, oldName := l.f, l.captures, l.authority.Tail
-	reader.search = search
 	l.f, l.captures, l.authority, l.suffix = f, reader, a, sum
-	l.offset, l.frames, l.bounds = size, frames, bounds
+	l.offset, l.frames, l.bounds = a.CommittedEnd-a.TailBase, frames, bounds
 	l.committed = captureBoundary{a.CommittedEnd, a.CommittedOrdinal}
 	l.mu.Unlock()
-	installed = true
 	if old == nil {
 		return RetiredTail{}, nil
 	}

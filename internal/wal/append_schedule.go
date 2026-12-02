@@ -1,8 +1,10 @@
 package wal
 
 import (
+	"context"
 	"errors"
 	"os"
+	"runtime/trace"
 	"time"
 
 	"bog/internal/store"
@@ -10,7 +12,8 @@ import (
 
 const (
 	maxGroup    = 16
-	groupWindow = 2 * time.Millisecond
+	groupWindow = 400 * time.Microsecond
+	writerIdle  = 5 * time.Millisecond
 )
 
 type appendRequest struct {
@@ -25,7 +28,9 @@ func (l *Log) Append(payload []byte, rows []store.Row) error {
 	if err != nil {
 		return err
 	}
+	region := trace.StartRegion(context.Background(), "wal.prepare")
 	batch, err := l.prepareBatch(payload, rows, opts)
+	region.End()
 	return l.finishPreparation(batch, err)
 }
 
@@ -35,7 +40,9 @@ func (l *Log) AppendValidated(batch store.ValidatedBatch) error {
 	if err != nil {
 		return err
 	}
+	region := trace.StartRegion(context.Background(), "wal.prepare")
 	prepared, err := l.prepareValidatedBatch(batch, opts)
+	region.End()
 	return l.finishPreparation(prepared, err)
 }
 
@@ -51,7 +58,7 @@ func (l *Log) beginPreparation() (prepareOptions, error) {
 	if err := l.admissionError(); err != nil {
 		return prepareOptions{}, err
 	}
-	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= 2*groupWindow {
+	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= writerIdle {
 		l.appendPeak = 0
 	}
 	l.preparing++
@@ -105,7 +112,9 @@ func (l *Log) run() {
 			l.mu.Unlock()
 			return
 		}
+		region := trace.StartRegion(context.Background(), "wal.coalesce")
 		l.coalesce(&timer)
+		region.End()
 		l.mu.Unlock()
 
 		// Leave prepared requests available for grouping while a checkpoint
@@ -119,6 +128,9 @@ func (l *Log) run() {
 		l.cond.Broadcast()
 		l.mu.Unlock()
 
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "wal.group", "%d", len(group))
+		}
 		operation, err := l.appendGroup(group)
 		outcome := newCommitOutcome(operation, err)
 		l.mu.Lock()
@@ -182,7 +194,10 @@ func (l *Log) coalesce(timer **time.Timer) {
 }
 
 func (l *Log) shouldCoalesce() bool {
-	return l.admissionError() == nil && len(l.queue) < min(l.appendPeak, maxGroup)
+	// Four ready batches amortize the barriers. Release them immediately
+	// when no batch is actively preparing, even if earlier groups were larger.
+	return l.admissionError() == nil && len(l.queue) < min(l.appendPeak, maxGroup) &&
+		(len(l.queue) < 4 || l.preparing != 0)
 }
 
 // wakeGroup is called with mu held. A full channel already carries a wakeup.

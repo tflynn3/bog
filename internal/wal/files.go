@@ -88,12 +88,17 @@ func (l *Log) writeStaged(prefix string, data []byte) (string, error) {
 // commit runs after a WAL sync. Once rename has been attempted, the caller
 // must stop on error and let recovery determine which marker is authoritative.
 func (l *Log) commit(offset int64) (string, error) {
+	b := commitMarker(offset)
+	return l.commitRecord(markerName, b[:])
+}
+
+func commitMarker(offset int64) [markerSize]byte {
 	var b [markerSize]byte
 	copy(b[:], markerMagic)
 	binary.LittleEndian.PutUint64(b[8:16], uint64(offset))
 	binary.LittleEndian.PutUint64(b[16:], ^uint64(offset))
 
-	return l.commitRecord(markerName, b[:])
+	return b
 }
 
 func (l *Log) commitRecord(target string, data []byte) (string, error) {
@@ -110,6 +115,10 @@ func (l *Log) commitRecordWithPrepare(target string, data []byte, prepare func()
 			return "selection_preparation", errors.Join(err, l.removeStage(name))
 		}
 	}
+	return l.installCommitRecord(name, target)
+}
+
+func (l *Log) installCommitRecord(name, target string) (string, error) {
 	if err := l.root.Rename(name, target); err != nil {
 		return "marker_rename", errors.Join(ErrUncertain, err)
 	}

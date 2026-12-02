@@ -1,16 +1,25 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -242,4 +251,185 @@ func checkCheckpointProcessMemory(t *testing.T, p *child) {
 		return
 	}
 	t.Fatal("missing VmHWM in process status")
+}
+
+// This developer check keeps the payload generator and HTTP driver identical
+// when measuring the baseline and candidate on the same Linux filesystem.
+func TestSustainedCheckpointThroughput(t *testing.T) {
+	if os.Getenv("BOG_DURABLE_INGEST_CHECK") != "1" {
+		t.Skip("set BOG_DURABLE_INGEST_CHECK=1 to measure eight-writer durable ingest")
+	}
+	const seed, batch, writers = 200_000, 1000, 8
+	total := 520_000
+	if value := os.Getenv("BOG_DURABLE_INGEST_ROWS"); value != "" {
+		var err error
+		total, err = strconv.Atoi(value)
+		requireCheckpointOK(t, err)
+		if total <= seed || total%batch != 0 {
+			t.Fatal("row count must exceed the seed and contain only whole batches")
+		}
+	}
+	payloads := make([][]byte, total/batch)
+	for i := range payloads {
+		rows := make([]store.Row, batch)
+		for j := range rows {
+			rows[j] = sustainedCheckpointRow(i*batch + j)
+		}
+		payloads[i] = encodePackedJourneyBatch(rows)
+	}
+	dir := privateDataDir(t)
+	s, h := eventServer(t, dir, 1<<30)
+	s.startMaintenance(false)
+	defer s.stopMaintenance()
+	server := httptest.NewServer(h)
+	defer server.Close()
+	c := server.Client()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	defer cancel()
+
+	send := func(part [][]byte, n int) {
+		t.Helper()
+		var group sync.WaitGroup
+		for writer := range n {
+			group.Go(func() {
+				for i := writer; i < len(part); i += n {
+					req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/ingest", bytes.NewReader(part[i]))
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					res, err := c.Do(req)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					b, err := io.ReadAll(res.Body)
+					if err := errors.Join(err, res.Body.Close()); err != nil || res.StatusCode != http.StatusNoContent || len(b) != 0 {
+						t.Errorf("ingest batch %d: %d %q %v", i, res.StatusCode, b, err)
+						return
+					}
+				}
+			})
+		}
+		group.Wait()
+		if t.Failed() {
+			t.FailNow()
+		}
+	}
+	wait := func(rows uint64) {
+		t.Helper()
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for s.checkpointStatus().Rows != rows {
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+				t.Fatalf("checkpoint at %d waiting for %d", s.checkpointStatus().Rows, rows)
+			}
+		}
+	}
+	send(payloads[:seed/batch], 1)
+	wait(seed)
+	var liveRows atomic.Int64
+	var liveDone chan error
+	var stopLive context.CancelFunc
+	if os.Getenv("BOG_DURABLE_INGEST_LIVE") == "1" {
+		var liveCtx context.Context
+		liveCtx, stopLive = context.WithCancel(ctx)
+		defer stopLive()
+		req, err := http.NewRequestWithContext(liveCtx, http.MethodGet, server.URL+"/tail", nil)
+		requireCheckpointOK(t, err)
+		res, err := c.Do(req)
+		requireCheckpointOK(t, err)
+		if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "text/event-stream" {
+			t.Fatalf("tail: %d %v; close: %v", res.StatusCode, res.Header, res.Body.Close())
+		}
+		reader := bufio.NewReader(res.Body)
+		ready, err := reader.ReadString('\n')
+		if err != nil || ready != "event: ready\n" {
+			t.Fatalf("tail ready = %q %v; close: %v", ready, err, res.Body.Close())
+		}
+		liveDone = make(chan error, 1)
+		go func() {
+			scan := bufio.NewScanner(reader)
+			for scan.Scan() {
+				if bytes.HasPrefix(scan.Bytes(), []byte("data: {\"ts\"")) {
+					liveRows.Add(1)
+				}
+			}
+			liveDone <- errors.Join(scan.Err(), res.Body.Close())
+		}()
+	}
+
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	defer stopPoll()
+	advances := make(chan []uint64, 1)
+	go func() {
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		var values []uint64
+		last := uint64(seed)
+		for {
+			select {
+			case <-tick.C:
+				if rows := s.checkpointStatus().Rows; rows > last {
+					values = append(values, rows)
+					last = rows
+				}
+			case <-pollCtx.Done():
+				advances <- values
+				return
+			}
+		}
+	}()
+	start := time.Now()
+	send(payloads[seed/batch:], writers)
+	elapsed := time.Since(start)
+	stopPoll()
+	t.Logf("durable ingest %.0f rows/s in %s, checkpoint advances %v", float64(total-seed)/elapsed.Seconds(), elapsed, <-advances)
+	if liveDone != nil {
+		select {
+		case err := <-liveDone:
+			t.Logf("tail ended after %d rows: %v", liveRows.Load(), err)
+		case <-time.After(time.Second):
+			t.Logf("tail received %d rows within one second of the last ACK", liveRows.Load())
+			stopLive()
+			if err := <-liveDone; err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		}
+	}
+	wait(uint64(total))
+	t.Logf("checkpoint reached %d rows in %s", total, time.Since(start))
+	waitPackedCondition(t, ctx, func() bool {
+		allocated, classes := packedAllocation(t, dir)
+		if classes["wal"] != 0 {
+			return false
+		}
+		t.Logf("allocated %d bytes by class: %v", allocated, classes)
+		return true
+	})
+}
+
+func sustainedCheckpointRow(i int) store.Row {
+	ts := packedJourneyStart.Add(time.Duration(i) * time.Millisecond)
+	sum := sha256.Sum256(strconv.AppendInt([]byte("7.5/"), int64(i), 10))
+	b, c, d := binary.BigEndian.Uint32(sum[4:]), binary.BigEndian.Uint32(sum[8:]), binary.BigEndian.Uint32(sum[12:])
+	ip := net.IP(sum[:4]).String()
+	key := fmt.Sprintf("%08x%08x", b, c)
+	u := b % 65536
+	var line string
+	switch i % 4 {
+	case 0:
+		line = fmt.Sprintf("Jan 2 00:%02d:%02d edge sshd[%d]: %s password for u%s from %s port 2222 ssh2",
+			ts.Minute(), ts.Second(), u, [...]string{"Accepted", "Failed"}[d%2], key, ip)
+	case 1:
+		line = fmt.Sprintf("%s - - [02/Jan/2026:00:%02d:%02d +0000] \"GET /api/%d/%s HTTP/1.1\" 200 %d",
+			ip, ts.Minute(), ts.Second(), u, key, d)
+	case 2:
+		line = fmt.Sprintf("systemd[%d]: unit=svc-%s state=ready elapsed_ms=%d peer=%s", u, key, d, ip)
+	case 3:
+		line = fmt.Sprintf("dfs.DataNode: received blk_-%d from /%s:50010 pool=%s seq=%d", d, ip, key, u)
+	}
+	return store.Row{TS: ts, Line: line}
 }

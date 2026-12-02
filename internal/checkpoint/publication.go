@@ -60,11 +60,12 @@ type publicationAttempt struct {
 }
 
 type publication struct {
-	root       *os.Root
-	dir        *os.File
-	stage      *stagingAccount
-	dictionary bool
-	packed     bool
+	root                     *os.Root
+	dir                      *os.File
+	stage                    *stagingAccount
+	dictionary               bool
+	packed                   bool
+	selectionValidatesBlocks bool
 
 	segmentDirSync  func() error
 	manifestRename  func(string, string) error
@@ -329,8 +330,10 @@ func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *
 		return nil, err
 	}
 	if selectGeneration != nil {
-		if err := p.validateInstalledGeneration(ctx, id); err != nil {
-			return nil, err
+		if !p.selectionValidatesBlocks {
+			if err := p.validateInstalledGeneration(ctx, id); err != nil {
+				return nil, err
+			}
 		}
 		manifestPending = true
 		if err := selectGeneration(id); err != nil {

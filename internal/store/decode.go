@@ -174,36 +174,25 @@ func decodeRow(line []byte, ingest bool, arena *strings.Builder, clock *batchClo
 	return Row{t, text}, nil
 }
 
-// compactRow handles the usual wire form without decoding or allocating the
-// field names. Whitespace and other field orders use the general parser.
+// compactRow handles the usual compact and spaced wire forms without
+// decoding or allocating the field names.
 func compactRow(row []byte, arena *strings.Builder) (ts []byte, line string, ok bool) {
-	fields, ok := bytes.CutPrefix(row, []byte(`{"ts":"`))
-	if !ok || !bytes.HasSuffix(fields, []byte(`"}`)) {
+	stamp, raw, _, ok := encoderWireFields(row)
+	if !ok {
 		return nil, "", false
 	}
-	stamp, raw, ok := bytes.Cut(fields, []byte(`","line":`))
-	if !ok || len(raw) < 3 || raw[0] != '"' {
+	// Escaped timestamps need the general field decoder.
+	if jsonPlainPrefix(stamp) != len(stamp) {
 		return nil, "", false
 	}
-	// Leave escaped timestamps and malformed JSON to the general decoder.
-	for _, c := range stamp[jsonPlainPrefix(stamp):] {
-		if c == '"' || c == '\\' || c < ' ' {
+	value := raw[1 : len(raw)-1]
+	if jsonPlainPrefix(value) != len(value) {
+		var scratch [256]byte
+		text, err := jsontext.AppendUnquote(scratch[:0], raw)
+		if err != nil {
 			return nil, "", false
 		}
-	}
-	raw = raw[:len(raw)-1]
-	value := raw[1 : len(raw)-1]
-	if n := jsonPlainPrefix(value); n != len(value) {
-		for _, c := range value[n:] {
-			if c == '"' || c == '\\' || c < ' ' {
-				var scratch [256]byte
-				text, err := jsontext.AppendUnquote(scratch[:0], raw)
-				if err != nil {
-					return nil, "", false
-				}
-				return stamp, batchLine(arena, text), true
-			}
-		}
+		return stamp, batchLine(arena, text), true
 	}
 	return stamp, batchLine(arena, value), true
 }
@@ -420,6 +409,11 @@ func jsonPlainPrefix(b []byte) int {
 	for ; i+8 <= len(b); i += 8 {
 		word := binary.LittleEndian.Uint64(b[i:])
 		if zeroByte(word&0xe0e0e0e0e0e0e0e0) || zeroByte(word^('"'*ones)) || zeroByte(word^('\\'*ones)) {
+			break
+		}
+	}
+	for ; i < len(b); i++ {
+		if c := b[i]; c == '"' || c == '\\' || c < ' ' {
 			break
 		}
 	}

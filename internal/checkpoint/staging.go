@@ -50,7 +50,9 @@ func (a *publicationAttempt) writeSegment(name string, data []byte, sum string, 
 		return stagedBlock{}, err
 	}
 	defer func() {
-		err = errors.Join(err, f.Close(), fault(closeSuccessor))
+		if f != nil {
+			err = errors.Join(err, f.Close(), fault(closeSuccessor))
+		}
 	}()
 
 	// Use the created descriptor for both the write and the intent identity.
@@ -67,19 +69,49 @@ func (a *publicationAttempt) writeSegment(name string, data []byte, sum string, 
 	if n != len(data) {
 		return stagedBlock{}, io.ErrShortWrite
 	}
-	if err := fault(syncSuccessor); err != nil {
-		return stagedBlock{}, err
-	}
-	if err := f.Sync(); err != nil {
-		return stagedBlock{}, err
-	}
 	info, err := f.Stat()
 	if err != nil {
 		return stagedBlock{}, err
 	}
 	st := info.Sys().(*syscall.Stat_t)
 	file := ownedSegment{Name: name, Inode: st.Ino, Size: info.Size(), SHA256: sum}
+	if !replacing && a.pendingSync != nil {
+		// Write several private segments before flushing so their data
+		// and metadata can share writeback. No intent names these files
+		// until every descriptor has been synced and closed.
+		a.pendingSync = append(a.pendingSync, f)
+		f = nil
+		if len(a.pendingSync) == cap(a.pendingSync) {
+			if err := a.finishStagedFiles(true); err != nil {
+				return stagedBlock{}, err
+			}
+		}
+	} else {
+		if err := fault(syncSuccessor); err != nil {
+			return stagedBlock{}, err
+		}
+		if err := f.Sync(); err != nil {
+			return stagedBlock{}, err
+		}
+	}
 	return stagedBlock{ownedSegment: file, chargeIndex: chargeIndex}, nil
+}
+
+func (a *publicationAttempt) finishStagedFiles(sync bool) (err error) {
+	for _, f := range a.pendingSync {
+		if sync && err == nil {
+			err = a.ctx.Err()
+			if err == nil {
+				err = f.Sync()
+			}
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	clear(a.pendingSync)
+	a.pendingSync = a.pendingSync[:0]
+	return err
 }
 
 func (a *publicationAttempt) retireStagedBlock(old stagedBlock) (err error) {

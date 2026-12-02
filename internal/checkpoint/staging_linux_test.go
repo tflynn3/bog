@@ -2,12 +2,62 @@ package checkpoint
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 )
+
+func TestPackedStagedFilesDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sync   bool
+		broken bool
+		cancel bool
+	}{
+		{name: "commit", sync: true},
+		{name: "abort"},
+		{name: "sync failure", sync: true, broken: true},
+		{name: "cancel", sync: true, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			attempt := publicationAttempt{ctx: ctx}
+			for range 2 {
+				f, err := os.CreateTemp(dir, "segment")
+				requirePublicationOK(t, err)
+				attempt.pendingSync = append(attempt.pendingSync, f)
+			}
+			files := append([]*os.File(nil), attempt.pendingSync...)
+			if tc.broken {
+				requirePublicationOK(t, files[0].Close())
+			}
+			var want error
+			if tc.cancel {
+				cancel()
+				want = context.Canceled
+			}
+			if tc.broken {
+				want = os.ErrClosed
+			}
+			if err := attempt.finishStagedFiles(tc.sync); !errors.Is(err, want) {
+				t.Fatalf("drain = %v", err)
+			}
+			if len(attempt.pendingSync) != 0 {
+				t.Fatal("drain retained staged descriptors")
+			}
+			for _, f := range files {
+				if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+					t.Errorf("%s still open after drain: %v", f.Name(), err)
+				}
+			}
+		})
+	}
+}
 
 func TestRecoverModeZeroStaging(t *testing.T) {
 	if os.Geteuid() == 0 {

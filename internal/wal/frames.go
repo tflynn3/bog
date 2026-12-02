@@ -25,8 +25,8 @@ type Frame struct {
 	MinTime, MaxTime          time.Time
 	MaxLineBytes              int
 	Ordered                   bool
-	// Bind cached metadata to the exact bytes checked during replacement.
-	payloadDigest [sha256.Size]byte
+	// Bind cached metadata to the exact header and payload bytes.
+	digest        [sha256.Size]byte
 	eventBase     int64
 	eventCount    int
 	eventRowBytes int
@@ -91,11 +91,35 @@ func framePayloadLength(header []byte, pos, end int64) (int, error) {
 	return int(n), nil
 }
 
+func frameDigest(header *[frameHeader]byte, payload []byte) (sum [sha256.Size]byte) {
+	h := sha256.New()
+	h.Write(header[:])
+	h.Write(payload)
+	h.Sum(sum[:0])
+	return sum
+}
+
+// Captures can read a known complete extent in one operation. Matching
+// the digest also verifies the frame header checked at append or replay.
+func (f *Frame) readVerified(input io.ReaderAt, data []byte) error {
+	n, err := input.ReadAt(data, f.Start)
+	if err != nil {
+		return err
+	}
+	if n != len(data) {
+		return io.ErrUnexpectedEOF
+	}
+	if sha256.Sum256(data) != f.digest {
+		return fmt.Errorf("WAL frame differs from committed frame at %d", f.Start)
+	}
+	return nil
+}
+
 func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordinal uint64,
 	visit func([]byte) error, index func(Frame) error, events *eventTailWriter, search *frameSearch,
 ) error {
-	return walkFramePayloads(ctx, input, start, end, func(i int, pos, end int64, payload []byte) error {
-		frame := Frame{Start: pos, End: end, FirstOrdinal: ordinal, NextOrdinal: ordinal, payloadDigest: sha256.Sum256(payload)}
+	return walkFramePayloads(ctx, input, start, end, func(i int, pos, end int64, header *[frameHeader]byte, payload []byte) error {
+		frame := Frame{Start: pos, End: end, FirstOrdinal: ordinal, NextOrdinal: ordinal, digest: frameDigest(header, payload)}
 		if i < MaxLiveFrames {
 			frame.search = search.prepare()
 		}
@@ -130,7 +154,7 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 	})
 }
 
-func walkFramePayloads(ctx context.Context, input io.ReaderAt, start, end int64, visit func(int, int64, int64, []byte) error) error {
+func walkFramePayloads(ctx context.Context, input io.ReaderAt, start, end int64, visit func(int, int64, int64, *[frameHeader]byte, []byte) error) error {
 	r := bufio.NewReaderSize(io.NewSectionReader(input, start, end-start), 64<<10)
 	var payload []byte
 	var header [frameHeader]byte
@@ -143,7 +167,7 @@ func walkFramePayloads(ctx context.Context, input io.ReaderAt, start, end int64,
 			return err
 		}
 		next := pos + frameHeader + int64(len(payload))
-		if err := visit(i, pos, next, payload); err != nil {
+		if err := visit(i, pos, next, &header, payload); err != nil {
 			return err
 		}
 		pos = next

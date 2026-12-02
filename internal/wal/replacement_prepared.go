@@ -6,12 +6,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
-	"hash/crc32"
 	"io"
 	"os"
 	"runtime/trace"
@@ -235,7 +233,7 @@ func (p *PreparedReplacement) extend(ctx context.Context, c *Capture, end int64,
 }
 
 // Read and write whole-frame runs to keep large suffix rebases sequential.
-// The CRC and published payload digest still bind each frame to its metadata.
+// The published digest verifies each frame's header and payload together.
 func (p *PreparedReplacement) copyFrames(ctx context.Context, input io.ReaderAt, frames []Frame,
 	start int64, next uint64, end int64, ordinal uint64,
 ) error {
@@ -268,13 +266,13 @@ func (p *PreparedReplacement) copyFrames(ctx context.Context, input io.ReaderAt,
 			if frame.Start != start || frame.FirstOrdinal != next || length < frameHeader || length > int64(len(part)) {
 				return errors.New("replacement suffix is discontinuous")
 			}
-			n, err := framePayloadLength(part[:frameHeader], start, frame.End)
-			if err != nil {
-				return err
-			}
-			payload := part[frameHeader:length]
-			if n != len(payload) || crc32.Checksum(payload, table) != binary.LittleEndian.Uint32(part[8:]) ||
-				sha256.Sum256(payload) != frame.payloadDigest {
+			if sha256.Sum256(part[:length]) != frame.digest {
+				// Diagnose a malformed header only after an integrity
+				// failure. The usual path verifies the complete extent
+				// against the frame that was admitted or recovered.
+				if _, err := framePayloadLength(part[:frameHeader], start, frame.End); err != nil {
+					return err
+				}
 				return fmt.Errorf("copied WAL frame differs from committed frame at %d", start)
 			}
 			part = part[length:]

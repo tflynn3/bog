@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -125,12 +124,12 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 func prepareFrameHeader(batch *preparedBatch) {
 	f := &batch.frame
 	f.End = frameHeader + int64(len(batch.payload))
-	f.payloadDigest = sha256.Sum256(batch.payload)
 	n := uint32(len(batch.payload))
 	binary.LittleEndian.PutUint32(batch.header[:], n)
 	binary.LittleEndian.PutUint32(batch.header[4:], ^n)
 	binary.LittleEndian.PutUint32(batch.header[8:], crc32.Checksum(batch.payload, table))
 	binary.LittleEndian.PutUint32(batch.header[12:], crc32.Checksum(batch.header[:12], table))
+	f.digest = frameDigest(&batch.header, batch.payload)
 }
 
 func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {

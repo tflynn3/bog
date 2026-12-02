@@ -45,12 +45,12 @@ type retainedView struct {
 	released  bool
 	id        string
 	original  *retainedView
-	offset    uint64 // Original member's frozen ordinal boundary.
-	wire      []byte // Borrowed by an ordinary response through capture release.
+	offset    uint64         // Original member's frozen ordinal boundary.
+	wire      wal.WholeFrame // Borrowed by an ordinary response through capture release.
 }
 
 func (v *retainedView) close() error {
-	store.PutBatchBuffer(v.wire)
+	v.wire.Release()
 	err := errors.Join(v.reader.Close(), v.tail.Release())
 	if v.original != nil {
 		err = errors.Join(err, v.original.close())
@@ -391,17 +391,18 @@ func (v *retainedView) encodedPage(ctx context.Context, req httpapi.PageRequest,
 	if overlap || err != nil {
 		return httpapi.PageResult{}, err
 	}
-	wire, count, err := v.tail.ReadWholeFrame(ctx, start, end, req.Limit, req.EncodedBytes, work)
+	frame, err := v.tail.ReadWholeFrame(ctx, start, end, req.Limit, req.EncodedBytes, work)
+	wire := frame.Payload()
 	if wire == nil || err != nil {
 		return httpapi.PageResult{}, err
 	}
-	encoded, ok, err := store.CompactQueryWire(wire, count, work)
+	encoded, ok, err := store.CompactQueryWire(wire, frame.Rows, work)
 	if !ok || err != nil {
-		store.PutBatchBuffer(wire)
+		frame.Release()
 		return httpapi.PageResult{}, err
 	}
-	v.wire = wire
-	return httpapi.PageResult{Encoded: encoded, EncodedCount: count}, nil
+	v.wire = frame
+	return httpapi.PageResult{Encoded: encoded, EncodedCount: frame.Rows}, nil
 }
 
 func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (httpapi.PageResult, error) {

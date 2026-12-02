@@ -105,7 +105,7 @@ func walkCommittedRows(ctx context.Context, input io.ReaderAt, start, end int64,
 		return 0, errors.New("invalid committed WAL range")
 	}
 	next := first
-	err := walkFramePayloads(ctx, input, start, end, func(i int, pos, _ int64, payload []byte) error {
+	err := walkFramePayloads(ctx, input, start, end, func(i int, pos, _ int64, _ *[frameHeader]byte, payload []byte) error {
 		if frameLimit != 0 && i >= frameLimit {
 			return ErrCapacity
 		}

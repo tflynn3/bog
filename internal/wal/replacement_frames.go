@@ -2,7 +2,6 @@ package wal
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -19,12 +18,12 @@ func reuseSuffix(ctx context.Context, input io.ReaderAt, a Authority, source *ca
 	first := sort.Search(len(source.frames), func(i int) bool { return source.frames[i].End > a.CoveredOffset })
 	frames := append([]Frame(nil), source.frames[first:]...)
 	ordinal, checked := a.NextOrdinal, 0
-	err := walkFramePayloads(ctx, input, a.CoveredOffset, a.CommittedEnd, func(i int, start, end int64, payload []byte) error {
+	err := walkFramePayloads(ctx, input, a.CoveredOffset, a.CommittedEnd, func(i int, start, end int64, header *[frameHeader]byte, payload []byte) error {
 		if i >= len(frames) {
 			return errors.New("copied WAL suffix has an unexpected frame")
 		}
 		f := frames[i]
-		if f.Start != start || f.End != end || f.FirstOrdinal != ordinal || f.payloadDigest != sha256.Sum256(payload) {
+		if f.Start != start || f.End != end || f.FirstOrdinal != ordinal || f.digest != frameDigest(header, payload) {
 			return fmt.Errorf("copied WAL frame differs from committed frame at %d", start)
 		}
 		ordinal, checked = f.NextOrdinal, i+1

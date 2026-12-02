@@ -2,8 +2,6 @@ package wal
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
 	"io"
 	"math/bits"
 	"sort"
@@ -13,14 +11,32 @@ import (
 	"bog/internal/store"
 )
 
+// WholeFrame owns a verified frame's backing. The caller releases it after
+// delivery, including if the payload cannot be used for the response.
+type WholeFrame struct {
+	data []byte
+	Rows int
+}
+
+func (f WholeFrame) Payload() []byte {
+	if f.data == nil {
+		return nil
+	}
+	return f.data[frameHeader:]
+}
+
+func (f *WholeFrame) Release() {
+	store.PutBatchBuffer(f.data)
+	*f = WholeFrame{}
+}
+
 // ReadWholeFrame returns verified NDJSON when exactly one sorted frame
 // intersects the requested range and every row in it fits the request.
-// The caller returns a successful result to store.PutBatchBuffer after use.
 func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxRows, maxBytes int,
 	work *store.QueryWork,
-) (data []byte, count int, err error) {
+) (WholeFrame, error) {
 	var match *Frame
-	err = c.visitLiteralFrames(start, end, work, func(f *Frame) error {
+	err := c.visitLiteralFrames(start, end, work, func(f *Frame) error {
 		if err := work.Charge(1); err != nil {
 			return err
 		}
@@ -36,35 +52,28 @@ func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxR
 		return nil
 	})
 	if err == io.EOF || err == nil && match == nil {
-		return nil, 0, nil
+		return WholeFrame{}, nil
 	}
 	if err != nil {
-		return nil, 0, err
+		return WholeFrame{}, err
 	}
 	size := match.End - match.Start
-	count = int(match.NextOrdinal - match.FirstOrdinal)
+	count := int(match.NextOrdinal - match.FirstOrdinal)
 	if err = work.Charge(uint64((size+4095)/4096), uint64(count)); err != nil {
-		return nil, 0, err
+		return WholeFrame{}, err
 	}
-	data = store.TakeBatchBuffer(int(size) - frameHeader)
+	data := store.TakeBatchBuffer(int(size))
 	err = c.withCaptureFile(func(input io.ReaderAt) error {
-		var header [frameHeader]byte
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := readFrame(io.NewSectionReader(input, match.Start, size), match.Start, match.End, &header, &data); err != nil {
-			return err
-		}
-		if int64(len(data))+frameHeader != size || sha256.Sum256(data) != match.payloadDigest {
-			return fmt.Errorf("WAL frame differs from committed frame at %d", match.Start)
-		}
-		return nil
+		return match.readVerified(input, data)
 	})
 	if err != nil {
 		store.PutBatchBuffer(data)
-		return nil, 0, err
+		return WholeFrame{}, err
 	}
-	return data, count, nil
+	return WholeFrame{data: data, Rows: count}, nil
 }
 
 // A small number of monotone runs keeps in-order intake and interleaved

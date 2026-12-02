@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
@@ -263,6 +264,7 @@ func checkCheckpointProcessMemory(t *testing.T, p *child) {
 // Set BOG_DURABLE_INGEST_LEG=baseline or candidate when using a pinned binary.
 // Candidates can take the baseline's reported rate and allocation through
 // BOG_DURABLE_INGEST_BASELINE_RATE and BOG_DURABLE_INGEST_BASELINE_BYTES.
+// BOG_DURABLE_INGEST_SPACED=1 uses the default spacing of Python's json.dumps.
 func TestSustainedCheckpointThroughput(t *testing.T) {
 	if os.Getenv("BOG_DURABLE_INGEST_CHECK") != "1" {
 		t.Skip("set BOG_DURABLE_INGEST_CHECK=1 to measure eight-writer durable ingest")
@@ -280,12 +282,13 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 	}
 	payloads := make([][]byte, total/batch)
 	wantRows := make([][]store.Row, len(payloads))
+	spaced := os.Getenv("BOG_DURABLE_INGEST_SPACED") == "1"
 	for i := range payloads {
 		rows := make([]store.Row, batch)
 		for j := range rows {
 			rows[j] = sustainedCheckpointRow(i*batch + j)
 		}
-		payloads[i] = encodePackedJourneyBatch(rows)
+		payloads[i] = encodeSustainedCheckpointBatch(rows, spaced)
 		wantRows[i] = rows
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
@@ -309,6 +312,7 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 		Eventual        *observation `json:"eventual,omitempty"`
 		RowsPerSecond   float64      `json:"rows_per_second"`
 		Advances        int          `json:"advances_before_last_ack"`
+		RefillP95Micros []int64      `json:"writer_refill_p95_us"`
 		ExactInTime     int          `json:"exact_on_both_routes_within_one_second"`
 		AllocatedBytes  int64        `json:"allocated_bytes"`
 		FirstFailedGate string       `json:"first_failed_gate"`
@@ -481,8 +485,25 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 			group.Go(func() {
 				client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 1}}
 				defer client.CloseIdleConnections()
+				var previousACK time.Time
+				var refill []time.Duration
+				collectRefill := n > 1
+				requestCtx := ctx
+				written := make(chan time.Time, 1)
+				if collectRefill {
+					requestCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+						WroteRequest: func(info httptrace.WroteRequestInfo) {
+							if info.Err == nil {
+								select {
+								case written <- time.Now():
+								default:
+								}
+							}
+						},
+					})
+				}
 				for i := first + writer; i < last; i += n {
-					req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/ingest", bytes.NewReader(payloads[i]))
+					req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, base+"/ingest", bytes.NewReader(payloads[i]))
 					if err != nil {
 						fail(gate, "batch %d: %v", i, err)
 						return
@@ -498,9 +519,26 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 						fail(gate, "batch %d: %d %q %v", i, res.StatusCode, b, err)
 						return
 					}
+					if collectRefill {
+						var sent time.Time
+						select {
+						case sent = <-written:
+						case <-ctx.Done():
+							fail(gate, "batch %d: waiting for request write: %v", i, ctx.Err())
+							return
+						}
+						if !previousACK.IsZero() {
+							refill = append(refill, sent.Sub(previousACK))
+						}
+						previousACK = time.Now()
+					}
 					if ack != nil {
 						ack(i)
 					}
+				}
+				if len(refill) != 0 {
+					slices.Sort(refill)
+					result.RefillP95Micros[writer] = refill[(95*len(refill)-1)/100].Microseconds()
 				}
 			})
 		}
@@ -611,7 +649,7 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 		tick := time.NewTicker(20 * time.Millisecond)
 		defer tick.Stop()
 		var values []advance
-		last := uint64(seed)
+		last, lastPacked := uint64(seed), result.Seed.Packed
 		probe := 0
 		for {
 			select {
@@ -621,9 +659,9 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 				if err != nil && pollCtx.Err() == nil {
 					fail("checkpoint polling", "%v", err)
 				}
-				if rows > last {
+				if rows > last && status.PackedRows > lastPacked {
 					values = append(values, advance{rows, time.Now()})
-					last = rows
+					last, lastPacked = rows, status.PackedRows
 				}
 				if checkQueries {
 					i := probe / 2 % 100
@@ -674,6 +712,7 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 	timedCtx, timedTask := trace.NewTask(ctx, "sustained-ingest")
 	start := time.Now()
 	ingestCtx, stopIngest := context.WithTimeout(ctx, ingestDeadline)
+	result.RefillP95Micros = make([]int64, writers)
 	send(ingestCtx, stage, seed/batch, len(payloads), writers, func(i int) {
 		acks[i] = time.Now()
 		if checkQueries && liveDone != nil {
@@ -827,19 +866,19 @@ func TestEncodedQueryPageUsesWholeCapturedFrame(t *testing.T) {
 	s, err := openRetained(privateDataDir(t))
 	requireCheckpointOK(t, err)
 	defer func() { requireCheckpointOK(t, s.close(context.Background())) }()
-	appendRows := func(first int) []store.Row {
+	appendRows := func(first int, spaced bool) []store.Row {
 		rows := make([]store.Row, 1000)
 		for i := range rows {
 			rows[i] = sustainedCheckpointRow(first + i)
 		}
-		batch, err := store.DecodeValidatedBatch(encodePackedJourneyBatch(rows))
+		batch, err := store.DecodeValidatedBatch(encodeSustainedCheckpointBatch(rows, spaced))
 		requireCheckpointOK(t, err)
 		requireCheckpointOK(t, s.AppendValidatedContext(ctx, batch))
 		return rows
 	}
-	first := appendRows(0)
+	first := appendRows(0, false)
 	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(len(first))}))
-	tail := appendRows(len(first))
+	tail := appendRows(len(first), true)
 
 	req := httpapi.PageRequest{
 		Filter: httpapi.PageFilter{Start: tail[0].TS, End: tail[len(tail)-1].TS.Add(time.Millisecond)},
@@ -859,7 +898,7 @@ func TestEncodedQueryPageUsesWholeCapturedFrame(t *testing.T) {
 	// The in-flight response keeps its verified buffer through cutover and
 	// a later request that also acquires a reusable buffer.
 	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(len(first) + len(tail))}))
-	later := appendRows(len(first) + len(tail))
+	later := appendRows(len(first)+len(tail), false)
 	laterReq := req
 	laterReq.Filter.Start, laterReq.Filter.End = later[0].TS, later[len(later)-1].TS.Add(time.Millisecond)
 	newPage, err := s.Page(ctx, laterReq, nil)
@@ -880,6 +919,21 @@ func TestEncodedQueryPageUsesWholeCapturedFrame(t *testing.T) {
 			t.Fatalf("mixed row %d = %+v, want %+v", i, row.Row, first[i])
 		}
 	}
+}
+
+func encodeSustainedCheckpointBatch(rows []store.Row, spaced bool) []byte {
+	if !spaced {
+		return encodePackedJourneyBatch(rows)
+	}
+	var payload []byte
+	for _, row := range rows {
+		payload = append(payload, `{"ts": "`...)
+		payload = row.TS.AppendFormat(payload, "2006-01-02T15:04:05.000Z")
+		payload = append(payload, `", "line": `...)
+		payload = strconv.AppendQuote(payload, row.Line)
+		payload = append(payload, '}', '\n')
+	}
+	return payload
 }
 
 func sustainedCheckpointRow(i int) store.Row {

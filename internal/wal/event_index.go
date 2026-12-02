@@ -187,6 +187,9 @@ type eventTailWriter struct {
 }
 
 func (w *eventTailWriter) index(f *Frame, payload []byte, batch *preparedBatch) error {
+	// Rebuilt postings use the full layout, including for a frame copied
+	// from a capture that had compact postings under a previous mapping.
+	f.shortEventTimes = false
 	var err error
 	w.rows, f.eventRowBytes, err = collectFramePostings(w.ctx, w.projector, w.rows[:0], payload, batch, f.NextOrdinal-f.FirstOrdinal, 0)
 	if err != nil {

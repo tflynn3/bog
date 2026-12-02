@@ -26,46 +26,55 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 	if !req.Start.Before(req.End) {
 		return nil
 	}
-	key := req.Filter.IndexKey()
-	filter := req.Filter
-	selectiveText := filter.ClassUID == ingest.Authentication && filter.User != "" ||
-		filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
 	scratch := history.AcquireEventCandidateScratch()
 	defer scratch.Release()
 	var runs eventHeap
-	addView := func(view *retainedView, offset uint64) error {
-		defer trace.StartRegion(ctx, "events candidate planning").End()
-		add := func(run ingest.EventRun) error {
-			cursor, err := run.Candidates(ctx, key, req.Start, req.End, work)
-			if err != nil {
-				return err
-			}
-			p, ok, err := cursor.Next()
-			if ok {
-				runs = append(runs, eventCandidate{cursor, p, offset, view.projector})
-			}
-			return err
-		}
-		if err := view.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, add); err != nil {
-			return err
-		}
-		if selectiveText && filter.SourceIP == "" {
-			return view.reader.EventQueryRuns(ctx, req.Start, req.End, key, work, scratch, add)
-		}
-		return view.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
-	}
+	key := req.Filter.IndexKey()
 	if original := c.view.original; original != nil {
-		if err := addView(original, 0); err != nil {
+		if err := original.planEventCandidates(ctx, req, key, work, scratch, &runs); err != nil {
 			return err
 		}
 	}
-	if err := addView(c.view, c.view.offset); err != nil {
+	if err := c.view.planEventCandidates(ctx, req, key, work, scratch, &runs); err != nil {
 		return err
 	}
+	return runs.deliver(ctx, req, work, visit)
+}
+
+func (v *retainedView) planEventCandidates(ctx context.Context, req httpapi.EventRequest, key uint64,
+	work *store.QueryWork, scratch *history.EventCandidateScratch, runs *eventHeap,
+) error {
+	defer trace.StartRegion(ctx, "events candidate planning").End()
+	add := func(run ingest.EventRun) error {
+		cursor, err := run.Candidates(ctx, key, req.Start, req.End, work)
+		if err != nil {
+			return err
+		}
+		p, ok, err := cursor.Next()
+		if ok {
+			*runs = append(*runs, eventCandidate{cursor, p, v.offset, v.projector})
+		}
+		return err
+	}
+	if err := v.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, add); err != nil {
+		return err
+	}
+	filter := req.Filter
+	selectiveText := filter.ClassUID == ingest.Authentication && filter.User != "" ||
+		filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
+	if selectiveText && filter.SourceIP == "" {
+		return v.reader.EventQueryRuns(ctx, req.Start, req.End, key, filter.EventFilter, work, scratch, add)
+	}
+	return v.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
+}
+
+func (runs eventHeap) deliver(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, visit func(httpapi.EventRow) error) error {
 	if err := work.Charge(2 * uint64(len(runs))); err != nil {
 		return err
 	}
-	heap.Init(&runs)
+	if len(runs) > 1 {
+		heap.Init(&runs)
+	}
 	for n := 0; len(runs) != 0; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -91,11 +100,16 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		if err := work.Charge(1 + 2*uint64(bits.Len(uint(len(runs))))); err != nil {
 			return err
 		}
-		if ok {
-			first.posting = p
-			heap.Fix(&runs, 0)
-		} else {
+		if !ok {
+			if len(runs) == 1 {
+				break
+			}
 			heap.Pop(&runs)
+			continue
+		}
+		first.posting = p
+		if len(runs) > 1 {
+			heap.Fix(&runs, 0)
 		}
 	}
 	if err := ctx.Err(); err != nil {

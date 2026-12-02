@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"math/bits"
+	"os"
 	"sort"
 	"time"
 
-	"bog/internal/checkpoint"
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
@@ -61,6 +61,7 @@ func decodeProjectionPostings(in *projectInput, dst []projectedPosting, rows int
 type EventCandidateScratch struct {
 	postIndex, locatorIndex *projectedIndex
 	postPage, locatorPage   projectedPage
+	locatorStat             os.FileInfo
 	posts, locators         projectionCodec
 	refs                    [postingPageRows]projectedPosting
 	dense                   [postingPageRows]densePostingRef
@@ -83,13 +84,10 @@ func AcquireEventCandidateScratch() *EventCandidateScratch {
 }
 
 func (s *EventCandidateScratch) Release() {
-	// Drop references to the pinned views and the request's work meter.
-	// The decoded buffers are scratch only and every scan reloads its pages.
-	s.postIndex, s.locatorIndex, s.data = nil, nil, nil
-	s.raw.source, s.raw.cursor = segmentSource{}, checkpoint.BlockCursor{}
-	if s.raw.scratch != nil {
-		s.raw.scratch.Work = nil
-	}
+	// Cached locator data has no reference to the view or its mapping.
+	// The next scan rechecks the sidecar before reusing it.
+	s.postIndex, s.locatorIndex = nil, nil
+	s.raw.release()
 	select {
 	case eventCandidateScratchPool <- s:
 	default:
@@ -121,10 +119,7 @@ const eventTimeCandidates = 8
 // decoding several unrelated locator pages to recover their comparison keys.
 // Try at most one locator page and keep only a few value locators per run.
 // Address keys already have a seek path that does not reconstruct other keys.
-func (p projectedPostings) pruneByTime(ctx context.Context, run *ingest.EventRun, key uint64, start, end time.Time) error {
-	if key&ingest.SourceIPKeyBit != 0 {
-		return nil
-	}
+func (p projectedPostings) pruneByTime(ctx context.Context, run *ingest.EventRun, key uint64, filter ingest.EventFilter, start, end time.Time) error {
 	pages := p.index.pages
 	if err := p.work.Charge(uint64(bits.Len(uint(len(pages))))); err != nil {
 		return err
@@ -138,10 +133,24 @@ func (p projectedPostings) pruneByTime(ctx context.Context, run *ingest.EventRun
 	if pageID+1 < len(pages) && page.lastTime.Before(end) {
 		return nil
 	}
+	if err := p.loadLocatorPage(page); err != nil {
+		return err
+	}
+	// states[i+1] is the metadata after row i. A nearby lookup can
+	// skip the known prefix without decoding each preceding projection.
+	s := p.scratch
+	if err := p.work.Charge(uint64(bits.Len(uint(s.located)))); err != nil {
+		return err
+	}
+	startSec, startNanos := start.Unix(), int64(start.Nanosecond())
+	lower := sort.Search(s.located, func(i int) bool {
+		state := s.states[i+1]
+		return state.sec > startSec || state.sec == startSec && state.nanos >= startNanos
+	})
 
 	var candidates [eventTimeCandidates]ingest.Posting
 	n, examined := 0, 0
-	for id := page.first; id < page.first+page.count; id++ {
+	for id := page.first + lower; id < page.first+page.count; id++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -166,13 +175,9 @@ func (p projectedPostings) pruneByTime(ctx context.Context, run *ingest.EventRun
 		if err != nil {
 			return err
 		}
-		keys := eventProjectionKeys(row.event)
-		for _, k := range keys.keys[:keys.count] {
-			if k == key {
-				candidates[n] = row.posting(key, id)
-				n++
-				break
-			}
+		if filter.Matches(row.event.Event) {
+			candidates[n] = row.posting(key, id)
+			n++
 		}
 	}
 	run.Count = n
@@ -369,22 +374,40 @@ func (p projectedPostings) loadLocators(row int) error {
 	if i == len(pages) {
 		return corrupt(p.index.name, "invalid projection reference")
 	}
-	page := pages[i]
-	if err := chargeProjectionPage(p.work, page); err != nil {
-		return err
+	return p.loadLocatorPage(pages[i])
+}
+
+func (p projectedPostings) loadLocatorPage(page projectedPage) error {
+	s := p.scratch
+	if s.locatorIndex == p.index && s.locatorPage == page {
+		return nil
 	}
 	if err := p.work.Charge(uint64(page.count)); err != nil {
 		return err
 	}
-	s := p.scratch
 	s.locatorIndex = nil
+	if s.locatorStat != nil && s.locatorPage == page && sameSegment(s.locatorStat, p.index.stat) {
+		f, err := p.index.openCaptured()
+		if err != nil {
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		s.locatorIndex = p.index
+		return nil
+	}
+	if err := chargeProjectionPage(p.work, page); err != nil {
+		return err
+	}
+	s.locatorStat = nil
 	data, err := s.locators.decode(p.index.readAt, page)
 	if err != nil {
 		return err
 	}
 	s.data, s.located = data, 0
 	s.states[0], s.offsets[0] = projectionState{}, 0
-	s.locatorIndex, s.locatorPage = p.index, page
+	s.locatorIndex, s.locatorStat, s.locatorPage = p.index, p.index.stat, page
 	return nil
 }
 

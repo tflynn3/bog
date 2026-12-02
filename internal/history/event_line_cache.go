@@ -4,9 +4,70 @@ import (
 	"crypto/sha256"
 	"sync"
 
+	"bog/internal/checkpoint"
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+type eventLineReader struct {
+	source   segmentSource
+	block    checkpoint.BlockReader
+	cursor   checkpoint.BlockCursor
+	scratch  *checkpoint.BlockScratch
+	digest   [sha256.Size]byte
+	reusable bool
+}
+
+func (r *eventLineReader) release() {
+	// The cursor uses its own copy of the immutable, bounded block
+	// metadata. It must never keep the segment, directory or meter alive.
+	r.source.seg, r.source.dir = nil, nil
+	if !r.reusable {
+		r.cursor, r.block = checkpoint.BlockCursor{}, checkpoint.BlockReader{}
+	}
+	if r.scratch != nil {
+		r.scratch.Work = nil
+	}
+}
+
+func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (row store.Row, err error) {
+	if r.scratch == nil {
+		scratch := checkpoint.NewIndexedBlockScratch(work)
+		r.scratch = &scratch
+	}
+	r.scratch.Work = work
+	offset, skip := r.cursor.Position().Coordinates()
+	reuse := r.reusable && r.digest == s.seg.digest && offset == p.Offset && skip <= p.Aux
+	r.reusable = false
+	if reuse {
+		if err := work.Charge(uint64(p.Aux - skip)); err != nil {
+			return store.Row{}, err
+		}
+		if r.source.seg != s.seg || r.source.dir != s.dir {
+			// Revalidate against the caller's pin before using any
+			// restart state retained from a previous scan.
+			if err := work.Charge(1); err != nil {
+				return store.Row{}, err
+			}
+			if err := s.seg.checkIdentity(s.dir); err != nil {
+				return store.Row{}, err
+			}
+			r.source.seg, r.source.dir = s.seg, s.dir
+		}
+		for ; skip < p.Aux; skip++ {
+			if _, err := r.cursor.Next(r.scratch); err != nil {
+				return store.Row{}, err
+			}
+		}
+	} else {
+		r.source = segmentSource{seg: s.seg, dir: s.dir, page: r.source.page[:0]}
+		r.block, r.digest = s.seg.block, s.seg.digest
+		r.cursor = r.block.Cursor(&r.source, r.block.PositionAt(p.Offset, p.Aux))
+	}
+	row, err = readEventLine(s.seg.name, &r.cursor, p, work, r.scratch)
+	r.reusable = err == nil && s.seg.block.Info.DictionaryRows != 0
+	return row, err
+}
 
 // Keep the exact raw lines of up to 1024 short retained hits (512 KiB of
 // line data). Entries own only strings and value keys, so they cannot keep

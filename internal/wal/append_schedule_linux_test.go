@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -170,6 +171,48 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestSingleProcessorPreparesOneFrameDuringRefill(t *testing.T) {
+	prior := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prior)
+	synctest.Test(t, func(t *testing.T) {
+		const line = `{"ts":"2026-01-02T00:00:00Z","line":"Jan 2 00:00:00 host sshd[42]: Accepted password for ana from 192.0.2.10 port 4242 ssh2"}` + "\n"
+		validated, err := store.DecodeValidatedBatch(bytes.Repeat([]byte(line), 750))
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch, err := prepareValidatedFrames(validated, prepareOptions{events: true, contended: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := &appendRequest{preparedBatch: batch, needsIndexes: true}
+		second := &appendRequest{preparedBatch: batch, needsIndexes: true}
+		defer first.release()
+		defer second.release()
+		l := &Log{queue: []*appendRequest{first, second}, appendPeak: 8, preparing: 6}
+		elapsed := make(chan time.Duration, 1)
+		go func() {
+			var timer *time.Timer
+			start := time.Now()
+			l.mu.Lock()
+			l.coalesce(&timer)
+			l.mu.Unlock()
+			elapsed <- time.Since(start)
+		}()
+		synctest.Wait()
+		if first.needsIndexes || first.indexErr != nil || len(first.postings) == 0 ||
+			!second.needsIndexes || len(second.postings) != 0 {
+			t.Fatal("the refill window did not prepare exactly one private frame")
+		}
+		if !l.ioMu.TryLock() {
+			t.Fatal("refill held the writer fence")
+		}
+		l.ioMu.Unlock()
+		if got := <-elapsed; got != refillWindow {
+			t.Fatalf("coalescing deadline = %s, want %s", got, refillWindow)
+		}
+	})
 }
 
 func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {

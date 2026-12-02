@@ -28,6 +28,9 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	next, ordinal := l.offset+a.TailBase, l.committed.nextOrdinal
 	var prepared [maxGroup]Frame
 	for i, req := range group {
+		if req.indexErr != nil {
+			return "event_index", req.indexErr
+		}
 		f := req.frame
 		if next > math.MaxInt64-f.End || f.NextOrdinal > math.MaxUint64-ordinal {
 			return "admission", ErrCapacity
@@ -197,7 +200,8 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 				if count == 0 {
 					offset = events.next
 				}
-				f.eventBase, f.eventCount = events.next, len(req.postings)/walEventPostingSize
+				f.shortEventTimes = req.frame.shortEventTimes
+				f.eventBase, f.eventCount = events.next, len(req.postings)/int(f.eventPostingSize())
 				events.next += int64(len(req.postings))
 				pending[count] = req.postings
 				count++
@@ -219,8 +223,8 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 	return nil
 }
 
-// Only the selected group builds deferred indexes. A refused group never
-// starts workers, and all started workers settle before its batch is released.
+// Build the remaining indexes after group admission and join all workers
+// before their prepared batches are released.
 func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 	parallel := len(group) > 1 && runtime.GOMAXPROCS(0) > 1
 	var workers sync.WaitGroup
@@ -233,8 +237,7 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 		// validated its raw rows before a mapping or tail replacement.
 		req.options.search, req.options.events, req.options.projector = opts.search, opts.events, opts.projector
 		build := func() {
-			defer trace.StartRegion(context.Background(), "wal.prepare-indexes").End()
-			failures[i] = req.buildIndexes()
+			failures[i] = req.prepareIndexes()
 		}
 		if parallel {
 			workers.Go(build)

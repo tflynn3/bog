@@ -300,22 +300,28 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 		Packed    uint64  `json:"packed"`
 		Committed *uint64 `json:"committed"`
 	}
+	type requestFailure struct {
+		Batch int          `json:"batch"`
+		Error string       `json:"error"`
+		State *observation `json:"state,omitempty"`
+	}
 	result := struct {
-		Leg             string       `json:"leg"`
-		BinarySHA256    string       `json:"binary_sha256"`
-		SeedACKs        int          `json:"seed_acks"`
-		ExpectedSeed    int          `json:"expected_seed_acks"`
-		TimedACKs       int          `json:"timed_acks"`
-		ExpectedTimed   int          `json:"expected_timed_acks"`
-		Seed            observation  `json:"seed"`
-		Coverage        observation  `json:"coverage"`
-		Eventual        *observation `json:"eventual,omitempty"`
-		RowsPerSecond   float64      `json:"rows_per_second"`
-		Advances        int          `json:"advances_before_last_ack"`
-		RefillP95Micros []int64      `json:"writer_refill_p95_us"`
-		ExactInTime     int          `json:"exact_on_both_routes_within_one_second"`
-		AllocatedBytes  int64        `json:"allocated_bytes"`
-		FirstFailedGate string       `json:"first_failed_gate"`
+		Leg             string          `json:"leg"`
+		BinarySHA256    string          `json:"binary_sha256"`
+		SeedACKs        int             `json:"seed_acks"`
+		ExpectedSeed    int             `json:"expected_seed_acks"`
+		TimedACKs       int             `json:"timed_acks"`
+		ExpectedTimed   int             `json:"expected_timed_acks"`
+		Seed            observation     `json:"seed"`
+		Coverage        observation     `json:"coverage"`
+		Eventual        *observation    `json:"eventual,omitempty"`
+		RowsPerSecond   float64         `json:"rows_per_second"`
+		Advances        int             `json:"advances_before_last_ack"`
+		RefillP95Micros []int64         `json:"writer_refill_p95_us"`
+		ExactInTime     int             `json:"exact_on_both_routes_within_one_second"`
+		AllocatedBytes  int64           `json:"allocated_bytes"`
+		FirstFailedGate string          `json:"first_failed_gate"`
+		RequestFailure  *requestFailure `json:"first_failed_request,omitempty"`
 	}{
 		Leg: os.Getenv("BOG_DURABLE_INGEST_LEG"), ExpectedSeed: seed / batch, ExpectedTimed: (total - seed) / batch,
 	}
@@ -478,6 +484,22 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 		return last, fmt.Errorf("checkpoint at %d waiting for %d: %w", last.Selected, rows, ctx.Err())
 	}
 
+	var failedRequest sync.Once
+	recordRequestFailure := func(gate string, batch int, format string, args ...any) {
+		message := fmt.Sprintf(format, args...)
+		fail(gate, "batch %d: %s", batch, message)
+		failedRequest.Do(func() {
+			result.RequestFailure = &requestFailure{Batch: batch, Error: message}
+			probe, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+			defer cancel()
+			state, err := progress(probe)
+			if err != nil {
+				t.Logf("storage state after failed request: %v", err)
+				return
+			}
+			result.RequestFailure.State = &state
+		})
+	}
 	send := func(ctx context.Context, gate string, first, last, n int, ack func(int)) {
 		t.Helper()
 		var group sync.WaitGroup
@@ -505,18 +527,18 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 				for i := first + writer; i < last; i += n {
 					req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, base+"/ingest", bytes.NewReader(payloads[i]))
 					if err != nil {
-						fail(gate, "batch %d: %v", i, err)
+						recordRequestFailure(gate, i, "%v", err)
 						return
 					}
 					req.GetBody = nil
 					res, err := client.Do(req)
 					if err != nil {
-						fail(gate, "batch %d: %v", i, err)
+						recordRequestFailure(gate, i, "%v", err)
 						return
 					}
 					b, err := io.ReadAll(res.Body)
 					if err := errors.Join(err, res.Body.Close()); err != nil || res.StatusCode != http.StatusNoContent || len(b) != 0 {
-						fail(gate, "batch %d: %d %q %v", i, res.StatusCode, b, err)
+						recordRequestFailure(gate, i, "%d %q %v", res.StatusCode, b, err)
 						return
 					}
 					if collectRefill {
@@ -524,7 +546,7 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 						select {
 						case sent = <-written:
 						case <-ctx.Done():
-							fail(gate, "batch %d: waiting for request write: %v", i, ctx.Err())
+							recordRequestFailure(gate, i, "waiting for request write: %v", ctx.Err())
 							return
 						}
 						if !previousACK.IsZero() {

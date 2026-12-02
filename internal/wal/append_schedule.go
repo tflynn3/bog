@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"runtime/trace"
 	"time"
 
@@ -21,6 +22,7 @@ const (
 type appendRequest struct {
 	preparedBatch
 	needsIndexes bool
+	indexErr     error
 	done         chan error
 }
 
@@ -253,6 +255,19 @@ func (l *Log) coalesce(timer **time.Timer) {
 		(*timer).Reset(grace)
 	}
 	defer (*timer).Stop()
+	if window == refillWindow && runtime.GOMAXPROCS(0) == 1 {
+		// On one processor, indexing the entire group in its sync window
+		// can outlast the I/O. Use the refill interval for one frame.
+		// The group stays available to accumulate peers and maintenance
+		// can still acquire the I/O fence.
+		req := l.queue[0]
+		if req.needsIndexes && req.frame.End <= 256<<10 && len(req.rows) <= 1024 &&
+			req.options.projector.ScanScratchBytes() == 0 {
+			l.mu.Unlock()
+			req.indexErr = req.prepareIndexes()
+			l.mu.Lock()
+		}
+	}
 	observed := l.admittedAppends()
 	refill := false
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
@@ -284,6 +299,12 @@ func (l *Log) coalesce(timer **time.Timer) {
 			l.mu.Lock()
 		}
 	}
+}
+
+func (r *appendRequest) prepareIndexes() error {
+	defer trace.StartRegion(context.Background(), "wal.prepare-indexes").End()
+	r.needsIndexes = false
+	return r.buildIndexes()
 }
 
 func (l *Log) admittedAppends() int {

@@ -59,7 +59,7 @@ func copySuffixPostings(ctx context.Context, frames []Frame, source *captureLeas
 			return errors.New("committed suffix postings are discontinuous")
 		}
 		f.eventBase += events.next - start
-		end += int64(f.eventCount) * walEventPostingSize
+		end += int64(f.eventCount) * f.eventPostingSize()
 	}
 	if end == start {
 		return nil

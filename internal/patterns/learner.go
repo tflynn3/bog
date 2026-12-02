@@ -14,6 +14,8 @@ import (
 const (
 	learnSliceRows = 2048
 	pollInterval   = 200 * time.Millisecond
+	learnQuantum   = 125 * time.Microsecond
+	learnPause     = 100 * time.Microsecond
 )
 
 var (
@@ -157,10 +159,35 @@ func (l *Learner) learn(ctx context.Context) (bool, error) {
 		return false, rows.Close()
 	}
 	through := from + min(head-from, learnSliceRows)
+	// An ordinal slice bounds the pin, but can still keep a scheduler
+	// thread busy for milliseconds. Pause periodically so network handlers
+	// can run while intake uses another thread. Keep the same scan and
+	// builder across pauses to avoid rewalking WAL frames and restarts.
+	nextPause := time.Now().Add(learnQuantum)
 	builder := base.edit(through)
+	var pause *time.Timer
+	defer func() {
+		if pause != nil {
+			pause.Stop()
+		}
+	}()
 	err = rows.Visit(ctx, firstTime, afterTime, from, through, work, func(_ uint64, row store.Row) error {
 		builder.observe(row.Line)
-		return nil
+		if time.Now().Before(nextPause) {
+			return nil
+		}
+		if pause == nil {
+			pause = time.NewTimer(learnPause)
+		} else {
+			pause.Reset(learnPause)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-pause.C:
+			nextPause = time.Now().Add(learnQuantum)
+		}
+		return ctx.Err()
 	})
 	if err = errors.Join(err, rows.Close(), ctx.Err()); err != nil {
 		return false, err

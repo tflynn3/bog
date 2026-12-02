@@ -83,6 +83,69 @@ func TestLearnerPublishesOnlySuccessfullyClosedSlices(t *testing.T) {
 	}
 }
 
+type pacedRows struct {
+	testRows
+	deliver func(Visitor) error
+}
+
+func (r *pacedRows) Visit(_ context.Context, _, _ time.Time, from, through uint64, _ *store.QueryWork, visit Visitor) error {
+	r.from, r.through = from, through
+	return r.deliver(visit)
+}
+
+func TestLearnerPacesWithinCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+		through uint64
+	}{
+		{name: "publish after pauses", through: 2},
+		{name: "cancel at pacing point", wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			rows := &pacedRows{testRows: testRows{head: 2}}
+			l := &Learner{slots: make(chan struct{}, 1)}
+			l.open = func(context.Context, *store.QueryWork) (CommittedRows, error) { return rows, nil }
+			l.model.Store(newModel())
+			rows.deliver = func(visit Visitor) error {
+				for ordinal := range rows.head {
+					// Let the next row arrive after a quantum has elapsed.
+					time.Sleep(learnQuantum)
+					var wantErr error
+					if ordinal == rows.head-1 && tc.wantErr != nil {
+						wantErr = tc.wantErr
+						cancel()
+					}
+					started := time.Now()
+					err := visit(ordinal, store.Row{Line: "dispatch attempt=1"})
+					if !errors.Is(err, wantErr) {
+						t.Errorf("paced callback returned %v, want %v", err, wantErr)
+					}
+					if wantErr == nil && time.Since(started) < learnPause {
+						t.Error("learner consumed a row after its quantum without pausing")
+					}
+					if l.Model().Through() != 0 || rows.closed || len(l.slots) != 1 {
+						t.Error("learner published or released its capture during the visit")
+					}
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			if more, err := l.learn(ctx); more || !errors.Is(err, tc.wantErr) {
+				t.Errorf("learn returned %v, %v, want false, %v", more, err, tc.wantErr)
+			}
+			if rows.from != 0 || rows.through != rows.head || !rows.closed || len(l.slots) != 0 || l.Model().Through() != tc.through {
+				t.Errorf("range [%d,%d), closed=%v, slots held=%d, published through=%d",
+					rows.from, rows.through, rows.closed, len(l.slots), l.Model().Through())
+			}
+		})
+	}
+}
+
 func TestLearnerShutdownClosesActiveCapture(t *testing.T) {
 	entered := make(chan struct{})
 	capture := &testRows{head: 2}

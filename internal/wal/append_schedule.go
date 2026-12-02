@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	maxGroup    = 16
-	groupWindow = 400 * time.Microsecond
-	writerIdle  = 5 * time.Millisecond
+	maxGroup         = 16
+	groupWindow      = 400 * time.Microsecond
+	largeGroupWindow = 750 * time.Microsecond
+	writerIdle       = 5 * time.Millisecond
 )
 
 type appendRequest struct {
@@ -120,7 +121,9 @@ func (l *Log) run() {
 		// Leave prepared requests available for grouping while a checkpoint
 		// or mapping publication holds the I/O fence. The durable append
 		// rechecks the fence and capacity against the authority it acquires.
+		wait := trace.StartRegion(context.Background(), "wal.writer-lock-wait")
 		l.ioMu.Lock()
+		wait.End()
 		l.mu.Lock()
 		group := l.queue
 		l.queue = nil
@@ -169,19 +172,29 @@ func (l *Log) run() {
 // their queues after the previous acknowledgment. Keep one deadline for
 // the whole group. The caller holds mu, but not ioMu.
 func (l *Log) coalesce(timer **time.Timer) {
-	if !l.shouldCoalesce() {
+	goal := min(l.appendPeak, maxGroup)
+	window := groupWindow
+	if goal >= 4 && l.queue[0].frame.End >= 64<<10 {
+		// Requests that are still reading or validating their HTTP body
+		// are invisible to the WAL. Let a large, concurrent group grow
+		// past the first arrivals rather than splitting the cohort on
+		// every refill.
+		goal = max(goal, maxGroup/2)
+		window = largeGroupWindow
+	}
+	if !l.shouldCoalesce(goal) {
 		return
 	}
 	if l.groupWake == nil {
 		l.groupWake = make(chan struct{}, 1)
 	}
 	if *timer == nil {
-		*timer = time.NewTimer(groupWindow)
+		*timer = time.NewTimer(window)
 	} else {
-		(*timer).Reset(groupWindow)
+		(*timer).Reset(window)
 	}
 	defer (*timer).Stop()
-	for l.shouldCoalesce() {
+	for l.shouldCoalesce(max(goal, l.appendPeak)) {
 		l.mu.Unlock()
 		select {
 		case <-(*timer).C:
@@ -193,8 +206,8 @@ func (l *Log) coalesce(timer **time.Timer) {
 	}
 }
 
-func (l *Log) shouldCoalesce() bool {
-	return l.admissionError() == nil && len(l.queue) < min(l.appendPeak, maxGroup)
+func (l *Log) shouldCoalesce(goal int) bool {
+	return l.admissionError() == nil && len(l.queue) < min(goal, maxGroup)
 }
 
 // wakeGroup is called with mu held. A full channel already carries a wakeup.

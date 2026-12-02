@@ -16,7 +16,7 @@ import (
 // exact-scan overflow, so storage is one frame index per committed frame.
 // Captures copy the slice headers. Published entries are never overwritten.
 type frameTimeIndex struct {
-	runs     [4][]uint32
+	runs     [8][]uint32
 	overflow []uint32
 }
 

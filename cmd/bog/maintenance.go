@@ -18,6 +18,7 @@ import (
 type compactionJob struct {
 	cutoff uint64
 	delay  time.Duration
+	active bool
 }
 
 var errCompactionUnavailable = errors.New("compaction unavailable")
@@ -209,7 +210,8 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	if err != nil {
 		return compactionJob{}
 	}
-	cutoff := c.NextOrdinal()
+	endOrdinal := c.NextOrdinal()
+	cutoff := endOrdinal
 	now := time.Now()
 	covered := s.current.Boundary.CoveredOffset
 	last := s.wal.LastCommitOutcome()
@@ -228,15 +230,15 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		return compactionJob{}
 	}
 	s.running, s.requested = true, cutoff
-	return compactionJob{cutoff: cutoff}
+	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal}
 }
 
 func activeCheckpointBytes(tailBytes int64) int64 {
-	// Keep the first advances short. Above a quarter of the admitted tail,
-	// grow toward a full checkpoint at half capacity, where copying the
-	// same backlog again costs more than packing a larger prefix.
-	pressure := 2 * (tailBytes - wal.MaxTailBytes/4)
-	return min(tailBytes, max(4<<20, tailBytes/8, pressure))
+	// Publish a short first prefix, then cover more of each growing backlog
+	// to reduce how often maintenance has to hash and copy the same suffix.
+	// At one third of capacity, cover the full observed boundary.
+	pressure := 2 * (tailBytes - wal.MaxTailBytes/6)
+	return min(tailBytes, max(4<<20, (tailBytes-checkpointBytes)/4, pressure))
 }
 
 // An unordered suffix can require a full re-scan for each certified page.
@@ -283,6 +285,9 @@ func (s *retained) reclaim(ctx context.Context) error {
 	if len(retired) == 0 || name == ordinaryManifest || ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if !drained(retired[0].generation.Drained) || !drained(retired[0].tail.Drained) {
+		return nil
+	}
 	defer trace.StartRegion(ctx, "checkpoint.reclaim").End()
 	if err := s.catalog.ReclaimSelected(ctx, s.dir, current); err != nil {
 		return err
@@ -318,6 +323,9 @@ func (s *retained) reclaim(ctx context.Context) error {
 			s.ordinaryWALRetired = true
 		}
 		s.mu.Unlock()
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "checkpoint.retired", "tail=%s pins=%d", old.tail.Name, len(retired))
+		}
 	}
 	return nil
 }

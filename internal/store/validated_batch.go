@@ -25,7 +25,10 @@ func DecodeValidatedBatch(payload []byte) (ValidatedBatch, error) {
 		return ValidatedBatch{}, errBatchTooLarge
 	}
 	payload = bytes.Clone(payload)
-	rows, err := DecodeIngest(payload)
+	// Reserve the ordinary batch size once. Blank lines are legal, so
+	// cap the estimate before allocating row storage.
+	rows := make([]Row, 0, min(1024, bytes.Count(payload, []byte{'\n'})+1))
+	rows, err := decodeBatch(rows, payload, true)
 	if err != nil {
 		return ValidatedBatch{}, err
 	}

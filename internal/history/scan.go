@@ -43,6 +43,38 @@ type Query struct {
 	After      *Position
 }
 
+// ScanRestartBytes bounds restart storage for a scan of the current
+// generation in [start, end).
+func (c *Catalog) ScanRestartBytes(start, end time.Time) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.current.scanRestartBytes(start, end)
+}
+
+// ScanRestartBytes bounds restart storage for a scan of this pinned view.
+func (r *Reader) ScanRestartBytes(start, end time.Time) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gen.scanRestartBytes(start, end)
+}
+
+func (g *generation) scanRestartBytes(start, end time.Time) uint64 {
+	if g == nil || !start.Before(end) {
+		return 0
+	}
+	var total uint64
+	for i := range g.segments {
+		s := &g.segments[i]
+		if !s.hi.Before(start) && s.lo.Before(end) {
+			total += s.block.RestartBytes()
+		}
+	}
+	if total != 0 && g.info.PackedRows != 0 {
+		total += checkpoint.PackedScratchBytes
+	}
+	return total
+}
+
 // Scan visits matching rows in timestamp and append-ordinal order. Lines passed
 // to visit are safe to retain. A visit or I/O error stops the scan.
 func (r *Reader) Scan(ctx context.Context, q Query, visit func(checkpoint.BlockRow) error) error {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/trace"
 	"strings"
 	"syscall"
 	"time"
@@ -37,19 +38,21 @@ type segmentEvents struct {
 
 // segmentIndexBuilder reuses decode scratch and postings across segments.
 type segmentIndexBuilder struct {
-	dir         *os.File
-	budget      *checkpoint.Budget
-	nextOrdinal uint64
-	events      bool
-	requests    bool
-	projector   *ingest.EventProjector
-	cache       func() (*os.File, error)
-	eventDir    *os.File
-	scratch     checkpoint.BlockScratch
-	postings    []ingest.Posting
-	projections []projectedRow
-	largeKey    bool
-	codec       projectionCodec
+	dir            *os.File
+	budget         *checkpoint.Budget
+	nextOrdinal    uint64
+	events         bool
+	requests       bool
+	projector      *ingest.EventProjector
+	cache          func() (*os.File, error)
+	eventDir       *os.File
+	scratch        checkpoint.BlockScratch
+	postings       []ingest.Posting
+	projections    []projectedRow
+	largeKey       bool
+	codec          projectionCodec
+	appendBase     uint64
+	appendOrdinals []byte // Optional ordinal bitmap for this successor worker.
 }
 
 // prepare validates the source before considering its derived sidecar. A
@@ -87,6 +90,9 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 		}
 	}
 	if rebuildEvents {
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "checkpoint.derived-index", "rows=%d projections=%d postings=%d", s.block.Info.Rows, len(b.projections), len(b.postings))
+		}
 		if err := b.writeDerived(ctx, s, eventDir); err != nil {
 			return segmentError(s.name, err)
 		}

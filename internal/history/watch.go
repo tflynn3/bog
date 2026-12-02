@@ -20,8 +20,31 @@ type watchOrdinalRange struct {
 	first, last uint64
 }
 
-func (s *segment) indexWatchOrdinals(ctx context.Context, dir *os.File, data []byte, scratch *checkpoint.BlockScratch) error {
+type watchRangeBuilder struct {
+	ranges       []watchOrdinalRange
+	target, size int
+}
+
+func newWatchRangeBuilder(info checkpoint.BlockInfo) watchRangeBuilder {
 	const maxRanges = 32
+	return watchRangeBuilder{
+		ranges: make([]watchOrdinalRange, 0, min(maxRanges, info.Rows)),
+		target: (info.DecodedSize + maxRanges - 1) / maxRanges,
+	}
+}
+
+func (b *watchRangeBuilder) add(start checkpoint.BlockPosition, row checkpoint.BlockRecord) {
+	_, skip := start.Coordinates()
+	if len(b.ranges) == 0 || (skip == 0 && b.size >= b.target && len(b.ranges) < cap(b.ranges)) {
+		b.ranges = append(b.ranges, watchOrdinalRange{start: start, first: row.Ordinal, last: row.Ordinal})
+		b.size = 0
+	}
+	r := &b.ranges[len(b.ranges)-1]
+	r.first, r.last = min(r.first, row.Ordinal), max(r.last, row.Ordinal)
+	b.size += row.LineBytes + 24 // Raw block row header.
+}
+
+func (s *segment) indexWatchOrdinals(ctx context.Context, dir *os.File, data []byte, scratch *checkpoint.BlockScratch) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -31,9 +54,7 @@ func (s *segment) indexWatchOrdinals(ctx context.Context, dir *os.File, data []b
 	var input bytes.Reader
 	input.Reset(data)
 	cursor := s.block.Cursor(&input, s.block.Start())
-	target := (s.block.Info.DecodedSize + maxRanges - 1) / maxRanges
-	ranges := make([]watchOrdinalRange, 0, min(maxRanges, s.block.Info.Rows))
-	size := 0
+	watch := newWatchRangeBuilder(s.block.Info)
 	for !cursor.AtEnd() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -43,16 +64,9 @@ func (s *segment) indexWatchOrdinals(ctx context.Context, dir *os.File, data []b
 		if err != nil {
 			return segmentError(s.name, err)
 		}
-		_, skip := start.Coordinates()
-		if len(ranges) == 0 || (skip == 0 && size >= target && len(ranges) < cap(ranges)) {
-			ranges = append(ranges, watchOrdinalRange{start: start, first: row.Ordinal, last: row.Ordinal})
-			size = 0
-		}
-		r := &ranges[len(ranges)-1]
-		r.first, r.last = min(r.first, row.Ordinal), max(r.last, row.Ordinal)
-		size += row.LineBytes + 24 // Raw block row header.
+		watch.add(start, row)
 	}
-	s.watch = ranges
+	s.watch = watch.ranges
 	return nil
 }
 

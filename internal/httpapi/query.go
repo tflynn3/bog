@@ -103,7 +103,7 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 		return
 	}
 	defer resources.releaseSharedCapture()
-	req := PageRequest{Filter: params.filter, Limit: params.limit}
+	req := PageRequest{Filter: params.filter, Limit: params.limit, LastPositionOnly: true}
 	defer func() {
 		if req.Capture != "" {
 			a.captures.releaseTransient(req.Capture)

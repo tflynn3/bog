@@ -295,13 +295,19 @@ func validateSelectedSuffix(input io.ReaderAt, size int64, a Authority) (hash.Cl
 	return sum, nil
 }
 
-// RetiredTail may be reclaimed after Drained closes. The writer has already
-// closed and the last capture and read have released the old reader.
+// RetiredTail may be reclaimed after Drained closes. An empty name means
+// the successor reused the inode and there is no tail to remove.
 type RetiredTail struct {
 	Name     string
 	Identity FileIdentity
 	Drained  <-chan struct{}
 }
+
+var noRetiredTail = func() <-chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}()
 
 // Activate installs the first retained selection for either an ordinary WAL
 // or a verified restore. Recovery holds the owner lock and has no live users.
@@ -585,6 +591,9 @@ func (l *Log) EnsureArtifact(name string, data []byte) (err error) {
 // RemoveRetired unlinks a drained WAL only if the original inode still owns
 // the name. The durable successor must already have been selected.
 func (l *Log) RemoveRetired(t RetiredTail) (err error) {
+	if t.Name == "" {
+		return nil
+	}
 	f, err := l.ReadArtifact(t.Name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

@@ -232,7 +232,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		return
 	}
 	defer reserved.release()
-	b, err := io.ReadAll(io.LimitReader(r.Body, limit))
+	b, err := readIngestBody(r.Body, limit, r.ContentLength >= 0)
 	if len(b) > store.MaxBatch {
 		http.Error(w, "batch too large", http.StatusRequestEntityTooLarge)
 		return
@@ -282,4 +282,23 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func readIngestBody(body io.Reader, limit int64, sized bool) ([]byte, error) {
+	if !sized {
+		return io.ReadAll(io.LimitReader(body, limit))
+	}
+	b := make([]byte, limit)
+	read := 0
+	for read < len(b) {
+		n, err := body.Read(b[read:])
+		read += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return b[:read], err
+		}
+	}
+	return b[:read], nil
 }

@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -116,12 +115,13 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 		case err != nil:
 			return preparedBatch{}, err
 		case len(postings) > 0:
-			var encoded bytes.Buffer
-			encoded.Grow(len(postings) * walEventPostingSize)
-			if err := writeFrameEventPostings(&encoded, f, postings); err != nil {
+			buf := eventPostingBuffers.Get().(*eventPostingBuffer)
+			encoded := buf[:len(postings)*walEventPostingSize]
+			if err := encodeFrameEventPostings(encoded, f, postings); err != nil {
+				eventPostingBuffers.Put(buf)
 				return preparedBatch{}, err
 			}
-			batch.postings, f.eventRowBytes = encoded.Bytes(), rowBytes
+			batch.postings, f.eventRowBytes = encoded, rowBytes
 		}
 	}
 	if batch.options.search {
@@ -147,6 +147,9 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 func (b *preparedBatch) release() {
 	b.frame.search.release()
 	b.frame.requests.release()
+	if b.postings != nil {
+		eventPostingBuffers.Put((*eventPostingBuffer)(b.postings[:cap(b.postings)]))
+	}
 	*b = preparedBatch{}
 }
 

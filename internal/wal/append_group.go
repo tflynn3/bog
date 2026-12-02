@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime/trace"
 	"syscall"
+	"unsafe"
 )
 
 func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
@@ -33,7 +34,9 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		prepared[i] = f
 		next, ordinal = f.End, f.NextOrdinal
 	}
-	if l.s == nil && (next-max(int64(len(magic)), a.CoveredOffset) > MaxTailBytes ||
+	// A short active checkpoint can keep its covered prefix in the same
+	// inode. Count the physical prefix against the existing byte ceiling.
+	if l.s == nil && (next-max(int64(len(magic)), a.TailBase) > MaxTailBytes ||
 		len(l.frames)+len(group) > MaxLiveFrames) {
 		return "admission", ErrCapacity
 	}
@@ -54,6 +57,21 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 				}
 			}
 		}()
+	}
+	var digest hash.Cloner
+	if l.suffix != nil {
+		var err error
+		digest, err = l.suffix.Clone()
+		if err != nil {
+			return "authority_preparation", err
+		}
+	}
+	if err := writeGroupFrames(l.f, group); err != nil {
+		return "wal_write", l.rollback(err)
+	}
+	synced := make(chan error, 1)
+	go func() { synced <- l.syncGroupWAL() }()
+	if events != nil {
 		for i, req := range group {
 			f := &prepared[i]
 			var err error
@@ -64,38 +82,22 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 				err = events.index(f, req.payload, req.rows)
 			}
 			if err != nil {
-				return "event_index", err
-			}
-		}
-	}
-	var digest hash.Cloner
-	if l.suffix != nil {
-		var err error
-		digest, err = l.suffix.Clone()
-		if err != nil {
-			return "authority_preparation", err
-		}
-	}
-	for _, req := range group {
-		h := req.header[:]
-		if err := writeAll(l.f, h); err != nil {
-			return "wal_write", l.rollback(err)
-		}
-		if err := writeAll(l.f, req.payload); err != nil {
-			return "wal_write", l.rollback(err)
-		}
-		if digest != nil {
-			if err := errors.Join(writeAll(digest, h), writeAll(digest, req.payload)); err != nil {
-				return "authority_preparation", l.rollback(err)
+				return "event_index", l.rollback(errors.Join(err, <-synced))
 			}
 		}
 	}
 	if digest != nil {
+		for _, req := range group {
+			// The SHA-256 hash writes cannot fail. Compute the committed
+			// suffix digest while the kernel is syncing the same frames.
+			digest.Write(req.header[:])
+			digest.Write(req.payload)
+		}
 		a.CommittedEnd, a.CommittedOrdinal = next, ordinal
 		var sum [32]byte
 		a.SuffixSHA256 = hex.EncodeToString(digest.Sum(sum[:0]))
 	}
-	if operation, err := l.commitGroup(a, next); err != nil {
+	if operation, err := l.commitGroup(a, next, synced); err != nil {
 		if !errors.Is(err, ErrUncertain) {
 			err = l.rollback(err)
 		}
@@ -130,6 +132,51 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	return "commit", nil
 }
 
+func writeGroupFrames(f file, group []*appendRequest) error {
+	defer trace.StartRegion(context.Background(), "wal.write").End()
+	if disk, ok := f.(*os.File); ok && len(group) >= 2 {
+		// A group is at most 32 vectors. The owner serializes writes and
+		// keeps every frame alive until the syscall and commit complete.
+		var vectors [2 * maxGroup]syscall.Iovec
+		for i, req := range group {
+			vectors[2*i].Base = &req.header[0]
+			vectors[2*i].SetLen(len(req.header))
+			vectors[2*i+1].Base = &req.payload[0]
+			vectors[2*i+1].SetLen(len(req.payload))
+		}
+		for remaining := vectors[:2*len(group)]; len(remaining) > 0; {
+			n, _, err := syscall.Syscall(syscall.SYS_WRITEV, disk.Fd(), uintptr(unsafe.Pointer(&remaining[0])), uintptr(len(remaining)))
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != 0 {
+				return &os.PathError{Op: "writev", Path: disk.Name(), Err: err}
+			}
+			if n == 0 {
+				return io.ErrShortWrite
+			}
+			for len(remaining) > 0 && n >= uintptr(remaining[0].Len) {
+				n -= uintptr(remaining[0].Len)
+				remaining = remaining[1:]
+			}
+			if n > 0 {
+				remaining[0].Base = (*byte)(unsafe.Add(unsafe.Pointer(remaining[0].Base), n))
+				remaining[0].SetLen(int(remaining[0].Len) - int(n))
+			}
+		}
+		return nil
+	}
+	for _, req := range group {
+		if err := writeAll(f, req.header[:]); err != nil {
+			return err
+		}
+		if err := writeAll(f, req.payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (l *Log) syncGroupWAL() error {
 	region := trace.StartRegion(context.Background(), "wal.sync")
 	defer region.End()
@@ -149,9 +196,9 @@ func (l *Log) syncGroupWAL() error {
 // The staged marker and WAL can be synced independently. The staged name is
 // ignored by recovery. Only rename it after both syncs have completed, then
 // sync the directory before acknowledging the group.
-func (l *Log) commitGroup(a Authority, offset int64) (string, error) {
+func (l *Log) commitGroup(a Authority, offset int64, synced <-chan error) (string, error) {
 	if l.root == nil {
-		return "wal_sync", l.syncGroupWAL()
+		return "wal_sync", <-synced
 	}
 	target := markerName
 	marker := commitMarker(offset)
@@ -160,12 +207,10 @@ func (l *Log) commitGroup(a Authority, offset int64) (string, error) {
 		var err error
 		data, err = encodeAuthority(a)
 		if err != nil {
-			return "authority_preparation", err
+			return "authority_preparation", errors.Join(err, <-synced)
 		}
 		target = AuthorityName
 	}
-	synced := make(chan error, 1)
-	go func() { synced <- l.syncGroupWAL() }()
 	stage := trace.StartRegion(context.Background(), "wal.authority-stage")
 	name, stageErr := l.writeStaged(markerStagePrefix, data)
 	stage.End()

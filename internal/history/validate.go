@@ -95,11 +95,26 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	b.reset()
 	var prev Position
 	orderedOrdinals := true
+	var watch watchRangeBuilder
+	if b.appendOrdinals != nil && b.requests && count > 1 {
+		watch = newWatchRangeBuilder(block.Info)
+	}
 	i := 0
 	err := block.Walk(ctx, data, &b.scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
 		key := Position{row.Time, row.Ordinal}
 		if key.Ordinal >= b.nextOrdinal || (i != 0 && !prev.less(key)) {
 			return corrupt(s.name, "invalid row order or ordinal")
+		}
+		if b.appendOrdinals != nil {
+			if key.Ordinal < b.appendBase {
+				return corrupt(s.name, "new segment overlaps predecessor ordinals")
+			}
+			if !markOrdinal(b.appendOrdinals, key.Ordinal-b.appendBase) {
+				return corrupt(s.name, "duplicate append ordinal")
+			}
+			if watch.ranges != nil {
+				watch.add(pos, row)
+			}
 		}
 		orderedOrdinals = orderedOrdinals && (i == 0 || prev.Ordinal < key.Ordinal)
 		s.maxLineBytes = max(s.maxLineBytes, row.LineBytes)
@@ -129,9 +144,9 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	s.lo, s.hi = block.Info.MinTime, block.Info.MaxTime
 	s.search = search.ranges
 	s.requests.finish()
-	// A strictly increasing run whose span equals its count already proves
-	// local uniqueness. Backfilled runs still use the exact bitmap checks.
-	s.dense = orderedOrdinals && s.last-s.first == uint64(count-1)
+	s.watch = watch.ranges
+	// For other loads only increasing runs prove local uniqueness here.
+	s.dense = (orderedOrdinals || b.appendOrdinals != nil) && s.last-s.first == uint64(count-1)
 	return nil
 }
 

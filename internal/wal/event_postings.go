@@ -22,31 +22,40 @@ const (
 // One write covers a prepared frame. Larger frames are written in chunks
 // using the same bounded buffer.
 var eventPostingBuffers = sync.Pool{
-	New: func() any { return new([walEventPostingSize * maxPreparedPostings]byte) },
+	New: func() any { return new(eventPostingBuffer) },
+}
+
+type eventPostingBuffer [walEventPostingSize * maxPreparedPostings]byte
+
+func encodeFrameEventPostings(dst []byte, f *Frame, postings []ingest.Posting) error {
+	for i, p := range postings {
+		if p.Offset > eventCoordinateMask || p.Aux == 0 || p.Aux-1 > eventCoordinateMask || p.Aux > store.MaxBatch ||
+			p.Ordinal >= 1<<(64-2*eventCoordinateBits) || p.Ordinal >= f.NextOrdinal-f.FirstOrdinal {
+			return errors.New("WAL event locator cannot fit in spool")
+		}
+		if p.Key&ingest.SourceIPKeyBit != 0 {
+			f.eventIPs.add(p.Key)
+		}
+		b := dst[i*walEventPostingSize:]
+		at := uint64(p.Offset) | uint64(p.Aux-1)<<eventCoordinateBits | p.Ordinal<<(2*eventCoordinateBits)
+		binary.LittleEndian.PutUint64(b, p.Key)
+		binary.LittleEndian.PutUint64(b[8:], at)
+		binary.LittleEndian.PutUint64(b[16:], uint64(p.Seconds))
+		binary.LittleEndian.PutUint32(b[24:], p.Nanos)
+		binary.LittleEndian.PutUint32(b[28:], p.Check)
+	}
+	return nil
 }
 
 func writeFrameEventPostings(w io.Writer, f *Frame, postings []ingest.Posting) error {
-	buf := eventPostingBuffers.Get().(*[walEventPostingSize * maxPreparedPostings]byte)
+	buf := eventPostingBuffers.Get().(*eventPostingBuffer)
 	defer eventPostingBuffers.Put(buf)
 	for len(postings) != 0 {
 		count := min(len(postings), len(buf)/walEventPostingSize)
-		for i, p := range postings[:count] {
-			if p.Offset > eventCoordinateMask || p.Aux == 0 || p.Aux-1 > eventCoordinateMask || p.Aux > store.MaxBatch ||
-				p.Ordinal >= 1<<(64-2*eventCoordinateBits) || p.Ordinal >= f.NextOrdinal-f.FirstOrdinal {
-				return errors.New("WAL event locator cannot fit in spool")
-			}
-			if p.Key&ingest.SourceIPKeyBit != 0 {
-				f.eventIPs.add(p.Key)
-			}
-			b := buf[i*walEventPostingSize:]
-			at := uint64(p.Offset) | uint64(p.Aux-1)<<eventCoordinateBits | p.Ordinal<<(2*eventCoordinateBits)
-			binary.LittleEndian.PutUint64(b, p.Key)
-			binary.LittleEndian.PutUint64(b[8:], at)
-			binary.LittleEndian.PutUint64(b[16:], uint64(p.Seconds))
-			binary.LittleEndian.PutUint32(b[24:], p.Nanos)
-			binary.LittleEndian.PutUint32(b[28:], p.Check)
-		}
 		block := buf[:count*walEventPostingSize]
+		if err := encodeFrameEventPostings(block, f, postings[:count]); err != nil {
+			return err
+		}
 		n, err := w.Write(block)
 		if err != nil {
 			return err

@@ -89,22 +89,30 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 	defer s.mu.Unlock()
 	if req.Capture != "" {
 		if v := s.views[req.Capture]; v != nil {
-			return v.scanBound(req.Limit)
+			return v.pageScanBound(req)
 		}
 		return scanBound(req.Limit, 0, 0)
 	}
-	return s.pageScanBytesLocked(req.Limit)
-}
-
-func (s *retained) pageScanBytesLocked(limit int) uint64 {
 	frame, line := s.wal.ScanBounds()
-	return scanBound(limit, frame, max(line, s.current.MaxLineBytes)) + s.current.RestartBytes
+	restarts := s.catalog.ScanRestartBytes(req.Filter.Start, req.Filter.End)
+	return scanBound(req.Limit, frame, max(line, s.current.MaxLineBytes)) + restarts
 }
 
 func (v *retainedView) scanBound(limit int) uint64 {
-	n := v.localScanBound(limit)
+	n := v.localScanBound(limit) + v.reader.Generation().RestartBytes
 	if v.original != nil {
-		return pairedPageScanBytes(limit, n, v.original.localScanBound(limit))
+		original := v.original.localScanBound(limit) + v.original.reader.Generation().RestartBytes
+		return pairedPageScanBytes(limit, n, original)
+	}
+	return n
+}
+
+func (v *retainedView) pageScanBound(req httpapi.PageRequest) uint64 {
+	start, end := req.Filter.Start, req.Filter.End
+	n := v.localScanBound(req.Limit) + v.reader.ScanRestartBytes(start, end)
+	if v.original != nil {
+		original := v.original.localScanBound(req.Limit) + v.original.reader.ScanRestartBytes(start, end)
+		return pairedPageScanBytes(req.Limit, n, original)
 	}
 	return n
 }
@@ -112,7 +120,7 @@ func (v *retainedView) scanBound(limit int) uint64 {
 func (v *retainedView) localScanBound(limit int) uint64 {
 	frame, line := v.tail.ScanBounds()
 	g := v.reader.Generation()
-	return scanBound(limit, frame, max(line, g.MaxLineBytes)) + g.RestartBytes
+	return scanBound(limit, frame, max(line, g.MaxLineBytes))
 }
 
 func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (result httpapi.PageResult, err error) {
@@ -161,8 +169,15 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 	}
 	// The view may have advanced since HTTP computed the reservation. Check
 	// the pinned view before allocating any frame, merge or result backing.
-	if req.ScanBytes != 0 && v.scanBound(req.Limit) > req.ScanBytes {
-		return result, httpapi.ErrQueryScanCapacityExhausted
+	if req.ScanBytes != 0 || req.GrowScan != nil {
+		if need := v.pageScanBound(req); need > req.ScanBytes {
+			if req.GrowScan == nil {
+				return result, httpapi.ErrQueryScanCapacityExhausted
+			}
+			if err := req.GrowScan(need); err != nil {
+				return result, err
+			}
+		}
 	}
 	result, err = v.page(ctx, req, after, work)
 	if err != nil || req.Capture != "" {
@@ -268,6 +283,7 @@ type tailPrefix struct {
 	rows     []checkpoint.BlockRow
 	bytes    int
 	more     bool
+	heap     bool
 	excluded history.Position
 }
 
@@ -296,6 +312,16 @@ func (t *tailPrefix) add(row checkpoint.BlockRow, limit int) {
 }
 
 func (t *tailPrefix) addBounded(row checkpoint.BlockRow, limit, lineBytes int) {
+	if !t.heap {
+		// Most narrow ranges fit in the page. Only build the heap if
+		// a row actually competes for space.
+		if len(t.rows) < limit && (len(t.rows) == 0 || len(row.Row.Line) <= lineBytes-t.bytes) {
+			t.rows = append(t.rows, row)
+			t.bytes += len(row.Row.Line)
+			return
+		}
+		t.ensureHeap()
+	}
 	if t.more {
 		ordered := row.Row.TS.Compare(t.excluded.Time)
 		if ordered > 0 || ordered == 0 && row.Ordinal >= t.excluded.Ordinal {
@@ -312,6 +338,13 @@ func (t *tailPrefix) addBounded(row checkpoint.BlockRow, limit, lineBytes int) {
 		last := heap.Pop(t).(checkpoint.BlockRow)
 		t.bytes -= len(last.Row.Line)
 		t.omit(last)
+	}
+}
+
+func (t *tailPrefix) ensureHeap() {
+	if !t.heap {
+		heap.Init(t)
+		t.heap = true
 	}
 }
 
@@ -352,14 +385,15 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 		return httpapi.PageResult{}, err
 	}
 	query := history.Query{Start: q.Start, End: q.End, Contains: q.Contains, After: after}
-	return mergeLocalPage(req.Limit, tail, work, func(visit func(checkpoint.BlockRow) error) error {
+	return mergeLocalPage(req.Limit, req.LastPositionOnly, tail, work, func(visit func(checkpoint.BlockRow) error) error {
 		return v.scanPageHistory(ctx, query, visit, work, cache)
 	})
 }
 
-func mergeLocalPage(limit int, tail tailPrefix, work *store.QueryWork, scanHistory func(func(checkpoint.BlockRow) error) error) (httpapi.PageResult, error) {
+func mergeLocalPage(limit int, lastPositionOnly bool, tail tailPrefix, work *store.QueryWork, scanHistory func(func(checkpoint.BlockRow) error) error) (httpapi.PageResult, error) {
 	result := httpapi.PageResult{Rows: make([]httpapi.PageRow, 0, limit)}
 	var positions pagePositions
+	var lastOrdinal uint64
 	bytes, i := 0, 0
 	add := func(row checkpoint.BlockRow) error {
 		if len(result.Rows) == limit || len(result.Rows) > 0 && len(row.Row.Line) > pageLineBytes-bytes {
@@ -368,7 +402,12 @@ func mergeLocalPage(limit int, tail tailPrefix, work *store.QueryWork, scanHisto
 		if err := work.Charge(1); err != nil {
 			return err
 		}
-		position := positions.add(row.Row.TS, row.Ordinal, limit-len(result.Rows))
+		var position httpapi.PagePosition
+		if lastPositionOnly {
+			lastOrdinal = row.Ordinal
+		} else {
+			position = positions.add(row.Row.TS, row.Ordinal, limit-len(result.Rows))
+		}
 		result.Rows = append(result.Rows, httpapi.PageRow{Row: row.Row, Position: position})
 		bytes += len(row.Row.Line)
 		return nil
@@ -399,5 +438,9 @@ func mergeLocalPage(limit int, tail tailPrefix, work *store.QueryWork, scanHisto
 		return httpapi.PageResult{}, fmt.Errorf("scan retained history: %w", err)
 	}
 	result.More = err == io.EOF || tail.more
+	if lastPositionOnly && len(result.Rows) > 0 {
+		last := &result.Rows[len(result.Rows)-1]
+		last.Position = pagePosition(last.Row.TS, lastOrdinal)
+	}
 	return result, nil
 }

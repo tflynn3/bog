@@ -227,10 +227,37 @@ func parsePagePosition(raw httpapi.PagePosition) (*history.Position, error) {
 	return &history.Position{Time: t, Ordinal: n}, nil
 }
 
+const pagePositionBytes = 52 // RFC3339Nano in UTC, slash, and uint64 decimal.
+
+func appendPagePosition(dst []byte, t time.Time, ordinal uint64) []byte {
+	dst = t.AppendFormat(dst, time.RFC3339Nano)
+	return strconv.AppendUint(append(dst, '/'), ordinal, 10)
+}
+
 func pagePosition(t time.Time, ordinal uint64) httpapi.PagePosition {
-	var buf [52]byte
-	stamp := t.AppendFormat(buf[:0], time.RFC3339Nano)
-	return httpapi.PagePosition(strconv.AppendUint(append(stamp, '/'), ordinal, 10))
+	var buf [pagePositionBytes]byte
+	return httpapi.PagePosition(appendPagePosition(buf[:0], t, ordinal))
+}
+
+// Page positions share append-only buffers. Each string remains valid
+// through encoding and delivery, including when a new buffer is started.
+type pagePositions struct {
+	text strings.Builder
+}
+
+func (p *pagePositions) add(t time.Time, ordinal uint64, remaining int) httpapi.PagePosition {
+	if p.text.Cap()-p.text.Len() < pagePositionBytes {
+		chunk := 128
+		if p.text.Len() == 0 {
+			chunk = 8 // Keep the first allocation small for sparse pages.
+		}
+		p.text.Reset()
+		p.text.Grow(min(remaining, chunk) * pagePositionBytes)
+	}
+	var buf [pagePositionBytes]byte
+	start := p.text.Len()
+	p.text.Write(appendPagePosition(buf[:0], t, ordinal))
+	return httpapi.PagePosition(p.text.String()[start:])
 }
 
 func compareRows(a, b checkpoint.BlockRow) int {
@@ -319,7 +346,6 @@ func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, a
 	orderedTail := v.tail.Ordered()
 	// Charge for the byte-gram probes before building or testing
 	// them. A frame without a summary still needs the exact scan below.
-	var probeBuffer [store.MaxRetainedByteGramProbes]uint64
 	var probes store.RetainedByteGramProbes
 	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
 	err := v.tail.Scan(lower, q.End, func(frame wal.Frame) (bool, error) {
@@ -343,7 +369,7 @@ func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, a
 				return false, err
 			}
 			if probes.Count() == 0 {
-				probes = store.PrepareRetainedByteGramProbes(probeBuffer[:], q.Contains)
+				probes = store.PrepareRetainedByteGramProbes(make([]uint64, probeCount), q.Contains)
 			}
 			if !frame.MayContain(probes) {
 				return false, nil
@@ -382,6 +408,7 @@ func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, a
 		slices.SortFunc(tail.rows, compareRows)
 	}
 	result := httpapi.PageResult{Rows: make([]httpapi.PageRow, 0, req.Limit)}
+	var positions pagePositions
 	bytes, i := 0, 0
 	add := func(row checkpoint.BlockRow) error {
 		if len(result.Rows) == req.Limit || len(result.Rows) > 0 && len(row.Row.Line) > pageLineBytes-bytes {
@@ -390,7 +417,7 @@ func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, a
 		if err := work.Charge(1); err != nil {
 			return err
 		}
-		position := pagePosition(row.Row.TS, row.Ordinal)
+		position := positions.add(row.Row.TS, row.Ordinal, req.Limit-len(result.Rows))
 		result.Rows = append(result.Rows, httpapi.PageRow{Row: row.Row, Position: position})
 		bytes += len(row.Row.Line)
 		return nil

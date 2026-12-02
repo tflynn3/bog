@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"hash/maphash"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -49,7 +50,15 @@ type searchRangeBuilder struct {
 	tier     store.RetainedByteGramTier
 	longLeft int // Complete filters available for the first ranges.
 	packed   bool
+	prefixes [128]searchPrefix
 }
+
+type searchPrefix struct {
+	data [32]byte
+	size uint8
+}
+
+var searchPrefixSeed = maphash.MakeSeed()
 
 func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBuilder {
 	tier := store.RetainedByteGramsThroughSix
@@ -96,11 +105,37 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 			b.longLeft--
 		}
 		b.bytes = 0
+		clear(b.prefixes[:])
 	}
 	r := &b.ranges[len(b.ranges)-1]
-	r.filter.AddLine(line)
+	b.addShortGrams(&r.filter, line)
 	r.long.AddLine(line)
 	b.bytes += len(line)
+}
+
+// Skip short grams that were already added for an identical prefix in this
+// range. Copy the prefix because the block reader reuses its line buffer.
+// Eight bytes of overlap retain windows crossing into the new suffix.
+func (b *searchRangeBuilder) addShortGrams(filter *store.RetainedByteGramFilter, line []byte) {
+	const overlap = 8
+	if len(line) <= overlap {
+		filter.AddLine(line)
+		return
+	}
+	slot := &b.prefixes[maphash.Bytes(searchPrefixSeed, line[:overlap])%uint64(len(b.prefixes))]
+	prefix := line[:min(len(line), len(slot.data))]
+	common := 0
+	for common < min(len(prefix), int(slot.size)) && prefix[common] == slot.data[common] {
+		common++
+	}
+	if common == len(line) {
+		return
+	}
+	if common != len(prefix) {
+		copy(slot.data[:], prefix)
+		slot.size = uint8(len(prefix))
+	}
+	filter.AddLine(line[max(0, common-overlap):])
 }
 
 // selectRange tests ranges before the decoder reads a header or a dictionary

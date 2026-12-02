@@ -14,7 +14,7 @@ const (
 	maxGroup         = 16
 	groupWindow      = 400 * time.Microsecond
 	largeGroupWindow = 1500 * time.Microsecond
-	refillWindow     = 2500 * time.Microsecond
+	refillWindow     = 6 * time.Millisecond
 	writerIdle       = 5 * time.Millisecond
 )
 
@@ -226,16 +226,11 @@ func (l *Log) coalesce(timer **time.Timer) {
 	goal := min(l.appendPeak, maxGroup)
 	window := groupWindow
 	if goal >= 4 && l.queue[0].frame.End >= 64<<10 {
-		// Requests that are still reading or validating their HTTP body
-		// are invisible to the WAL. Let a large, concurrent group grow
-		// past the first arrivals rather than splitting the cohort on
-		// every refill.
-		goal = max(goal, maxGroup/2)
 		window = largeGroupWindow
 		if l.lastGroupSize > 1 && l.lastGroupSize < goal {
 			// Some peers may already be queued while the writers in the
-			// previous group are just receiving their ACKs. Give that
-			// partial cohort one bounded chance to collect the refill.
+			// previous group are receiving their ACKs and sending their
+			// next bodies. Let a split cohort join before the next sync.
 			window = refillWindow
 		}
 	}
@@ -256,6 +251,12 @@ func (l *Log) coalesce(timer **time.Timer) {
 		select {
 		case <-(*timer).C:
 			l.mu.Lock()
+			if window == refillWindow && l.preparing == 0 && l.admissionError() == nil {
+				// A completed refill window with no preparations in
+				// progress can also mean the burst has shrunk. Let the
+				// next arrivals establish the new level of concurrency.
+				l.appendPeak = len(l.queue)
+			}
 			return
 		case <-l.groupWake:
 			l.mu.Lock()

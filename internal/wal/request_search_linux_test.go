@@ -120,6 +120,47 @@ func TestWALRequestSearchBudgetFallback(t *testing.T) {
 	}
 }
 
+func TestWALRequestFrameCoverageAtLocatorLimit(t *testing.T) {
+	for _, count := range []int{requestEntriesPerFrame, requestEntriesPerFrame + 1} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+			const line = "service=api request_id=x"
+			payload := []byte(strings.Repeat(`{"ts":"2026-01-02T00:00:00Z","line":"`+line+`"}`+"\n", count))
+			before := requestEntryCount.Load()
+			batch, err := store.DecodeValidatedBatch(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := l.AppendValidated(batch); err != nil {
+				t.Fatal(err)
+			}
+			c := mustCapture(t, l)
+			index := c.lease.frames[0].requests
+			covered := index != nil
+			if covered != (count == requestEntriesPerFrame) {
+				t.Fatalf("index coverage = %t for %d rows", covered, count)
+			}
+			if !covered && requestEntryCount.Load() != before {
+				t.Fatal("uncovered frame charged the locator budget")
+			}
+			ts := batch.Rows()[0].TS
+			filter := ingest.RequestFilter{Service: "api", RequestID: "x"}
+			var hits int
+			err = c.ScanRequests(t.Context(), ts, ts.Add(time.Second), filter, filter.Key(), nil, RequestScanOptions{},
+				func(ordinal uint64, row store.Row) error {
+					if ordinal != uint64(hits) || row.TS != ts || row.Line != line {
+						t.Fatalf("row %d at %d = %+v", hits, ordinal, row)
+					}
+					hits++
+					return nil
+				})
+			if err != nil || hits != count {
+				t.Fatalf("scanned %d/%d hits: %v", hits, count, err)
+			}
+		})
+	}
+}
+
 func TestWALRequestLocatorsValidateAndRecover(t *testing.T) {
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)

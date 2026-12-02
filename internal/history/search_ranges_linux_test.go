@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,38 @@ import (
 
 const retainedTestRare = "fault=ECONNRESET/svc"
 const retainedTestAbsent = "fault=EPROTO/missing"
+
+func TestSearchRangePrefixReusePreservesEveryGram(t *testing.T) {
+	const shared = "Jan 02 00:00:00 edge worker[22]:"
+	lines := []string{
+		shared + " path=/worker/café first request",
+		shared + " path=/worker/café second request",
+		shared[:20],
+		shared + " path=/worker/café first request",
+	}
+	b := searchRangeBuilder{
+		ranges: make([]searchRange, 0, 2), target: len(lines[0]) + len(lines[1]) + len(lines[2]),
+		tier: store.RetainedByteGramsThroughNine,
+	}
+	var scratch []byte
+	for i, line := range lines {
+		scratch = append(scratch[:0], line...)
+		b.add(Position{Time: epoch, Ordinal: uint64(i)}, checkpoint.BlockPosition{}, scratch)
+		clear(scratch)
+	}
+	if len(b.ranges) != 2 {
+		t.Fatalf("built %d ranges, want 2", len(b.ranges))
+	}
+	for i, group := range [][]string{lines[:3], lines[3:]} {
+		want := store.NewRetainedByteGramFilter(b.tier)
+		for _, line := range group {
+			want.AddLine([]byte(line))
+		}
+		if !reflect.DeepEqual(b.ranges[i].filter, want) {
+			t.Fatalf("range %d differs from indexing full lines", i)
+		}
+	}
+}
 
 func retainedSearchRows() []checkpoint.BlockRow {
 	rows := make([]checkpoint.BlockRow, 640)

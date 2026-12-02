@@ -82,18 +82,21 @@ func TestCoalescingCollectsPeersWithoutIOFence(t *testing.T) {
 
 func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		last int
-		wait time.Duration
+		name      string
+		last      int
+		preparing int
+		wait      time.Duration
+		peak      int
 	}{
-		{"first group", 0, largeGroupWindow},
-		{"full group", 8, largeGroupWindow},
-		{"partial group", 5, refillWindow},
+		{"first group", 0, 0, largeGroupWindow, 8},
+		{"full group", 8, 0, largeGroupWindow, 8},
+		{"partial group with idle peers", 5, 0, refillWindow, 1},
+		{"partial group with active peers", 5, 1, refillWindow, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 64 << 10}}}
-				l := &Log{queue: []*appendRequest{req}, appendPeak: 8, lastGroupSize: tc.last}
+				l := &Log{queue: []*appendRequest{req}, appendPeak: 8, lastGroupSize: tc.last, preparing: tc.preparing}
 				l.mu.Lock()
 				var timer *time.Timer
 				start := time.Now()
@@ -102,9 +105,38 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 				if got := time.Since(start); got != tc.wait {
 					t.Fatalf("waited %v, want %v", got, tc.wait)
 				}
+				if l.appendPeak != tc.peak {
+					t.Fatalf("observed writers = %d, want %d", l.appendPeak, tc.peak)
+				}
 			})
 		})
 	}
+}
+
+func TestLargeBatchRefillRejoinsSplitGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8, lastGroupSize: 5}
+		elapsed := make(chan time.Duration, 1)
+		go func() {
+			var timer *time.Timer
+			l.mu.Lock()
+			start := time.Now()
+			l.coalesce(&timer)
+			l.mu.Unlock()
+			elapsed <- time.Since(start)
+		}()
+		synctest.Wait()
+		const refill = 4 * time.Millisecond
+		time.Sleep(refill)
+		l.mu.Lock()
+		l.queue = append(l.queue, req, req, req, req, req)
+		l.wakeGroup()
+		l.mu.Unlock()
+		if got := <-elapsed; got != refill {
+			t.Fatalf("split group dispatched after %v, want %v", got, refill)
+		}
+	})
 }
 
 func TestValidatedGroupENOSPCRetryAndReplay(t *testing.T) {

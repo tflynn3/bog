@@ -48,9 +48,10 @@ func (loc requestLocator) time() time.Time {
 }
 
 type requestFrameBuilder struct {
-	entries    []requestLocator
+	entries    [requestEntriesPerFrame]requestLocator
 	remaining  []byte
 	next, size int
+	count      int
 }
 
 func newRequestFrameBuilder(payload []byte) requestFrameBuilder {
@@ -62,7 +63,7 @@ func newRequestFrameBuilder(payload []byte) requestFrameBuilder {
 func (b *requestFrameBuilder) add(ordinal int, row store.Row) bool {
 	var loc requestLocator
 	return ingest.RequestKeys(row.Line, func(key uint64) bool {
-		if len(b.entries) == requestEntriesPerFrame {
+		if b.count == len(b.entries) {
 			return false
 		}
 		if loc.size == 0 {
@@ -86,29 +87,34 @@ func (b *requestFrameBuilder) add(ordinal int, row store.Row) bool {
 			}
 		}
 		loc.key = key
-		b.entries = append(b.entries, loc)
+		b.entries[b.count] = loc
+		b.count++
 		return true
 	})
 }
 
 func (b *requestFrameBuilder) publish() *requestFrameIndex {
-	if len(b.entries) == 0 {
+	if b.count == 0 {
 		return emptyRequestFrame
 	}
 	if requestFrameCount.Add(1) > requestFrameLimit {
 		requestFrameCount.Add(-1)
 		return nil
 	}
-	n := int64(cap(b.entries))
+	n := int64(b.count)
 	if requestEntryCount.Add(n) > requestEntryLimit {
 		requestEntryCount.Add(-n)
 		requestFrameCount.Add(-1)
 		return nil
 	}
-	slices.SortFunc(b.entries, func(a, b requestLocator) int {
+	// Pay for heap backing only when this frame has full coverage and
+	// space in the live locator budget. Dense frames take the scan path.
+	entries := make([]requestLocator, b.count)
+	copy(entries, b.entries[:b.count])
+	slices.SortFunc(entries, func(a, b requestLocator) int {
 		return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.ordinal, b.ordinal))
 	})
-	entries := slices.CompactFunc(b.entries, func(a, b requestLocator) bool {
+	entries = slices.CompactFunc(entries, func(a, b requestLocator) bool {
 		return a.key == b.key && a.ordinal == b.ordinal
 	})
 	index := &requestFrameIndex{entries: entries}

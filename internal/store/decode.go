@@ -154,7 +154,7 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 func decodeRow(line []byte, ingest bool, arena *strings.Builder) (Row, error) {
 	ts, text, ok := compactRow(line, arena)
 	if !ok {
-		ts, text, ok = fastRow(line)
+		ts, text, ok = fastRow(line, arena)
 	}
 	if !ok {
 		var err error
@@ -278,7 +278,7 @@ func decodeJSONRow(line []byte, ingest bool) (ts, text string, err error) {
 
 // fastRow handles the two-string-field form directly and decodes escaped
 // strings individually. The full decoder supplies diagnostics on failure.
-func fastRow(b []byte) (ts, line string, ok bool) {
+func fastRow(b []byte, arena *strings.Builder) (ts, line string, ok bool) {
 	i := 0
 	space := func() {
 		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
@@ -293,7 +293,7 @@ func fastRow(b []byte) (ts, line string, ok bool) {
 		i++
 		return true
 	}
-	str := func() (string, bool) {
+	str := func(backing *strings.Builder) (string, bool) {
 		space()
 		if i >= len(b) || b[i] != '"' {
 			return "", false
@@ -321,13 +321,13 @@ func fastRow(b []byte) (ts, line string, ok bool) {
 			var scratch [256]byte
 			value, err := jsontext.AppendUnquote(scratch[:0], raw)
 			if err == nil {
-				return string(value), true
+				return batchLine(backing, value), true
 			}
 			// The strict decoder also rejects unpaired surrogates. Let
 			// the full decoder retain replay compatibility and diagnostics.
 			return "", false
 		}
-		v := string(b[start:i])
+		v := batchLine(backing, b[start:i])
 		i++
 		return v, true
 	}
@@ -339,12 +339,8 @@ func fastRow(b []byte) (ts, line string, ok bool) {
 		if n > 0 && !take(',') {
 			return "", "", false
 		}
-		key, valid := str()
+		key, valid := str(nil)
 		if !valid || !take(':') {
-			return "", "", false
-		}
-		value, valid := str()
-		if !valid {
 			return "", "", false
 		}
 		switch key {
@@ -353,14 +349,17 @@ func fastRow(b []byte) (ts, line string, ok bool) {
 				return "", "", false
 			}
 			seen |= 1
-			ts = value
+			ts, valid = str(nil)
 		case "line":
 			if seen&2 != 0 {
 				return "", "", false
 			}
 			seen |= 2
-			line = value
+			line, valid = str(arena)
 		default:
+			return "", "", false
+		}
+		if !valid {
 			return "", "", false
 		}
 	}

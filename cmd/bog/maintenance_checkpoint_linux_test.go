@@ -122,20 +122,22 @@ func TestActiveCheckpointBytes(t *testing.T) {
 		name             string
 		suffix, physical int64
 		frames           int
-		since            time.Duration
+		since, cost      time.Duration
 		want             int64
 	}{
-		{"small tail", 512 << 10, 512 << 10, 1, maintenanceActiveInterval, 512 << 10},
-		{"active burst", 16 << 20, 16 << 20, 120, maintenanceActiveInterval, 1 << 20},
-		{"growing backlog", 64 << 20, 64 << 20, 460, maintenanceActiveInterval, 2 << 20},
-		{"paced between advances", 64 << 20, 64 << 20, 460, maintenanceActiveInterval - time.Nanosecond, 0},
-		{"active prefix ceiling", wal.MaxTailBytes / 2, wal.MaxTailBytes / 2, 1400, maintenanceActiveInterval, 2 << 20},
-		{"rebase with short covered prefix", 256 << 20, wal.TailRebaseBytes, 1850, 0, 64 << 20},
-		{"rebase with long covered prefix", 140 << 20, wal.TailRebaseBytes, 1050, 0, 2 << 20},
-		{"frame pressure bypasses pacing", 16 << 20, 16 << 20, wal.MaxLiveFrames * 3 / 4, 0, 16 << 20},
+		{"small tail", 512 << 10, 512 << 10, 1, maintenanceActiveInterval, 0, 512 << 10},
+		{"active burst", 16 << 20, 16 << 20, 120, maintenanceActiveInterval, 0, 1 << 20},
+		{"growing backlog", 64 << 20, 64 << 20, 460, maintenanceActiveInterval, 0, 2 << 20},
+		{"paced between advances", 64 << 20, 64 << 20, 460, maintenanceActiveInterval - time.Nanosecond, 0, 0},
+		{"expensive previous advance", 128 << 20, 128 << 20, 920, maintenanceActiveInterval, 200 * time.Millisecond, 0},
+		{"expensive advance cooldown elapsed", 128 << 20, 128 << 20, 920, 600 * time.Millisecond, 200 * time.Millisecond, 2 << 20},
+		{"active prefix ceiling", wal.MaxTailBytes / 2, wal.MaxTailBytes / 2, 1400, maintenanceActiveInterval, 0, 2 << 20},
+		{"rebase with short covered prefix", 256 << 20, wal.TailRebaseBytes, 1850, 0, time.Second, 64 << 20},
+		{"rebase with long covered prefix", 140 << 20, wal.TailRebaseBytes, 1050, 0, time.Second, 2 << 20},
+		{"frame pressure bypasses pacing", 16 << 20, 16 << 20, wal.MaxLiveFrames * 3 / 4, 0, time.Second, 16 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := activeCheckpointBytes(tc.suffix, tc.physical, tc.frames, tc.since); got != tc.want {
+			if got := activeCheckpointBytes(tc.suffix, tc.physical, tc.frames, tc.since, tc.cost); got != tc.want {
 				t.Fatalf("active cutoff bytes = %d, want %d", got, tc.want)
 			}
 		})

@@ -34,6 +34,7 @@ type idleObservation struct {
 	since          time.Time
 	thresholdSince time.Time
 	lastActive     time.Time
+	activeCost     time.Duration
 }
 
 // Give active writers a bounded period to clear a burst before starting an
@@ -168,7 +169,14 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	if job.cutoff == 0 {
 		return true
 	}
+	started := time.Now()
 	err := s.compact(ctx, job)
+	if job.active {
+		// A discarded attempt also spent time reading or staging the tail.
+		// Pace the next attempt while capacity still allows it.
+		idle.lastActive = time.Now()
+		idle.activeCost = idle.lastActive.Sub(started)
+	}
 	s.mu.Lock()
 	if s.requested == job.cutoff {
 		s.running = false
@@ -177,7 +185,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	s.mu.Unlock()
 	if err == nil {
 		if job.active {
-			*idle = idleObservation{lastActive: time.Now()}
+			*idle = idleObservation{lastActive: idle.lastActive, activeCost: idle.activeCost}
 		} else {
 			*idle = idleObservation{}
 		}
@@ -229,7 +237,7 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
 	if due && threshold && active {
-		size := activeCheckpointBytes(c.CommittedEnd()-covered, physical, frames, now.Sub(idle.lastActive))
+		size := activeCheckpointBytes(c.CommittedEnd()-covered, physical, frames, now.Sub(idle.lastActive), idle.activeCost)
 		due = size > 0
 		if due {
 			cutoff = c.CheckpointOrdinal(covered, covered+size)
@@ -245,7 +253,7 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal}
 }
 
-func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast time.Duration) int64 {
+func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, lastCost time.Duration) int64 {
 	if frames >= wal.MaxLiveFrames*3/4 {
 		return suffix
 	}
@@ -255,9 +263,11 @@ func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast time.Du
 	if physical >= wal.TailRebaseBytes {
 		return min(suffix, max(2<<20, suffix-wal.MaxTailBytes/2))
 	}
-	// Repeated preparations compete with writers and reread much of the
-	// same suffix. Pace small advances while the tail still has room.
-	if sinceLast < maintenanceActiveInterval {
+	// Small advances reread most of the same suffix. As preparation gets
+	// more expensive, give writers at least three times the last advance's
+	// duration before paying for another pass. Idle and capacity-pressure
+	// checkpoints still run without this cooldown.
+	if sinceLast < max(maintenanceActiveInterval, 3*lastCost) {
 		return 0
 	}
 	return min(suffix, max(1<<20, min(2<<20, (suffix-2*checkpointBytes)/16)))

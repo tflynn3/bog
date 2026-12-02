@@ -3,9 +3,39 @@ package store
 import (
 	"bytes"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestValidatedBatchSpacedRowsOwnTheirDecodedText(t *testing.T) {
+	for _, tc := range []struct {
+		name, record, line string
+	}{
+		{"spaced", `{"ts": "2026-01-02T00:00:00.123Z", "line": "ssh café"}`, "ssh café"},
+		{"reordered and escaped", `{"line": "a\\b \"q\"\uD83D\uDE00", "ts": "2026-01-02T01:00:00.123+01:00"}`, "a\\b \"q\"😀"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const rows = 1000
+			payload := []byte(strings.Repeat(tc.record+"\r\n\n", rows))
+			batch, err := DecodeValidatedBatch(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(payload)
+			got := batch.Rows()
+			want := Row{TS: time.Date(2026, 1, 2, 0, 0, 0, 123_000_000, time.UTC), Line: tc.line}
+			if len(got) != rows {
+				t.Fatalf("decoded %d rows, want %d", len(got), rows)
+			}
+			for i, row := range got {
+				if row != want {
+					t.Fatalf("row %d = %+v, want %+v", i, row, want)
+				}
+			}
+		})
+	}
+}
 
 func TestValidatedBatchOwnsPayloadAndRows(t *testing.T) {
 	const line = `{"l\u0069ne":" \"quote\"\\path\uD83D\uDE00\r\n ","ts":"2026-01-02T01:02:03.000000004+01:00"}`

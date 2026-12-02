@@ -124,7 +124,7 @@ func writePreSSHAndIPv6Sidecar(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	const previous = "BOGEVT01AUDIT001"
-	if len(current) != retainedEventHeaderSize+20*ingest.PostingSize+sha256.Size || !bytes.HasPrefix(current, []byte(retainedEventVersion)) {
+	if len(current) != retainedEventHeaderSize+25*ingest.PostingSize+sha256.Size || !bytes.HasPrefix(current, []byte(retainedEventVersion)) {
 		t.Fatalf("unexpected current sidecar in %s", path)
 	}
 	// Preserve the segment digest, order, and row locators for the IPv4
@@ -132,7 +132,8 @@ func writePreSSHAndIPv6Sidecar(t *testing.T, path string) []byte {
 	previousBody := append([]byte(previous), current[len(retainedEventVersion):retainedEventDigestEnd]...)
 	for postings := current[retainedEventHeaderSize : len(current)-sha256.Size]; len(postings) != 0; postings = postings[ingest.PostingSize:] {
 		record := postings[:ingest.PostingSize]
-		if ingest.DecodePosting(record).Ordinal < 2 {
+		posting := ingest.DecodePosting(record)
+		if posting.Ordinal < 2 && posting.Key&ingest.SourceIPKeyBit == 0 {
 			previousBody = append(previousBody, record...)
 		}
 	}

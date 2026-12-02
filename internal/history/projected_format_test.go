@@ -93,8 +93,11 @@ func TestProjectionColumnsRoundTrip(t *testing.T) {
 }
 
 func TestDensePostingReferences(t *testing.T) {
-	posts := []ingest.Posting{{Check: 203<<2 | 1}, {Check: 2 << 2}, {Check: 203<<2 | 3}, {Check: 124 << 2}}
-	want := []densePostingRef{{203, 1}, {2, 0}, {203, 3}, {124, 0}}
+	const ipKey = ingest.SourceIPKeyBit | 1234
+	posts := []ingest.Posting{{Check: 203<<3 | 1}, {Check: 2 << 3}, {Check: 203<<3 | 3}, {Check: 124 << 3},
+		{Key: ipKey, Check: 7<<3 | ingest.SourceIPSelector}, {Key: ipKey + 5, Check: 3<<3 | ingest.SourceIPSelector}}
+	want := []densePostingRef{{row: 203, selector: 1}, {row: 2}, {row: 203, selector: 3}, {row: 124},
+		{row: 7, selector: ingest.SourceIPSelector, key: ipKey}, {row: 3, selector: ingest.SourceIPSelector, key: ipKey + 5}}
 	encoded := encodeDensePostings(nil, posts)
 	refs := make([]densePostingRef, len(want))
 	if !decodeDensePostings(&projectInput{data: encoded}, refs, 204) || !slices.Equal(refs, want) {
@@ -152,17 +155,19 @@ func TestDenseProjectionScansAndPostings(t *testing.T) {
 	// Read the run after the visit callback returns, as the command's
 	// ordered merge does.
 	var run ingest.EventRun
-	requireOK(t, reader.EventRuns(ctx, epoch, end, work, func(next ingest.EventRun) error {
+	var scratch EventCandidateScratch
+	defer scratch.Close()
+	requireOK(t, reader.EventCandidateRuns(ctx, epoch, end, work, &scratch, func(next ingest.EventRun) error {
 		run = next
 		return nil
 	}))
-	at, err := run.Seek(filter.IndexKey(), epoch, work)
+	cursor, err := run.Candidates(ctx, filter.IndexKey(), epoch, end, work)
 	requireOK(t, err)
 	got = got[:0]
-	for ; at < run.Count; at++ {
-		p, err := run.Read(at, work)
+	for {
+		p, ok, err := cursor.Next()
 		requireOK(t, err)
-		if p.Key != filter.IndexKey() {
+		if !ok {
 			break
 		}
 		raw, err := run.Load(p, work)
@@ -174,5 +179,44 @@ func TestDenseProjectionScansAndPostings(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("posting matches %v, want %v", got, want)
+	}
+}
+
+func TestProjectedAddressMissSkipsUnrelatedTypedPages(t *testing.T) {
+	var rows []checkpoint.BlockRow
+	for i := range denseEventRows + 47 {
+		line := fmt.Sprintf("type=USER_CMD cmd=\"id\" addr=192.0.%d.%d res=success", 2*(i/256), i%256)
+		rows = append(rows, row(epoch.Add(time.Duration(i)*time.Millisecond), uint64(i), line))
+	}
+	dir, _ := segmentFixture(t, [][]checkpoint.BlockRow{rows})
+	catalog := NewEventCatalog(nil)
+	cleanup(t, catalog.Close)
+	_, err := catalog.Replace(t.Context(), dir)
+	requireOK(t, err)
+	reader, err := catalog.AcquireCurrent()
+	requireOK(t, err)
+	cleanup(t, reader.Close)
+
+	filter := ingest.OCSFFilter{
+		EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity},
+		SourceIP:    "192.0.1.253", // An absent key between populated address ranges.
+	}
+	var scratch EventCandidateScratch
+	defer scratch.Close()
+	start, end := epoch.Add(time.Millisecond), epoch.Add(time.Minute)
+	work := store.NewQueryWork(t.Context(), 512)
+	err = reader.EventCandidateRuns(t.Context(), start, end, work, &scratch, func(run ingest.EventRun) error {
+		cur, err := run.Candidates(t.Context(), filter.IndexKey(), start, end, work)
+		if err != nil {
+			return err
+		}
+		if _, ok, err := cur.Next(); ok || err != nil {
+			t.Fatalf("address miss yielded %t, %v", ok, err)
+		}
+		return nil
+	})
+	requireOK(t, err)
+	if scratch.postIndex == nil || scratch.locatorIndex != nil || scratch.raw.source.seg != nil {
+		t.Fatal("an unrelated address must be rejected by the posting references alone")
 	}
 }

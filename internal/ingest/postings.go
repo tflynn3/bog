@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"io"
 	"slices"
@@ -14,7 +15,12 @@ import (
 // mapping rules. Increment the version when either changes.
 const (
 	PostingSize       = 40
-	EventIndexVersion = "BOGEVT02"
+	EventIndexVersion = "BOGEVT03"
+	MaxEventPostings  = 5
+
+	// Reserve a separate key range for class-and-address lookups.
+	SourceIPKeyBit   = uint64(1) << 63
+	SourceIPSelector = 4
 )
 
 // Posting locates a committed raw row. Offset, Aux and Check are
@@ -31,7 +37,13 @@ type Posting struct {
 func (p Posting) Time() time.Time { return time.Unix(p.Seconds, int64(p.Nanos)).UTC() }
 
 func ComparePostings(a, b Posting) int {
-	return cmp.Or(cmp.Compare(a.Seconds, b.Seconds), cmp.Compare(a.Nanos, b.Nanos), cmp.Compare(a.Ordinal, b.Ordinal))
+	if a.Seconds != b.Seconds {
+		return cmp.Compare(a.Seconds, b.Seconds)
+	}
+	if a.Nanos != b.Nanos {
+		return cmp.Compare(a.Nanos, b.Nanos)
+	}
+	return cmp.Compare(a.Ordinal, b.Ordinal)
 }
 
 func AppendPostings(dst []Posting, event Event, ts time.Time, ordinal uint64, offset, aux, check uint32) []Posting {
@@ -48,7 +60,10 @@ func AppendPostings(dst []Posting, event Event, ts time.Time, ordinal uint64, of
 }
 
 func CompareIndex(a, b Posting) int {
-	return cmp.Or(cmp.Compare(a.Key, b.Key), ComparePostings(a, b))
+	if a.Key != b.Key {
+		return cmp.Compare(a.Key, b.Key)
+	}
+	return ComparePostings(a, b)
 }
 
 func SortPostings(postings []Posting) { slices.SortFunc(postings, CompareIndex) }
@@ -79,11 +94,24 @@ type EventRun struct {
 	Base   int64
 	Count  int
 	Load   func(Posting, *store.QueryWork) (store.Row, error)
+	// Private spool layouts can decode directly into a posting.
+	ReadPosting func(int) (Posting, error)
+	// Compact retained runs can seek on page fences and check key
+	// membership without resolving the referenced projection.
+	SeekKey       func(uint64, time.Time, *store.QueryWork) (int, error)
+	ReadCandidate func(int, uint64, *store.QueryWork) (Posting, error)
+	Project       func(Posting, *store.QueryWork) (OCSFEvent, error)
 }
 
 func (r EventRun) Read(i int, work *store.QueryWork) (Posting, error) {
 	if err := work.Charge(1); err != nil {
 		return Posting{}, err
+	}
+	if i < 0 || i >= r.Count {
+		return Posting{}, io.ErrUnexpectedEOF
+	}
+	if r.ReadPosting != nil {
+		return r.ReadPosting(i)
 	}
 	var b [PostingSize]byte
 	n, err := r.Reader.ReadAt(b[:], r.Base+int64(i)*PostingSize)
@@ -113,6 +141,54 @@ func (r EventRun) Seek(key uint64, start time.Time, work *store.QueryWork) (int,
 		}
 	}
 	return lo, nil
+}
+
+// EventCursor seeks once and advances within one key and half-open time
+// range. Runs with a conservative time seek may start before the lower bound.
+type EventCursor struct {
+	Run        EventRun
+	ctx        context.Context
+	key        uint64
+	start, end time.Time
+	work       *store.QueryWork
+	next       int
+}
+
+func (r EventRun) Candidates(ctx context.Context, key uint64, start, end time.Time, work *store.QueryWork) (EventCursor, error) {
+	if err := ctx.Err(); err != nil {
+		return EventCursor{}, err
+	}
+	seek := r.Seek
+	if r.SeekKey != nil {
+		seek = r.SeekKey
+	}
+	i, err := seek(key, start, work)
+	return EventCursor{Run: r, ctx: ctx, key: key, start: start, end: end, work: work, next: i}, err
+}
+
+func (c *EventCursor) Next() (Posting, bool, error) {
+	for c.next < c.Run.Count {
+		if err := c.ctx.Err(); err != nil {
+			return Posting{}, false, err
+		}
+		i := c.next
+		c.next++
+		var p Posting
+		var err error
+		if c.Run.ReadCandidate != nil {
+			p, err = c.Run.ReadCandidate(i, c.key, c.work)
+		} else {
+			p, err = c.Run.Read(i, c.work)
+		}
+		if err != nil || p.Key != c.key || !p.Time().Before(c.end) {
+			c.next = c.Run.Count
+			return Posting{}, false, err
+		}
+		if !p.Time().Before(c.start) {
+			return p, true, nil
+		}
+	}
+	return Posting{}, false, nil
 }
 
 // WritePostings writes sorted records in bounded chunks.

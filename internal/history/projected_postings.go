@@ -2,9 +2,9 @@ package history
 
 import (
 	"encoding/binary"
-	"io"
 	"math/bits"
 	"sort"
+	"time"
 
 	"bog/internal/ingest"
 	"bog/internal/store"
@@ -49,59 +49,180 @@ func decodeProjectionPostings(in *projectInput, dst []projectedPosting, rows int
 	return len(in.data) == 0
 }
 
-// compactPostings presents the established EventRun view. All runs in a
-// serial event scan share one page of references and one page of locators.
-type compactPostingScratch struct {
-	index, dataIndex *projectedIndex
-	page, dataPage   projectedPage
-	codec            projectionCodec
-	rows             [postingPageRows]projectedPosting
-	locators         [projectedPageRows]ingest.Posting
+// EventCandidateScratch is shared by serial seeks and reads while all
+// participating Readers remain pinned. It keeps one reference page, one
+// typed page, and one raw restart, regardless of the number of segments.
+type EventCandidateScratch struct {
+	postIndex, locatorIndex *projectedIndex
+	postPage, locatorPage   projectedPage
+	posts, locators         projectionCodec
+	refs                    [postingPageRows]projectedPosting
+	dense                   [postingPageRows]densePostingRef
+	states                  [projectedPageRows]projectionState
+	offsets                 [projectedPageRows]int
+	data                    []byte
+	raw                     eventLineReader
 }
 
-type compactPostings struct {
+func (s *EventCandidateScratch) Close() {
+	if s.posts.decoder != nil {
+		s.posts.decoder.Close()
+	}
+	if s.locators.decoder != nil {
+		s.locators.decoder.Close()
+	}
+	*s = EventCandidateScratch{}
+}
+
+type projectedPostings struct {
 	index   *projectedIndex
 	segment *segment
-	scratch *compactPostingScratch
+	scratch *EventCandidateScratch
 	work    *store.QueryWork
 	next    uint64
 }
 
-func (p compactPostings) ReadAt(dst []byte, offset int64) (int, error) {
-	if offset < 0 || offset%ingest.PostingSize != 0 || offset/ingest.PostingSize >= int64(p.index.postings) ||
-		len(dst) != ingest.PostingSize {
-		return 0, io.ErrUnexpectedEOF
+func (p projectedPostings) readCandidate(at int, key uint64, work *store.QueryWork) (ingest.Posting, error) {
+	if err := work.Charge(1); err != nil {
+		return ingest.Posting{}, err
 	}
-	row := int(offset / ingest.PostingSize)
-	page := p.index.postPage[row/postingPageRows]
-	s := p.scratch
-	if s.index != p.index || s.page != page {
-		if err := chargeProjectionPage(p.work, page); err != nil {
+	return p.posting(at, key, true)
+}
+
+func (p projectedPostings) readPosting(at int) (ingest.Posting, error) {
+	return p.posting(at, 0, false)
+}
+
+func (p projectedPostings) seek(key uint64, start time.Time, work *store.QueryWork) (int, error) {
+	pages := p.index.pages
+	postPages := p.index.postPage
+	if err := work.Charge(uint64(bits.Len(uint(len(pages)))), uint64(bits.Len(uint(len(postPages))))); err != nil {
+		return 0, err
+	}
+	page := sort.Search(len(pages), func(i int) bool { return !pages[i].lastTime.Before(start) })
+	if page == len(pages) {
+		return p.index.postings, nil
+	}
+	// Rows are ordered by time and ordinal. Starting at the containing
+	// page's first row avoids decoding any projection on an address miss.
+	lower := projectedPosting{key, pages[page].first}
+	i := sort.Search(len(postPages), func(i int) bool { return !postPages[i].lastPosting.less(lower) })
+	if i == len(postPages) {
+		return p.index.postings, nil
+	}
+	lo, hi := postPages[i].first, postPages[i].first+postPages[i].count
+	for lo < hi {
+		if err := work.Charge(1); err != nil {
 			return 0, err
 		}
-		s.index = nil
-		plain, err := s.codec.decode(p.index.readAt, page)
+		mid := lo + (hi-lo)/2
+		ref, err := p.reference(mid, key, true)
 		if err != nil {
 			return 0, err
 		}
-		if !decodeProjectionPostings(&projectInput{data: plain}, s.rows[:page.count], p.index.rows) {
-			return 0, corrupt(p.index.name, "invalid posting page")
-		}
-		s.index, s.page = p.index, page
-	}
-	ref := s.rows[row-page.first]
-	if s.dataIndex != p.index || ref.row < s.dataPage.first || ref.row >= s.dataPage.first+s.dataPage.count {
-		if err := p.loadLocators(ref.row); err != nil {
-			return 0, err
+		if ref.less(lower) {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
-	post := s.locators[ref.row-s.dataPage.first]
-	post.Key = ref.key
-	post.Encode(dst)
-	return len(dst), nil
+	return lo, nil
 }
 
-func (p compactPostings) loadLocators(row int) error {
+func (p projectedPostings) reference(at int, target uint64, keyed bool) (projectedPosting, error) {
+	page := p.index.postPage[at/postingPageRows]
+	if keyed && page.firstKey == page.lastPosting.key && page.firstKey != target {
+		return projectedPosting{key: page.firstKey}, nil
+	}
+	s := p.scratch
+	if s.postIndex != p.index || s.postPage != page {
+		if err := chargeProjectionPage(p.work, page); err != nil {
+			return projectedPosting{}, err
+		}
+		s.postIndex = nil
+		data, err := s.posts.decode(p.index.readAt, page)
+		if err != nil {
+			return projectedPosting{}, err
+		}
+		in := projectInput{data: data}
+		var ok bool
+		if p.index.dense {
+			ok = decodeDensePostings(&in, s.dense[:page.count], p.index.rows)
+		} else {
+			ok = decodeProjectionPostings(&in, s.refs[:page.count], p.index.rows)
+		}
+		if !ok {
+			return projectedPosting{}, corrupt(p.index.name, "invalid posting page")
+		}
+		s.postIndex, s.postPage = p.index, page
+	}
+	i := at - page.first
+	if !p.index.dense {
+		return s.refs[i], nil
+	}
+	ref := s.dense[i]
+	if page.firstKey == page.lastPosting.key {
+		return projectedPosting{page.firstKey, ref.row}, nil
+	}
+	if ref.selector == ingest.SourceIPSelector || target&ingest.SourceIPKeyBit != 0 {
+		// Every legacy key sorts below the address range, so an address
+		// seek never reads the unrelated legacy projection.
+		return projectedPosting{ref.key, ref.row}, nil
+	}
+	row, err := p.row(ref.row, true, true)
+	if err != nil {
+		return projectedPosting{}, err
+	}
+	keys := eventProjectionKeys(row.event)
+	if ref.selector >= keys.count {
+		return projectedPosting{}, corrupt(p.index.name, "invalid dense posting selector")
+	}
+	return projectedPosting{keys.keys[ref.selector], ref.row}, nil
+}
+
+func (p projectedPostings) posting(at int, key uint64, keyed bool) (ingest.Posting, error) {
+	ref, err := p.reference(at, key, keyed)
+	if err != nil || keyed && ref.key != key {
+		return ingest.Posting{Key: ref.key}, err
+	}
+	row, err := p.row(ref.row, true, false)
+	if err != nil {
+		return ingest.Posting{}, err
+	}
+	offset, skip := row.at.Coordinates()
+	return ingest.Posting{Key: ref.key, Ordinal: row.key.Ordinal, Seconds: row.key.Time.Unix(),
+		Nanos: uint32(row.key.Time.Nanosecond()), Offset: offset, Aux: skip, Check: uint32(ref.row)}, nil
+}
+
+func (p projectedPostings) project(post ingest.Posting, work *store.QueryWork) (ingest.OCSFEvent, error) {
+	if err := work.Charge(1); err != nil {
+		return ingest.OCSFEvent{}, err
+	}
+	row, err := p.row(int(post.Check), false, false)
+	return row.event, err
+}
+
+func (p projectedPostings) row(row int, skipText, keyText bool) (projectedRow, error) {
+	s := p.scratch
+	if s.locatorIndex != p.index || row < s.locatorPage.first || row >= s.locatorPage.first+s.locatorPage.count {
+		if err := p.loadLocators(row); err != nil {
+			return projectedRow{}, err
+		}
+	}
+	i := row - s.locatorPage.first
+	state := s.states[i]
+	in := projectInput{data: s.data[s.offsets[i]:], texts: p.index.texts, work: p.work, skipText: skipText, keyText: keyText}
+	if !skipText {
+		in.read = p.index.readAt
+	}
+	r, err := state.decode(&in, p.segment, p.next)
+	if in.err != nil {
+		return projectedRow{}, in.err
+	}
+	return r, err
+}
+
+func (p projectedPostings) loadLocators(row int) error {
 	pages := p.index.pages
 	if err := p.work.Charge(uint64(bits.Len(uint(len(pages))))); err != nil {
 		return err
@@ -118,24 +239,20 @@ func (p compactPostings) loadLocators(row int) error {
 		return err
 	}
 	s := p.scratch
-	s.dataIndex = nil
-	plain, err := s.codec.decode(p.index.readAt, page)
+	s.locatorIndex = nil
+	data, err := s.locators.decode(p.index.readAt, page)
 	if err != nil {
 		return err
 	}
-	in := projectInput{data: plain, skipText: true, texts: p.index.texts}
+	in := projectInput{data: data, texts: p.index.texts, skipText: true}
 	var state projectionState
-	for i := range s.locators[:page.count] {
-		row, err := state.decode(&in, p.segment, p.next)
-		if err != nil {
+	for i := range page.count {
+		s.states[i], s.offsets[i] = state, len(data)-len(in.data)
+		if _, err := state.decode(&in, p.segment, p.next); err != nil {
 			return err
 		}
-		offset, skip := row.at.Coordinates()
-		s.locators[i] = ingest.Posting{
-			Seconds: row.key.Time.Unix(), Nanos: uint32(row.key.Time.Nanosecond()), Ordinal: row.key.Ordinal,
-			Offset: offset, Aux: skip,
-		}
 	}
-	s.dataIndex, s.dataPage = p.index, page
+	s.data = data
+	s.locatorIndex, s.locatorPage = p.index, page
 	return nil
 }

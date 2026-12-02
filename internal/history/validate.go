@@ -17,7 +17,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	var source bytes.Reader
 	var total uint64
 	builder := segmentIndexBuilder{
-		dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector, cache: options.eventCache,
+		dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector, cache: options.eventCache, budget: options.budget,
 		eventDir: options.eventDir, requests: options.search,
 	}
 	// Divide the summary allowance across the segments. Each admitted

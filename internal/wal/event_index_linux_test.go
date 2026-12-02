@@ -474,3 +474,102 @@ func (f *eventSyncFailure) Sync() error {
 	}
 	return f.file.Sync()
 }
+
+func TestEventCandidateRunsPruneUnrelatedKeysAndPinBackfill(t *testing.T) {
+	l, err := OpenRuntime(t.TempDir(), func(l *Log) error { return l.OpenOrdinary(nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := l.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := l.EnableEventSearch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	appendEvent := func(payload string) store.Row {
+		t.Helper()
+		rows, err := store.DecodeIngest([]byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Append([]byte(payload), rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows[0]
+	}
+	appendEvent(`{"ts":"2026-01-02T00:01:00Z","line":"type=ADD_USER id=1 addr=192.0.2.1 res=success"}`)
+	held := mustCapture(t, l)
+	backfill := appendEvent(`{"ts":"2026-01-02T00:00:00Z","line":"type=ADD_USER id=2 addr=2001:0DB8:0::2 res=success"}`)
+	current := mustCapture(t, l)
+	if current.Ordered() || !current.lease.times.covers(2) {
+		t.Fatal("test did not publish a backdated frame into the time runs")
+	}
+	start, end := backfill.TS, backfill.TS.Add(time.Minute)
+	find := func(c *Capture, ip string) (runs int, found []store.Row) {
+		t.Helper()
+		filter := ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.AccountChange}, SourceIP: ip}
+		work := store.NewQueryWork(t.Context(), 2048)
+		err := c.EventCandidateRuns(t.Context(), start, end, filter.IndexKey(), work, func(run ingest.EventRun) error {
+			runs++
+			cursor, err := run.Candidates(t.Context(), filter.IndexKey(), start, end, work)
+			if err != nil {
+				return err
+			}
+			for {
+				p, ok, err := cursor.Next()
+				if err != nil || !ok {
+					return err
+				}
+				row, err := run.Load(p, work)
+				if err != nil {
+					return err
+				}
+				if p.Ordinal != 1 {
+					t.Fatalf("backdated posting has ordinal %d, want 1", p.Ordinal)
+				}
+				found = append(found, row)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runs, found
+	}
+	if runs, rows := find(held, "2001:db8::2"); runs != 0 || len(rows) != 0 {
+		t.Fatalf("held capture = %d runs, %+v", runs, rows)
+	}
+	if runs, rows := find(current, "2001:db8::3"); runs != 0 || len(rows) != 0 {
+		t.Fatalf("unrelated key searched %d runs, %+v", runs, rows)
+	}
+	if runs, rows := find(current, "192.0.2.1"); runs != 0 || len(rows) != 0 {
+		t.Fatalf("end-boundary key searched %d runs, %+v", runs, rows)
+	}
+	if runs, rows := find(current, "2001:db8::2"); runs != 1 || !slices.Equal(rows, []store.Row{backfill}) {
+		t.Fatalf("current capture = %d runs, %+v", runs, rows)
+	}
+}
+
+func TestEventSpoolRoundTripsFrameRelativeLocators(t *testing.T) {
+	f := Frame{FirstOrdinal: 1 << 33, NextOrdinal: (1 << 33) + 2}
+	posts := []ingest.Posting{
+		{Key: 123, Seconds: -62135596800, Nanos: 47, Aux: store.MaxBatch, Check: 0xfedcba98},
+		{Key: ingest.SourceIPKeyBit | 123, Ordinal: 1, Seconds: 253402300799, Nanos: 999999998,
+			Offset: store.MaxBatch - 1, Aux: 1, Check: 0x12345678},
+	}
+	var dst bytes.Buffer
+	if err := writeFrameEventPostings(&dst, &f, posts); err != nil {
+		t.Fatal(err)
+	}
+	if dst.Len() != len(posts)*walEventPostingSize || !f.eventIPs.contains(eventIPProbe(posts[1].Key)) {
+		t.Fatal("invalid spool size or address summary")
+	}
+	for i, want := range posts {
+		want.Ordinal += f.FirstOrdinal
+		got, err := readFrameEventPosting(bytes.NewReader(dst.Bytes()), &f, i)
+		if err != nil || got != want {
+			t.Fatalf("posting %d = %+v, %v, want %+v", i, got, err, want)
+		}
+	}
+}

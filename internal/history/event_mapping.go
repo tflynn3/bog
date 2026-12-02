@@ -80,7 +80,9 @@ func (r *Reader) BuildEventMapping(ctx context.Context, root *os.Root, budget *c
 		}
 	}()
 	events := mappingEvents{cache: cache, segments: make([]segmentEvents, len(g.segments))}
-	builder := segmentIndexBuilder{projector: projector, nextOrdinal: g.info.Boundary.NextOrdinal}
+	// The mapping budget admits cache slots. Its files use the retained
+	// storage staging budget, including when the cache lives on another member.
+	builder := segmentIndexBuilder{projector: projector, nextOrdinal: g.info.Boundary.NextOrdinal, budget: g.stagingBudget}
 	var data []byte
 	for i, s := range g.segments {
 		if err := ctx.Err(); err != nil {

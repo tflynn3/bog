@@ -81,6 +81,7 @@ type generation struct {
 	pin             *os.File
 	publicationLock *os.File // Protects a startup generation until pin registration succeeds.
 	charge          *checkpoint.Reservation
+	stagingBudget   *checkpoint.Budget
 	segments        []segment
 	projector       *ingest.EventProjector
 }

@@ -10,6 +10,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -195,8 +196,11 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 	return w.write(f, w.rows)
 }
 
-// collectFramePostings stores ordinals relative to the start of the frame.
-// A zero limit is used for the owner's single-frame indexing scratch.
+// collectFramePostings stores ordinals relative to the frame. Each NDJSON
+// record contributes at most MaxEventPostings fixed-size records to the
+// private spool, whose backing is bounded by the admitted WAL suffix.
+// The speculative limit bounds per-request backing independently. A zero
+// limit is used for the owner's scratch for one store.MaxBatch frame.
 func collectFramePostings(ctx context.Context, projector *ingest.EventProjector, postings []ingest.Posting,
 	payload []byte, rows []store.Row, count uint64, limit int,
 ) ([]ingest.Posting, int, error) {
@@ -239,6 +243,12 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 			return nil, 0, errPreparedPostingsLimit
 		}
 		ordinal++
+		if ordinal == 64 && limit > 0 && len(postings) >= 32 {
+			// Use observed projection density to size speculative scratch.
+			// Sparse and owner-indexed frames keep incremental allocation.
+			estimate := min(limit, len(postings)*int(count)/int(ordinal))
+			postings = slices.Grow(postings, estimate-len(postings))
+		}
 	}
 	if ordinal != count {
 		return postings, 0, errors.New("event index frame ordinal mismatch")
@@ -251,12 +261,9 @@ func (w *eventTailWriter) write(f *Frame, postings []ingest.Posting) error {
 	if len(postings) == 0 {
 		return nil
 	}
-	for i := range postings {
-		postings[i].Ordinal += f.FirstOrdinal
-	}
 	offset := &eventTailOffset{file: w.tail.file, next: w.next}
 	w.dirty = true
-	if err := ingest.WritePostings(offset, postings); err != nil {
+	if err := writeFrameEventPostings(offset, f, postings); err != nil {
 		cause := fmt.Errorf("write WAL event postings: %w", err)
 		pathErr, _ := err.(*os.PathError)
 		if err == syscall.ENOSPC || pathErr != nil && pathErr.Err == syscall.ENOSPC {
@@ -287,33 +294,50 @@ func (c *Capture) EventScanStats() (frames, rowBytes int) {
 // EventRuns exposes only posting ranges belonging to this committed capture.
 // Callers keep c live until all runs have been consumed.
 func (c *Capture) EventRuns(start, end time.Time, work *store.QueryWork, visit func(ingest.EventRun) error) error {
+	return c.EventCandidateRuns(context.Background(), start, end, 0, work, visit)
+}
+
+// EventCandidateRuns selects overlapping committed frames and skips posting
+// I/O when the pinned frame's address summary rules out the key.
+func (c *Capture) EventCandidateRuns(ctx context.Context, start, end time.Time, key uint64, work *store.QueryWork, visit func(ingest.EventRun) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tail := c.lease.events
 	if tail == nil || c.lease.bounds.eventFrames == 0 {
 		return work.Charge()
 	}
-	frames, err := c.framesInRange(start, end, work)
-	if err != nil {
-		return err
-	}
-	for _, frame := range frames {
+	probe := eventIPProbe(key)
+	return c.visitLiteralFrames(start, end, work, func(frame *Frame) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := work.Charge(1); err != nil {
 			return err
 		}
 		if frame.eventCount == 0 || frame.MaxTime.Before(start) || !frame.MinTime.Before(end) {
-			continue
+			return nil
 		}
-		run := ingest.EventRun{Reader: tail.file, Base: frame.eventBase, Count: frame.eventCount,
+		if key&ingest.SourceIPKeyBit != 0 {
+			if err := work.Charge(3); err != nil {
+				return err
+			}
+			if !frame.eventIPs.contains(probe) {
+				return nil
+			}
+		}
+		run := ingest.EventRun{Count: frame.eventCount,
+			ReadPosting: func(i int) (ingest.Posting, error) {
+				return readFrameEventPosting(tail.file, frame, i)
+			},
 			Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
 				return c.readEventRow(frame, p, work)
 			}}
-		if err := visit(run); err != nil {
-			return err
-		}
-	}
-	return nil
+		return visit(run)
+	})
 }
 
-func (c *Capture) readEventRow(f Frame, p ingest.Posting, work *store.QueryWork) (row store.Row, err error) {
+func (c *Capture) readEventRow(f *Frame, p ingest.Posting, work *store.QueryWork) (row store.Row, err error) {
 	available := f.End - f.Start - frameHeader
 	if p.Aux == 0 || int64(p.Offset)+int64(p.Aux) > available ||
 		p.Ordinal < f.FirstOrdinal || p.Ordinal >= f.NextOrdinal {

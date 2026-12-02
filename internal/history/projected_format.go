@@ -10,7 +10,6 @@ import (
 	"math/bits"
 	"net/netip"
 	"os"
-	"sort"
 	"time"
 	"unicode/utf8"
 
@@ -21,8 +20,10 @@ import (
 )
 
 const (
+	// Explicit-key pages keep their layout. The projector identity versions
+	// their key set, while dense pages also version their reference encoding.
 	projectedVersion      = "BOGPROJ1"
-	denseProjectedVersion = "BOGPROJ2"
+	denseProjectedVersion = "BOGPROJ4"
 	projectedSuffix       = ".projected"
 	projectedStageSuffix  = ".projected.tmp"
 	projectedHeaderSize   = len(projectedVersion) + 2*sha256.Size + 12
@@ -44,6 +45,8 @@ type projectedPage struct {
 	encoded, size int
 	first, count  int
 	lastTime      time.Time
+	firstKey      uint64
+	lastPosting   projectedPosting
 	columnar      bool
 }
 
@@ -171,6 +174,7 @@ type projectInput struct {
 	textBytes int
 	skipText  bool
 	keyText   bool
+	keyIP     bool
 }
 
 func (p *projectInput) unsigned() uint64 {
@@ -217,7 +221,16 @@ func (p *projectInput) postingText() string {
 func (p *projectInput) ip() string {
 	code := p.unsigned()
 	if code != 1 {
-		return p.textCode(code)
+		// Address fields never need the large text table.
+		if code&1 != 0 || code>>1 > 45 {
+			p.bad = true
+			return ""
+		}
+		skip := p.skipText
+		p.skipText = skip && !p.keyIP
+		ip := p.textCode(code)
+		p.skipText = skip
+		return ip
 	}
 	if len(p.data) < 4 {
 		p.bad = true
@@ -230,7 +243,7 @@ func (p *projectInput) ip() string {
 	if !p.chargeText(len(text)) {
 		return ""
 	}
-	if p.skipText {
+	if p.skipText && !p.keyIP {
 		return "x"
 	}
 	return string(text)
@@ -476,7 +489,7 @@ func (b *segmentIndexBuilder) writeProjected(ctx context.Context, s *segment, di
 		version = denseProjectedVersion
 	}
 	header := s.projectedHeader(version, identity, len(b.projections), len(postingRows), textBytes)
-	err = publishEvents(ctx, dir, name, staging, func(writer io.Writer) error {
+	err = publishEvents(ctx, dir, name, staging, b.budget, func(writer io.Writer) error {
 		if err := writeProjectionBytes(writer, header[:]); err != nil {
 			return err
 		}
@@ -529,9 +542,9 @@ func (b *segmentIndexBuilder) writeProjected(ctx context.Context, s *segment, di
 			if version == denseProjectedVersion {
 				plain = encodeDensePostings(plain[:0], postingRows[:count])
 			} else {
-				// The original format stores the projection index directly.
+				// Explicit keys store the projection index directly.
 				for i := range postingRows[:count] {
-					postingRows[i].Check >>= 2
+					postingRows[i].Check >>= 3
 				}
 				plain = encodeProjectionPostings(plain[:0], postingRows[:count])
 			}
@@ -566,7 +579,7 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 	defer func() { err = errors.Join(err, f.Close()) }()
 	bad := projectedIndex{}
 	size := stat.Size() - sha256.Size
-	if size < int64(projectedHeaderSize) || size > int64(projectedTextLimit)+int64(s.block.Info.Rows)*int64(4*projectedInlineText+256+4*ingest.PostingSize+2*projectedPageHeader)+int64(projectedHeaderSize) {
+	if size < int64(projectedHeaderSize) || size > int64(projectedTextLimit)+int64(s.block.Info.Rows)*int64(4*projectedInlineText+256+ingest.MaxEventPostings*ingest.PostingSize+2*projectedPageHeader)+int64(projectedHeaderSize) {
 		return bad, nil
 	}
 	var header [projectedHeaderSize]byte
@@ -576,7 +589,7 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 	rowCount := binary.LittleEndian.Uint32(header[len(header)-12:])
 	postCount := binary.LittleEndian.Uint32(header[len(header)-8:])
 	tableLength := binary.LittleEndian.Uint32(header[len(header)-4:])
-	if rowCount == 0 || rowCount > uint32(s.block.Info.Rows) || postCount > 4*rowCount ||
+	if rowCount == 0 || rowCount > uint32(s.block.Info.Rows) || postCount > ingest.MaxEventPostings*rowCount ||
 		tableLength > projectedTextLimit || int64(tableLength)+int64(projectedHeaderSize) > size {
 		return bad, nil
 	}
@@ -644,8 +657,8 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 	var postings [postingPageRows]projectedPosting
 	var refs [postingPageRows]densePostingRef
 	var keys []projectionKeys
-	var expectedPosts int
-	if dense {
+	var expectedPosts, expectedIPs, gotIPs int
+	if compact {
 		if cap(codec.keys) < rows {
 			codec.keys = make([]projectionKeys, rows)
 		}
@@ -698,10 +711,14 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 					}
 					for i, ref := range refs[:page.count] {
 						k := keys[ref.row]
-						if ref.selector >= k.count {
-							return bad, nil
+						key := ref.key
+						if ref.selector != ingest.SourceIPSelector {
+							if ref.selector >= k.count {
+								return bad, nil
+							}
+							key = k.keys[ref.selector]
 						}
-						postings[i] = projectedPosting{key: k.keys[ref.selector], row: ref.row}
+						postings[i] = projectedPosting{key: key, row: ref.row}
 					}
 				} else if !decodeProjectionPostings(&in, postings[:page.count], rows) {
 					return bad, nil
@@ -710,10 +727,19 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 					if at+i != 0 && !previousPost.less(p) {
 						return bad, nil
 					}
+					if p.key&ingest.SourceIPKeyBit != 0 {
+						if keys[p.row].ip != p.key {
+							return bad, nil
+						}
+						gotIPs++
+					}
 					previousPost = p
 				}
+				page.firstKey = postings[0].key
+				page.lastPosting = previousPost
 			} else {
 				var state projectionState
+				in.keyIP = true
 				if dense {
 					in.keyText = true
 				}
@@ -727,9 +753,18 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 						return bad, nil
 					}
 					previous = row.key
+					if ip := row.event.SourceIP; ip != "" && ingest.NormalizeIP(ip) != ip {
+						return bad, nil
+					}
 					if dense {
 						keys[at+i] = eventProjectionKeys(row.event)
 						expectedPosts += int(keys[at+i].count)
+					} else if compact {
+						keys[at+i].ip = eventIPKey(row.event)
+					}
+					if compact && keys[at+i].ip != 0 {
+						expectedPosts++
+						expectedIPs++
 					}
 					index.maxRecordBytes = max(index.maxRecordBytes, in.textBytes)
 				}
@@ -743,7 +778,7 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 			at += page.count
 		}
 	}
-	if offset != size {
+	if offset != size || gotIPs != expectedIPs {
 		return bad, nil
 	}
 	return index, nil
@@ -769,26 +804,33 @@ func chargeProjectionPage(work *store.QueryWork, page projectedPage) error {
 	return work.Charge(1, uint64(n+15)/16)
 }
 
-// Dense posting pages carry only the delta of (projection index, key
-// selector). The exact key is derived from the verified typed projection.
+// Dense posting pages delta-code (projection index, selector). Address
+// references also delta-code their key so seeks need no projection reads.
 type densePostingRef struct {
 	row      int
 	selector uint8
+	key      uint64
 }
 
 func encodeDensePostings(dst []byte, posts []ingest.Posting) []byte {
 	var previous int64
+	lastIP := ingest.SourceIPKeyBit
 	for _, post := range posts {
 		current := int64(post.Check)
 		dst = binary.AppendVarint(dst, current-previous)
 		previous = current
+		if post.Key&ingest.SourceIPKeyBit != 0 {
+			dst = binary.AppendUvarint(dst, post.Key-lastIP)
+			lastIP = post.Key
+		}
 	}
 	return dst
 }
 
 func decodeDensePostings(in *projectInput, refs []densePostingRef, rows int) bool {
 	var previous int64
-	limit := int64(rows) * 4
+	limit := int64(rows) * 8
+	lastIP := ingest.SourceIPKeyBit
 	for i := range refs {
 		delta := in.signed()
 		if in.bad || delta <= -limit || delta >= limit {
@@ -798,123 +840,44 @@ func decodeDensePostings(in *projectInput, refs []densePostingRef, rows int) boo
 		if previous < 0 || previous >= limit {
 			return false
 		}
-		refs[i] = densePostingRef{row: int(previous >> 2), selector: uint8(previous & 3)}
+		ref := densePostingRef{row: int(previous >> 3), selector: uint8(previous & 7)}
+		if ref.selector == ingest.SourceIPSelector {
+			ref.key = lastIP + in.unsigned()
+			if in.bad || ref.key < lastIP {
+				return false
+			}
+			lastIP = ref.key
+		} else if ref.selector > ingest.SourceIPSelector {
+			return false
+		}
+		refs[i] = ref
 	}
 	return len(in.data) == 0
 }
 
 type projectionKeys struct {
 	keys  [4]uint64
+	ip    uint64
 	count uint8
+}
+
+func eventIPKey(event ingest.OCSFEvent) uint64 {
+	if event.SourceIP == "" {
+		return 0
+	}
+	return (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: event.ClassUID}, SourceIP: event.SourceIP}).IndexKey()
 }
 
 func eventProjectionKeys(event ingest.OCSFEvent) projectionKeys {
 	var buffer [4]ingest.Posting
+	keys := projectionKeys{ip: eventIPKey(event)}
+	event.SourceIP = ""
 	posts := event.AppendPostings(buffer[:0], time.Time{}, 0, 0, 0, 0)
-	keys := projectionKeys{count: uint8(len(posts))}
+	keys.count = uint8(len(posts))
 	for i, p := range posts {
 		keys.keys[i] = p.Key
 	}
 	return keys
-}
-
-type densePostingScratch struct {
-	index, locatorIndex *projectedIndex
-	page, locatorPage   projectedPage
-	posts, locators     projectionCodec
-	refs                [postingPageRows]densePostingRef
-	states              [projectedPageRows]projectionState
-	offsets             [projectedPageRows]int
-	data                []byte
-}
-
-type densePostings struct {
-	index   *projectedIndex
-	segment *segment
-	scratch *densePostingScratch
-	work    *store.QueryWork
-	next    uint64
-}
-
-func (p densePostings) ReadAt(dst []byte, offset int64) (int, error) {
-	if offset < 0 || offset%ingest.PostingSize != 0 || offset/ingest.PostingSize >= int64(p.index.postings) ||
-		len(dst) != ingest.PostingSize {
-		return 0, io.ErrUnexpectedEOF
-	}
-	at := int(offset / ingest.PostingSize)
-	page := p.index.postPage[at/postingPageRows]
-	s := p.scratch
-	if s.index != p.index || s.page != page {
-		if err := chargeProjectionPage(p.work, page); err != nil {
-			return 0, err
-		}
-		s.index = nil
-		data, err := s.posts.decode(p.index.readAt, page)
-		if err != nil {
-			return 0, err
-		}
-		if !decodeDensePostings(&projectInput{data: data}, s.refs[:page.count], p.index.rows) {
-			return 0, corrupt(p.index.name, "invalid dense posting page")
-		}
-		s.index, s.page = p.index, page
-	}
-	ref := s.refs[at-page.first]
-	if s.locatorIndex != p.index || ref.row < s.locatorPage.first || ref.row >= s.locatorPage.first+s.locatorPage.count {
-		if err := p.loadLocators(ref.row); err != nil {
-			return 0, err
-		}
-	}
-	i := ref.row - s.locatorPage.first
-	state := s.states[i]
-	in := projectInput{data: s.data[s.offsets[i]:], texts: p.index.texts, work: p.work, skipText: true, keyText: true}
-	row, err := state.decode(&in, p.segment, p.next)
-	if err := errors.Join(err, in.err); err != nil {
-		return 0, err
-	}
-	keys := eventProjectionKeys(row.event)
-	if ref.selector >= keys.count {
-		return 0, corrupt(p.index.name, "invalid dense posting selector")
-	}
-	rawOffset, skip := row.at.Coordinates()
-	post := ingest.Posting{Key: keys.keys[ref.selector], Ordinal: row.key.Ordinal, Seconds: row.key.Time.Unix(),
-		Nanos: uint32(row.key.Time.Nanosecond()), Offset: rawOffset, Aux: skip}
-	post.Encode(dst)
-	return len(dst), nil
-}
-
-func (p densePostings) loadLocators(row int) error {
-	pages := p.index.pages
-	if err := p.work.Charge(uint64(bits.Len(uint(len(pages))))); err != nil {
-		return err
-	}
-	i := sort.Search(len(pages), func(i int) bool { return row < pages[i].first+pages[i].count })
-	if i == len(pages) {
-		return corrupt(p.index.name, "invalid dense projection reference")
-	}
-	page := pages[i]
-	if err := chargeProjectionPage(p.work, page); err != nil {
-		return err
-	}
-	if err := p.work.Charge(uint64(page.count)); err != nil {
-		return err
-	}
-	s := p.scratch
-	s.locatorIndex = nil
-	data, err := s.locators.decode(p.index.readAt, page)
-	if err != nil {
-		return err
-	}
-	in := projectInput{data: data, texts: p.index.texts, skipText: true}
-	var state projectionState
-	for i := range page.count {
-		s.states[i], s.offsets[i] = state, len(data)-len(in.data)
-		if _, err := state.decode(&in, p.segment, p.next); err != nil {
-			return err
-		}
-	}
-	s.data = data
-	s.locatorIndex, s.locatorPage = p.index, page
-	return nil
 }
 
 // Columnar pages use the same logical records as BOGPROJ1. Transposing the

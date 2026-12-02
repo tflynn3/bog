@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-
-	"bog/internal/ingest"
 )
 
 // reuseSuffix verifies that the staged tail contains the exact payloads that
@@ -61,7 +59,7 @@ func copySuffixPostings(ctx context.Context, frames []Frame, source *eventTail, 
 			return errors.New("committed suffix postings are discontinuous")
 		}
 		f.eventBase -= start
-		end += int64(f.eventCount) * ingest.PostingSize
+		end += int64(f.eventCount) * walEventPostingSize
 	}
 	if end == start {
 		return nil

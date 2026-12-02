@@ -38,6 +38,7 @@ type segmentEvents struct {
 // segmentIndexBuilder reuses decode scratch and postings across segments.
 type segmentIndexBuilder struct {
 	dir         *os.File
+	budget      *checkpoint.Budget
 	nextOrdinal uint64
 	events      bool
 	requests    bool
@@ -119,7 +120,7 @@ func (b *segmentIndexBuilder) writeDerived(ctx context.Context, s *segment, dir 
 	if s.block.Info.Rows <= legacyEventRows {
 		if s.events.stat == nil || s.events.dir != dir || s.events.count != len(b.postings) {
 			s.events = segmentEvents{}
-			if err := s.writeEvents(ctx, dir, s.eventHeader(b.projector.MappingIdentity()), b.postings); err != nil {
+			if err := s.writeEvents(ctx, dir, b.budget, s.eventHeader(b.projector.MappingIdentity()), b.postings); err != nil {
 				return err
 			}
 		}
@@ -155,9 +156,11 @@ func (b *segmentIndexBuilder) addEvent(pos checkpoint.BlockPosition, row checkpo
 		start := len(b.postings)
 		b.postings = event.AppendPostings(b.postings, row.Time, row.Ordinal, offset, skip, id)
 		for i := range b.postings[start:] {
-			// Each row contributes at most four keys. The selector can be
-			// resolved from the projection without storing the key hash.
-			b.postings[start+i].Check = id<<2 | uint32(i)
+			selector := uint32(i)
+			if b.postings[start+i].Key&ingest.SourceIPKeyBit != 0 {
+				selector = ingest.SourceIPSelector
+			}
+			b.postings[start+i].Check = id<<3 | selector
 		}
 	}
 }
@@ -184,7 +187,7 @@ func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	payload := stat.Size() - int64(eventHeaderSize) - sha256.Size
-	if payload < 0 || payload%ingest.PostingSize != 0 || payload/ingest.PostingSize > 4*int64(s.block.Info.Rows) {
+	if payload < 0 || payload%ingest.PostingSize != 0 || payload/ingest.PostingSize > ingest.MaxEventPostings*int64(s.block.Info.Rows) {
 		return false, nil
 	}
 	var b [eventHeaderSize]byte
@@ -229,7 +232,7 @@ func (s *segment) loadEvents(ctx context.Context, dir *os.File, nextOrdinal uint
 	return true, nil
 }
 
-func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHeaderSize]byte, rows []ingest.Posting) (err error) {
+func (s *segment) writeEvents(ctx context.Context, dir *os.File, budget *checkpoint.Budget, header [eventHeaderSize]byte, rows []ingest.Posting) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -242,7 +245,7 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHe
 		}
 		return err
 	}
-	err = publishEvents(ctx, dir, final, stage, func(writer io.Writer) error {
+	err = publishEvents(ctx, dir, final, stage, budget, func(writer io.Writer) error {
 		if err := writeProjectionBytes(writer, header[:]); err != nil {
 			return err
 		}
@@ -263,7 +266,7 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, header [eventHe
 	return f.Close()
 }
 
-func publishEvents(ctx context.Context, dir *os.File, final, stage string, write func(io.Writer) error) (err error) {
+func publishEvents(ctx context.Context, dir *os.File, final, stage string, budget *checkpoint.Budget, write func(io.Writer) error) (err error) {
 	if _, err := removeEventArtifact(dir, stage); err != nil {
 		return err
 	}
@@ -272,6 +275,8 @@ func publishEvents(ctx context.Context, dir *os.File, final, stage string, write
 		return err
 	}
 	f := os.NewFile(uintptr(fd), stage)
+	dst := eventStageWriter{ctx: ctx, file: f, budget: budget}
+	defer dst.release()
 	defer func() {
 		if err != nil {
 			removed, cleanupErr := removeEventArtifact(dir, stage)
@@ -287,10 +292,10 @@ func publishEvents(ctx context.Context, dir *os.File, final, stage string, write
 			return err
 		}
 		h := sha256.New()
-		if err := write(io.MultiWriter(f, h)); err != nil {
+		if err := write(io.MultiWriter(&dst, h)); err != nil {
 			return err
 		}
-		if err := writeProjectionBytes(f, h.Sum(nil)); err != nil {
+		if err := writeProjectionBytes(&dst, h.Sum(nil)); err != nil {
 			return err
 		}
 		return f.Sync()
@@ -305,6 +310,32 @@ func publishEvents(ctx context.Context, dir *os.File, final, stage string, write
 		return err
 	}
 	return dir.Sync()
+}
+
+// The sidecar is staged a page at a time. Charge the encoded bytes before
+// each write and hold the charges through publication or stage cleanup.
+type eventStageWriter struct {
+	ctx     context.Context
+	file    *os.File
+	budget  *checkpoint.Budget
+	charges []*checkpoint.Reservation
+}
+
+func (w *eventStageWriter) Write(data []byte) (int, error) {
+	if w.budget != nil {
+		charge, err := w.budget.Reserve(w.ctx, checkpoint.StagingBytes, uint64(len(data)))
+		if err != nil {
+			return 0, err
+		}
+		w.charges = append(w.charges, charge)
+	}
+	return w.file.Write(data)
+}
+
+func (w *eventStageWriter) release() {
+	for _, charge := range w.charges {
+		charge.Release()
+	}
 }
 
 func removeEventArtifact(dir *os.File, name string) (bool, error) {
@@ -406,18 +437,51 @@ func (s eventSegmentSource) ReadAt(b []byte, off int64) (n int, err error) {
 	return f.ReadAt(b, off)
 }
 
+type eventLineReader struct {
+	source  segmentSource
+	cursor  checkpoint.BlockCursor
+	scratch checkpoint.BlockScratch
+}
+
 func (s eventSegmentSource) load(p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
+	source := segmentSource{seg: s.seg, dir: s.dir}
+	cur := s.seg.block.Cursor(&source, s.seg.block.PositionAt(p.Offset, p.Aux))
+	return readEventLine(s.seg.name, &cur, p, work, scratch)
+}
+
+func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+	if r.source.seg == nil {
+		r.scratch = checkpoint.NewIndexedBlockScratch(work)
+	}
+	if r.source.seg == s.seg && s.seg.block.Info.DictionaryRows != 0 {
+		offset, skip := r.cursor.Position().Coordinates()
+		if offset == p.Offset && skip <= p.Aux {
+			if err := work.Charge(uint64(p.Aux - skip)); err != nil {
+				return store.Row{}, err
+			}
+			for ; skip < p.Aux; skip++ {
+				if _, err := r.cursor.Next(&r.scratch); err != nil {
+					return store.Row{}, err
+				}
+			}
+			return readEventLine(s.seg.name, &r.cursor, p, work, &r.scratch)
+		}
+	}
+	r.source = segmentSource{seg: s.seg, dir: s.dir}
+	r.cursor = s.seg.block.Cursor(&r.source, s.seg.block.PositionAt(p.Offset, p.Aux))
+	return readEventLine(s.seg.name, &r.cursor, p, work, &r.scratch)
+}
+
+func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
 	if err := work.Charge(1); err != nil {
 		return store.Row{}, err
 	}
-	source := segmentSource{seg: s.seg, dir: s.dir}
-	cur := s.seg.block.Cursor(&source, s.seg.block.PositionAt(p.Offset, p.Aux))
 	row, err := cur.Next(scratch)
 	if err != nil {
 		return store.Row{}, err
 	}
 	if row.Ordinal != p.Ordinal || !row.Time.Equal(p.Time()) {
-		return store.Row{}, corrupt(s.seg.name, "event locator row changed")
+		return store.Row{}, corrupt(segment, "event locator row changed")
 	}
 	if err := work.Charge(uint64(row.LineBytes)); err != nil {
 		return store.Row{}, err
@@ -429,9 +493,12 @@ func (s eventSegmentSource) load(p ingest.Posting, work *store.QueryWork, scratc
 	return store.Row{TS: row.Time, Line: string(data)}, nil
 }
 
-// EventRuns visits the indexed segments overlapping the request. The caller
-// keeps the Reader open and consumes the returned runs serially with work.
-func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *store.QueryWork, visit func(ingest.EventRun) error) (err error) {
+// EventCandidateRuns visits indexed segments overlapping the request. The
+// caller keeps the Reader pinned, consumes runs serially with the same work
+// meter, and closes scratch after the last use.
+func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, work *store.QueryWork,
+	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
+) error {
 	r.mu.Lock()
 	g := r.gen
 	if g == nil {
@@ -442,16 +509,8 @@ func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *stor
 		r.mu.Unlock()
 		return &ExpiredError{ID: r.info.ID}
 	}
-	g.refs.Add(1)
 	mapping := r.mapping
-	if mapping.cache != nil {
-		mapping.cache.retain()
-	}
 	r.mu.Unlock()
-	defer func() { err = errors.Join(err, g.release(), mapping.cache.release()) }()
-	scratch := checkpoint.NewIndexedBlockScratch(work)
-	var compact compactPostingScratch
-	var dense densePostingScratch
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -467,15 +526,15 @@ func (r *Reader) EventRuns(ctx context.Context, start, end time.Time, work *stor
 		source := eventSegmentSource{seg: s, dir: g.dir, events: events}
 		run := ingest.EventRun{Reader: source, Base: int64(eventHeaderSize), Count: events.count,
 			Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
-				return source.load(p, work, &scratch)
+				return scratch.raw.load(source, p, work)
 			},
 		}
 		if events.projection.postings != 0 {
-			run.Reader = compactPostings{index: &events.projection, segment: s, scratch: &compact, work: work, next: g.info.Boundary.NextOrdinal}
-			if events.projection.dense {
-				run.Reader = densePostings{index: &events.projection, segment: s, scratch: &dense, work: work, next: g.info.Boundary.NextOrdinal}
-			}
-			run.Base = 0
+			postings := projectedPostings{index: &events.projection, segment: s, scratch: scratch, work: work, next: g.info.Boundary.NextOrdinal}
+			run.SeekKey = postings.seek
+			run.ReadCandidate = postings.readCandidate
+			run.Project = postings.project
+			run.ReadPosting = postings.readPosting
 		}
 		if err := visit(run); err != nil {
 			return fmt.Errorf("search segment %s: %w", s.name, err)

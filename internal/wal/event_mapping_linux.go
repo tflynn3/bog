@@ -62,6 +62,7 @@ func (b *EventIndexBuild) CatchUp(ctx context.Context, cut *Capture, bounded boo
 			return false, err
 		}
 		frame.eventBase, frame.eventCount, frame.eventRowBytes = 0, 0, 0
+		frame.eventIPs = eventIPSummary{}
 		if err := b.writer.index(&frame, b.payload, nil); err != nil {
 			return false, err
 		}

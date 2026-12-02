@@ -48,11 +48,10 @@ func (f EventFilter) Matches(e Event) bool {
 const httpMethodPattern = "[!#$%&'*+.^_\x60|~0-9A-Za-z-]+"
 
 var (
-	sshSignIn = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) ([^[:space:]]+) sshd\[[0-9]+\]: ` +
-		`(Accepted|Failed) (password|publickey) for (invalid user )?([^[:space:]]+) from ([0-9A-Fa-f:.]+) port ([0-9]+) ssh2` +
-		`(: [^[:space:]]+ (?:SHA256|MD5):[^[:space:]]+)?$`)
-	commonLog  = regexp.MustCompile(`^([^[:space:]]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "(` + httpMethodPattern + `) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
-	httpMethod = regexp.MustCompile("^" + httpMethodPattern + "$")
+	sshHeader      = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) ([^[:space:]]+) sshd\[[0-9]+\]: `)
+	sshFingerprint = regexp.MustCompile(`^: [^[:space:]]+ (?:SHA256|MD5):[^[:space:]]+$`)
+	commonLog      = regexp.MustCompile(`^([^[:space:]]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "(` + httpMethodPattern + `) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
+	httpMethod     = regexp.MustCompile("^" + httpMethodPattern + "$")
 )
 
 // MapEvent recognizes OpenSSH password and public-key sign-ins in traditional
@@ -86,14 +85,37 @@ func extractEvent(line string) (eventFields, bool) {
 }
 
 func mapSSHSignIn(line string) (eventFields, bool) {
-	m := sshSignIn.FindStringSubmatch(line)
-	if m == nil {
+	header := sshHeader.FindStringSubmatchIndex(line)
+	if header == nil {
 		return eventFields{}, false
 	}
-	stamp, host, outcome, method := m[1], m[2], m[3], m[4]
-	invalidUser, user, address, portText, fingerprint := m[5], m[6], m[7], m[8], m[9]
+	stamp, host := line[header[2]:header[3]], line[header[4]:header[5]]
+	outcome, tail, _ := strings.Cut(line[header[1]:], " ")
+	status := Failure
+	if outcome == "Accepted" {
+		status = Success
+	} else if outcome != "Failed" {
+		return eventFields{}, false
+	}
+	method, tail, ok := strings.Cut(tail, " for ")
+	if !ok || method != "password" && method != "publickey" {
+		return eventFields{}, false
+	}
+	tail, invalidUser := strings.CutPrefix(tail, "invalid user ")
+	user, tail, ok := strings.Cut(tail, " from ")
+	if !ok || user == "" || strings.ContainsAny(user, " \t\r\n\v\f") || invalidUser && status == Success {
+		return eventFields{}, false
+	}
+	address, tail, ok := strings.Cut(tail, " port ")
+	if !ok {
+		return eventFields{}, false
+	}
+	portText, suffix, ok := strings.Cut(tail, " ssh2")
+	if !ok || suffix != "" && (method != "publickey" || !sshFingerprint.MatchString(suffix)) {
+		return eventFields{}, false
+	}
 	ip := NormalizeIP(address)
-	if ip == "" || method == "password" && fingerprint != "" {
+	if ip == "" {
 		return eventFields{}, false
 	}
 	if _, err := time.Parse(time.Stamp, stamp); err != nil {
@@ -102,13 +124,6 @@ func mapSSHSignIn(line string) (eventFields, bool) {
 	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil || port == 0 {
 		return eventFields{}, false
-	}
-	status := Failure
-	if outcome == "Accepted" {
-		if invalidUser != "" {
-			return eventFields{}, false
-		}
-		status = Success
 	}
 	return eventFields{
 		event:   Event{ClassUID: Authentication, SourceIP: ip, User: user, Status: status},
@@ -162,25 +177,36 @@ func (f EventFilter) IndexKey() uint64 {
 	if f.ClassUID == HTTPActivity {
 		value, number = f.Path, f.Code
 	}
+	var text [32]byte
+	if value != "" {
+		text = sha256.Sum256([]byte(value))
+	}
+	return eventKey(f.ClassUID, number, text)
+}
+
+func eventKey(class, number int, text [32]byte) uint64 {
 	// Hash the text separately so the combination has fixed, unambiguous fields.
 	var b [36]byte
-	binary.LittleEndian.PutUint16(b[:], uint16(f.ClassUID))
+	binary.LittleEndian.PutUint16(b[:], uint16(class))
 	binary.LittleEndian.PutUint16(b[2:], uint16(number))
-	if value != "" {
-		sum := sha256.Sum256([]byte(value))
-		copy(b[4:], sum[:])
-	}
+	copy(b[4:], text[:])
 	sum := sha256.Sum256(b[:])
-	return binary.LittleEndian.Uint64(sum[:])
+	return binary.LittleEndian.Uint64(sum[:]) &^ SourceIPKeyBit
 }
 
 func (e Event) indexKeys() [4]uint64 {
-	f := EventFilter{ClassUID: e.ClassUID}
-	class := f.IndexKey()
-	f.User, f.Path = e.User, e.Path
-	text := f.IndexKey()
-	f.Status, f.Code = e.Status, e.Code
-	both := f.IndexKey()
-	f.User, f.Path = "", ""
-	return [4]uint64{class, text, both, f.IndexKey()}
+	class := eventKey(e.ClassUID, 0, [32]byte{})
+	value, number := e.User, e.Status
+	if e.ClassUID == HTTPActivity {
+		value, number = e.Path, e.Code
+	}
+	if value == "" && number == 0 {
+		return [4]uint64{class, class, class, class}
+	}
+	var text [32]byte
+	if value != "" {
+		text = sha256.Sum256([]byte(value))
+	}
+	return [4]uint64{class, eventKey(e.ClassUID, 0, text),
+		eventKey(e.ClassUID, number, text), eventKey(e.ClassUID, number, [32]byte{})}
 }

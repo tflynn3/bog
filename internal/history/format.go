@@ -167,6 +167,7 @@ func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation,
 }
 
 type validationOptions struct {
+	budget     *checkpoint.Budget
 	eventDir   *os.File
 	eventCache func() (*os.File, error)
 	search     bool
@@ -186,7 +187,10 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 	if m.Version == 1 && !ok {
 		return nil, nil, fmt.Errorf("%w: invalid WAL prefix checksum", ErrIntegrity)
 	}
-	g := &generation{dir: dir, drained: make(chan struct{}), segments: make([]segment, len(m.Segments)), projector: options.projector}
+	g := &generation{
+		dir: dir, drained: make(chan struct{}), segments: make([]segment, len(m.Segments)),
+		projector: options.projector, stagingBudget: options.budget,
+	}
 	g.info = Generation{
 		ID: id, Boundary: Boundary{SourceSHA256: source, CoveredOffset: m.CoveredOffset, NextOrdinal: m.NextOrdinal},
 		Drained: g.drained,

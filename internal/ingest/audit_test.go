@@ -77,16 +77,16 @@ func TestOCSFPostingKeysAndPredicates(t *testing.T) {
 	}{
 		{"account", "type=ADD_USER acct=ana id=123 auid=0 addr=2001:0db8::1 res=success",
 			OCSFFilter{EventFilter: EventFilter{ClassUID: AccountChange, User: "ana", Status: Success}, ActivityID: CreateAccount, ActorUID: "0", UserUID: "123", SourceIP: "2001:db8::1"},
-			OCSFFilter{EventFilter: EventFilter{ClassUID: AccountChange}, ActivityID: DeleteAccount}, 1},
+			OCSFFilter{EventFilter: EventFilter{ClassUID: AccountChange}, ActivityID: DeleteAccount, SourceIP: "2001:db8::1"}, 2},
 		{"process", "type=USER_CMD cmd=\"ls -a\" auid=42 res=failed",
 			OCSFFilter{EventFilter: EventFilter{ClassUID: ProcessActivity, Status: Failure}, CommandLine: "ls -a", ActorUID: "42"},
 			OCSFFilter{EventFilter: EventFilter{ClassUID: ProcessActivity}, SourceIP: "192.0.2.10"}, 1},
 		{"authentication", "Jan 2 00:00:01 host sshd[42]: Accepted password for ana from 192.0.2.10 port 4242 ssh2",
 			OCSFFilter{EventFilter: EventFilter{ClassUID: Authentication, User: "ana", Status: Success}, SourceIP: "192.0.2.10"},
-			OCSFFilter{EventFilter: EventFilter{ClassUID: Authentication, User: "ana", Status: Success}, SourceIP: "192.0.2.11"}, 4},
+			OCSFFilter{EventFilter: EventFilter{ClassUID: Authentication, User: "ana", Status: Success}, SourceIP: "192.0.2.11"}, 5},
 		{"HTTP", "192.0.2.20 - - [02/Jan/2026:00:00:04 +0000] \"GET /health?q=1 HTTP/1.1\" 200 1",
 			OCSFFilter{EventFilter: EventFilter{ClassUID: HTTPActivity, Path: "/health", Code: 200}, SourceIP: "192.0.2.20"},
-			OCSFFilter{EventFilter: EventFilter{ClassUID: HTTPActivity, Path: "/health", Code: 200}, SourceIP: "192.0.2.21"}, 4},
+			OCSFFilter{EventFilter: EventFilter{ClassUID: HTTPActivity, Path: "/health", Code: 200}, SourceIP: "192.0.2.21"}, 5},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -100,18 +100,22 @@ func TestOCSFPostingKeysAndPredicates(t *testing.T) {
 				t.Fatalf("got %d postings, want %d", len(postings), tt.count)
 			}
 			key := tt.matching.IndexKey()
-			if tt.miss.IndexKey() != key {
-				t.Fatal("post-filter changed the index key")
+			if (tt.miss.IndexKey() == key) != (tt.matching.SourceIP == tt.miss.SourceIP) {
+				t.Fatal("address key depends on an unrelated predicate")
 			}
-			if tt.count == 4 && key != tt.matching.EventFilter.IndexKey() {
-				t.Fatal("legacy index key changed")
-			}
-			for _, p := range postings {
-				if p.Key == key && p.Time().Equal(ts) && p.Ordinal == 8 && p.Offset == 9 && p.Aux == 10 && p.Check == 11 {
-					return
+			legacy := tt.matching
+			legacy.SourceIP = ""
+			for _, key := range []uint64{key, legacy.IndexKey()} {
+				found := false
+				for _, p := range postings {
+					if p.Key == key && p.Time().Equal(ts) && p.Ordinal == 8 && p.Offset == 9 && p.Aux == 10 && p.Check == 11 {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("no posting for key %x: %+v", key, postings)
 				}
 			}
-			t.Fatalf("no posting for filter %+v: %+v", tt.matching, postings)
 		})
 	}
 }

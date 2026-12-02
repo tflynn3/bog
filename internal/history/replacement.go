@@ -154,7 +154,7 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 		}
 	}
 	options := validationOptions{
-		search: true, events: c.events, projector: c.projector, eventCache: c.eventCache,
+		budget: c.budget, search: true, events: c.events, projector: c.projector, eventCache: c.eventCache,
 	}
 	if cache := c.mapping.cache; cache != nil {
 		options.eventDir, options.eventCache = cache.dir, nil

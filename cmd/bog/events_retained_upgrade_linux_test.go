@@ -102,9 +102,9 @@ func TestMappedEventSidecarPreparedBeforeSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := projector.MappingIdentity()
-	if len(data) != retainedEventHeaderSize+8*ingest.PostingSize+sha256.Size ||
+	if len(data) != retainedEventHeaderSize+10*ingest.PostingSize+sha256.Size ||
 		!bytes.Equal(data[retainedEventDigestEnd:retainedEventHeaderSize], identity[:]) {
-		t.Fatal("successor sidecar should contain the active identity and four postings per row")
+		t.Fatal("successor sidecar should contain the active identity and five postings per row")
 	}
 }
 

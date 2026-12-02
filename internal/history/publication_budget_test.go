@@ -3,6 +3,7 @@ package history
 import (
 	"bytes"
 	"cmp"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -500,4 +501,44 @@ func benchmarkCeilingBackfill(b *testing.B) (written, peakHeap uint64) {
 		previous, wal = after, nextWAL
 	}
 	return written, peakHeap
+}
+
+func TestEventSidecarStagingAdmitsEncodedBytes(t *testing.T) {
+	ctx := t.Context()
+	path := privateDir(t)
+	dir, err := os.Open(path)
+	requireOK(t, err)
+	cleanup(t, dir.Close)
+	const final, stage = "sidecar", "sidecar.tmp"
+	payload := []byte("derived payload")
+	write := func(w io.Writer) error { return writeProjectionBytes(w, payload) }
+
+	limit := uint64(len(payload) + sha256.Size)
+	budget := checkpoint.NewBudget(checkpoint.Limits{checkpoint.StagingBytes: limit})
+	reserved, err := budget.Reserve(ctx, checkpoint.StagingBytes, 1)
+	requireOK(t, err)
+	defer reserved.Release()
+	if err := publishEvents(ctx, dir, final, stage, budget, write); !errors.Is(err, checkpoint.ErrExhausted) {
+		t.Fatalf("publication with one byte reserved = %v", err)
+	}
+	for _, name := range []string{final, stage} {
+		if _, err := os.Stat(filepath.Join(path, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed publication left %s: %v", name, err)
+		}
+	}
+	if used := budget.Usage().InUse[checkpoint.StagingBytes]; used != 1 {
+		t.Fatalf("failed publication left %d staging bytes, want 1", used)
+	}
+	reserved.Release()
+	requireOK(t, publishEvents(ctx, dir, final, stage, budget, write))
+	body, err := os.ReadFile(filepath.Join(path, final))
+	requireOK(t, err)
+	sum := sha256.Sum256(payload)
+	if !bytes.Equal(body, append(bytes.Clone(payload), sum[:]...)) {
+		t.Fatalf("published data = %x", body)
+	}
+	usage := budget.Usage()
+	if usage.Peak[checkpoint.StagingBytes] != limit || usage.InUse[checkpoint.StagingBytes] != 0 {
+		t.Fatalf("staging usage = %+v", usage)
+	}
 }

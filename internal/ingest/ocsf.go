@@ -1,6 +1,8 @@
 package ingest
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"net/netip"
 	"strings"
 	"time"
@@ -50,7 +52,12 @@ func NormalizeIP(value string) string {
 	if err != nil {
 		return ""
 	}
-	return addr.String()
+	var buf [45]byte
+	canonical := addr.AppendTo(buf[:0])
+	if string(canonical) == value {
+		return value
+	}
+	return string(canonical)
 }
 
 // OCSFFilter describes the exact predicates for a single event class.
@@ -73,6 +80,9 @@ func (f OCSFFilter) Matches(e OCSFEvent) bool {
 }
 
 func (f OCSFFilter) IndexKey() uint64 {
+	if f.SourceIP != "" {
+		return sourceIPKey(f.ClassUID, f.SourceIP)
+	}
 	switch f.ClassUID {
 	case ProcessActivity, AccountChange:
 		return (EventFilter{ClassUID: f.ClassUID}).IndexKey()
@@ -81,13 +91,34 @@ func (f OCSFFilter) IndexKey() uint64 {
 	}
 }
 
-// AppendPostings uses the legacy key combinations for SSH and HTTP, and one
-// class posting per audit event. The command applies all predicates on read.
+// IPv4 keys preserve address order for compact deltas. IPv6 hashes use a
+// distinct range. Exact filtering verifies any hash collisions.
+func sourceIPKey(class int, ip string) uint64 {
+	if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
+		octets := addr.As4()
+		return SourceIPKeyBit | uint64(class)<<32 | uint64(binary.BigEndian.Uint32(octets[:]))
+	}
+	var input [47]byte
+	binary.LittleEndian.PutUint16(input[:], uint16(class))
+	n := copy(input[2:], ip)
+	sum := sha256.Sum256(input[:2+n])
+	return SourceIPKeyBit | (1 << 62) | binary.LittleEndian.Uint64(sum[:])&(1<<62-1)
+}
+
+// AppendPostings includes the existing no-IP combinations and one address
+// posting for events with an IP. The command applies all predicates on read.
 func (e OCSFEvent) AppendPostings(dst []Posting, ts time.Time, ordinal uint64, offset, aux, check uint32) []Posting {
 	event := e.Event
 	switch e.ClassUID {
 	case ProcessActivity, AccountChange:
 		event = Event{ClassUID: e.ClassUID}
 	}
-	return AppendPostings(dst, event, ts, ordinal, offset, aux, check)
+	start := len(dst)
+	dst = AppendPostings(dst, event, ts, ordinal, offset, aux, check)
+	if e.SourceIP != "" {
+		p := dst[start]
+		p.Key = sourceIPKey(e.ClassUID, e.SourceIP)
+		dst = append(dst, p)
+	}
+	return dst
 }

@@ -1,0 +1,109 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"bog/internal/httpapi"
+	"bog/internal/ingest"
+	"bog/internal/store"
+)
+
+func TestEventCandidatesMergeBackdatedCommit(t *testing.T) {
+	s, h := eventServer(t, t.TempDir(), 8<<20)
+	at := eventEpoch.Add(10 * time.Second)
+	end := at.Add(time.Second)
+	event := func(ts time.Time, command string, serial int) store.Row {
+		return store.Row{TS: ts, Line: fmt.Sprintf("type=USER_CMD msg=audit(9.1:%d): auid=42 msg='cmd=%q addr=2001:0DB8:0::7 res=success'", serial, command)}
+	}
+	old, backdated, duplicate := event(at, "stat /café", 1), event(at, "stat /café", 2), event(at, "stat /café", 3)
+	seed := []store.Row{event(at.Add(-time.Nanosecond), "stat /café", 4), event(at, "stat /Café", 5), old, event(end, "stat /café", 6)}
+	for i := range 1100 {
+		seed = append(seed, store.Row{TS: eventEpoch.Add(time.Duration(i) * time.Millisecond),
+			Line: fmt.Sprintf("type=USER_CMD cmd=\"id\" auid=42 addr=192.0.%d.%d res=success", i/256, i%256)})
+	}
+	post := func(rows ...store.Row) {
+		t.Helper()
+		if w := eventRequest(t, h, http.MethodPost, "/ingest", rows...); w.Code != http.StatusNoContent {
+			t.Fatalf("ingest = %d %q", w.Code, w.Body)
+		}
+	}
+	post(seed...)
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(seed))}))
+	post(event(at.Add(time.Minute), "id", 7))
+	filter := ingest.OCSFFilter{
+		EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity, Status: ingest.Success},
+		ActorUID:    "42", CommandLine: "stat /café", SourceIP: "2001:db8::7",
+	}
+	req := httpapi.EventRequest{Start: at, End: end, Filter: filter, Limit: 2}
+	req.ScanBytes = s.EventScanBytes(req)
+	held, err := s.OpenEvents(t.Context(), req, nil)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, held.Close()) }()
+
+	post(event(at, "id", 8), backdated, duplicate)
+	const query = "/events?start=2026-01-02T00:00:10Z&end=2026-01-02T00:00:11Z&limit=2" +
+		"&class_uid=1007&status_id=1&actor.user.uid=42&process.cmd_line=stat+%2Fcaf%C3%A9"
+	requireEvents(t, eventRequest(t, h, http.MethodGet, query+"&src_endpoint.ip=2001:DB8:0::7"), old, backdated)
+	requireEvents(t, eventRequest(t, h, http.MethodGet, query+"&src_endpoint.ip=2001:db8::8"))
+
+	var seen []store.Row
+	err = held.Scan(t.Context(), req, store.NewQueryWork(t.Context(), 8<<20), func(got httpapi.EventRow) error {
+		if !filter.Matches(got.Event) {
+			t.Errorf("held projection %+v did not match", got.Event)
+		}
+		seen = append(seen, got.Raw)
+		return nil
+	})
+	if err != nil || !slices.Equal(seen, []store.Row{old}) {
+		t.Fatalf("held result = %+v, %v", seen, err)
+	}
+}
+
+func TestEventCandidatesRebuildPreviousCompactFormat(t *testing.T) {
+	dir := t.TempDir()
+	target := store.Row{TS: eventEpoch.Add(time.Second),
+		Line: "Jan 2 00:00:01 edge sshd[17]: Accepted publickey for Ana from 192.0.2.17 port 22 ssh2"}
+	t.Run("publish", func(t *testing.T) {
+		s, h := eventServer(t, dir, 8<<20)
+		rows := []store.Row{target}
+		for i := range 1050 {
+			rows = append(rows, store.Row{TS: target.TS, Line: fmt.Sprintf("type=ADD_USER id=%d addr=192.0.2.17 res=success", i)})
+		}
+		if w := eventRequest(t, h, http.MethodPost, "/ingest", rows...); w.Code != http.StatusNoContent {
+			t.Fatalf("ingest = %d %q", w.Code, w.Body)
+		}
+		requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(rows))}))
+	})
+	files, err := filepath.Glob(filepath.Join(dir, "bog-segment-*.events"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("compact sidecars = %v, %v", files, err)
+	}
+	data, err := os.ReadFile(files[0])
+	requireCheckpointOK(t, err)
+	if !bytes.HasPrefix(data, []byte("BOGPROJ4")) {
+		t.Fatalf("expected dense projection format, got %q", data[:8])
+	}
+	old := bytes.Clone(data)
+	copy(old, "BOGPROJ2")
+	sum := sha256.Sum256(old[:len(old)-sha256.Size])
+	copy(old[len(old)-sha256.Size:], sum[:])
+	requireCheckpointOK(t, os.WriteFile(files[0], old, 0600))
+
+	_, h := eventServer(t, dir, 8<<20)
+	const lookup = "/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z" +
+		"&class_uid=3002&src_endpoint.ip=192.0.2.17&user.name=Ana"
+	requireEvents(t, eventRequest(t, h, http.MethodGet, lookup), target)
+	rebuilt, err := os.ReadFile(files[0])
+	requireCheckpointOK(t, err)
+	if !bytes.Equal(data, rebuilt) {
+		t.Fatal("the verified raw segment did not reproduce the address sidecar")
+	}
+}

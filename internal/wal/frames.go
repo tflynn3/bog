@@ -30,6 +30,7 @@ type Frame struct {
 	eventBase     int64
 	eventCount    int
 	eventRowBytes int
+	eventIPs      eventIPSummary
 	search        *frameSearchSummary
 	requests      *requestFrameIndex
 }

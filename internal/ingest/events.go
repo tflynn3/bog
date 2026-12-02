@@ -51,7 +51,7 @@ var (
 	sshSignIn = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) ([^[:space:]]+) sshd\[[0-9]+\]: ` +
 		`(Accepted|Failed) (password|publickey) for (invalid user )?([^[:space:]]+) from ([0-9A-Fa-f:.]+) port ([0-9]+) ssh2` +
 		`(: [^[:space:]]+ (?:SHA256|MD5):[^[:space:]]+)?$`)
-	commonLog  = regexp.MustCompile(`^([0-9A-Fa-f:.]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "(` + httpMethodPattern + `) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
+	commonLog  = regexp.MustCompile(`^([^[:space:]]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "(` + httpMethodPattern + `) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
 	httpMethod = regexp.MustCompile("^" + httpMethodPattern + "$")
 )
 
@@ -116,26 +116,42 @@ func mapSSHSignIn(line string) (eventFields, bool) {
 	}, true
 }
 
-func mapCommonLog(line string) (eventFields, bool) {
+type commonLogFields struct {
+	host, method, path, query string
+	code                      int
+}
+
+func parseCommonLog(line string) (commonLogFields, bool) {
+	if !strings.Contains(line, " HTTP/") {
+		return commonLogFields{}, false
+	}
 	m := commonLog.FindStringSubmatch(line)
 	if m == nil {
-		return eventFields{}, false
-	}
-	ip := NormalizeIP(m[1])
-	if ip == "" {
-		return eventFields{}, false
+		return commonLogFields{}, false
 	}
 	if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2]); err != nil {
-		return eventFields{}, false
+		return commonLogFields{}, false
 	}
 	code, err := strconv.Atoi(m[5])
 	if err != nil || code < 100 || code > 599 {
-		return eventFields{}, false
+		return commonLogFields{}, false
 	}
 	path, query, _ := strings.Cut(m[4], "?")
+	return commonLogFields{host: m[1], method: m[3], path: path, query: query, code: code}, true
+}
+
+func mapCommonLog(line string) (eventFields, bool) {
+	fields, ok := parseCommonLog(line)
+	if !ok {
+		return eventFields{}, false
+	}
+	ip := NormalizeIP(fields.host)
+	if ip == "" {
+		return eventFields{}, false
+	}
 	return eventFields{
-		event:     Event{ClassUID: HTTPActivity, SourceIP: ip, Method: m[3], Path: path, Code: code},
-		httpQuery: query,
+		event:     Event{ClassUID: HTTPActivity, SourceIP: ip, Method: fields.method, Path: fields.path, Code: fields.code},
+		httpQuery: fields.query,
 	}, true
 }
 

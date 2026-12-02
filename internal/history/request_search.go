@@ -19,9 +19,14 @@ import (
 const (
 	maxSegmentRequestEntries = 8192
 	maxLiveRequestEntries    = (2 << 20) / 16
+	maxCachedRequestLine     = 128
+	maxSegmentCachedRequests = 128
+	// Each slot owns at most a 128-byte string and 64 bytes of row metadata.
+	maxLiveCachedRequests = (384 << 10) / (maxCachedRequestLine + 64)
 )
 
 var liveRequestEntries atomic.Int64
+var liveCachedRequests atomic.Int64
 
 // Keep one idle indexed decoder warm. Concurrent decoders belong to
 // admitted scans and share the same per-request scratch bound.
@@ -32,18 +37,26 @@ type requestEntry struct {
 	offset, skip uint32
 }
 
+type cachedRequest struct {
+	offset, skip uint32
+	ordinal      uint64
+	row          store.Row
+}
+
 // This disposable index belongs to the generation's verified block. Coverage
 // is all or nothing per segment, including when staging runs out of allowance.
 type segmentRequests struct {
 	entries []requestEntry
+	cache   []cachedRequest // In block order, with one entry per cached row.
 	covered bool
 }
 
-func (s *segmentRequests) add(pos checkpoint.BlockPosition, line []byte) {
+func (s *segmentRequests) add(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) {
 	if !s.covered || !ingest.MayHaveRequestFields(line) {
 		return
 	}
 	offset, skip := pos.Coordinates()
+	first := len(s.entries)
 	s.covered = ingest.RequestKeys(string(line), func(key uint64) bool {
 		if len(s.entries) == cap(s.entries) {
 			size := max(16, 2*cap(s.entries))
@@ -64,7 +77,27 @@ func (s *segmentRequests) add(pos checkpoint.BlockPosition, line []byte) {
 	})
 	if !s.covered {
 		s.release()
+	} else if len(s.entries) > first && len(line) <= maxCachedRequestLine {
+		s.cacheRow(offset, skip, row, line)
 	}
+}
+
+func (s *segmentRequests) cacheRow(offset, skip uint32, row checkpoint.BlockRecord, line []byte) {
+	if len(s.cache) == cap(s.cache) {
+		size := max(4, 2*cap(s.cache))
+		if size > maxSegmentCachedRequests {
+			return
+		}
+		if liveCachedRequests.Add(int64(size)) > maxLiveCachedRequests {
+			liveCachedRequests.Add(-int64(size))
+			return
+		}
+		next := make([]cachedRequest, len(s.cache), size)
+		copy(next, s.cache)
+		liveCachedRequests.Add(-int64(cap(s.cache)))
+		s.cache = next
+	}
+	s.cache = append(s.cache, cachedRequest{offset, skip, row.Ordinal, store.Row{TS: row.Time, Line: string(line)}})
 }
 
 func (s *segmentRequests) finish() {
@@ -77,6 +110,8 @@ func (s *segmentRequests) finish() {
 func (s *segmentRequests) release() {
 	liveRequestEntries.Add(-int64(cap(s.entries)))
 	s.entries = nil
+	liveCachedRequests.Add(-int64(cap(s.cache)))
+	s.cache = nil
 }
 
 func (g *generation) releaseRequestIndexes() {
@@ -180,6 +215,32 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 				return nil
 			}
 			candidates = candidates[1:]
+			cache := s.requests.cache
+			if err := work.Charge(uint64(bits.Len(uint(len(cache))))); err != nil {
+				return err
+			}
+			i, found := slices.BinarySearchFunc(cache, entry, func(row cachedRequest, entry requestEntry) int {
+				return cmp.Or(cmp.Compare(row.offset, entry.offset), cmp.Compare(row.skip, entry.skip))
+			})
+			if found {
+				// openCaptured checked the identity of the block from
+				// which these exact bytes were verified and cached.
+				hit := cache[i]
+				if !hit.row.TS.Before(end) {
+					return nil
+				}
+				if !hit.row.TS.Before(start) {
+					if err := work.Charge(uint64(len(hit.row.Line))); err != nil {
+						return err
+					}
+					if filter.Matches(hit.row.Line) {
+						if err := visit(hit.ordinal, hit.row); err != nil {
+							return err
+						}
+					}
+				}
+				continue
+			}
 			// Keep the decoded restart when adjacent candidates share it.
 			pos := s.block.PositionAt(entry.offset, entry.skip)
 			if cursor.Position() != pos {

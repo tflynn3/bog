@@ -110,11 +110,11 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 	}
 	if batch.options.search {
 		f.search = reserveFrameSearch()
-		var requests requestFrameMask
+		requests := newRequestFrameBuilder(batch.payload)
 		complete := true
-		for _, row := range batch.rows {
+		for i, row := range batch.rows {
 			f.search.addLine(row.Line)
-			complete = complete && requests.add(row.Line)
+			complete = complete && requests.add(i, row.Line)
 		}
 		if complete {
 			f.requests = requests.publish()

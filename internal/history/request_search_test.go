@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,13 +15,14 @@ import (
 )
 
 func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
-	baseline := liveRequestEntries.Load()
+	baseline, cached := liveRequestEntries.Load(), liveCachedRequests.Load()
 	ctx := t.Context()
 	early := epoch.Add(-time.Second)
 	covered := []checkpoint.BlockRow{
 		row(early, 0, "service=api request_id=id"),
 		row(epoch, 2, "service=api request_id=id request_id=id"),
 		row(epoch, 3, "service=api request_id=miss"),
+		row(epoch.Add(time.Millisecond), 4, "service=api request_id=id "+strings.Repeat("long", maxCachedRequestLine)),
 	}
 	uncovered := []checkpoint.BlockRow{
 		row(epoch, 1, "service=a service=b service=c service=d service=e service=f service=g service=h service=api request_id=id"),
@@ -34,7 +36,7 @@ func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
 	held, err := cat.AcquireCurrent()
 	requireOK(t, err)
 	cleanup(t, held.Close)
-	if len(held.gen.segments[0].requests.entries) != 3 || !held.gen.segments[0].requests.covered ||
+	if len(held.gen.segments[0].requests.entries) != 4 || len(held.gen.segments[0].requests.cache) != 3 || !held.gen.segments[0].requests.covered ||
 		held.gen.segments[1].requests.covered || held.gen.segments[1].requests.entries != nil {
 		t.Fatal("unexpected indexed or uncovered segment metadata")
 	}
@@ -53,7 +55,7 @@ func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
 			t.Fatalf("candidate verification got ordinals %v, want %v", got, want)
 		}
 	}
-	scan(filter, filter.Key(), []uint64{2, 1})
+	scan(filter, filter.Key(), []uint64{2, 4, 1})
 	// Force a candidate hash hit for a different request to exercise raw verification.
 	scan(ingest.RequestFilter{Service: "wrong", RequestID: "id"}, filter.Key(), nil)
 	err = held.ScanRequests(ctx, epoch, epoch.Add(time.Second), filter, filter.Key(), store.NewQueryWork(ctx, 1),
@@ -73,5 +75,8 @@ func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
 	requireOK(t, cat.Close())
 	if got := liveRequestEntries.Load(); got != baseline {
 		t.Fatalf("live request entries = %d, baseline %d", got, baseline)
+	}
+	if got := liveCachedRequests.Load(); got != cached {
+		t.Fatalf("live request cache slots = %d, baseline %d", got, cached)
 	}
 }

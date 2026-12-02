@@ -12,7 +12,6 @@ import (
 	"bog/internal/checkpoint"
 	"bog/internal/httpapi"
 	"bog/internal/store"
-	"bog/internal/wal"
 )
 
 func (s *retained) OpenRequestSearch(ctx context.Context) (httpapi.RequestSearchCapture, error) {
@@ -90,7 +89,7 @@ func (c *requestSearchCapture) Scan(ctx context.Context, req httpapi.RequestSear
 			prefix.addBounded(checkpoint.BlockRow{Ordinal: v.offset + ordinal, Row: row}, req.Limit, responseBytes)
 			return nil
 		}
-		if err := v.scanRequestTail(req, key, work, add); err != nil {
+		if err := v.tail.ScanRequests(ctx, req.Start, req.End, req.Filter, key, work, add); err != nil {
 			return err
 		}
 		end := req.End
@@ -115,32 +114,4 @@ func (c *requestSearchCapture) Scan(ctx context.Context, req httpapi.RequestSear
 		}
 	}
 	return nil
-}
-
-func (v *retainedView) scanRequestTail(req httpapi.RequestSearch, key uint64, work *store.QueryWork,
-	visit func(uint64, store.Row) error,
-) error {
-	if err := work.Charge(v.tail.SeekWork()); err != nil {
-		return err
-	}
-	return v.tail.Scan(req.Start, req.End, func(frame wal.Frame) (bool, error) {
-		if err := work.Charge(1); err != nil {
-			return false, err
-		}
-		if frame.MaxTime.Before(req.Start) || !frame.MinTime.Before(req.End) || !frame.MayContainRequest(key) {
-			return false, nil
-		}
-		return true, work.Charge(uint64(frame.End-frame.Start)/16, frame.NextOrdinal-frame.FirstOrdinal)
-	}, func(ordinal uint64, row store.Row) error {
-		if row.TS.Before(req.Start) || !row.TS.Before(req.End) {
-			return nil
-		}
-		if err := work.Charge(uint64(len(row.Line))); err != nil {
-			return err
-		}
-		if req.Filter.Matches(row.Line) {
-			return visit(ordinal, row)
-		}
-		return nil
-	})
 }

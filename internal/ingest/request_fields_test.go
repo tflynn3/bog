@@ -23,6 +23,9 @@ func TestRequestFields(t *testing.T) {
 		{"application literal encoding", "service=api request_id=r%2D7", "api", "r%2D7", true, false},
 		{"application no decoding", "service=api request_id=r%2D7", "api", "r-7", false, false},
 		{"access encoding", access("service=api&request_id=r%2D7"), "api", "r-7", true, false},
+		{"hostname access", strings.Replace(access("service=api&request_id=r%2D7"), "192.0.2.5", "edge-01.example.net", 1), "api", "r-7", true, false},
+		{"hostname access encoded names", strings.Replace(access("%73ervice=api&request%5fid=r-7"), "192.0.2.5", "localhost", 1), "api", "r-7", true, false},
+		{"hostname access no second decode", strings.Replace(access("service=api&request_id=%252F"), "192.0.2.5", "edge.example.net", 1), "api", "/", false, false},
 		{"access encoded names", access("%73ervice=api&request%5fid=r-7"), "api", "r-7", true, false},
 		{"access once", access("service=api&request_id=r%252D7"), "api", "r-7", false, false},
 		{"access duplicates", access("service=api&service=aux&request_id=miss&request_id=a%2Bb"), "api", "a+b", true, false},
@@ -50,5 +53,12 @@ func TestRequestFields(t *testing.T) {
 				t.Fatal("byte prefilter lost a match")
 			}
 		})
+	}
+}
+
+func TestHostnameCommonLogDoesNotProjectOCSF(t *testing.T) {
+	line := `edge.example.net - - [02/Jan/2026:00:00:02 +0000] "GET /v1?service=api&request_id=r-7 HTTP/1.1" 200 17`
+	if _, ok := MapEvent(line); ok {
+		t.Fatal("OCSF HTTP projection accepted a hostname in src_endpoint.ip")
 	}
 }

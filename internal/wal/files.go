@@ -97,9 +97,18 @@ func (l *Log) commit(offset int64) (string, error) {
 }
 
 func (l *Log) commitRecord(target string, data []byte) (string, error) {
+	return l.commitRecordWithPrepare(target, data, nil)
+}
+
+func (l *Log) commitRecordWithPrepare(target string, data []byte, prepare func() error) (string, error) {
 	name, err := l.writeStaged(markerStagePrefix, data)
 	if err != nil {
 		return "marker_preparation", err
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return "selection_preparation", errors.Join(err, l.removeStage(name))
+		}
 	}
 	if err := l.root.Rename(name, target); err != nil {
 		return "marker_rename", errors.Join(ErrUncertain, err)

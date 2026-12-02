@@ -91,10 +91,8 @@ func visitRequestFields(line string, visit func(key, value string)) bool {
 	if !plain && !(strings.Contains(line, "?") && strings.Contains(line, "%")) {
 		return true
 	}
-	if strings.Contains(line, " HTTP/") {
-		if fields, ok := mapCommonLog(line); ok {
-			return visitRequestParameters(fields.httpQuery, visit)
-		}
+	if fields, ok := parseCommonLog(line); ok {
+		return visitRequestParameters(fields.query, visit)
 	}
 	for field := range strings.FieldsSeq(line) {
 		key, value, ok := strings.Cut(field, "=")

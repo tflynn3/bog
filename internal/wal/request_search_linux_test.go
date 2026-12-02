@@ -1,6 +1,10 @@
 package wal
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,19 +14,19 @@ import (
 )
 
 func TestWALRequestSearchPublicationAndRetarget(t *testing.T) {
-	baseline := requestFrameCount.Load()
+	baseline, entries := requestFrameCount.Load(), requestEntryCount.Load()
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	appendSearchLine(t, l, "request_id=x")
 	before := mustCapture(t, l)
 	filter := ingest.RequestFilter{Service: "api", RequestID: "x"}
 	key := filter.Key()
-	if before.lease.frames[0].MayContainRequest(key) {
+	if before.lease.frames[0].requests != emptyRequestFrame {
 		t.Fatal("complete frame without a pair must prune")
 	}
 	const line = "service=api request_id=x"
 	appendSearchLine(t, l, line)
 	committed := mustCapture(t, l)
-	if before.FrameCount() != 1 || !committed.lease.frames[1].MayContainRequest(key) {
+	if before.FrameCount() != 1 || len(committed.lease.frames[1].requests.candidates(key)) != 1 {
 		t.Fatal("committed candidate missing or published to preceding capture")
 	}
 	cutoff, ok := committed.Cutoff(1)
@@ -40,14 +44,13 @@ func TestWALRequestSearchPublicationAndRetarget(t *testing.T) {
 	current := mustCapture(t, l)
 	for _, capture := range []*Capture{committed, current} {
 		hits := 0
-		err := capture.Scan(time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), func(f Frame) (bool, error) {
-			return f.MayContainRequest(key), nil
-		}, func(ord uint64, row store.Row) error {
-			if ord == 1 && row.Line == line && filter.Matches(row.Line) {
-				hits++
-			}
-			return nil
-		})
+		err := capture.ScanRequests(t.Context(), time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+			filter, key, store.NewQueryWork(t.Context(), 1<<20), func(ord uint64, row store.Row) error {
+				if ord == 1 && row.Line == line && filter.Matches(row.Line) {
+					hits++
+				}
+				return nil
+			})
 		if err != nil || hits != 1 {
 			t.Fatalf("captured suffix = %d hits, %v", hits, err)
 		}
@@ -65,18 +68,22 @@ func TestWALRequestSearchPublicationAndRetarget(t *testing.T) {
 	if got := requestFrameCount.Load(); got != baseline {
 		t.Fatalf("drained WAL left %d frame summaries charged", got-baseline)
 	}
+	if got := requestEntryCount.Load(); got != entries {
+		t.Fatalf("drained WAL left %d locator slots charged", got-entries)
+	}
 }
 
 func TestWALRequestSearchBudgetFallback(t *testing.T) {
 	var pressure frameSearch
 	defer pressure.release()
 	filter := ingest.RequestFilter{Service: "api", RequestID: "x"}
-	var mask requestFrameMask
-	if !mask.add("service=api request_id=x") {
+	raw := []byte(`{"ts":"2026-01-01T00:00:00Z","line":"service=api request_id=x"}`)
+	builder := newRequestFrameBuilder(raw)
+	if !builder.add(0, "service=api request_id=x") {
 		t.Fatal("simple pair did not fit")
 	}
 	for requestFrameCount.Load() < requestFrameLimit {
-		index := mask.publish()
+		index := builder.publish()
 		if index == nil {
 			t.Fatal("request metadata limit reached too soon")
 		}
@@ -86,8 +93,214 @@ func TestWALRequestSearchBudgetFallback(t *testing.T) {
 	appendSearchLine(t, l, "ordinary log")
 	appendSearchLine(t, l, "service=api request_id=x")
 	c := mustCapture(t, l)
-	if c.lease.frames[0].MayContainRequest(filter.Key()) || c.lease.frames[1].requests != nil ||
-		!c.lease.frames[1].MayContainRequest(filter.Key()) {
+	if c.lease.frames[0].requests != emptyRequestFrame || c.lease.frames[1].requests != nil {
 		t.Fatal("frame budget did not preserve empty coverage and use fallback")
+	}
+	var hits int
+	err := c.ScanRequests(t.Context(), time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+		filter, filter.Key(), nil, func(ordinal uint64, row store.Row) error {
+			hits++
+			if ordinal != 1 || row.Line != "service=api request_id=x" {
+				t.Fatalf("fallback visited %d: %v", ordinal, row)
+			}
+			return nil
+		})
+	if err != nil || hits != 1 {
+		t.Fatalf("fallback hits = %d, %v", hits, err)
+	}
+}
+
+func TestWALRequestLocatorsValidateAndRecover(t *testing.T) {
+	dir := t.TempDir()
+	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	payload := []byte(" \r\n" +
+		"{\"line\":\"service=other request_id=x\",\"ts\":\"2025-01-01T00:00:01Z\"}\r\n\r\n" +
+		" {\"ts\":\"2025-01-01T00:00:00Z\", \"line\":\"service=api request_id=x\\u0020café\"} \r\n" +
+		"{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"service=api request_id=x second\"}")
+	batch, err := store.DecodeValidatedBatch(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AppendValidated(batch); err != nil {
+		t.Fatal(err)
+	}
+	filter := ingest.RequestFilter{Service: "api", RequestID: "x"}
+	key := filter.Key()
+	start, end := batch.Rows()[1].TS, batch.Rows()[0].TS
+	check := func(c *Capture) requestLocator {
+		t.Helper()
+		locs := c.lease.frames[0].requests.candidates(key)
+		if len(locs) < 2 || locs[0].ordinal != 1 || locs[1].key != key || locs[1].ordinal != 2 ||
+			len(locs) > 2 && locs[2].key == key {
+			t.Fatalf("request locators = %+v", locs)
+		}
+		var hits []store.Row
+		err := c.ScanRequests(t.Context(), start, end, filter, key, store.NewQueryWork(t.Context(), 512),
+			func(ordinal uint64, row store.Row) error {
+				if ordinal != uint64(len(hits)+1) {
+					t.Fatalf("ordinal = %d, want %d", ordinal, len(hits)+1)
+				}
+				hits = append(hits, row)
+				return nil
+			})
+		if err != nil || !slices.Equal(hits, batch.Rows()[1:]) {
+			t.Fatalf("hits = %+v, %v", hits, err)
+		}
+		return locs[0]
+	}
+	c := mustCapture(t, l)
+	before := check(c)
+	if err := c.Release(); err != nil {
+		t.Fatal(err)
+	}
+	closeLog(t, l)
+	l = openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	c = mustCapture(t, l)
+	if after := check(c); after != before {
+		t.Fatalf("recovered locator = %v, want %v", after, before)
+	}
+	if err := c.ScanRequests(t.Context(), start, end, ingest.RequestFilter{Service: "incorrect", RequestID: "x"}, key, nil,
+		func(uint64, store.Row) error { t.Fatal("candidate without exact predicates"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	offset := c.lease.frames[0].Start + frameHeader + int64(before.offset)
+	if n, err := l.f.(*os.File).WriteAt([]byte("!"), offset); n != 1 || err != nil {
+		t.Fatalf("alter candidate: %d, %v", n, err)
+	}
+	if err := c.ScanRequests(t.Context(), start, end, filter, key, nil, func(uint64, store.Row) error {
+		t.Fatal("returned corrupt request row")
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("changed request row error = %v", err)
+	}
+}
+
+func TestWALReplacementPublishesAfterDurableSelection(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	appendSearchLine(t, l, "service=api request_id=x")
+	held := mustCapture(t, l)
+	point := Authority{Generation: strings.Repeat("a", 64), CoveredOffset: held.CommittedEnd(),
+		NextOrdinal: held.NextOrdinal(), CommittedEnd: held.CommittedEnd(), CommittedOrdinal: held.NextOrdinal()}
+	prepare := func() error {
+		if _, err := l.ReadAuthority(); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("authority selected before pin preparation: %v", err)
+		}
+		c, err := l.Capture(t.Context())
+		if err != nil {
+			return err
+		}
+		if c.Identity() != held.Identity() || c.NextOrdinal() != point.NextOrdinal {
+			t.Error("preparation did not expose the committed predecessor")
+		}
+		return c.Release()
+	}
+	refused := errors.New("pin unavailable")
+	tail, err := func() (RetiredTail, error) {
+		r := l.BeginReplacement()
+		defer r.Close()
+		return r.SelectWithPublication(t.Context(), point, "", func() error {
+			return errors.Join(prepare(), refused)
+		}, func() { t.Error("refused successor was published") })
+	}()
+	if tail.Drained != nil || !errors.Is(err, refused) || errors.Is(err, ErrUncertain) {
+		t.Fatalf("refusing pin = %+v, %v", tail, err)
+	}
+	published := false
+	tail, err = func() (RetiredTail, error) {
+		r := l.BeginReplacement()
+		defer r.Close()
+		return r.SelectWithPublication(t.Context(), point, "", prepare, func() {
+			authority, err := l.ReadAuthority()
+			if err != nil || authority.Generation != point.Generation {
+				t.Errorf("publication before durable selection: %+v, %v", authority, err)
+			}
+			c, err := l.Capture(t.Context())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if c.Identity() != held.Identity() {
+				t.Error("tail swapped before publication hook")
+			}
+			if err := c.Release(); err != nil {
+				t.Error(err)
+			}
+			published = true
+		})
+	}()
+	if err != nil || tail.Drained == nil || !published {
+		t.Fatalf("replacement = %+v, %v, published=%t", tail, err, published)
+	}
+	current := mustCapture(t, l)
+	if current.Identity() == held.Identity() || current.FrameCount() != 0 || current.NextOrdinal() != held.NextOrdinal() {
+		t.Fatal("selection did not publish its corresponding tail")
+	}
+	select {
+	case <-tail.Drained:
+		t.Fatal("predecessor drained while a capture was held")
+	default:
+	}
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+	waitCaptureTest(t, tail.Drained)
+}
+
+func BenchmarkRequestSearchFrame(b *testing.B) {
+	for _, coverage := range []string{"indexed", "locator limit exceeded"} {
+		b.Run(coverage, func(b *testing.B) {
+			stamp := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+			var payload []byte
+			for i := range 1000 {
+				line := "ordinary log"
+				switch {
+				case i == 995:
+					line = "service=api request_id=witness"
+				case coverage != "indexed" && i <= requestEntriesPerFrame:
+					line = "service=aux request_id=other"
+				}
+				payload = fmt.Appendf(payload, "{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":%q}\n", line)
+			}
+			batch, err := store.DecodeValidatedBatch(payload)
+			if err != nil {
+				b.Fatal(err)
+			}
+			l, err := OpenRuntime(b.TempDir(), recoverOrdinarySearchTest)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() {
+				if err := l.Close(); err != nil {
+					b.Error(err)
+				}
+			})
+			if err := l.AppendValidated(batch); err != nil {
+				b.Fatal(err)
+			}
+			c, err := l.Capture(b.Context())
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() {
+				if err := c.Release(); err != nil {
+					b.Error(err)
+				}
+			})
+			if (c.lease.frames[0].requests != nil) != (coverage == "indexed") {
+				b.Fatal("unexpected request coverage")
+			}
+			end := stamp.Add(time.Second)
+			filter := ingest.RequestFilter{Service: "api", RequestID: "witness"}
+			key := filter.Key()
+			b.ReportAllocs()
+			for b.Loop() {
+				var hits int
+				err := c.ScanRequests(b.Context(), stamp, end, filter, key, store.NewQueryWork(b.Context(), 1<<20),
+					func(_ uint64, _ store.Row) error { hits++; return nil })
+				if err != nil || hits != 1 {
+					b.Fatalf("hits = %d, %v", hits, err)
+				}
+			}
+		})
 	}
 }

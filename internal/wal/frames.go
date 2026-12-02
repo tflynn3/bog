@@ -93,11 +93,11 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 		// VisitDecoded supplies validated rows. Keep the summary private
 		// until the complete frame passes validation.
 		var last time.Time
-		var requests requestFrameMask
+		requests := newRequestFrameBuilder(payload)
 		completeRequests := search != nil && i < MaxLiveFrames
 		if err := store.VisitDecoded(payload, func(row store.Row) error {
 			frame.search.addLine(row.Line)
-			completeRequests = completeRequests && requests.add(row.Line)
+			completeRequests = completeRequests && requests.add(int(frame.NextOrdinal-ordinal), row.Line)
 			return frame.add(row, &last)
 		}); err != nil {
 			return fmt.Errorf("invalid WAL payload at %d: %w", pos, err)

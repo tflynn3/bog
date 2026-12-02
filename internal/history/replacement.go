@@ -62,13 +62,14 @@ func (r *Replacement) ReplacePinned(ctx context.Context, dir *os.File) (Generati
 
 // ReplaceSelected installs the generation named by the durable runtime selector.
 func (r *Replacement) ReplaceSelected(ctx context.Context, dir *os.File, id GenerationID) (Generation, error) {
-	return r.replace(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
+	g, _, err := r.install(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
 		return openPinnedDirectory(dir)
-	})
+	}, &id, false, nil)
+	return g, err
 }
 
 func (r *Replacement) replace(ctx context.Context, name string, open directoryOpener) (Generation, error) {
-	g, _, err := r.install(ctx, name, open, nil)
+	g, _, err := r.install(ctx, name, open, nil, false, nil)
 	return g, err
 }
 
@@ -88,10 +89,25 @@ func (c *Catalog) InstallStartup(ctx context.Context, dir *os.File, id Generatio
 	if ordinary {
 		name = manifestName
 	}
-	return r.install(ctx, name, func() (*os.File, os.FileInfo, error) { return openPinnedDirectory(dir) }, &id)
+	return r.install(ctx, name, func() (*os.File, os.FileInfo, error) { return openPinnedDirectory(dir) }, &id, true, nil)
 }
 
-func (r *Replacement) install(ctx context.Context, name string, open directoryOpener, startupID *GenerationID) (_ Generation, _ bool, err error) {
+// WithPreparedSelected verifies the successor under the caller's checkpoint
+// publication lock. The caller pins it before selecting the WAL authority,
+// then installs it once selection is durable, while excluding paired captures.
+// A refusal releases any unused pin.
+func (r *Replacement) WithPreparedSelected(ctx context.Context, dir *os.File, id GenerationID,
+	selectAndInstall func(pin func() error, install func() Generation) error,
+) error {
+	_, _, err := r.install(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
+		return openPinnedDirectory(dir)
+	}, &id, false, selectAndInstall)
+	return err
+}
+
+func (r *Replacement) install(ctx context.Context, name string, open directoryOpener, expectedID *GenerationID, startup bool,
+	selectAndInstall func(func() error, func() Generation) error,
+) (_ Generation, _ bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	c := r.catalog
@@ -106,7 +122,7 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	if c.current != nil && c.current.publicationLock != nil {
 		return Generation{}, false, syscall.EWOULDBLOCK
 	}
-	if startupID != nil && c.current != nil {
+	if startup && c.current != nil {
 		return Generation{}, false, errors.New("startup generation already installed")
 	}
 	if err := ctx.Err(); err != nil {
@@ -122,17 +138,20 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 			err = errors.Join(err, dir.Close())
 		}
 	}()
-	lock, err := checkpoint.LockPublication(dir, c.events || startupID != nil)
-	if err != nil {
-		return Generation{}, false, err
-	}
-	defer func() {
-		if lock != nil {
-			err = errors.Join(err, lock.Close())
+	var lock *os.File
+	if selectAndInstall == nil {
+		lock, err = checkpoint.LockPublication(dir, c.events || startup)
+		if err != nil {
+			return Generation{}, false, err
 		}
-	}()
-	if err := checkpoint.CheckPublication(dir); err != nil {
-		return Generation{}, false, err
+		defer func() {
+			if lock != nil {
+				err = errors.Join(err, lock.Close())
+			}
+		}()
+		if err := checkpoint.CheckPublication(dir); err != nil {
+			return Generation{}, false, err
+		}
 	}
 	options := validationOptions{
 		search: true, events: c.events, projector: c.projector, eventCache: c.eventCache,
@@ -149,39 +168,65 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 			next.releaseRequestIndexes()
 		}
 	}()
-	if startupID != nil && next.info.ID != *startupID {
-		return Generation{}, false, fmt.Errorf("%w: startup manifest identity changed", ErrIntegrity)
+	if expectedID != nil && next.info.ID != *expectedID {
+		return Generation{}, false, fmt.Errorf("%w: generation manifest identity changed", ErrIntegrity)
 	}
 	next.dirInfo = info
-	noSpace, pinErr := next.registerPin(ctx)
-	if pinErr != nil && (startupID == nil || !noSpace) {
-		return Generation{}, false, pinErr
+	var noSpace bool
+	pin := func() error {
+		var pinErr error
+		noSpace, pinErr = next.registerPin(ctx)
+		if startup && noSpace {
+			return nil
+		}
+		return pinErr
 	}
-	c.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		c.mu.Unlock()
-		if next.pin != nil {
+	defer func() {
+		if !installed && next.pin != nil {
 			err = errors.Join(err, unlinkPin(dir, next.pin.Name()), next.pin.Close())
 		}
+	}()
+	if err := ctx.Err(); err != nil {
 		return Generation{}, false, err
 	}
-	if noSpace {
-		next.publicationLock, lock = lock, nil
+	var prev *generation
+	install := func() Generation {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if noSpace {
+			next.publicationLock, lock = lock, nil
+		}
+		next.refs.Store(1)
+		next.charge = r.charge
+		r.catalog, r.charge = nil, nil
+		prev, c.current = c.current, next
+		if c.mapping.cache != nil {
+			c.mapping.segments = nil // The successor's sidecars were loaded during validation.
+			c.mapping.count = next.info.EventSegments
+		}
+		installed = true
+		return next.info
 	}
-	next.refs.Store(1)
-	next.charge = r.charge
-	r.catalog, r.charge = nil, nil
-	prev := c.current
-	c.current = next
-	if c.mapping.cache != nil {
-		c.mapping.segments = nil // The successor's sidecars were loaded during validation.
-		c.mapping.count = next.info.EventSegments
+	if selectAndInstall != nil {
+		err = selectAndInstall(pin, install)
+		if !installed {
+			if err == nil {
+				err = errors.New("prepared generation was not installed")
+			}
+			return Generation{}, false, err
+		}
+	} else {
+		if err := pin(); err != nil {
+			return Generation{}, false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return Generation{}, false, err
+		}
+		install()
 	}
-	installed = true
-	c.mu.Unlock()
 	if prev != nil {
 		c.trackSuperseded(prev, next)
-		err = prev.release()
+		err = errors.Join(err, prev.release())
 	}
 	return next.info, noSpace, err
 }

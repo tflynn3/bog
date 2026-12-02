@@ -171,6 +171,10 @@ func uniqueFields(data []byte, required ...string) bool {
 }
 
 func (l *Log) selectAuthority(a Authority) (string, error) {
+	return l.selectAuthorityWithPrepare(a, nil)
+}
+
+func (l *Log) selectAuthorityWithPrepare(a Authority, prepare func() error) (string, error) {
 	if err := a.validate(); err != nil {
 		return "authority_preparation", err
 	}
@@ -182,7 +186,7 @@ func (l *Log) selectAuthority(a Authority) (string, error) {
 	if err != nil {
 		return "authority_preparation", err
 	}
-	return l.commitRecord(AuthorityName, data)
+	return l.commitRecordWithPrepare(AuthorityName, data, prepare)
 }
 
 // OpenSelected validates the exact selected tail before any suffix truncation.
@@ -297,7 +301,7 @@ type RetiredTail struct {
 // Activate installs the first retained selection for either an ordinary WAL
 // or a verified restore. Recovery holds the owner lock and has no live users.
 func (l *Log) Activate(ctx context.Context, a Authority, input io.ReaderAt) (RetiredTail, error) {
-	return l.replaceTail(ctx, a, input, a.CommittedEnd, nil)
+	return l.replaceTail(ctx, a, input, a.CommittedEnd, nil, nil, nil)
 }
 
 // Replacement serializes writable selection and catalog activation with
@@ -314,6 +318,15 @@ func (r *Replacement) Close() { r.l.ioMu.Unlock() }
 // Select copies all committed frames beyond cutoff, including appends since
 // the checkpoint's capture.
 func (r *Replacement) Select(ctx context.Context, a Authority, predecessor string) (RetiredTail, error) {
+	return r.SelectWithPublication(ctx, a, predecessor, nil, nil)
+}
+
+// SelectWithPublication prepares the caller's successor pin after the tail
+// and selector have been staged, before the selector rename. beforePublish
+// runs after durable selection and immediately before the in-memory swap.
+func (r *Replacement) SelectWithPublication(ctx context.Context, a Authority, predecessor string,
+	prepare func() error, beforePublish func(),
+) (RetiredTail, error) {
 	l := r.l
 	l.mu.Lock()
 	if err := l.admissionError(); err != nil {
@@ -329,11 +342,11 @@ func (r *Replacement) Select(ctx context.Context, a Authority, predecessor strin
 	}
 	verifiedEnd := a.CommittedEnd
 	a.CommittedEnd, a.CommittedOrdinal = c.CommittedEnd(), c.NextOrdinal()
-	retired, err := l.replaceTail(ctx, a, c, verifiedEnd, c.lease)
+	retired, err := l.replaceTail(ctx, a, c, verifiedEnd, c.lease, prepare, beforePublish)
 	return retired, errors.Join(err, c.Release())
 }
 
-func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, verifiedEnd int64, source *captureLease) (_ RetiredTail, err error) {
+func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, verifiedEnd int64, source *captureLease, prepare func() error, beforePublish func()) (_ RetiredTail, err error) {
 	if a.CoveredOffset < int64(len(magic)) || a.CommittedEnd < a.CoveredOffset || a.CommittedEnd-a.CoveredOffset > MaxTailBytes {
 		return RetiredTail{}, ErrCapacity
 	}
@@ -356,6 +369,10 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		if installed {
 			return
 		}
+		uncertain := errors.Is(err, ErrUncertain)
+		if uncertain {
+			l.Fence(err)
+		}
 		search.release()
 		err = errors.Join(err, f.Close())
 		if reader != nil {
@@ -363,13 +380,11 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		} else if events != nil {
 			err = errors.Join(err, events.tail.close())
 		}
-		if !errors.Is(err, ErrUncertain) {
+		if !uncertain {
 			if guard != "" {
 				err = errors.Join(err, l.removeStage(guard))
 			}
 			err = errors.Join(err, l.removeStage(a.Tail), l.dir.Sync())
-		} else {
-			l.Fence(err)
 		}
 	}()
 	size := a.CommittedEnd - a.TailBase
@@ -467,7 +482,7 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 	if err := ctx.Err(); err != nil {
 		return RetiredTail{}, err
 	}
-	if _, err := l.selectAuthority(a); err != nil {
+	if _, err := l.selectAuthorityWithPrepare(a, prepare); err != nil {
 		return RetiredTail{}, err
 	}
 	if guard != "" {
@@ -479,6 +494,9 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		}
 	}
 
+	if beforePublish != nil {
+		beforePublish()
+	}
 	l.mu.Lock()
 	old, oldReader, oldName := l.f, l.captures, l.authority.Tail
 	reader.search = search

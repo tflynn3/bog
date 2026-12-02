@@ -107,7 +107,7 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 			s.points = append(s.points, seekPoint{key: key, position: pos})
 		}
 		search.add(key, pos, line)
-		s.requests.add(pos, line)
+		s.requests.add(pos, row, line)
 		if buildEvents {
 			if err := ctx.Err(); err != nil {
 				return err

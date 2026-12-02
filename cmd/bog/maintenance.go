@@ -247,18 +247,12 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 		return checkpoint.ErrExhausted
 	}
 	view, err := s.pinLocked(ctx)
+	sequence := s.ordinal + 1
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		// Keep the history reader through catalog activation. Its final
-		// release can unlink the old pin after the publication lock drops.
-		err = errors.Join(err, view.reader.Close())
-		if view.tail != nil {
-			err = errors.Join(err, view.tail.Release())
-		}
-	}()
+	defer func() { err = errors.Join(err, view.close()) }()
 	cutoff, ok := view.tail.Cutoff(job.cutoff)
 	if !ok || job.cutoff <= view.point.NextOrdinal {
 		return errors.New("compaction cutoff is outside committed frame boundaries")
@@ -283,87 +277,67 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	// Explicit observation schedules small replacements in a bounded window
 	// so a status poll and overlapping ingest can observe admitted work.
 	selectAt := time.Now().Add(job.delay)
-	var tail wal.RetiredTail
-	var selected checkpoint.RecoveryPoint
 	var closeErr error
-	var replacement *wal.Replacement
-	locked := false
-	defer func() {
-		if replacement != nil {
-			replacement.Close()
-		}
-		if locked {
-			s.mu.Unlock()
-		}
-	}()
 	published, err := s.publisher.PublishRecoveryView(ctx, &view.recoveryView, cutoff, job.cutoff,
 		func(ctx context.Context, point checkpoint.RecoveryPoint) error {
 			pruneUnselectedIndexes = true
-			if err := view.reader.PrepareEventSuccessor(ctx, point.Generation); err != nil {
-				return errors.Join(checkpoint.ErrSelectionUnchanged, err)
-			}
-			if remaining := time.Until(selectAt); remaining > 0 {
-				timer := time.NewTimer(remaining)
-				defer timer.Stop()
-				select {
-				case <-ctx.Done():
-					return errors.Join(checkpoint.ErrSelectionUnchanged, ctx.Err())
-				case <-timer.C:
+			installed := false
+			err := ticket.WithPreparedSelected(ctx, s.dir, point.Generation, func(pin func() error, install func() history.Generation) error {
+				if remaining := time.Until(selectAt); remaining > 0 {
+					timer := time.NewTimer(remaining)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-timer.C:
+					}
 				}
-			}
-			s.mu.Lock()
-			locked = true
-			a := wal.Authority{
-				Sequence: s.ordinal + 1, Generation: hex.EncodeToString(point.Generation[:]), CoveredOffset: point.CoveredOffset,
-				NextOrdinal: point.NextOrdinal, CommittedEnd: point.CommittedEnd, CommittedOrdinal: point.CommittedOrdinal,
-				SuffixSHA256: hex.EncodeToString(point.SuffixSHA256[:]),
-			}
-			predecessor := ""
-			if view.name != ordinaryManifest {
-				predecessor = hex.EncodeToString(view.point.Generation[:])
-			}
-			var err error
-			replacement = s.wal.BeginReplacement()
-			tail, err = replacement.Select(ctx, a, predecessor)
-			if tail.Drained != nil {
-				// A populated retired tail means the selection is durable.
-				selected, closeErr = point, err
+				a := wal.Authority{
+					Sequence: sequence, Generation: hex.EncodeToString(point.Generation[:]), CoveredOffset: point.CoveredOffset,
+					NextOrdinal: point.NextOrdinal, CommittedEnd: point.CommittedEnd, CommittedOrdinal: point.CommittedOrdinal,
+					SuffixSHA256: hex.EncodeToString(point.SuffixSHA256[:]),
+				}
+				predecessor := ""
+				if view.name != ordinaryManifest {
+					predecessor = hex.EncodeToString(view.point.Generation[:])
+				}
+				replacement := s.wal.BeginReplacement()
+				defer replacement.Close()
+				// Readers keep pinning the predecessor through tail staging
+				// and sync. The lock covers the paired in-memory handoff.
+				tail, err := replacement.SelectWithPublication(ctx, a, predecessor, pin, s.mu.Lock)
+				if tail.Drained == nil {
+					if err == nil {
+						err = fmt.Errorf("%w: replacement did not return the predecessor", wal.ErrUncertain)
+						s.wal.Fence(err)
+					}
+					return err
+				}
+				defer s.mu.Unlock()
+				old := retiredGeneration{s.current, s.manifest, tail, s.manifest == ordinaryManifest}
+				s.current, s.manifest = install(), checkpoint.GenerationManifestName(point.Generation)
+				s.retired = append(s.retired, old)
+				s.ordinal = sequence
+				s.running, s.failed = false, nil
+				installed = true
+				return err
+			})
+			if installed {
+				closeErr = err
 				return nil
 			}
-			if err == nil {
-				return fmt.Errorf("%w: replacement did not return the predecessor", wal.ErrUncertain)
-			}
 			if errors.Is(err, wal.ErrUncertain) {
+				s.wal.Fence(err)
 				return err
 			}
 			return errors.Join(checkpoint.ErrSelectionUnchanged, err)
 		})
-	uncertain := errors.Is(err, wal.ErrUncertain)
-	if !uncertain && errors.Is(err, checkpoint.ErrPublicationUncertain) {
+	if !errors.Is(err, wal.ErrUncertain) && errors.Is(err, checkpoint.ErrPublicationUncertain) {
 		s.cleanupPending = true
 	}
-	if published == nil {
-		if uncertain {
-			pruneUnselectedIndexes = false
-			s.wal.Fence(err)
-		}
-		return err
+	if published != nil || errors.Is(err, wal.ErrUncertain) {
+		pruneUnselectedIndexes = false
 	}
-	pruneUnselectedIndexes = false
-	old := retiredGeneration{s.current, s.manifest, tail, s.manifest == ordinaryManifest}
-	// Publication has finished reading the suffix. Drop the private WAL
-	// capture and its frame index before validating the successor.
-	closeErr = errors.Join(closeErr, view.tail.Release())
-	view.tail, view.input = nil, nil
-	// A durable selector must finish activation even on shutdown.
-	activateErr := s.installSelected(context.WithoutCancel(ctx), ticket, selected.Generation)
-	if activateErr != nil {
-		s.wal.Fence(activateErr)
-		return errors.Join(wal.ErrUncertain, err, activateErr, closeErr)
-	}
-	s.retired = append(s.retired, old)
-	s.ordinal++
-	s.running, s.failed = false, nil
 	return errors.Join(err, closeErr)
 }
 

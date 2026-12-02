@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -21,7 +22,7 @@ import (
 )
 
 func TestRequestSearchAcknowledgedAndRecovered(t *testing.T) {
-	t.Setenv("BOG_CAPACITY_CONTROL", "1")
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	binary := filepath.Join(t.TempDir(), "bog")
@@ -46,18 +47,20 @@ func TestRequestSearchAcknowledgedAndRecovered(t *testing.T) {
 	stamp := packedJourneyStart
 	end := stamp.Add(3 * time.Second)
 	old := store.Row{TS: stamp, Line: "service=api request_id=r-7 stage=old"}
-	access := store.Row{TS: stamp.Add(2 * time.Second), Line: `192.0.2.5 - - [02/Jan/2026:00:00:02 +0000] "GET /v1?service=api&request_id=r%2D7 HTTP/1.1" 200 17`}
+	access := store.Row{TS: stamp.Add(2 * time.Second), Line: `edge.example.net - - [02/Jan/2026:00:00:02 +0000] "GET /v1?%73ervice=api&request_id=r%2D7 HTTP/1.1" 200 17`}
 	late := store.Row{TS: access.TS, Line: "service=api request_id=r-7 stage=late café"}
 	early := store.Row{TS: stamp.Add(time.Second), Line: "service=api request_id=r-7 stage=early"}
 	excess := store.Row{TS: early.TS, Line: "service=a service=b service=c service=d service=e service=f service=g service=h service=api request_id=r-7"}
 	p := start()
 	post(old, access)
-	client.expectResponseContext(t, ctx, http.MethodPost, "/_capacity/compaction?cutoff=2&action=start", "", http.StatusOK)
-	checkpointRows := func() uint64 {
+	checkpoint := func() checkpointStatus {
 		h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
-		return decodeCheckpointStatus(t, h, body).Rows
+		return decodeCheckpointStatus(t, h, body)
 	}
-	waitPackedCondition(t, ctx, func() bool { return checkpointRows() == 2 })
+	waitPackedCondition(t, ctx, func() bool {
+		status := checkpoint()
+		return status.Rows == 2 && status.OrdinaryWALRetired
+	})
 	post(late, early, excess,
 		store.Row{TS: early.TS, Line: "service=api request_id=r-70"},
 		store.Row{TS: early.TS, Line: "service=worker request_id=r-7"},
@@ -84,7 +87,9 @@ func TestRequestSearchAcknowledgedAndRecovered(t *testing.T) {
 		}
 	}
 	check()
-	if got := checkpointRows(); got != 2 {
+	client.expectResponseContext(t, ctx, http.MethodPost, "/query", "", http.StatusMethodNotAllowed)
+	client.expectResponseContext(t, ctx, http.MethodPost, "/query/requests", "", http.StatusMethodNotAllowed)
+	if got := checkpoint().Rows; got != 2 {
 		t.Fatalf("trace must see committed WAL rows while checkpoint remains at 2, got %d", got)
 	}
 	client.http.CloseIdleConnections()
@@ -187,4 +192,73 @@ func TestRequestSearchAcrossVolumes(t *testing.T) {
 	if want := []store.Row{backfill, before, after}; !slices.Equal(got, want) {
 		t.Fatalf("paired trace = %v, want %v", got, want)
 	}
+}
+
+func TestRequestSearchDuringCheckpointSelection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	dir := privateDataDir(t)
+	s, err := openRetained(dir)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, boundedShutdown(s.close)) })
+
+	ts := packedJourneyStart
+	rows := []store.Row{{TS: ts, Line: "service=api request_id=id committed"}}
+	requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+	gate := s.wal.BeginReplacement()
+	compacted := make(chan error, 1)
+	go func() { compacted <- s.compact(ctx, compactionJob{cutoff: 1}) }()
+	defer func() {
+		if gate != nil {
+			gate.Close()
+		}
+		select {
+		case err := <-compacted:
+			requireCheckpointOK(t, err)
+		case <-ctx.Done():
+			t.Error(ctx.Err())
+		}
+	}()
+	waitPackedCondition(t, ctx, func() bool {
+		names, err := filepath.Glob(filepath.Join(dir, "bog-checkpoint-*"))
+		requireCheckpointOK(t, err)
+		return len(names) == 1
+	})
+
+	// The replacement cannot select while its WAL writer gate is held.
+	// Search still acquires the current generation and acknowledged tail.
+	query := func() (err error) {
+		c, err := s.OpenRequestSearch(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, c.Close()) }()
+		req := httpapi.RequestSearch{Start: ts, End: ts.Add(time.Second), Limit: 1,
+			Filter: ingest.RequestFilter{Service: "api", RequestID: "id"}}
+		var got []store.Row
+		if err := c.Scan(ctx, req, 1024, store.NewQueryWork(ctx, 4096), func(row store.Row) error {
+			got = append(got, row)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if !slices.Equal(got, rows) {
+			return fmt.Errorf("trace during selection = %v, want %v", got, rows)
+		}
+		return nil
+	}
+	queried := make(chan error, 1)
+	go func() { queried <- query() }()
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-queried:
+		requireCheckpointOK(t, err)
+	case <-timer.C:
+		gate.Close()
+		gate = nil
+		t.Fatal("query waited for checkpoint selection")
+	}
+	gate.Close()
+	gate = nil
 }

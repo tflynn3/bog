@@ -206,6 +206,7 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 ) ([]ingest.Posting, int, error) {
 	var ordinal uint64
 	var rowBytes int
+	var projections ingest.ProjectionBatch
 	add := func(row store.Row, off int, line []byte) error {
 		if ordinal >= count {
 			return errors.New("event index frame ordinal mismatch")
@@ -215,7 +216,7 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 				return err
 			}
 		}
-		if event, ok := projector.Project(row.Line); ok {
+		if event, ok := projections.Project(projector, row.Line); ok {
 			rowBytes = max(rowBytes, len(line))
 			postings = event.AppendPostings(postings, row.TS, ordinal,
 				uint32(off), uint32(len(line)), crc32.Checksum(line, table))

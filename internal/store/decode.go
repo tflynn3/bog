@@ -250,10 +250,14 @@ func (c *batchClock) parse(ts string) (time.Time, error) {
 				return c.second, nil
 			}
 			fraction := ts[20 : len(ts)-1]
-			if ts[19] == '.' && len(fraction) > 0 && digits(fraction) {
+			if ts[19] == '.' && len(fraction) > 0 {
 				nanos := 0
 				for i := range len(fraction) {
-					nanos = nanos*10 + int(fraction[i]-'0')
+					digit := fraction[i] - '0'
+					if digit > 9 {
+						return checkedTime(ts)
+					}
+					nanos = nanos*10 + int(digit)
 				}
 				t := c.second.Add(time.Duration(nanos * fractionNanos[len(fraction)]))
 				if !t.Equal(latestQueryEnd) {

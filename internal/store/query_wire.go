@@ -86,8 +86,12 @@ func encoderWireFields(record []byte) (stamp, quoted []byte, compact, ok bool) {
 		}
 		separator = `", "line": `
 	}
-	stamp, quoted, ok = bytes.Cut(fields[:len(fields)-1], []byte(separator))
-	return stamp, quoted, compact, ok && len(quoted) >= 2 && quoted[0] == '"'
+	end := bytes.IndexByte(fields, '"')
+	if end == -1 {
+		return nil, nil, false, false
+	}
+	quoted, ok = bytes.CutPrefix(fields[end:len(fields)-1], []byte(separator))
+	return fields[:end], quoted, compact, ok && len(quoted) >= 2 && quoted[0] == '"'
 }
 
 // This path accepts the whitespace produced by ordinary JSON encoders.

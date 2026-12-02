@@ -45,13 +45,26 @@ func (p *EventProjector) Project(line string) (OCSFEvent, bool) {
 	return event, ok
 }
 
+// ProjectionBatch reuses validation of repeated log timestamps. Use a
+// separate zero-valued batch for each serial stream of raw lines.
+type ProjectionBatch struct{ stamps eventStamps }
+
+func (b *ProjectionBatch) Project(p *EventProjector, line string) (OCSFEvent, bool) {
+	event, ok, _ := p.projectWithWork(line, nil, &b.stamps) // A nil meter cannot fail.
+	return event, ok
+}
+
 // ProjectWithWork charges for built-in mapping and each local pattern attempted
 // before evaluating it. Work exhaustion and cancellation abort projection.
 func (p *EventProjector) ProjectWithWork(line string, work *store.QueryWork) (OCSFEvent, bool, error) {
+	return p.projectWithWork(line, work, nil)
+}
+
+func (p *EventProjector) projectWithWork(line string, work *store.QueryWork, stamps *eventStamps) (OCSFEvent, bool, error) {
 	if err := work.Charge(uint64(len(line))); err != nil {
 		return OCSFEvent{}, false, err
 	}
-	if event, ok := ProjectEvent(line); ok {
+	if event, ok := stamps.project(line); ok {
 		return event, true, nil
 	}
 	if p != nil {

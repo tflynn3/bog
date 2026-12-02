@@ -67,6 +67,29 @@ func TestLocalEventProjection(t *testing.T) {
 	}
 }
 
+func TestProjectionBatchReusesOnlyValidExactTimestamps(t *testing.T) {
+	p := compileTestMappings(t, mappingAuthRule)
+	var batch ProjectionBatch
+	for _, tc := range []struct {
+		line  string
+		class int
+	}{
+		{"Jan 2 01:02:03 edge sshd[12]: Accepted password for ana from 192.0.2.12 port 111 ssh2", Authentication},
+		{"Jan 2 01:02:03 edge sshd[12]: Failed password for lee from 192.0.2.13 port 111 ssh2", Authentication},
+		{"Jan 2 01:02:61 edge sshd[12]: Accepted password for ana from 192.0.2.12 port 111 ssh2", 0},
+		{`192.0.2.12 - - [02/Jan/2026:01:02:03 +0000] "GET /a HTTP/1.1" 200 1`, HTTPActivity},
+		{`192.0.2.13 - - [02/Jan/2026:01:02:03 +0000] "GET /b HTTP/1.1" 401 1`, HTTPActivity},
+		{`192.0.2.13 - - [32/Jan/2026:01:02:03 +0000] "GET /b HTTP/1.1" 401 1`, 0},
+		{"login Ana 1 192.0.2.12", Authentication},
+	} {
+		want, valid := p.Project(tc.line)
+		got, ok := batch.Project(p, tc.line)
+		if got.ClassUID != tc.class || ok != valid || got != want {
+			t.Errorf("Project(%q) = %+v, %t, want %+v, %t", tc.line, got, ok, want, valid)
+		}
+	}
+}
+
 func TestCompileEventMappingsValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

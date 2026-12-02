@@ -159,6 +159,7 @@ func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
 			f.search = reserveFrameSearch()
 		}
 		requests := newRequestFrameBuilder(batch.payload)
+		requests.records = batch.records
 		complete := true
 		var grams gramChunkCache
 		for i, row := range batch.rows {
@@ -166,6 +167,9 @@ func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
 				grams.add(f.search, row.Line)
 			}
 			complete = complete && requests.add(i, row)
+			if !complete && f.search == nil {
+				break
+			}
 		}
 		if complete {
 			f.requests = requests.publish()

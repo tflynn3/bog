@@ -297,8 +297,9 @@ func (l *Log) stageGroupRecord(a Authority, offset int64, written chan<- struct{
 		}
 		target = AuthorityName
 	}
-	defer trace.StartRegion(context.Background(), "wal.authority-stage").End()
+	region := trace.StartRegion(context.Background(), "wal.authority-stage")
 	name, f, err := l.prepareStaged(markerStagePrefix, data)
+	region.End()
 	close(written)
 	if err == nil {
 		// Finish both writes before either sync begins so the filesystem

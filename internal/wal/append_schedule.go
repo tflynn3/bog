@@ -14,8 +14,7 @@ const (
 	maxGroup     = 16
 	groupWindow  = 400 * time.Microsecond
 	refillWindow = 6 * time.Millisecond
-	refillQuiet  = time.Millisecond
-	writerIdle   = 5 * time.Millisecond
+	writerIdle   = 25 * time.Millisecond
 )
 
 type appendRequest struct {
@@ -96,7 +95,6 @@ func (l *Log) beginPreparation() (prepareOptions, error) {
 	}
 	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= writerIdle {
 		l.appendPeak = 0
-		l.lastSize = 0
 	}
 	l.preparing++
 	l.appendPeak = max(l.appendPeak, l.preparing+len(l.queue)+l.committing)
@@ -206,10 +204,6 @@ func (l *Log) run() {
 		}
 		l.committing = 0
 		l.lastGroup = outcome.At
-		l.lastSize = len(group)
-		if len(group) == 1 && len(l.queue) == 0 && l.preparing == 0 {
-			l.appendPeak = 1
-		}
 		for _, req := range group {
 			req.release()
 			req.done <- err
@@ -221,10 +215,10 @@ func (l *Log) run() {
 
 // A lone writer proceeds immediately. During a burst, use the observed
 // number of concurrent writers to let peers finish preparation or refill
-// their queues after the previous acknowledgment. Preserve the full refill
-// window for a healthy large group. When a group was already underfilled,
-// wait briefly and extend the wait only while peers keep joining. The caller
-// holds mu without taking ioMu.
+// their queues after the previous acknowledgment. Keep the recent concurrency
+// estimate across a partial refill. A single late peer can otherwise split
+// every subsequent group as writers continue to refill on different commits.
+// The caller holds mu without taking ioMu.
 func (l *Log) coalesce(timer **time.Timer) {
 	goal := min(l.appendPeak, maxGroup)
 	if !l.shouldCoalesce(goal) {
@@ -235,15 +229,9 @@ func (l *Log) coalesce(timer **time.Timer) {
 	}
 	wait := groupWindow
 	refill := goal >= 4 && l.queue[0].frame.End >= 64<<10
-	trackProgress := refill && l.lastSize < goal-1
 	if refill {
 		wait = refillWindow
-		if trackProgress {
-			wait = refillQuiet
-		}
 	}
-	stopAt := time.Now().Add(refillWindow)
-	ready := len(l.queue)
 	if *timer == nil {
 		*timer = time.NewTimer(wait)
 	} else {
@@ -255,18 +243,14 @@ func (l *Log) coalesce(timer **time.Timer) {
 		select {
 		case <-(*timer).C:
 			l.mu.Lock()
-			if refill && len(l.queue) == 1 && l.preparing == 0 && l.admissionError() == nil {
-				// Give the next burst a fresh concurrency estimate when
-				// a lone writer refills with no competing preparations.
-				l.appendPeak = len(l.queue)
+			if l.admissionError() == nil && len(l.queue)+l.preparing < l.appendPeak {
+				// Adjust gradually when writers really leave. One
+				// delayed request must not collapse the refill target.
+				l.appendPeak--
 			}
 			return
 		case <-l.groupWake:
 			l.mu.Lock()
-			if trackProgress && len(l.queue) > ready {
-				ready = len(l.queue)
-				(*timer).Reset(min(refillQuiet, time.Until(stopAt)))
-			}
 		}
 	}
 }

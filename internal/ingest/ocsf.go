@@ -33,11 +33,15 @@ type OCSFEvent struct {
 // ProjectEvent derives an event from a raw line. The caller retains the
 // original line and uses the ingest timestamp for ordering and delivery.
 func ProjectEvent(line string) (OCSFEvent, bool) {
+	return (*eventStamps)(nil).project(line)
+}
+
+func (s *eventStamps) project(line string) (OCSFEvent, bool) {
 	if strings.HasPrefix(line, "type=") || strings.HasPrefix(line, "node=") {
 		return projectAudit(line)
 	}
-	event, ok := MapEvent(line)
-	return OCSFEvent{Event: event}, ok
+	fields, ok := s.extract(line)
+	return OCSFEvent{Event: fields.event}, ok
 }
 
 // NormalizeIP accepts a bare address and returns its canonical spelling, or

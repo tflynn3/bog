@@ -1,12 +1,14 @@
 package wal
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"runtime/trace"
 	"syscall"
 )
 
@@ -135,10 +137,16 @@ func (l *Log) commitRecordWithPrepare(target string, data []byte, prepare func()
 }
 
 func (l *Log) installCommitRecord(name, target string) (string, error) {
-	if err := l.root.Rename(name, target); err != nil {
+	region := trace.StartRegion(context.Background(), "wal.authority-rename")
+	err := l.root.Rename(name, target)
+	region.End()
+	if err != nil {
 		return "marker_rename", errors.Join(ErrUncertain, err)
 	}
-	if err := l.syncDir(); err != nil {
+	region = trace.StartRegion(context.Background(), "wal.directory-sync")
+	err = l.syncDir()
+	region.End()
+	if err != nil {
 		return "marker_sync", errors.Join(ErrUncertain, err)
 	}
 	return "", nil

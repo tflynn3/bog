@@ -44,6 +44,7 @@ type segmentIndexBuilder struct {
 	events         bool
 	requests       bool
 	projector      *ingest.EventProjector
+	project        ingest.ProjectionBatch
 	cache          func() (*os.File, error)
 	eventDir       *os.File
 	scratch        checkpoint.BlockScratch
@@ -151,7 +152,7 @@ func (b *segmentIndexBuilder) reset() {
 }
 
 func (b *segmentIndexBuilder) addEvent(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) {
-	if event, ok := b.projector.Project(string(line)); ok {
+	if event, ok := b.project.Project(b.projector, string(line)); ok {
 		if event.ClassUID == ingest.Authentication && len(event.User) > projectedInlineText ||
 			event.ClassUID == ingest.HTTPActivity && len(event.Path) > projectedInlineText {
 			b.largeKey = true

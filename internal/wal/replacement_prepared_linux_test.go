@@ -402,6 +402,58 @@ func TestPreparedReplacementFailedSelectorFences(t *testing.T) {
 	}
 }
 
+func TestPreparedReplacementGuardStaysPrivateUntilSelection(t *testing.T) {
+	for _, install := range []bool{false, true} {
+		t.Run(fmt.Sprintf("install=%t", install), func(t *testing.T) {
+			dir := t.TempDir()
+			l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+			payload, rows := testBatch(t, "one")
+			if err := l.Append(payload, rows); err != nil {
+				t.Fatal(err)
+			}
+			p, err := l.PrepareReplacement(t.Context(), emptySuccessor(mustCapture(t, l)), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := p.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			stagedGuard := filepath.Join(dir, p.guard)
+			guard := filepath.Join(dir, authorityRequired)
+			if data, err := os.ReadFile(stagedGuard); err != nil || string(data) != authorityGuard {
+				t.Fatalf("staged guard = %q, %v", data, err)
+			}
+			if _, err := os.Stat(guard); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("guard became authoritative during preparation: %v", err)
+			}
+			if install {
+				r := l.BeginReplacement()
+				_, err := r.SelectPrepared(t.Context(), p, nil, nil)
+				r.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if data, err := os.ReadFile(guard); err != nil || string(data) != authorityGuard {
+					t.Fatalf("installed guard = %q, %v", data, err)
+				}
+			}
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(stagedGuard); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("staged guard survived close: %v", err)
+			}
+			if !install {
+				if _, err := os.Stat(guard); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unselected guard became authoritative: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestPreparedReplacementCloseWaitsForStaging(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	payload, rows := testBatch(t, "first")

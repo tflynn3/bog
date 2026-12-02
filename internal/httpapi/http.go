@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"runtime/trace"
 	"syscall"
 
 	"bog/internal/store"
@@ -246,7 +247,9 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 			buffer = make([]byte, limit)
 		}
 	}
+	bodyRead := trace.StartRegion(r.Context(), "ingest.read-body")
 	b, err := readIngestBody(r.Body, limit, buffer)
+	bodyRead.End()
 	if len(b) > store.MaxBatch {
 		http.Error(w, "batch too large", http.StatusRequestEntityTooLarge)
 		return
@@ -257,6 +260,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	}
 	var batch store.ValidatedBatch
 	var rows []store.Row
+	decode := trace.StartRegion(r.Context(), "ingest.decode")
 	if canAppendValidated {
 		batch, err = store.DecodeBorrowedValidatedBatch(b)
 		if validatePolicy != nil {
@@ -265,6 +269,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	} else {
 		rows, err = store.DecodeIngest(b)
 	}
+	decode.End()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

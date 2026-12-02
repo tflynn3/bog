@@ -168,6 +168,16 @@ func (l *Log) prepareReplacement(ctx context.Context, a Authority, predecessor s
 	if err := l.dir.Sync(); err != nil {
 		return nil, err
 	}
+	if selected.Version == 0 {
+		// Allocate and sync the first selection's guard alongside the
+		// staged tail. Its name stays private until authority is durable.
+		stage := trace.StartRegion(ctx, "checkpoint.prepare-guard")
+		p.guard, err = l.writeStaged(walStagePrefix, []byte(authorityGuard))
+		stage.End()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return p, nil
 }
 
@@ -372,14 +382,6 @@ func (r *Replacement) SelectPrepared(ctx context.Context, p *PreparedReplacement
 		}
 		if !info.Mode().IsRegular() || fileIdentity(info) != c.Identity() {
 			return RetiredTail{}, errors.New("selected WAL tail changed identity")
-		}
-	}
-	if p.predecessor.Version == 0 {
-		// Keep the guard allocation paired with the first authority
-		// publication. A refusal leaves the ordinary WAL selected.
-		p.guard, err = l.writeStaged(walStagePrefix, []byte(authorityGuard))
-		if err != nil {
-			return RetiredTail{}, err
 		}
 	}
 	if err := l.installTailAuthority(ctx, p.a, p.guard, prepare); err != nil {

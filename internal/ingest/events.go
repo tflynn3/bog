@@ -68,19 +68,49 @@ type eventFields struct {
 }
 
 func extractEvent(line string) (eventFields, bool) {
+	return (*eventStamps)(nil).extract(line)
+}
+
+// Cache only stamps that passed the same parser used by single-row callers.
+// The fixed backing does not retain the raw line.
+type eventStamp struct {
+	value [32]byte
+	size  int
+}
+
+func (s *eventStamp) valid(layout, value string) bool {
+	if s != nil && s.size != 0 && value == string(s.value[:s.size]) {
+		return true
+	}
+	if _, err := time.Parse(layout, value); err != nil {
+		return false
+	}
+	if s != nil && len(value) <= len(s.value) {
+		s.size = copy(s.value[:], value)
+	}
+	return true
+}
+
+type eventStamps struct{ ssh, common eventStamp }
+
+func (s *eventStamps) extract(line string) (eventFields, bool) {
 	if len(line) == 0 {
 		return eventFields{}, false
 	}
+	var ssh, common *eventStamp
+	if s != nil {
+		ssh, common = &s.ssh, &s.common
+	}
 	switch line[0] {
 	case 'J', 'F', 'M', 'A', 'S', 'O', 'N', 'D':
-		if event, ok := mapSSHSignIn(line); ok {
+		if event, ok := mapSSHSignIn(line, ssh); ok {
 			return event, true
 		}
 	}
-	return mapCommonLog(line)
+	return mapCommonLog(line, common)
 }
 
-func mapSSHSignIn(line string) (eventFields, bool) {
+func mapSSHSignIn(line string, dates *eventStamp) (eventFields, bool) {
 	stamp, host, tail, ok := sshParts(line)
 	if !ok {
 		return eventFields{}, false
@@ -113,7 +143,7 @@ func mapSSHSignIn(line string) (eventFields, bool) {
 	if ip == "" {
 		return eventFields{}, false
 	}
-	if _, err := time.Parse(time.Stamp, stamp); err != nil {
+	if !dates.valid(time.Stamp, stamp) {
 		return eventFields{}, false
 	}
 	port, err := strconv.ParseUint(portText, 10, 16)
@@ -159,6 +189,10 @@ type commonLogFields struct {
 }
 
 func parseCommonLog(line string) (commonLogFields, bool) {
+	return parseCommonLogWithStamp(line, nil)
+}
+
+func parseCommonLogWithStamp(line string, dates *eventStamp) (commonLogFields, bool) {
 	host, identity, ok := commonLogWord(line)
 	if !ok {
 		return commonLogFields{}, false
@@ -196,7 +230,7 @@ func parseCommonLog(line string) (commonLogFields, bool) {
 		!commonLogDigits(status) || size != "-" && !commonLogDigits(size) {
 		return commonLogFields{}, false
 	}
-	if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", stamp); err != nil {
+	if !dates.valid("02/Jan/2006:15:04:05 -0700", stamp) {
 		return commonLogFields{}, false
 	}
 	code := int(status[0]-'0')*100 + int(status[1]-'0')*10 + int(status[2]-'0')
@@ -231,8 +265,8 @@ func validCommonLogMethod(s string) bool {
 	return true
 }
 
-func mapCommonLog(line string) (eventFields, bool) {
-	fields, ok := parseCommonLog(line)
+func mapCommonLog(line string, dates *eventStamp) (eventFields, bool) {
+	fields, ok := parseCommonLogWithStamp(line, dates)
 	if !ok {
 		return eventFields{}, false
 	}

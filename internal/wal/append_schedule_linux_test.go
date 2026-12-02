@@ -149,8 +149,8 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 		wait      time.Duration
 		peak      int
 	}{
-		{"idle peers", 0, refillQuiet, 1},
-		{"active peers", 1, refillQuiet, 8},
+		{"idle peers", 0, refillWindow, 7},
+		{"active peers", 7, refillWindow, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -186,7 +186,7 @@ func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 			elapsed <- time.Since(start)
 		}()
 		synctest.Wait()
-		const gap = 3 * refillQuiet / 4
+		const gap = 750 * time.Microsecond
 		for range 5 {
 			time.Sleep(gap)
 			l.mu.Lock()
@@ -201,10 +201,10 @@ func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 	})
 }
 
-func TestFullGroupGivesLatePeersTimeToRefill(t *testing.T) {
+func TestUnderfilledGroupGivesLatePeersTimeToRefill(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
-		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8, lastSize: 8}
+		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8}
 		elapsed := make(chan time.Duration, 1)
 		go func() {
 			var timer *time.Timer
@@ -223,6 +223,27 @@ func TestFullGroupGivesLatePeersTimeToRefill(t *testing.T) {
 		l.mu.Unlock()
 		if got := <-elapsed; got != refillTime {
 			t.Fatalf("group dispatched after %v, want %v", got, refillTime)
+		}
+	})
+}
+
+func TestCoalescingReturnsToSingleWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+		l := &Log{queue: []*appendRequest{req}, appendPeak: 8}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		var timer *time.Timer
+		for peak := 7; peak >= 1; peak-- {
+			l.coalesce(&timer)
+			if l.appendPeak != peak {
+				t.Fatalf("concurrency estimate = %d, want %d", l.appendPeak, peak)
+			}
+		}
+		start := time.Now()
+		l.coalesce(&timer)
+		if time.Since(start) != 0 {
+			t.Fatal("lone writer waited for departed peers")
 		}
 	})
 }

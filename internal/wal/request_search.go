@@ -49,6 +49,7 @@ func (loc requestLocator) time() time.Time {
 
 type requestFrameBuilder struct {
 	entries    [requestEntriesPerFrame]requestLocator
+	records    store.ValidatedBatch
 	remaining  []byte
 	next, size int
 	count      int
@@ -67,30 +68,38 @@ func (b *requestFrameBuilder) add(ordinal int, row store.Row) bool {
 			return false
 		}
 		if loc.size == 0 {
-			for len(b.remaining) > 0 {
-				var raw []byte
-				offset := b.size - len(b.remaining)
-				raw, b.remaining, _ = bytes.Cut(b.remaining, []byte{'\n'})
-				if len(bytes.TrimSpace(raw)) == 0 {
-					continue
-				}
-				b.next++
-				if b.next-1 == ordinal {
-					loc = requestLocator{ordinal: uint32(ordinal), offset: uint32(offset),
-						size: uint32(len(raw)), check: crc32.Checksum(raw, table),
-						second: row.TS.Unix(), nanos: uint32(row.TS.Nanosecond())}
-					break
-				}
-			}
-			if loc.size == 0 {
+			offset, raw := b.record(ordinal)
+			if len(raw) == 0 {
 				return false
 			}
+			loc = requestLocator{ordinal: uint32(ordinal), offset: uint32(offset),
+				size: uint32(len(raw)), check: crc32.Checksum(raw, table),
+				second: row.TS.Unix(), nanos: uint32(row.TS.Nanosecond())}
 		}
 		loc.key = key
 		b.entries[b.count] = loc
 		b.count++
 		return true
 	})
+}
+
+func (b *requestFrameBuilder) record(ordinal int) (int, []byte) {
+	if b.records.RecordCount() != 0 {
+		return b.records.Record(ordinal)
+	}
+	for len(b.remaining) > 0 {
+		offset := b.size - len(b.remaining)
+		var raw []byte
+		raw, b.remaining, _ = bytes.Cut(b.remaining, []byte{'\n'})
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		b.next++
+		if b.next-1 == ordinal {
+			return offset, raw
+		}
+	}
+	return 0, nil
 }
 
 func (b *requestFrameBuilder) publish() *requestFrameIndex {

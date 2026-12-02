@@ -36,26 +36,27 @@ type Log struct {
 	frames    []Frame // immutable through each capture
 	bounds    frameBounds
 
-	mu         sync.Mutex
-	cond       *sync.Cond
-	queue      []*appendRequest
-	preparing  int
-	replacing  bool
-	groupWake  chan struct{}
-	appendPeak int
-	committing int
-	lastGroup  time.Time
-	running    bool
-	f          file
-	s          *store.Store
-	offset     int64
-	committed  captureBoundary // protected by mu after recovery
-	captures   *captureFile
-	live       map[*LiveSubscription]struct{}
-	poisoned   error
-	closed     bool
-	closeDone  bool
-	closeErr   error
+	mu            sync.Mutex
+	cond          *sync.Cond
+	queue         []*appendRequest
+	preparing     int
+	replacing     bool
+	groupWake     chan struct{}
+	appendPeak    int
+	committing    int
+	lastGroupSize int
+	lastGroup     time.Time
+	running       bool
+	f             file
+	s             *store.Store
+	offset        int64
+	committed     captureBoundary // protected by mu after recovery
+	captures      *captureFile
+	live          map[*LiveSubscription]struct{}
+	poisoned      error
+	closed        bool
+	closeDone     bool
+	closeErr      error
 
 	root            *os.Root
 	dir             *os.File

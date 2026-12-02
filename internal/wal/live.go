@@ -12,7 +12,7 @@ import (
 const (
 	maxLiveSubscribers = 4
 	maxLiveQueueBytes  = 8 << 20
-	maxLiveDrainBytes  = 64 << 10
+	maxLiveDrainBytes  = 128 << 10
 	// Charge backing storage and allocation overhead as well as line bytes.
 	// The queue budget accommodates any individual valid ingest batch.
 	liveBatchBytes = 128

@@ -2,15 +2,22 @@ package store
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
 
 const MaxBatch = 4 << 20
+
+// DecodedLineSlack bounds the unused trailing text backing retained by a
+// batch of decoded rows. Earlier chunks have at most one short row of slack.
+const DecodedLineSlack = 4 << 10
 
 var errBatchTooLarge = errors.New("batch too large")
 var latestQueryEnd = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
@@ -112,6 +119,11 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 		return errors.New("invalid UTF-8")
 	}
 	seen := false
+	var text strings.Builder
+	var arena *strings.Builder
+	if len(data) >= DecodedLineSlack {
+		arena = &text
+	}
 	for number := 1; len(data) > 0; number++ {
 		line, rest, _ := bytes.Cut(data, []byte{'\n'})
 		data = rest
@@ -121,7 +133,7 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		row, err := decodeRow(line, ingest)
+		row, err := decodeRow(line, ingest, arena)
 		if err != nil {
 			if ingest {
 				return fmt.Errorf("line %d: %w", number, err)
@@ -139,8 +151,11 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 	return nil
 }
 
-func decodeRow(line []byte, ingest bool) (Row, error) {
-	ts, text, ok := fastRow(line, ingest)
+func decodeRow(line []byte, ingest bool, arena *strings.Builder) (Row, error) {
+	ts, text, ok := compactRow(line, arena)
+	if !ok {
+		ts, text, ok = fastRow(line)
+	}
 	if !ok {
 		var err error
 		ts, text, err = decodeJSONRow(line, ingest)
@@ -153,6 +168,55 @@ func decodeRow(line []byte, ingest bool) (Row, error) {
 		return Row{}, err
 	}
 	return Row{t, text}, nil
+}
+
+// compactRow handles the usual wire form without decoding or allocating the
+// field names. Whitespace and other field orders use the general parser.
+func compactRow(row []byte, arena *strings.Builder) (ts, line string, ok bool) {
+	fields, ok := bytes.CutPrefix(row, []byte(`{"ts":"`))
+	if !ok || !bytes.HasSuffix(fields, []byte(`"}`)) {
+		return "", "", false
+	}
+	stamp, raw, ok := bytes.Cut(fields, []byte(`","line":`))
+	if !ok || len(raw) < 3 || raw[0] != '"' {
+		return "", "", false
+	}
+	// Leave escaped timestamps and malformed JSON to the general decoder.
+	for _, c := range stamp[jsonPlainPrefix(stamp):] {
+		if c == '"' || c == '\\' || c < ' ' {
+			return "", "", false
+		}
+	}
+	raw = raw[:len(raw)-1]
+	value := raw[1 : len(raw)-1]
+	if n := jsonPlainPrefix(value); n != len(value) {
+		for _, c := range value[n:] {
+			if c == '"' || c == '\\' || c < ' ' {
+				var scratch [256]byte
+				text, err := jsontext.AppendUnquote(scratch[:0], raw)
+				if err != nil {
+					return "", "", false
+				}
+				return string(stamp), batchLine(arena, text), true
+			}
+		}
+	}
+	return string(stamp), batchLine(arena, value), true
+}
+
+// Share allocation among short lines from one batch. Full chunks remain
+// immutable and each retained row can keep at most one small chunk alive.
+func batchLine(arena *strings.Builder, line []byte) string {
+	if arena == nil || len(line) > 256 || len(line) == 0 {
+		return string(line)
+	}
+	if arena.Cap()-arena.Len() < len(line) {
+		arena.Reset()
+		arena.Grow(DecodedLineSlack)
+	}
+	start := arena.Len()
+	arena.Write(line)
+	return arena.String()[start:]
 }
 
 func decodeJSONRow(line []byte, ingest bool) (ts, text string, err error) {
@@ -214,7 +278,7 @@ func decodeJSONRow(line []byte, ingest bool) (ts, text string, err error) {
 
 // fastRow handles the two-string-field form directly and decodes escaped
 // strings individually. The full decoder supplies diagnostics on failure.
-func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
+func fastRow(b []byte) (ts, line string, ok bool) {
 	i := 0
 	space := func() {
 		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
@@ -236,6 +300,7 @@ func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
 		}
 		i++
 		start := i
+		i += jsonPlainPrefix(b[i:])
 		escaped := false
 		for i < len(b) && b[i] != '"' {
 			if b[i] < 0x20 {
@@ -253,11 +318,14 @@ func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
 		if escaped {
 			raw := b[start-1 : i+1]
 			i++
-			var value string
-			if json.Unmarshal(raw, &value) != nil || ingest && !validSurrogates(raw) {
-				return "", false
+			var scratch [256]byte
+			value, err := jsontext.AppendUnquote(scratch[:0], raw)
+			if err == nil {
+				return string(value), true
 			}
-			return value, true
+			// The strict decoder also rejects unpaired surrogates. Let
+			// the full decoder retain replay compatibility and diagnostics.
+			return "", false
 		}
 		v := string(b[start:i])
 		i++
@@ -301,6 +369,21 @@ func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
 	}
 	space()
 	return ts, line, i == len(b)
+}
+
+// Skip ordinary bytes eight at a time. The caller already validated UTF-8.
+func jsonPlainPrefix(b []byte) int {
+	const ones = 0x0101010101010101
+	const high = 0x8080808080808080
+	zeroByte := func(word uint64) bool { return (word-ones)&^word&high != 0 }
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		word := binary.LittleEndian.Uint64(b[i:])
+		if zeroByte(word&0xe0e0e0e0e0e0e0e0) || zeroByte(word^('"'*ones)) || zeroByte(word^('\\'*ones)) {
+			break
+		}
+	}
+	return i
 }
 
 func checkedTime(ts string) (time.Time, error) {

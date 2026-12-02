@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json/jsontext"
 	"io"
 	"net/http"
@@ -21,8 +22,8 @@ type LiveSubscription interface {
 }
 
 const (
-	liveBatchRows     = 512
-	liveBufferBytes   = 64 << 10
+	liveBatchRows     = 1024
+	liveBufferBytes   = 128 << 10
 	liveFlushInterval = 10 * time.Millisecond
 	// Leave time for HTTP and storage to drain after a stalled write.
 	liveWriteTimeout = time.Second
@@ -117,11 +118,53 @@ func appendLiveRow(dst []byte, row store.Row) ([]byte, error) {
 		return nil, err
 	}
 	dst = append(dst, `","line":`...)
-	dst, err = jsontext.AppendQuote(dst, row.Line)
+	dst, err = appendLiveText(dst, row.Line)
 	if err != nil {
 		return nil, err
 	}
 	return append(dst, "}\n\n"...), nil
+}
+
+func appendLiveText(dst []byte, text string) ([]byte, error) {
+	original, start := text, len(dst)
+	dst = append(dst, '"')
+	for len(text) != 0 {
+		n := livePlainPrefix(text)
+		dst = append(dst, text[:n]...)
+		text = text[n:]
+		if len(text) == 0 {
+			break
+		}
+		if c := text[0]; c == '"' || c == '\\' {
+			dst = append(dst, '\\', c)
+			text = text[1:]
+		} else {
+			return jsontext.AppendQuote(dst[:start], original)
+		}
+	}
+	return append(dst, '"'), nil
+}
+
+// Check ordinary ASCII eight bytes at a time. Control bytes and Unicode
+// go through the same JSON encoder used for every other SSE record.
+func livePlainPrefix(s string) int {
+	const ones = 0x0101010101010101
+	const high = 0x8080808080808080
+	hasZero := func(word uint64) bool { return (word-ones)&^word&high != 0 }
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		word := binary.LittleEndian.Uint64([]byte(s[i : i+8]))
+		if word&high != 0 || hasZero(word&0xe0e0e0e0e0e0e0e0) ||
+			hasZero(word^('"'*ones)) || hasZero(word^('\\'*ones)) {
+			break
+		}
+	}
+	for ; i < len(s); i++ {
+		if c := s[i]; c < ' ' || c >= 0x80 || c == '"' || c == '\\' {
+			break
+		}
+	}
+	return i
 }
 
 func setLiveWriteDeadline(stream *http.ResponseController, deadline time.Time) {

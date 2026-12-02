@@ -105,6 +105,9 @@ func (c *requestSearchCapture) Scan(ctx context.Context, req httpapi.RequestSear
 		canWin := func(ts time.Time, ordinal uint64) bool {
 			ordinal += v.offset
 			if len(prefix.rows) == req.Limit {
+				if req.Limit > 1 {
+					prefix.ensureHeap()
+				}
 				last := prefix.rows[0]
 				ordered := ts.Compare(last.Row.TS)
 				return ordered < 0 || ordered == 0 && ordinal < last.Ordinal

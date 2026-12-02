@@ -2,6 +2,8 @@ package wal
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"math/bits"
 	"sort"
@@ -11,12 +13,60 @@ import (
 	"bog/internal/store"
 )
 
+// ReadWholeFrame returns verified NDJSON when exactly one sorted frame
+// intersects the requested range and every row in it fits the request.
+func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxRows, maxBytes int,
+	work *store.QueryWork,
+) (data []byte, count int, err error) {
+	var match *Frame
+	err = c.visitLiteralFrames(start, end, work, func(f *Frame) error {
+		if err := work.Charge(1); err != nil {
+			return err
+		}
+		if f.MaxTime.Before(start) || !f.MinTime.Before(end) {
+			return nil
+		}
+		size := f.End - f.Start - frameHeader
+		if match != nil || !f.Ordered || f.MinTime.Before(start) || !f.MaxTime.Before(end) ||
+			size < 64<<10 || size > int64(maxBytes) || f.NextOrdinal-f.FirstOrdinal > uint64(maxRows) {
+			return io.EOF
+		}
+		match = f
+		return nil
+	})
+	if err == io.EOF || err == nil && match == nil {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	size := match.End - match.Start
+	count = int(match.NextOrdinal - match.FirstOrdinal)
+	if err = work.Charge(uint64((size+4095)/4096), uint64(count)); err != nil {
+		return nil, 0, err
+	}
+	err = c.withCaptureFile(func(input io.ReaderAt) error {
+		var header [frameHeader]byte
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := readFrame(io.NewSectionReader(input, match.Start, size), match.Start, match.End, &header, &data); err != nil {
+			return err
+		}
+		if int64(len(data))+frameHeader != size || sha256.Sum256(data) != match.payloadDigest {
+			return fmt.Errorf("WAL frame differs from committed frame at %d", match.Start)
+		}
+		return nil
+	})
+	return data, count, err
+}
+
 // A small number of monotone runs keeps in-order intake and interleaved
 // backfill independently seekable. A frame belongs to one run or to the
 // exact-scan overflow, so storage is one frame index per committed frame.
 // Captures copy the slice headers. Published entries are never overwritten.
 type frameTimeIndex struct {
-	runs     [4][]uint32
+	runs     [8][]uint32
 	overflow []uint32
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 
 	"bog/internal/ingest"
@@ -22,31 +23,87 @@ const (
 // One write covers a prepared frame. Larger frames are written in chunks
 // using the same bounded buffer.
 var eventPostingBuffers = sync.Pool{
-	New: func() any { return new([walEventPostingSize * maxPreparedPostings]byte) },
+	New: func() any { return new(eventPostingBuffer) },
+}
+
+type eventPostingBuffer [walEventPostingSize * maxPreparedPostings]byte
+
+var preparedPostingScratch = sync.Pool{
+	New: func() any { return new([maxPreparedPostings + ingest.MaxEventPostings]ingest.Posting) },
+}
+
+func encodeFrameEventPostings(dst []byte, f *Frame, postings []ingest.Posting) error {
+	return encodeEventPostings(dst, f, postings, nil)
+}
+
+func encodePreparedEventPostings(dst []byte, f *Frame, postings []ingest.Posting) error {
+	if !f.Ordered || len(postings) < 128 {
+		ingest.SortPostings(postings)
+		return encodeEventPostings(dst, f, postings, nil)
+	}
+	// For a time-ordered frame, equal keys are already ordered by time
+	// and ordinal. Put the high key bits in buckets and sort just the
+	// low bits and original index, without moving entire postings.
+	const indexBits = preparedPostingIndexBits
+	var offsets [1 << indexBits]uint16
+	for _, p := range postings {
+		offsets[p.Key>>(64-indexBits)]++
+	}
+	var next uint16
+	for i, n := range offsets {
+		offsets[i], next = next, next+n
+	}
+	var order [maxPreparedPostings]uint64
+	for i, p := range postings {
+		bucket := p.Key >> (64 - indexBits)
+		pos := offsets[bucket]
+		order[pos] = p.Key<<indexBits | uint64(i)
+		offsets[bucket]++
+	}
+	var start uint16
+	for _, end := range offsets {
+		if end-start > 1 {
+			slices.Sort(order[start:end])
+		}
+		start = end
+	}
+	return encodeEventPostings(dst, f, postings, order[:len(postings)])
+}
+
+func encodeEventPostings(dst []byte, f *Frame, postings []ingest.Posting, order []uint64) error {
+	for i := range postings {
+		j := i
+		if order != nil {
+			j = int(order[i] & (maxPreparedPostings - 1))
+		}
+		p := postings[j]
+		if p.Offset > eventCoordinateMask || p.Aux == 0 || p.Aux-1 > eventCoordinateMask || p.Aux > store.MaxBatch ||
+			p.Ordinal >= 1<<(64-2*eventCoordinateBits) || p.Ordinal >= f.NextOrdinal-f.FirstOrdinal {
+			return errors.New("WAL event locator cannot fit in spool")
+		}
+		if p.Key&ingest.SourceIPKeyBit != 0 {
+			f.eventIPs.add(p.Key)
+		}
+		b := dst[i*walEventPostingSize:]
+		at := uint64(p.Offset) | uint64(p.Aux-1)<<eventCoordinateBits | p.Ordinal<<(2*eventCoordinateBits)
+		binary.LittleEndian.PutUint64(b, p.Key)
+		binary.LittleEndian.PutUint64(b[8:], at)
+		binary.LittleEndian.PutUint64(b[16:], uint64(p.Seconds))
+		binary.LittleEndian.PutUint32(b[24:], p.Nanos)
+		binary.LittleEndian.PutUint32(b[28:], p.Check)
+	}
+	return nil
 }
 
 func writeFrameEventPostings(w io.Writer, f *Frame, postings []ingest.Posting) error {
-	buf := eventPostingBuffers.Get().(*[walEventPostingSize * maxPreparedPostings]byte)
+	buf := eventPostingBuffers.Get().(*eventPostingBuffer)
 	defer eventPostingBuffers.Put(buf)
 	for len(postings) != 0 {
 		count := min(len(postings), len(buf)/walEventPostingSize)
-		for i, p := range postings[:count] {
-			if p.Offset > eventCoordinateMask || p.Aux == 0 || p.Aux-1 > eventCoordinateMask || p.Aux > store.MaxBatch ||
-				p.Ordinal >= 1<<(64-2*eventCoordinateBits) || p.Ordinal >= f.NextOrdinal-f.FirstOrdinal {
-				return errors.New("WAL event locator cannot fit in spool")
-			}
-			if p.Key&ingest.SourceIPKeyBit != 0 {
-				f.eventIPs.add(p.Key)
-			}
-			b := buf[i*walEventPostingSize:]
-			at := uint64(p.Offset) | uint64(p.Aux-1)<<eventCoordinateBits | p.Ordinal<<(2*eventCoordinateBits)
-			binary.LittleEndian.PutUint64(b, p.Key)
-			binary.LittleEndian.PutUint64(b[8:], at)
-			binary.LittleEndian.PutUint64(b[16:], uint64(p.Seconds))
-			binary.LittleEndian.PutUint32(b[24:], p.Nanos)
-			binary.LittleEndian.PutUint32(b[28:], p.Check)
-		}
 		block := buf[:count*walEventPostingSize]
+		if err := encodeFrameEventPostings(block, f, postings[:count]); err != nil {
+			return err
+		}
 		n, err := w.Write(block)
 		if err != nil {
 			return err

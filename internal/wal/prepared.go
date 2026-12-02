@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -16,7 +15,10 @@ import (
 
 // Limit speculative posting scratch per batch. Exceptionally dense batches
 // use the WAL owner's single-frame scratch, as do stale mapping preparations.
-const maxPreparedPostings = 4096
+const (
+	preparedPostingIndexBits = 12
+	maxPreparedPostings      = 1 << preparedPostingIndexBits
+)
 
 // A large frame can spend more time constructing disposable byte-gram
 // summaries than validating rows. During concurrent ingest, favor smaller
@@ -57,7 +59,7 @@ func (l *Log) prepareOptions() prepareOptions {
 
 func (l *Log) prepareBatch(payload []byte, rows []store.Row, opts prepareOptions) (preparedBatch, error) {
 	batch := preparedBatch{payload: payload, options: opts,
-		rows: make([]store.Row, 0, min(len(rows), 1024)), liveBytes: liveBatchBytes}
+		rows: make([]store.Row, 0, min(len(rows), 1024)), liveBytes: liveBackingBytes(payload)}
 	f := &batch.frame
 	var last time.Time
 	err := store.VisitDecoded(payload, func(row store.Row) error {
@@ -84,11 +86,19 @@ func (l *Log) prepareBatch(payload []byte, rows []store.Row, opts prepareOptions
 }
 
 func (l *Log) prepareValidatedBatch(validated store.ValidatedBatch, opts prepareOptions) (preparedBatch, error) {
-	rows := validated.Rows()
+	batch, err := prepareValidatedFrames(validated, opts)
+	if err != nil {
+		return preparedBatch{}, err
+	}
+	return prepareBatchIndexes(batch)
+}
+
+func prepareValidatedFrames(validated store.ValidatedBatch, opts prepareOptions) (preparedBatch, error) {
+	payload, rows := validated.Borrow()
 	if len(rows) == 0 {
 		return preparedBatch{}, errors.New("invalid WAL batch: empty batch")
 	}
-	batch := preparedBatch{payload: validated.Payload(), rows: rows, options: opts, liveBytes: liveBatchBytes}
+	batch := preparedBatch{payload: payload, rows: rows, options: opts, liveBytes: liveBackingBytes(payload)}
 	var last time.Time
 	for _, row := range rows {
 		batch.liveBytes += liveRowBytes + len(row.Line)
@@ -96,10 +106,23 @@ func (l *Log) prepareValidatedBatch(validated store.ValidatedBatch, opts prepare
 			return preparedBatch{}, err
 		}
 	}
-	return completePreparation(batch)
+	prepareFrameHeader(&batch)
+	return batch, nil
+}
+
+func liveBackingBytes(payload []byte) int {
+	if len(payload) >= store.DecodedLineSlack {
+		return liveBatchBytes + store.DecodedLineSlack
+	}
+	return liveBatchBytes
 }
 
 func completePreparation(batch preparedBatch) (preparedBatch, error) {
+	prepareFrameHeader(&batch)
+	return prepareBatchIndexes(batch)
+}
+
+func prepareFrameHeader(batch *preparedBatch) {
 	f := &batch.frame
 	f.End = frameHeader + int64(len(batch.payload))
 	f.payloadDigest = sha256.Sum256(batch.payload)
@@ -108,20 +131,27 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 	binary.LittleEndian.PutUint32(batch.header[4:], ^n)
 	binary.LittleEndian.PutUint32(batch.header[8:], crc32.Checksum(batch.payload, table))
 	binary.LittleEndian.PutUint32(batch.header[12:], crc32.Checksum(batch.header[:12], table))
+}
+
+func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
+	f := &batch.frame
 	if batch.options.events {
-		postings, rowBytes, err := collectFramePostings(nil, batch.options.projector, nil, batch.payload, batch.rows, f.NextOrdinal, maxPreparedPostings)
+		scratch := preparedPostingScratch.Get().(*[maxPreparedPostings + ingest.MaxEventPostings]ingest.Posting)
+		defer preparedPostingScratch.Put(scratch)
+		postings, rowBytes, err := collectFramePostings(nil, batch.options.projector, scratch[:0], batch.payload, batch.rows, f.NextOrdinal, maxPreparedPostings)
 		switch {
 		case err == errPreparedPostingsLimit:
 			batch.options.events = false
 		case err != nil:
 			return preparedBatch{}, err
 		case len(postings) > 0:
-			var encoded bytes.Buffer
-			encoded.Grow(len(postings) * walEventPostingSize)
-			if err := writeFrameEventPostings(&encoded, f, postings); err != nil {
+			buf := eventPostingBuffers.Get().(*eventPostingBuffer)
+			encoded := buf[:len(postings)*walEventPostingSize]
+			if err := encodePreparedEventPostings(encoded, f, postings); err != nil {
+				eventPostingBuffers.Put(buf)
 				return preparedBatch{}, err
 			}
-			batch.postings, f.eventRowBytes = encoded.Bytes(), rowBytes
+			batch.postings, f.eventRowBytes = encoded, rowBytes
 		}
 	}
 	if batch.options.search {
@@ -147,6 +177,9 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 func (b *preparedBatch) release() {
 	b.frame.search.release()
 	b.frame.requests.release()
+	if b.postings != nil {
+		eventPostingBuffers.Put((*eventPostingBuffer)(b.postings[:cap(b.postings)]))
+	}
 	*b = preparedBatch{}
 }
 

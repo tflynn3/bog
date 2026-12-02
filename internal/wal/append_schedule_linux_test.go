@@ -80,6 +80,33 @@ func TestCoalescingCollectsPeersWithoutIOFence(t *testing.T) {
 	}
 }
 
+func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		last int
+		wait time.Duration
+	}{
+		{"first group", 0, largeGroupWindow},
+		{"full group", 8, largeGroupWindow},
+		{"partial group", 5, refillWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 64 << 10}}}
+				l := &Log{queue: []*appendRequest{req}, appendPeak: 8, lastGroupSize: tc.last}
+				l.mu.Lock()
+				var timer *time.Timer
+				start := time.Now()
+				l.coalesce(&timer)
+				l.mu.Unlock()
+				if got := time.Since(start); got != tc.wait {
+					t.Fatalf("waited %v, want %v", got, tc.wait)
+				}
+			})
+		})
+	}
+}
+
 func TestValidatedGroupENOSPCRetryAndReplay(t *testing.T) {
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)

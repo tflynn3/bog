@@ -232,10 +232,11 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 }
 
 func activeCheckpointBytes(tailBytes int64) int64 {
-	// Keep the first advances short. Above a quarter of the admitted tail,
-	// grow toward a full checkpoint at half capacity, where copying the
-	// same backlog again costs more than packing a larger prefix.
-	pressure := 2 * (tailBytes - wal.MaxTailBytes/4)
+	// Keep early advances short. As a backlog grows, cover a larger
+	// fraction before rebasing, so successive advances do not repeatedly
+	// write most of the same tail. Reach a full cutoff at one third of
+	// capacity, leaving room for commits made during preparation.
+	pressure := 2 * (tailBytes - wal.MaxTailBytes/6)
 	return min(tailBytes, max(4<<20, tailBytes/8, pressure))
 }
 
@@ -283,6 +284,9 @@ func (s *retained) reclaim(ctx context.Context) error {
 	if len(retired) == 0 || name == ordinaryManifest || ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if !drained(retired[0].generation.Drained) || !drained(retired[0].tail.Drained) {
+		return nil
+	}
 	defer trace.StartRegion(ctx, "checkpoint.reclaim").End()
 	if err := s.catalog.ReclaimSelected(ctx, s.dir, current); err != nil {
 		return err
@@ -318,6 +322,9 @@ func (s *retained) reclaim(ctx context.Context) error {
 			s.ordinaryWALRetired = true
 		}
 		s.mu.Unlock()
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "checkpoint.retired", "tail=%s pins=%d", old.tail.Name, len(retired))
+		}
 	}
 	return nil
 }

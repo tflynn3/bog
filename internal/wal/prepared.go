@@ -157,7 +157,8 @@ func (batch *preparedBatch) buildIndexes() error {
 			return err
 		case len(postings) > 0:
 			buf := eventPostingBuffers.Get().(*eventPostingBuffer)
-			encoded := buf[:len(postings)*walEventPostingSize]
+			f.shortEventTimes = f.MaxTime.Sub(f.MinTime) <= time.Duration(^uint32(0))
+			encoded := buf[:len(postings)*int(f.eventPostingSize())]
 			if err := encodePreparedEventPostings(encoded, f, postings); err != nil {
 				eventPostingBuffers.Put(buf)
 				return err

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -168,8 +169,12 @@ func TestEventPostingVectorsAcrossFourGiB(t *testing.T) {
 			}
 			writer := eventTailWriter{tail: &eventTail{file: f}}
 			var vectors [][]byte
+			var frames []Frame
 			for i, count := range []int{2, 1, 3} {
-				frame := Frame{FirstOrdinal: uint64(i * 10), NextOrdinal: uint64(i*10 + count)}
+				frame := Frame{
+					FirstOrdinal: uint64(i * 10), NextOrdinal: uint64(i*10 + count),
+					MinTime: time.Unix(-51, 0).UTC(), shortEventTimes: i%2 == 0, eventCount: count,
+				}
 				postings := make([]ingest.Posting, count)
 				for j := range postings {
 					postings[j] = ingest.Posting{
@@ -177,20 +182,22 @@ func TestEventPostingVectorsAcrossFourGiB(t *testing.T) {
 						Seconds: -51, Nanos: uint32(j), Offset: uint32(j * 125), Aux: 125, Check: 42,
 					}
 				}
-				vector := make([]byte, count*walEventPostingSize)
+				vector := make([]byte, count*int(frame.eventPostingSize()))
 				if err := encodeFrameEventPostings(vector, &frame, postings); err != nil {
 					t.Fatal(err)
 				}
 				vectors = append(vectors, vector)
+				frames = append(frames, frame)
 			}
 			if err := writer.writePreparedGroup(vectors, tc.offset); err != nil {
 				t.Fatal(err)
 			}
 			offset := tc.offset
 			for i, vector := range vectors {
-				frame := Frame{FirstOrdinal: uint64(i * 10), NextOrdinal: uint64(i*10 + len(vector)/walEventPostingSize), eventBase: offset}
-				for j := range len(vector) / walEventPostingSize {
-					got, err := readFrameEventPosting(f, &frame, j)
+				frame := &frames[i]
+				frame.eventBase = offset
+				for j := range frame.eventCount {
+					got, err := readFrameEventPosting(f, frame, j)
 					want := ingest.Posting{
 						Key: uint64(i*10 + j + 1), Ordinal: uint64(i*10 + j),
 						Seconds: -51, Nanos: uint32(j), Offset: uint32(j * 125), Aux: 125, Check: 42,
@@ -213,6 +220,80 @@ func TestEventPostingVectorsAcrossFourGiB(t *testing.T) {
 			stat, err := f.Stat()
 			if err != nil || stat.Size() != offset {
 				t.Fatalf("spool end = %v, %v, want %d", stat, err, offset)
+			}
+			copied := eventTailWriter{tail: writer.tail, next: offset}
+			source := captureLease{events: writer.tail, eventEnd: offset}
+			if err := copySuffixPostings(t.Context(), frames, &source, &copied, make([]byte, 4096)); err != nil {
+				t.Fatal(err)
+			}
+			for i, frame := range frames {
+				got := make([]byte, len(vectors[i]))
+				if frame.eventBase != offset {
+					t.Fatalf("rebased frame %d offset = %d, want %d", i, frame.eventBase, offset)
+				}
+				if _, err := f.ReadAt(got, offset); err != nil || !bytes.Equal(got, vectors[i]) {
+					t.Fatalf("rebased frame %d differs from original: %v", i, err)
+				}
+				offset += int64(len(got))
+			}
+			if copied.next != offset {
+				t.Fatalf("rebased spool end = %d, want %d", copied.next, offset)
+			}
+		})
+	}
+}
+
+func TestPreparedEventPostingTimestampWidths(t *testing.T) {
+	const maxDelta = time.Duration(^uint32(0))
+	for _, tc := range []struct {
+		name  string
+		span  time.Duration
+		short bool
+	}{
+		{"same timestamp", 0, true},
+		{"crosses epoch", time.Second, true},
+		{"maximum short delta", maxDelta, true},
+		{"first wide delta", maxDelta + 1, false},
+		{"long backfill interval", 100 * 365 * 24 * time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const line = "Jan 2 00:00:00 host sshd[42]: Failed password for ana from 192.0.2.10 port 4242 ssh2"
+			const record = `{"ts":"%s","line":%q}` + "\n"
+			first := time.Unix(-1, 999_999_999).UTC()
+			last := first.Add(tc.span)
+			payload := fmt.Appendf(nil, record, last.Format(time.RFC3339Nano), line)
+			payload = fmt.Appendf(payload, record, first.Format(time.RFC3339Nano), line)
+			validated, err := store.DecodeValidatedBatch(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch, err := new(Log).prepareValidatedBatch(validated, prepareOptions{events: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer batch.release()
+			f := &batch.frame
+			if len(batch.postings) == 0 || f.shortEventTimes != tc.short {
+				t.Fatalf("posting bytes = %d, short = %t, want %t", len(batch.postings), f.shortEventTimes, tc.short)
+			}
+			key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication}, SourceIP: "192.0.2.10"}).IndexKey()
+			input := bytes.NewReader(batch.postings)
+			var matched []ingest.Posting
+			for i := range len(batch.postings) / int(f.eventPostingSize()) {
+				p, err := readFrameEventPosting(input, f, i)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p.Key == key {
+					matched = append(matched, p)
+				}
+			}
+			if len(matched) != 2 || !matched[0].Time().Equal(first) || !matched[1].Time().Equal(last) {
+				t.Fatalf("postings = %+v, want times %s and %s", matched, first, last)
+			}
+			if tc.span == 0 && (matched[0].Ordinal != 0 || matched[1].Ordinal != 1) ||
+				tc.span != 0 && (matched[0].Ordinal != 1 || matched[1].Ordinal != 0) {
+				t.Fatalf("posting order = %+v", matched)
 			}
 		})
 	}

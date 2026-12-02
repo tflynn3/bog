@@ -25,6 +25,7 @@ type Frame struct {
 	MinTime, MaxTime          time.Time
 	MaxLineBytes              int
 	Ordered                   bool
+	shortEventTimes           bool
 	// Bind cached metadata to the exact header and payload bytes.
 	digest        [sha256.Size]byte
 	eventBase     int64

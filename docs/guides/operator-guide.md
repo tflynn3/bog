@@ -10,7 +10,7 @@ choose the deployment and maintenance procedures for your installation.
 | --- | --- |
 | Run one database | [Storage operations](storage-operations.md) covers filesystem prerequisites, preflight, startup errors, and disk-full recovery. Standalone HTTP needs a trusted network or an authenticated access layer. |
 | Share an installation | [Shared mode](shared-mode.md) covers the private configuration, loopback listener, Basic authentication, project grants, and admission limits. |
-| Send logs | [Ingest and retries](ingest.md) explains whole-batch acknowledgments, concurrent commits, and unknown outcomes after a lost response. |
+| Send logs | [Ingest and retries](ingest.md) explains whole-batch acknowledgments, concurrent group commits for sustained writers, and unknown outcomes after a lost response. |
 | Follow existing sources | [Source following](source-following.md) covers file and journal formats, rotation, checkpoints, and project assignments. |
 | Add disk capacity | [Local volumes](local-volumes.md) explains registering a second directory and the requirement to keep both members available. |
 

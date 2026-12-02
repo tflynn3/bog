@@ -575,6 +575,31 @@ func TestEventSpoolRoundTripsFrameRelativeLocators(t *testing.T) {
 	}
 }
 
+func TestPreparedEventSpoolRetainsPostingOrder(t *testing.T) {
+	postings := make([]ingest.Posting, maxPreparedPostings)
+	for i := range postings {
+		key := uint64(i*13%271) * 0x9e3779b97f4a7c15
+		if i%3 == 0 {
+			key = ingest.SourceIPKeyBit | 17
+		}
+		postings[i] = ingest.Posting{Key: key, Ordinal: uint64(i), Seconds: int64(i / 8), Aux: 1}
+	}
+	frame := Frame{NextOrdinal: uint64(len(postings)), Ordered: true}
+	want := slices.Clone(postings)
+	ingest.SortPostings(want)
+	var expected bytes.Buffer
+	if err := writeFrameEventPostings(&expected, &frame, want); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, expected.Len())
+	if err := encodePreparedEventPostings(data, &frame, postings); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, expected.Bytes()) {
+		t.Fatal("prepared postings differ from the ordered spool encoding")
+	}
+}
+
 func TestEventSpoolWritesPreparedFramesInOneChunk(t *testing.T) {
 	for _, count := range []int{maxPreparedPostings, maxPreparedPostings + 1} {
 		postings := make([]ingest.Posting, count)

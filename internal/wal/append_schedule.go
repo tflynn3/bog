@@ -11,14 +11,46 @@ import (
 )
 
 const (
-	maxGroup    = 16
-	groupWindow = 400 * time.Microsecond
-	writerIdle  = 5 * time.Millisecond
+	maxGroup         = 16
+	groupWindow      = 400 * time.Microsecond
+	largeGroupWindow = 1500 * time.Microsecond
+	refillWindow     = 2500 * time.Microsecond
+	writerIdle       = 5 * time.Millisecond
 )
 
 type appendRequest struct {
 	preparedBatch
-	done chan error
+	indexes chan batchIndexes
+	done    chan error
+}
+
+type batchIndexes struct {
+	batch preparedBatch
+	err   error
+}
+
+func (r *appendRequest) waitIndexes() error {
+	if r.indexes == nil {
+		return nil
+	}
+	result := <-r.indexes
+	r.indexes = nil
+	if result.err == nil {
+		r.frame.search = result.batch.frame.search
+		r.frame.requests = result.batch.frame.requests
+		r.frame.eventIPs = result.batch.frame.eventIPs
+		r.frame.eventRowBytes = result.batch.frame.eventRowBytes
+		r.options = result.batch.options
+		r.postings = result.batch.postings
+	}
+	return result.err
+}
+
+func (r *appendRequest) release() {
+	// A refusal can precede index preparation. Join before releasing its
+	// scratch, even when the indexes won't be published.
+	_ = r.waitIndexes()
+	r.preparedBatch.release()
 }
 
 // Append waits for admission and for its entire batch to become durable and visible.
@@ -41,9 +73,13 @@ func (l *Log) AppendValidated(batch store.ValidatedBatch) error {
 		return err
 	}
 	region := trace.StartRegion(context.Background(), "wal.prepare")
-	prepared, err := l.prepareValidatedBatch(batch, opts)
+	prepared, err := prepareValidatedFrames(batch, opts)
+	deferIndexes := opts.contended && prepared.frame.End >= 64<<10
+	if err == nil && !deferIndexes {
+		prepared, err = prepareBatchIndexes(prepared)
+	}
 	region.End()
-	return l.finishPreparation(prepared, err)
+	return l.finishPreparationWithIndexes(prepared, err, deferIndexes)
 }
 
 // Reserve one slot before constructing artifacts. The owner has at most
@@ -67,6 +103,10 @@ func (l *Log) beginPreparation() (prepareOptions, error) {
 }
 
 func (l *Log) finishPreparation(batch preparedBatch, err error) error {
+	return l.finishPreparationWithIndexes(batch, err, false)
+}
+
+func (l *Log) finishPreparationWithIndexes(batch preparedBatch, err error, deferIndexes bool) error {
 	l.mu.Lock()
 	l.preparing--
 	if err == nil {
@@ -80,6 +120,11 @@ func (l *Log) finishPreparation(batch preparedBatch, err error) error {
 		return err
 	}
 	req := &appendRequest{preparedBatch: batch, done: make(chan error, 1)}
+	var indexes chan batchIndexes
+	if deferIndexes {
+		indexes = make(chan batchIndexes, 1)
+		req.indexes = indexes
+	}
 	l.queue = append(l.queue, req)
 	l.wakeGroup()
 	if !l.running {
@@ -87,6 +132,12 @@ func (l *Log) finishPreparation(batch preparedBatch, err error) error {
 		go l.run()
 	}
 	l.mu.Unlock()
+	if indexes != nil {
+		region := trace.StartRegion(context.Background(), "wal.prepare-indexes")
+		indexed, err := prepareBatchIndexes(batch)
+		region.End()
+		indexes <- batchIndexes{indexed, err}
+	}
 	return <-req.done
 }
 
@@ -120,7 +171,9 @@ func (l *Log) run() {
 		// Leave prepared requests available for grouping while a checkpoint
 		// or mapping publication holds the I/O fence. The durable append
 		// rechecks the fence and capacity against the authority it acquires.
+		wait := trace.StartRegion(context.Background(), "wal.writer-lock-wait")
 		l.ioMu.Lock()
+		wait.End()
 		l.mu.Lock()
 		group := l.queue
 		l.queue = nil
@@ -151,6 +204,7 @@ func (l *Log) run() {
 			l.diagnoseRollback(outcome)
 		}
 		l.committing = 0
+		l.lastGroupSize = len(group)
 		l.lastGroup = outcome.At
 		if len(group) == 1 && len(l.queue) == 0 && l.preparing == 0 {
 			l.appendPeak = 1
@@ -169,19 +223,35 @@ func (l *Log) run() {
 // their queues after the previous acknowledgment. Keep one deadline for
 // the whole group. The caller holds mu, but not ioMu.
 func (l *Log) coalesce(timer **time.Timer) {
-	if !l.shouldCoalesce() {
+	goal := min(l.appendPeak, maxGroup)
+	window := groupWindow
+	if goal >= 4 && l.queue[0].frame.End >= 64<<10 {
+		// Requests that are still reading or validating their HTTP body
+		// are invisible to the WAL. Let a large, concurrent group grow
+		// past the first arrivals rather than splitting the cohort on
+		// every refill.
+		goal = max(goal, maxGroup/2)
+		window = largeGroupWindow
+		if l.lastGroupSize > 1 && l.lastGroupSize < goal {
+			// Some peers may already be queued while the writers in the
+			// previous group are just receiving their ACKs. Give that
+			// partial cohort one bounded chance to collect the refill.
+			window = refillWindow
+		}
+	}
+	if !l.shouldCoalesce(goal) {
 		return
 	}
 	if l.groupWake == nil {
 		l.groupWake = make(chan struct{}, 1)
 	}
 	if *timer == nil {
-		*timer = time.NewTimer(groupWindow)
+		*timer = time.NewTimer(window)
 	} else {
-		(*timer).Reset(groupWindow)
+		(*timer).Reset(window)
 	}
 	defer (*timer).Stop()
-	for l.shouldCoalesce() {
+	for l.shouldCoalesce(max(goal, l.appendPeak)) {
 		l.mu.Unlock()
 		select {
 		case <-(*timer).C:
@@ -193,8 +263,8 @@ func (l *Log) coalesce(timer **time.Timer) {
 	}
 }
 
-func (l *Log) shouldCoalesce() bool {
-	return l.admissionError() == nil && len(l.queue) < min(l.appendPeak, maxGroup)
+func (l *Log) shouldCoalesce(goal int) bool {
+	return l.admissionError() == nil && len(l.queue) < min(goal, maxGroup)
 }
 
 // wakeGroup is called with mu held. A full channel already carries a wakeup.

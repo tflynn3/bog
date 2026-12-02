@@ -10,6 +10,8 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+
+	"bog/internal/store"
 )
 
 type testRecoveryView struct {
@@ -211,4 +213,65 @@ func TestRecoveryViewConsumesEntireSuffix(t *testing.T) {
 		selected.CommittedOrdinal != selected.NextOrdinal || selected.SuffixSHA256 != sha256.Sum256(nil) {
 		t.Fatalf("wrong empty suffix: %+v, %+v", m, selected)
 	}
+}
+
+func TestScanPreparedViewJoinsReader(t *testing.T) {
+	rejected := errors.New("declined batch")
+	for _, tc := range []struct {
+		name    string
+		visit   error
+		corrupt bool
+		close   error
+		wantErr error
+	}{
+		{name: "ordered digest"},
+		{name: "visitor refusal", visit: rejected, wantErr: rejected},
+		{name: "captured digest changed", corrupt: true, wantErr: ErrIntegrity},
+		{name: "suffix close failed", close: io.ErrClosedPipe, wantErr: io.ErrClosedPipe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, view := newRecoveryFixture(t, Limits{})
+			frame := view.suffix[:len(view.suffix)/2]
+			// Multiple frames force the producer to stop when its
+			// bounded queue fills after a visitor refusal.
+			view.suffix = bytes.Repeat(frame, 12)
+			point := view.point
+			point.CommittedEnd = point.CoveredOffset + int64(len(view.suffix))
+			point.CommittedOrdinal = point.NextOrdinal * 13
+			point.SuffixSHA256 = sha256.Sum256(view.suffix)
+			if tc.corrupt {
+				point.SuffixSHA256[0] ^= 1
+			}
+			input := &preparedTestReader{Reader: bytes.NewReader(view.suffix), err: tc.close}
+			view.open = func() (io.ReadCloser, error) { return input, nil }
+			cutoff := point.CoveredOffset + int64(len(frame))*10
+			ordinal := point.NextOrdinal * 11
+			visited := point.NextOrdinal
+			consumed, remaining, err := scanPreparedView(t.Context(), view, point, cutoff, ordinal, func(first uint64, rows []store.Row) error {
+				if first != visited || uint64(len(rows)) != point.NextOrdinal {
+					t.Errorf("batch at %d has %d rows, expected next ordinal %d", first, len(rows), visited)
+				}
+				visited += uint64(len(rows))
+				return tc.visit
+			})
+			if !errors.Is(err, tc.wantErr) || !input.closed {
+				t.Fatalf("scan error = %v, want %v; reader closed=%t", err, tc.wantErr, input.closed)
+			}
+			if err == nil && (visited != ordinal || consumed != sha256.Sum256(view.suffix[:len(frame)*10]) ||
+				remaining != sha256.Sum256(view.suffix[len(frame)*10:])) {
+				t.Fatalf("wrong consumed or remaining extent at ordinal %d", visited)
+			}
+		})
+	}
+}
+
+type preparedTestReader struct {
+	*bytes.Reader
+	closed bool
+	err    error
+}
+
+func (r *preparedTestReader) Close() error {
+	r.closed = true
+	return r.err
 }

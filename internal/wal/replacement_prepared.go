@@ -23,10 +23,11 @@ import (
 
 // Limit the work added to the writer fence by commits made during staging.
 const (
-	replacementDeltaBytes  = 8 << 20
-	replacementDeltaFrames = 64
+	replacementDeltaBytes  = store.MaxBatch + frameHeader
+	replacementDeltaFrames = 32
 	replacementCopyBytes   = 1 << 20
 	replacementWriteback   = 16 << 20
+	retainedPrefixBytes    = MaxTailBytes / 2
 )
 
 var ErrReplacementStale = errors.New("WAL checkpoint predecessor changed")
@@ -49,6 +50,7 @@ type PreparedReplacement struct {
 	sum         hash.Cloner
 	frames      []Frame
 	bounds      frameBounds
+	times       frameTimeIndex
 	buffer      []byte
 	writeback   int64
 	noWriteback bool
@@ -58,7 +60,18 @@ type PreparedReplacement struct {
 	selected    bool
 }
 
-func (l *Log) PrepareReplacement(ctx context.Context, a Authority, predecessor string) (_ *PreparedReplacement, err error) {
+func (l *Log) PrepareReplacement(ctx context.Context, a Authority, predecessor string) (*PreparedReplacement, error) {
+	return l.prepareReplacement(ctx, a, predecessor, false)
+}
+
+// PrepareActiveReplacement can reuse an already writable tail while the
+// backlog is growing. A bounded covered prefix may stay in the inode until
+// the next rebase. Captured views keep their own frame and posting ranges.
+func (l *Log) PrepareActiveReplacement(ctx context.Context, a Authority, predecessor string) (*PreparedReplacement, error) {
+	return l.prepareReplacement(ctx, a, predecessor, true)
+}
+
+func (l *Log) prepareReplacement(ctx context.Context, a Authority, predecessor string, active bool) (_ *PreparedReplacement, err error) {
 	l.mu.Lock()
 	if err := l.admissionError(); err != nil {
 		l.mu.Unlock()
@@ -91,6 +104,15 @@ func (l *Log) PrepareReplacement(ctx context.Context, a Authority, predecessor s
 			return nil, errors.New("replacement cutoff is not a committed frame boundary")
 		}
 	}
+	if active && selected.Version == 2 && a.CoveredOffset-selected.TailBase <= retainedPrefixBytes &&
+		p.source.CommittedEnd()-selected.TailBase < MaxTailBytes*3/4 {
+		p.a.Version, p.a.Tail, p.a.TailBase = selected.Version, selected.Tail, selected.TailBase
+		p.a.TailDevice, p.a.TailInode = selected.TailDevice, selected.TailInode
+		if err := p.prepareSuffix(ctx, prefixEnd, prefixDigest, prefixOrdinal); err != nil {
+			return nil, err
+		}
+		return p, nil
+	}
 	var nonce [stageIDSize]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
@@ -120,24 +142,28 @@ func (l *Log) PrepareReplacement(ctx context.Context, a Authority, predecessor s
 		}
 		p.events = &eventTailWriter{tail: p.reader.events}
 	}
-	p.sum = sha256.New().(hash.Cloner)
-	p.a.CommittedEnd, p.a.CommittedOrdinal = a.CoveredOffset, a.NextOrdinal
-	if err := p.extend(ctx, p.source, prefixEnd, prefixOrdinal); err != nil {
-		return nil, err
-	}
-	if prefixDigest != hex.EncodeToString(p.sum.Sum(nil)) {
-		return nil, errors.New("copied WAL suffix differs from verified suffix")
-	}
-	if err := p.extend(ctx, p.source, p.source.CommittedEnd(), p.source.NextOrdinal()); err != nil {
-		return nil, err
-	}
-	if err := p.sync(ctx); err != nil {
+	if err := p.prepareSuffix(ctx, prefixEnd, prefixDigest, prefixOrdinal); err != nil {
 		return nil, err
 	}
 	if err := l.dir.Sync(); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+func (p *PreparedReplacement) prepareSuffix(ctx context.Context, prefixEnd int64, prefixDigest string, prefixOrdinal uint64) error {
+	p.sum = sha256.New().(hash.Cloner)
+	p.a.CommittedEnd, p.a.CommittedOrdinal = p.a.CoveredOffset, p.a.NextOrdinal
+	if err := p.extend(ctx, p.source, prefixEnd, prefixOrdinal); err != nil {
+		return err
+	}
+	if prefixDigest != hex.EncodeToString(p.sum.Sum(nil)) {
+		return errors.New("replacement WAL suffix differs from verified suffix")
+	}
+	if err := p.extend(ctx, p.source, p.source.CommittedEnd(), p.source.NextOrdinal()); err != nil {
+		return err
+	}
+	return p.sync(ctx)
 }
 
 func (p *PreparedReplacement) extend(ctx context.Context, c *Capture, end int64, ordinal uint64) error {
@@ -152,7 +178,7 @@ func (p *PreparedReplacement) extend(ctx context.Context, c *Capture, end int64,
 		return ErrCapacity
 	}
 	if trace.IsEnabled() {
-		trace.Logf(ctx, "checkpoint.copy-suffix", "bytes=%d frames=%d committed=%d", end-start, j-i, ordinal)
+		trace.Logf(ctx, "checkpoint.copy-suffix", "bytes=%d frames=%d committed=%d reused_tail=%t", end-start, j-i, ordinal, p.writer == nil)
 	}
 	defer trace.StartRegion(ctx, "checkpoint.copy-suffix").End()
 	return c.withCaptureFile(func(input io.ReaderAt) error {
@@ -173,9 +199,11 @@ func (p *PreparedReplacement) extend(ctx context.Context, c *Capture, end int64,
 				prev = &p.frames[i-1]
 			}
 			p.bounds.add(frame, prev)
-			p.reader.times.add(frame, p.frames[:i])
-			p.reader.search.retain(frame.search)
-			p.reader.search.retainRequest(frame.requests)
+			p.times.add(frame, p.frames[:i])
+			if p.reader != nil {
+				p.reader.search.retain(frame.search)
+				p.reader.search.retainRequest(frame.requests)
+			}
 		}
 		p.a.CommittedEnd, p.a.CommittedOrdinal = end, ordinal
 		return nil
@@ -228,14 +256,16 @@ func (p *PreparedReplacement) copyFrames(ctx context.Context, input io.ReaderAt,
 			part = part[length:]
 			start, next = frame.End, frame.NextOrdinal
 		}
-		if err := writeAll(p.writer, chunk); err != nil {
-			return err
-		}
 		if err := writeAll(p.sum, chunk); err != nil {
 			return err
 		}
-		if err := p.startWriteback(start - p.a.CoveredOffset); err != nil {
-			return err
+		if p.writer != nil {
+			if err := writeAll(p.writer, chunk); err != nil {
+				return err
+			}
+			if err := p.startWriteback(start - p.a.CoveredOffset); err != nil {
+				return err
+			}
 		}
 		frames = frames[count:]
 	}
@@ -270,6 +300,10 @@ func (p *PreparedReplacement) startWriteback(end int64) error {
 }
 
 func (p *PreparedReplacement) sync(ctx context.Context) error {
+	if p.writer == nil {
+		// The selected writer has already synced every retrieved frame.
+		return nil
+	}
 	defer trace.StartRegion(ctx, "checkpoint.sync-suffix").End()
 	if err := p.writer.Sync(); err != nil {
 		return err
@@ -309,6 +343,15 @@ func (r *Replacement) SelectPrepared(ctx context.Context, p *PreparedReplacement
 	if p.events != nil {
 		p.events.tail.end = p.events.next
 	}
+	if p.writer == nil {
+		info, err := l.root.Lstat(p.a.Tail)
+		if err != nil {
+			return RetiredTail{}, err
+		}
+		if !info.Mode().IsRegular() || fileIdentity(info) != c.Identity() {
+			return RetiredTail{}, errors.New("selected WAL tail changed identity")
+		}
+	}
 	if p.predecessor.Version == 0 {
 		// Keep the guard allocation paired with the first authority
 		// publication. A refusal leaves the ordinary WAL selected.
@@ -328,6 +371,14 @@ func (r *Replacement) SelectPrepared(ctx context.Context, p *PreparedReplacement
 		beforePublish()
 	}
 	p.installed = true
+	if p.writer == nil {
+		l.mu.Lock()
+		l.authority, l.suffix = p.a, p.sum
+		l.frames, l.bounds, l.captures.times = p.frames, p.bounds, p.times
+		l.mu.Unlock()
+		return RetiredTail{Drained: noRetiredTail}, nil
+	}
+	p.reader.times = p.times
 	return l.publishTail(p.a, p.writer, p.reader, p.sum, p.frames, p.bounds)
 }
 
@@ -341,6 +392,9 @@ func (p *PreparedReplacement) CatchUp(ctx context.Context) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Release()) }()
+	if c.CommittedEnd() == p.a.CommittedEnd && c.NextOrdinal() == p.a.CommittedOrdinal {
+		return ctx.Err()
+	}
 	if err := p.extend(ctx, c, c.CommittedEnd(), c.NextOrdinal()); err != nil {
 		p.selected = true // A failed copy cannot be resumed.
 		return err
@@ -364,9 +418,12 @@ func (p *PreparedReplacement) captureDelta(bounded bool) (*Capture, error) {
 		l.committed.end < p.a.CommittedEnd || l.committed.nextOrdinal < p.a.CommittedOrdinal {
 		return nil, ErrReplacementStale
 	}
-	if bounded && (l.committed.end-p.a.CommittedEnd > replacementDeltaBytes ||
-		len(l.frames)-sort.Search(len(l.frames), func(i int) bool { return l.frames[i].End > p.a.CommittedEnd }) > replacementDeltaFrames) {
-		return nil, ErrReplacementDelta
+	if bounded {
+		bytes := l.committed.end - p.a.CommittedEnd
+		frames := len(l.frames) - sort.Search(len(l.frames), func(i int) bool { return l.frames[i].End > p.a.CommittedEnd })
+		if bytes > replacementDeltaBytes || frames > replacementDeltaFrames {
+			return nil, fmt.Errorf("%w: %d bytes in %d frames", ErrReplacementDelta, bytes, frames)
+		}
 	}
 	return l.captureLocked(), nil
 }

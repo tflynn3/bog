@@ -91,7 +91,7 @@ func (s *retained) observeCompaction(r *http.Request, action string, cutoff uint
 		case s.running || s.stopping.Load():
 			return status, http.StatusServiceUnavailable, errCompactionUnavailable
 		default:
-			s.running, s.failed, s.pending, s.requested = true, nil, compactionJob{cutoff, manualPublicationDelay}, cutoff
+			s.running, s.failed, s.pending, s.requested = true, nil, compactionJob{cutoff: cutoff, delay: manualPublicationDelay}, cutoff
 			s.signalMaintenance()
 		}
 	} else if !s.running && cutoff > s.current.Boundary.NextOrdinal && s.failed != nil {

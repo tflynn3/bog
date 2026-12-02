@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"runtime/trace"
 	"sync"
 	"syscall"
 	"time"
@@ -38,9 +39,11 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 	}
 	deadline := time.Now().Add(time.Second)
 	var retry *time.Timer
+	var wait *trace.Region
 	defer func() {
 		if retry != nil {
 			retry.Stop()
+			wait.End()
 		}
 	}()
 	for {
@@ -70,6 +73,7 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 		s.signalMaintenance()
 		if retry == nil {
 			retry = time.NewTimer(time.Until(deadline))
+			wait = trace.StartRegion(ctx, "checkpoint.capacity-wait")
 		}
 		select {
 		case <-progress:

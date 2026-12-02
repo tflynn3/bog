@@ -80,6 +80,7 @@ func additionalPosition(p history.Position, offset uint64) history.Position {
 }
 
 func (v *retainedView) mergedPage(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (httpapi.PageResult, error) {
+	req.LastPositionOnly = false // The merge can stop at any member row.
 	a, err := v.original.localPage(ctx, req, after, work)
 	if err != nil {
 		return httpapi.PageResult{}, err

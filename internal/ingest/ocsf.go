@@ -52,6 +52,10 @@ func NormalizeIP(value string) string {
 	if err != nil {
 		return ""
 	}
+	// ParseAddr rejects leading zeros and other noncanonical IPv4 forms.
+	if addr.Is4() {
+		return value
+	}
 	var buf [45]byte
 	canonical := addr.AppendTo(buf[:0])
 	if string(canonical) == value {

@@ -103,7 +103,7 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 		return
 	}
 	defer resources.releaseSharedCapture()
-	req := PageRequest{Filter: params.filter, Limit: params.limit}
+	req := PageRequest{Filter: params.filter, Limit: params.limit, LastPositionOnly: true, EncodedBytes: a.maxResponseBytes}
 	defer func() {
 		if req.Capture != "" {
 			a.captures.releaseTransient(req.Capture)
@@ -117,6 +117,25 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 			// Take ownership before inspecting rows or charging encoding work.
 			if req.Capture == "" {
 				req.Capture = result.Capture
+			}
+			if result.Encoded != nil {
+				if response.size != 0 || len(result.Rows) != 0 || result.More ||
+					result.EncodedCount < 1 || result.EncodedCount > req.Limit || len(result.Encoded) == 0 ||
+					len(result.Encoded) > req.EncodedBytes {
+					return errPageSourceContract
+				}
+				wire := result.Encoded
+				if err := response.reserved.grow(uint64(cap(wire))); err != nil {
+					// The aggregate budget may fit the canonical body
+					// but have no room for the retained input slack.
+					if err := response.reserved.grow(uint64(len(wire))); err != nil {
+						return err
+					}
+					wire = append(make([]byte, 0, len(wire)), wire...)
+				}
+				response.rows = append(response.rows, wire)
+				response.size = len(wire)
+				return nil
 			}
 			if len(result.Rows) > req.Limit {
 				return errPageSourceContract
@@ -132,6 +151,7 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 				}
 				req.After = PagePosition(strings.Clone(string(result.Rows[n-1].Position)))
 				req.Limit -= n
+				req.EncodedBytes = 0
 			}
 			return nil
 		})

@@ -10,7 +10,6 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
-	"slices"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -193,6 +192,7 @@ func (w *eventTailWriter) index(f *Frame, payload []byte, rows []store.Row) erro
 	if err != nil {
 		return err
 	}
+	ingest.SortPostings(w.rows)
 	return w.write(f, w.rows)
 }
 
@@ -243,17 +243,10 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 			return nil, 0, errPreparedPostingsLimit
 		}
 		ordinal++
-		if ordinal == 64 && limit > 0 && len(postings) >= 32 {
-			// Use observed projection density to size speculative scratch.
-			// Sparse and owner-indexed frames keep incremental allocation.
-			estimate := min(limit, len(postings)*int(count)/int(ordinal))
-			postings = slices.Grow(postings, estimate-len(postings))
-		}
 	}
 	if ordinal != count {
 		return postings, 0, errors.New("event index frame ordinal mismatch")
 	}
-	ingest.SortPostings(postings)
 	return postings, rowBytes, nil
 }
 

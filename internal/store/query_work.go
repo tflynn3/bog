@@ -30,6 +30,12 @@ func NewQueryWork(ctx context.Context, units uint64) *QueryWork {
 	return &QueryWork{ctx: ctx, remaining: units}
 }
 
+// CanCharge reports whether enough work remains to try an optional path.
+// Charge still checks cancellation and accounts for the work performed.
+func (w *QueryWork) CanCharge(units uint64) bool {
+	return w == nil || w.remaining >= units
+}
+
 // Charge checks cancellation first, then reserves units before doing work.
 // Multiple charges can be reserved together without overflowing their sum.
 func (w *QueryWork) Charge(units ...uint64) error {

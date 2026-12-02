@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/trace"
 	"sort"
 )
 
@@ -67,6 +68,10 @@ func copySuffixPostings(ctx context.Context, frames []Frame, source *captureLeas
 	if source.events == nil || end > source.eventEnd {
 		return errors.New("committed suffix postings exceed the captured spool")
 	}
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "checkpoint.copy-postings", "bytes=%d", end-start)
+	}
+	defer trace.StartRegion(ctx, "checkpoint.copy-postings").End()
 	dst := &eventTailOffset{file: events.tail.file, next: events.next}
 	for pos := start; pos < end; {
 		if err := ctx.Err(); err != nil {

@@ -45,12 +45,22 @@ type PageFilter struct {
 }
 
 type PageRequest struct {
-	Filter    PageFilter
-	Limit     int
-	Snapshot  bool
-	Capture   string       // empty on the initial call, set to reuse a view
-	After     PagePosition // exclusive, empty at the beginning
-	ScanBytes uint64       // reservation passed to the source by the issuing API
+	Filter   PageFilter
+	Limit    int
+	Snapshot bool
+	// LastPositionOnly allows the source to omit intermediate row positions
+	// for a query that will never issue a cursor.
+	LastPositionOnly bool
+	// EncodedBytes permits a source to return a complete ordinary query
+	// response, if it can prove it fits and has no continuation.
+	EncodedBytes int
+	Capture      string       // empty on the initial call, set to reuse a view
+	After        PagePosition // exclusive, empty at the beginning
+	ScanBytes    uint64       // reservation passed to the source by the issuing API
+	// GrowScan may increase the total reservation if the pinned view needs
+	// more bytes than the preflight estimate. Call synchronously before
+	// allocating scan buffers. Admission still uses the API's shared budget.
+	GrowScan func(total uint64) error
 }
 
 // PagePosition identifies an emitted row within its capture, in timestamp
@@ -67,4 +77,9 @@ type PageResult struct {
 	Rows      []PageRow
 	More      bool      // a further match exists after the last returned row
 	ExpiresAt time.Time // optional on acquisition; HTTP caps it at 15 minutes
+	// Encoded is optional canonical NDJSON, exclusive with Rows and More.
+	// The source charges scan memory through return. HTTP then retains the
+	// same backing under its response reservation through delivery.
+	Encoded      []byte
+	EncodedCount int
 }

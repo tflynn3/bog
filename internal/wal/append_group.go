@@ -63,10 +63,21 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		}
 	}
 	synced := make(chan walGroupIO, 1)
+	var walWritten, recordWritten chan struct{}
+	if l.root != nil {
+		walWritten, recordWritten = make(chan struct{}), make(chan struct{})
+	}
 	go func() {
-		if err := writeGroupFrames(l.f, group); err != nil {
+		err := writeGroupFrames(l.f, group)
+		if walWritten != nil {
+			close(walWritten)
+		}
+		if err != nil {
 			synced <- walGroupIO{"wal_write", err}
 			return
+		}
+		if recordWritten != nil {
+			<-recordWritten
 		}
 		synced <- walGroupIO{"wal_sync", l.syncGroupWAL()}
 	}()
@@ -87,7 +98,7 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		// marker while admitted requests finish their indexes and while
 		// the WAL flushes. All three must succeed before selection.
 		staged = make(chan groupRecord, 1)
-		go func(a Authority) { staged <- l.stageGroupRecord(a, next) }(a)
+		go func(a Authority) { staged <- l.stageGroupRecord(a, next, recordWritten, walWritten) }(a)
 	}
 	abort := func(cause error) error {
 		if result := <-synced; result.err != nil {
@@ -269,7 +280,7 @@ func (l *Log) syncGroupWAL() error {
 	return l.f.Sync()
 }
 
-func (l *Log) stageGroupRecord(a Authority, offset int64) groupRecord {
+func (l *Log) stageGroupRecord(a Authority, offset int64, written chan<- struct{}, walWritten <-chan struct{}) groupRecord {
 	target := markerName
 	marker := commitMarker(offset)
 	data := marker[:]
@@ -277,14 +288,22 @@ func (l *Log) stageGroupRecord(a Authority, offset int64) groupRecord {
 		var err error
 		data, err = encodeAuthority(a)
 		if err != nil {
+			close(written)
 			return groupRecord{walGroupIO: walGroupIO{"authority_preparation", err}}
 		}
 		target = AuthorityName
 	}
-	stage := trace.StartRegion(context.Background(), "wal.authority-stage")
-	name, stageErr := l.writeStaged(markerStagePrefix, data)
-	stage.End()
-	return groupRecord{name, target, walGroupIO{"marker_preparation", stageErr}}
+	defer trace.StartRegion(context.Background(), "wal.authority-stage").End()
+	name, f, err := l.prepareStaged(markerStagePrefix, data)
+	close(written)
+	if err == nil {
+		// Finish both writes before either sync begins so the filesystem
+		// can make them durable in one journal transaction. The staged
+		// record remains private until both syncs succeed.
+		<-walWritten
+		name, err = l.syncStaged(name, f)
+	}
+	return groupRecord{name, target, walGroupIO{"marker_preparation", err}}
 }
 
 // Recovery ignores the staged name. Rename only after both syncs complete,

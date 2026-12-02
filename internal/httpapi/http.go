@@ -220,8 +220,13 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	if r.ContentLength >= 0 {
 		limit = min(limit, r.ContentLength+1)
 	}
+	validated, canAppendValidated := a.wal.(store.ValidatedBatchAppender)
+	reuseBody := canAppendValidated && r.ContentLength >= 0 && validatePolicy == nil
 	reserved := queryReservation{budget: a.ingestBytes}
 	charge := uint64(limit)
+	if reuseBody {
+		charge = uint64(store.BatchBufferCapacity(int(limit)))
+	}
 	if validatePolicy != nil {
 		// Account for request backing, decoded rows and policy line slices,
 		// and the WAL's validation pass while the request is still live.
@@ -232,7 +237,16 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		return
 	}
 	defer reserved.release()
-	b, err := readIngestBody(r.Body, limit, r.ContentLength >= 0)
+	var buffer []byte
+	if r.ContentLength >= 0 {
+		if reuseBody {
+			buffer = store.TakeBatchBuffer(int(limit))
+			defer store.PutBatchBuffer(buffer)
+		} else {
+			buffer = make([]byte, limit)
+		}
+	}
+	b, err := readIngestBody(r.Body, limit, buffer)
 	if len(b) > store.MaxBatch {
 		http.Error(w, "batch too large", http.StatusRequestEntityTooLarge)
 		return
@@ -241,11 +255,10 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		http.Error(w, "incomplete body", http.StatusBadRequest)
 		return
 	}
-	validated, canAppendValidated := a.wal.(store.ValidatedBatchAppender)
 	var batch store.ValidatedBatch
 	var rows []store.Row
 	if canAppendValidated {
-		batch, err = store.DecodeOwnedValidatedBatch(b)
+		batch, err = store.DecodeBorrowedValidatedBatch(b)
 		if validatePolicy != nil {
 			rows = batch.Rows()
 		}
@@ -284,11 +297,10 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func readIngestBody(body io.Reader, limit int64, sized bool) ([]byte, error) {
-	if !sized {
+func readIngestBody(body io.Reader, limit int64, b []byte) ([]byte, error) {
+	if b == nil {
 		return io.ReadAll(io.LimitReader(body, limit))
 	}
-	b := make([]byte, limit)
 	read := 0
 	for read < len(b) {
 		n, err := body.Read(b[read:])

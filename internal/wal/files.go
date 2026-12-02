@@ -61,14 +61,25 @@ func removeStage(root *os.Root, name string) error {
 
 // writeStaged closes and syncs a new file before its name can be installed.
 func (l *Log) writeStaged(prefix string, data []byte) (string, error) {
+	name, f, err := l.prepareStaged(prefix, data)
+	if err != nil {
+		return "", err
+	}
+	return l.syncStaged(name, f)
+}
+
+func (l *Log) prepareStaged(prefix string, data []byte) (string, *os.File, error) {
 	var id [stageIDSize]byte
 	if _, err := rand.Read(id[:]); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	name := prefix + hex.EncodeToString(id[:])
 	f, err := openRegular(l.dir, name, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
 	if err != nil {
-		return "", err
+		if pathErr, ok := err.(*os.PathError); !ok || pathErr.Op != "openat" {
+			err = errors.Join(err, l.removeStage(name))
+		}
+		return "", nil, err
 	}
 	// Apply the final mode to the new inode even under a restrictive umask.
 	// Existing authoritative files never go through this path.
@@ -76,9 +87,14 @@ func (l *Log) writeStaged(prefix string, data []byte) (string, error) {
 	if err == nil {
 		err = writeAll(f, data)
 	}
-	if err == nil {
-		err = f.Sync()
+	if err != nil {
+		return "", nil, errors.Join(err, f.Close(), l.removeStage(name))
 	}
+	return name, f, nil
+}
+
+func (l *Log) syncStaged(name string, f *os.File) (string, error) {
+	err := f.Sync()
 	if err = errors.Join(err, f.Close()); err != nil {
 		return "", errors.Join(err, l.removeStage(name))
 	}

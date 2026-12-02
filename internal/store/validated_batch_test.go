@@ -54,6 +54,54 @@ func TestValidatedBatchOwnsPayloadAndRows(t *testing.T) {
 	}
 }
 
+func TestBorrowedBatchRowsSurviveBufferReuse(t *testing.T) {
+	const record = `{"ts":"2026-01-02T00:00:00Z","line":"borrowed \"line\""}`
+	const count = 1500
+	payload := TakeBatchBuffer(count * (len(record) + 1))
+	for offset := 0; offset < len(payload); offset += len(record) + 1 {
+		copy(payload[offset:], record+"\n")
+	}
+	batch, err := DecodeBorrowedValidatedBatch(payload)
+	if err != nil {
+		PutBatchBuffer(payload)
+		t.Fatal(err)
+	}
+	_, rows := batch.Borrow()
+	clear(payload)
+	PutBatchBuffer(payload)
+	want := Row{TS: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), Line: "borrowed \"line\""}
+	if len(rows) != count || slices.ContainsFunc(rows, func(row Row) bool { return row != want }) {
+		t.Fatal("reusing the request body changed its decoded rows")
+	}
+}
+
+func TestBatchClockMatchesTimestampValidation(t *testing.T) {
+	var clock batchClock
+	for _, ts := range []string{
+		"2026-01-02T00:00:00Z",
+		"2026-01-02T00:00:00.000Z",
+		"2026-01-02T00:00:00.000000001Z",
+		"2026-01-02T00:00:00.9Z",
+		"2026-01-02T00:00:00.Z",
+		"2026-01-02T00:00:00.0010000000Z",
+		"2026-01-02T00:00:00,12Z",
+		"2026-01-02T00:00:00.01xZ",
+		"2026-01-02T00:00:00.123456789-23:59",
+		"2026-01-02T00:00:00.001+24:00",
+		"9999-12-31T23:59:59.999999998Z",
+		"9999-12-31T23:59:59.999999999Z",
+		"0001-01-01T00:00:00.001Z",
+		"0001-01-01T00:00:00Z",
+		"2026-01-02T00:00:00.000123Z",
+	} {
+		want, wantErr := checkedTime(ts)
+		got, err := clock.parse(ts)
+		if got != want || (wantErr == nil) != (err == nil) {
+			t.Errorf("parse(%q) = %v, %v, want %v, %v", ts, got, err, want, wantErr)
+		}
+	}
+}
+
 func TestIngestDecodeKeepsReplayCompatibility(t *testing.T) {
 	const input = "\n" + `{"ts":"2026-01-02T00:00:00Z","line":"\uD803"}`
 	if _, err := DecodeValidatedBatch([]byte(input)); err == nil || err.Error() != "line 2: unpaired Unicode surrogate escape" {

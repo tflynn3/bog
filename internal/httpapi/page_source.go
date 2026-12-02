@@ -79,7 +79,8 @@ type PageResult struct {
 	ExpiresAt time.Time // optional on acquisition; HTTP caps it at 15 minutes
 	// Encoded is optional canonical NDJSON, exclusive with Rows and More.
 	// The source charges scan memory through return. HTTP then retains the
-	// same backing under its response reservation through delivery.
+	// same backing under its response reservation through delivery. When
+	// Capture is set, the source keeps Encoded valid until Release.
 	Encoded      []byte
 	EncodedCount int
 }

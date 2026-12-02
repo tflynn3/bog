@@ -856,6 +856,18 @@ func TestEncodedQueryPageUsesWholeCapturedFrame(t *testing.T) {
 	if !bytes.Equal(page.Encoded, expected.Bytes()) || page.EncodedCount != len(tail) || page.More || len(page.Rows) != 0 {
 		t.Fatalf("whole-frame page = %d bytes, %d encoded rows, %d decoded rows, more=%t", len(page.Encoded), page.EncodedCount, len(page.Rows), page.More)
 	}
+	// The in-flight response keeps its verified buffer through cutover and
+	// a later request that also acquires a reusable buffer.
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(len(first) + len(tail))}))
+	later := appendRows(len(first) + len(tail))
+	laterReq := req
+	laterReq.Filter.Start, laterReq.Filter.End = later[0].TS, later[len(later)-1].TS.Add(time.Millisecond)
+	newPage, err := s.Page(ctx, laterReq, nil)
+	requireCheckpointOK(t, err)
+	requireCheckpointOK(t, s.Release(newPage.Capture))
+	if newPage.EncodedCount != len(later) || !bytes.Equal(page.Encoded, expected.Bytes()) {
+		t.Fatal("new WAL capture changed the in-flight encoded response")
+	}
 	req.Filter.Start = first[0].TS
 	mixed, err := s.Page(ctx, req, nil)
 	requireCheckpointOK(t, err)

@@ -15,6 +15,7 @@ import (
 
 // ReadWholeFrame returns verified NDJSON when exactly one sorted frame
 // intersects the requested range and every row in it fits the request.
+// The caller returns a successful result to store.PutBatchBuffer after use.
 func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxRows, maxBytes int,
 	work *store.QueryWork,
 ) (data []byte, count int, err error) {
@@ -45,6 +46,7 @@ func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxR
 	if err = work.Charge(uint64((size+4095)/4096), uint64(count)); err != nil {
 		return nil, 0, err
 	}
+	data = store.TakeBatchBuffer(int(size) - frameHeader)
 	err = c.withCaptureFile(func(input io.ReaderAt) error {
 		var header [frameHeader]byte
 		if err := ctx.Err(); err != nil {
@@ -58,7 +60,11 @@ func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxR
 		}
 		return nil
 	})
-	return data, count, err
+	if err != nil {
+		store.PutBatchBuffer(data)
+		return nil, 0, err
+	}
+	return data, count, nil
 }
 
 // A small number of monotone runs keeps in-order intake and interleaved

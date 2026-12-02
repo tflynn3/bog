@@ -1,9 +1,13 @@
 package wal
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -11,6 +15,63 @@ import (
 
 	"bog/internal/store"
 )
+
+type beforeSyncFile struct {
+	file
+	check func() error
+}
+
+func (f beforeSyncFile) Sync() error { return errors.Join(f.check(), f.file.Sync()) }
+
+func TestGroupWritesSelectorBeforeSync(t *testing.T) {
+	dir := t.TempDir()
+	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	batch, err := store.DecodeValidatedBatch([]byte(`{"ts":"2026-01-02T00:00:00Z","line":"in group"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := commitMarker(l.offset)
+	next := commitMarker(l.offset + frameHeader + int64(len(batch.Payload())))
+	syncs := 0
+	// Preserve the original descriptor for close, including explicit unlock.
+	f := l.f
+	defer func() { l.f = f }()
+	l.f = beforeSyncFile{f, func() error {
+		syncs++
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		staged := 0
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), markerStagePrefix) {
+				data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(data, next[:]) {
+					return errors.New("staged selector is incomplete during WAL sync")
+				}
+				staged++
+			}
+		}
+		current, err := os.ReadFile(filepath.Join(dir, markerName))
+		if err != nil {
+			return err
+		}
+		if staged != 1 || !bytes.Equal(current, previous[:]) {
+			return fmt.Errorf("staged selectors = %d, current = %x during WAL sync", staged, current)
+		}
+		return nil
+	}}
+	if err := l.AppendValidated(batch); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := os.ReadFile(filepath.Join(dir, markerName))
+	if err != nil || !bytes.Equal(selected, next[:]) || syncs != 1 {
+		t.Fatalf("selected=%x, error=%v, WAL syncs=%d", selected, err, syncs)
+	}
+}
 
 func TestCoalescingCollectsPeersWithoutIOFence(t *testing.T) {
 	for _, tc := range []struct {

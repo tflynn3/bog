@@ -115,10 +115,12 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 	if len(data) > MaxBatch {
 		return errBatchTooLarge
 	}
-	if !ingest && !utf8.Valid(data) {
+	validUTF8 := utf8.Valid(data)
+	if !ingest && !validUTF8 {
 		return errors.New("invalid UTF-8")
 	}
 	seen := false
+	var clock batchClock
 	var text strings.Builder
 	var arena *strings.Builder
 	if len(data) >= DecodedLineSlack {
@@ -127,13 +129,13 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 	for number := 1; len(data) > 0; number++ {
 		line, rest, _ := bytes.Cut(data, []byte{'\n'})
 		data = rest
-		if ingest && !utf8.Valid(line) {
+		if !validUTF8 && !utf8.Valid(line) {
 			return fmt.Errorf("line %d: invalid UTF-8", number)
 		}
-		if len(bytes.TrimSpace(line)) == 0 {
+		if len(line) == 0 || line[0] != '{' && len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		row, err := decodeRow(line, ingest, arena)
+		row, err := decodeRow(line, ingest, arena, &clock)
 		if err != nil {
 			if ingest {
 				return fmt.Errorf("line %d: %w", number, err)
@@ -151,11 +153,13 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 	return nil
 }
 
-func decodeRow(line []byte, ingest bool, arena *strings.Builder) (Row, error) {
-	ts, text, ok := compactRow(line, arena)
-	if !ok {
-		ts, text, ok = fastRow(line, arena)
+func decodeRow(line []byte, ingest bool, arena *strings.Builder, clock *batchClock) (Row, error) {
+	stamp, text, ok := compactRow(line, arena)
+	if ok {
+		t, err := clock.parse(string(stamp))
+		return Row{t, text}, err
 	}
+	ts, text, ok := fastRow(line, arena)
 	if !ok {
 		var err error
 		ts, text, err = decodeJSONRow(line, ingest)
@@ -163,7 +167,7 @@ func decodeRow(line []byte, ingest bool, arena *strings.Builder) (Row, error) {
 			return Row{}, err
 		}
 	}
-	t, err := checkedTime(ts)
+	t, err := clock.parse(ts)
 	if err != nil {
 		return Row{}, err
 	}
@@ -172,19 +176,19 @@ func decodeRow(line []byte, ingest bool, arena *strings.Builder) (Row, error) {
 
 // compactRow handles the usual wire form without decoding or allocating the
 // field names. Whitespace and other field orders use the general parser.
-func compactRow(row []byte, arena *strings.Builder) (ts, line string, ok bool) {
+func compactRow(row []byte, arena *strings.Builder) (ts []byte, line string, ok bool) {
 	fields, ok := bytes.CutPrefix(row, []byte(`{"ts":"`))
 	if !ok || !bytes.HasSuffix(fields, []byte(`"}`)) {
-		return "", "", false
+		return nil, "", false
 	}
 	stamp, raw, ok := bytes.Cut(fields, []byte(`","line":`))
 	if !ok || len(raw) < 3 || raw[0] != '"' {
-		return "", "", false
+		return nil, "", false
 	}
 	// Leave escaped timestamps and malformed JSON to the general decoder.
 	for _, c := range stamp[jsonPlainPrefix(stamp):] {
 		if c == '"' || c == '\\' || c < ' ' {
-			return "", "", false
+			return nil, "", false
 		}
 	}
 	raw = raw[:len(raw)-1]
@@ -195,13 +199,50 @@ func compactRow(row []byte, arena *strings.Builder) (ts, line string, ok bool) {
 				var scratch [256]byte
 				text, err := jsontext.AppendUnquote(scratch[:0], raw)
 				if err != nil {
-					return "", "", false
+					return nil, "", false
 				}
-				return string(stamp), batchLine(arena, text), true
+				return stamp, batchLine(arena, text), true
 			}
 		}
 	}
-	return string(stamp), batchLine(arena, value), true
+	return stamp, batchLine(arena, value), true
+}
+
+// Rows in one batch frequently share a UTC calendar second. Validate the
+// full timestamp on a miss and parse only the fractional digits on a hit.
+type batchClock struct {
+	date   [19]byte
+	second time.Time
+}
+
+var fractionNanos = [...]int{0, 100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10, 1}
+
+func (c *batchClock) parse(ts string) (time.Time, error) {
+	if len(ts) >= 20 && len(ts) <= 30 && ts[len(ts)-1] == 'Z' {
+		if ts[:19] == string(c.date[:]) {
+			if len(ts) == 20 {
+				return c.second, nil
+			}
+			fraction := ts[20 : len(ts)-1]
+			if ts[19] == '.' && len(fraction) > 0 && digits(fraction) {
+				nanos := 0
+				for i := range len(fraction) {
+					nanos = nanos*10 + int(fraction[i]-'0')
+				}
+				t := c.second.Add(time.Duration(nanos * fractionNanos[len(fraction)]))
+				if !t.Equal(latestQueryEnd) {
+					return t, nil
+				}
+			}
+		}
+		t, err := checkedTime(ts)
+		if err == nil {
+			copy(c.date[:], ts)
+			c.second = t.Truncate(time.Second)
+		}
+		return t, err
+	}
+	return checkedTime(ts)
 }
 
 // Share allocation among short lines from one batch. Full chunks remain

@@ -440,7 +440,7 @@ func (s eventSegmentSource) ReadAt(b []byte, off int64) (n int, err error) {
 type eventLineReader struct {
 	source  segmentSource
 	cursor  checkpoint.BlockCursor
-	scratch checkpoint.BlockScratch
+	scratch *checkpoint.BlockScratch
 }
 
 func (s eventSegmentSource) load(p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
@@ -450,9 +450,11 @@ func (s eventSegmentSource) load(p ingest.Posting, work *store.QueryWork, scratc
 }
 
 func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (store.Row, error) {
-	if r.source.seg == nil {
-		r.scratch = checkpoint.NewIndexedBlockScratch(work)
+	if r.scratch == nil {
+		scratch := checkpoint.NewIndexedBlockScratch(work)
+		r.scratch = &scratch
 	}
+	r.scratch.Work = work
 	if r.source.seg == s.seg && s.seg.block.Info.DictionaryRows != 0 {
 		offset, skip := r.cursor.Position().Coordinates()
 		if offset == p.Offset && skip <= p.Aux {
@@ -460,16 +462,16 @@ func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *sto
 				return store.Row{}, err
 			}
 			for ; skip < p.Aux; skip++ {
-				if _, err := r.cursor.Next(&r.scratch); err != nil {
+				if _, err := r.cursor.Next(r.scratch); err != nil {
 					return store.Row{}, err
 				}
 			}
-			return readEventLine(s.seg.name, &r.cursor, p, work, &r.scratch)
+			return readEventLine(s.seg.name, &r.cursor, p, work, r.scratch)
 		}
 	}
 	r.source = segmentSource{seg: s.seg, dir: s.dir}
 	r.cursor = s.seg.block.Cursor(&r.source, s.seg.block.PositionAt(p.Offset, p.Aux))
-	return readEventLine(s.seg.name, &r.cursor, p, work, &r.scratch)
+	return readEventLine(s.seg.name, &r.cursor, p, work, r.scratch)
 }
 
 func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
@@ -526,7 +528,7 @@ func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, w
 		source := eventSegmentSource{seg: s, dir: g.dir, events: events}
 		run := ingest.EventRun{Reader: source, Base: int64(eventHeaderSize), Count: events.count,
 			Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
-				return scratch.raw.load(source, p, work)
+				return scratch.raw.loadExact(source, p, work)
 			},
 		}
 		if events.projection.postings != 0 {

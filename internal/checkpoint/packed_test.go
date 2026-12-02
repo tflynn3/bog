@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,32 @@ import (
 	"bog/internal/store"
 	"github.com/klauspost/compress/zstd"
 )
+
+func TestPackedDecimalDigits(t *testing.T) {
+	check := func(value uint64) {
+		t.Helper()
+		want := len(strconv.FormatUint(value, 10))
+		if got := decimalDigits(value); got != want {
+			t.Fatalf("decimalDigits(%d) = %d, want %d", value, got, want)
+		}
+	}
+	check(0)
+	check(^uint64(0))
+	for power := uint64(1); ; power *= 10 {
+		check(power - 1)
+		check(power)
+		check(power + 1)
+		if power > ^uint64(0)/10 {
+			break
+		}
+	}
+	for bit := range 64 {
+		power := uint64(1) << bit
+		check(power - 1)
+		check(power)
+		check(power + 1)
+	}
+}
 
 func packedTestRows(n int) []BlockRow {
 	rows := make([]BlockRow, n)

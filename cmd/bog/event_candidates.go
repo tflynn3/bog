@@ -26,8 +26,8 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		return nil
 	}
 	key := req.Filter.IndexKey()
-	var scratch history.EventCandidateScratch
-	defer scratch.Close()
+	scratch := history.AcquireEventCandidateScratch()
+	defer scratch.Release()
 	var runs eventHeap
 	addView := func(view *retainedView, offset uint64) error {
 		add := func(run ingest.EventRun) error {
@@ -44,7 +44,7 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		if err := view.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, add); err != nil {
 			return err
 		}
-		return view.reader.EventCandidateRuns(ctx, req.Start, req.End, work, &scratch, add)
+		return view.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
 	}
 	if original := c.view.original; original != nil {
 		if err := addView(original, 0); err != nil {

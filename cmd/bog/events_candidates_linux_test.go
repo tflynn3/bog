@@ -107,3 +107,39 @@ func TestEventCandidatesRebuildPreviousCompactFormat(t *testing.T) {
 		t.Fatal("the verified raw segment did not reproduce the address sidecar")
 	}
 }
+
+func TestWarmExactEventRechecksPackedSegment(t *testing.T) {
+	dir := t.TempDir()
+	s, h := eventServer(t, dir, 8<<20)
+	rows := make([]store.Row, 1200)
+	for i := range rows {
+		rows[i] = store.Row{TS: eventEpoch.Add(time.Duration(i) * time.Millisecond),
+			Line: fmt.Sprintf(`type=USER_CMD msg=audit(1767312000.000:%d): auid=%d msg='cmd="stat /srv/%d" addr=10.0.%d.%d res=success'`, i, i, i, i/256, i%256)}
+	}
+	if w := eventRequest(t, h, http.MethodPost, "/ingest", rows...); w.Code != http.StatusNoContent {
+		t.Fatalf("ingest = %d %q", w.Code, w.Body)
+	}
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(rows))}))
+	manifest := selectedCheckpointManifest(t, s)
+	if len(manifest.Segments) != 1 || s.current.PackedRows != uint64(len(rows)) {
+		t.Fatalf("expected one packed segment, got %d segments and %d packed rows", len(manifest.Segments), s.current.PackedRows)
+	}
+	const lookup = "/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:00:02Z" +
+		"&class_uid=1007&src_endpoint.ip=10.0.2.1&process.cmd_line=stat+%2Fsrv%2F513"
+	t.Run("warm", func(t *testing.T) {
+		for worker := range 2 {
+			t.Run(fmt.Sprint(worker), func(t *testing.T) {
+				t.Parallel()
+				for range 2 {
+					requireEvents(t, eventRequest(t, h, http.MethodGet, lookup), rows[513])
+				}
+			})
+		}
+	})
+	name := filepath.Join(dir, manifest.Segments[0].Name)
+	requireCheckpointOK(t, os.Rename(name, name+".hidden"))
+	defer func() { requireCheckpointOK(t, os.Rename(name+".hidden", name)) }()
+	if w := eventRequest(t, h, http.MethodGet, lookup); w.Code != http.StatusInternalServerError {
+		t.Fatalf("lookup with missing segment = %d %q", w.Code, w.Body)
+	}
+}

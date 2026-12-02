@@ -220,3 +220,69 @@ func TestProjectedAddressMissSkipsUnrelatedTypedPages(t *testing.T) {
 		t.Fatal("an unrelated address must be rejected by the posting references alone")
 	}
 }
+
+func TestEventCandidateScratchReuseAcrossSegments(t *testing.T) {
+	const count = 2*projectedPageRows + 47
+	address := func(i int) string { return fmt.Sprintf("10.0.%d.%d", i/256, i%256) }
+	blocks := make([][]checkpoint.BlockRow, 2)
+	for segment := range blocks {
+		for i := range count {
+			ordinal := segment*count + i
+			line := fmt.Sprintf(`type=USER_CMD cmd="stat /srv/%d" addr=%s res=success`, ordinal, address(i))
+			blocks[segment] = append(blocks[segment], row(epoch.Add(time.Duration(ordinal)*time.Millisecond), uint64(ordinal), line))
+		}
+	}
+	dir, _ := segmentFixture(t, blocks)
+	catalog := NewEventCatalog(nil)
+	cleanup(t, catalog.Close)
+	_, err := catalog.Replace(t.Context(), dir)
+	requireOK(t, err)
+	reader, err := catalog.AcquireCurrent()
+	requireOK(t, err)
+	cleanup(t, reader.Close)
+	for worker := range 4 {
+		t.Run(fmt.Sprint(worker), func(t *testing.T) {
+			t.Parallel()
+			for _, index := range []int{count - 5 - worker, 17 + worker, projectedPageRows + 71 + worker, 3 + worker} {
+				func() {
+					scratch := AcquireEventCandidateScratch()
+					defer scratch.Release()
+					ctx := t.Context()
+					work := store.NewQueryWork(ctx, 1<<20)
+					filter := ingest.OCSFFilter{
+						EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity},
+						SourceIP:    address(index),
+					}
+					end := epoch.Add(time.Minute)
+					var segment int
+					err := reader.EventCandidateRuns(ctx, epoch, end, work, scratch, func(run ingest.EventRun) error {
+						cursor, err := run.Candidates(ctx, filter.IndexKey(), epoch, end, work)
+						requireOK(t, err)
+						p, ok, err := cursor.Next()
+						requireOK(t, err)
+						want := blocks[segment][index]
+						if !ok || p.Ordinal != want.Ordinal {
+							t.Fatalf("posting = %+v, present = %t, want ordinal %d", p, ok, want.Ordinal)
+						}
+						event, err := run.Project(p, work)
+						requireOK(t, err)
+						if !filter.Matches(event) || event.CommandLine != fmt.Sprintf("stat /srv/%d", want.Ordinal) {
+							t.Fatalf("projection = %+v for ordinal %d", event, want.Ordinal)
+						}
+						raw, err := run.Load(p, work)
+						requireOK(t, err)
+						if raw != want.Row {
+							t.Fatalf("raw row = %+v, want %+v", raw, want.Row)
+						}
+						segment++
+						return nil
+					})
+					requireOK(t, err)
+					if segment != len(blocks) {
+						t.Fatalf("visited %d segments, want %d", segment, len(blocks))
+					}
+				}()
+			}
+		})
+	}
+}

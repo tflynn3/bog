@@ -6,9 +6,14 @@ import (
 	"sort"
 	"time"
 
+	"bog/internal/checkpoint"
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+// Retain two decoder workspaces between scans. A busy workspace never blocks
+// admission, and concurrent scans still reserve their own full scratch bound.
+var eventCandidateScratchPool = make(chan *EventCandidateScratch, 2)
 
 // The compatibility index stores each key in chronological row order. A
 // reference reuses the projection's time, ordinal, and raw locator.
@@ -60,8 +65,35 @@ type EventCandidateScratch struct {
 	dense                   [postingPageRows]densePostingRef
 	states                  [projectedPageRows]projectionState
 	offsets                 [projectedPageRows]int
+	located                 int
 	data                    []byte
 	raw                     eventLineReader
+}
+
+// AcquireEventCandidateScratch borrows a workspace for one scan. Call Release
+// after consuming all its runs and before releasing their Readers.
+func AcquireEventCandidateScratch() *EventCandidateScratch {
+	select {
+	case scratch := <-eventCandidateScratchPool:
+		return scratch
+	default:
+		return new(EventCandidateScratch)
+	}
+}
+
+func (s *EventCandidateScratch) Release() {
+	// Drop references to the pinned views and the request's work meter.
+	// The decoded buffers are scratch only and every scan reloads its pages.
+	s.postIndex, s.locatorIndex, s.data = nil, nil, nil
+	s.raw.source, s.raw.cursor = segmentSource{}, checkpoint.BlockCursor{}
+	if s.raw.scratch != nil {
+		s.raw.scratch.Work = nil
+	}
+	select {
+	case eventCandidateScratchPool <- s:
+	default:
+		s.Close()
+	}
 }
 
 func (s *EventCandidateScratch) Close() {
@@ -210,6 +242,11 @@ func (p projectedPostings) row(row int, skipText, keyText bool) (projectedRow, e
 		}
 	}
 	i := row - s.locatorPage.first
+	if i > s.located {
+		if err := p.advanceLocators(i); err != nil {
+			return projectedRow{}, err
+		}
+	}
 	state := s.states[i]
 	in := projectInput{data: s.data[s.offsets[i]:], texts: p.index.texts, work: p.work, skipText: skipText, keyText: keyText}
 	if !skipText {
@@ -218,6 +255,11 @@ func (p projectedPostings) row(row int, skipText, keyText bool) (projectedRow, e
 	r, err := state.decode(&in, p.segment, p.next)
 	if in.err != nil {
 		return projectedRow{}, in.err
+	}
+	// Extend the known prefix when decoding the next row anyway.
+	if err == nil && i == s.located && i+1 < s.locatorPage.count {
+		s.located++
+		s.states[i+1], s.offsets[i+1] = state, len(s.data)-len(in.data)
 	}
 	return r, err
 }
@@ -244,15 +286,24 @@ func (p projectedPostings) loadLocators(row int) error {
 	if err != nil {
 		return err
 	}
-	in := projectInput{data: data, texts: p.index.texts, skipText: true}
-	var state projectionState
-	for i := range page.count {
-		s.states[i], s.offsets[i] = state, len(data)-len(in.data)
+	s.data, s.located = data, 0
+	s.states[0], s.offsets[0] = projectionState{}, 0
+	s.locatorIndex, s.locatorPage = p.index, page
+	return nil
+}
+
+// A selective lookup only needs the prefix leading up to its candidate.
+// Extend that prefix at most once per row while this page stays in scratch.
+func (p projectedPostings) advanceLocators(to int) error {
+	s := p.scratch
+	state := s.states[s.located]
+	in := projectInput{data: s.data[s.offsets[s.located]:], texts: p.index.texts, skipText: true}
+	for s.located < to {
 		if _, err := state.decode(&in, p.segment, p.next); err != nil {
 			return err
 		}
+		s.located++
+		s.states[s.located], s.offsets[s.located] = state, len(s.data)-len(in.data)
 	}
-	s.data = data
-	s.locatorIndex, s.locatorPage = p.index, page
 	return nil
 }

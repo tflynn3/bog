@@ -17,6 +17,43 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func TestTypedBitsAtWordAndLaneBoundaries(t *testing.T) {
+	const value uint64 = 0xfedcba9876543210
+	for width := 0; width <= 64; width++ {
+		for shift := 0; shift < 8; shift++ {
+			end := (shift + width + 7) / 8
+			for _, suffix := range []int{0, 8} {
+				lane := make([]byte, end+suffix)
+				want := make([]byte, len(lane))
+				for bit := range shift {
+					want[bit/8] |= 1 << (bit % 8)
+				}
+				copy(lane, want)
+				for bit := range width {
+					at := shift + bit
+					want[at/8] |= byte(value>>bit&1) << (at % 8)
+				}
+				writeTypedBits(lane, width, shift, value)
+				if !bytes.Equal(lane, want) {
+					t.Fatalf("width=%d shift=%d suffix=%d: wrote %x, want %x", width, shift, suffix, lane, want)
+				}
+				reader := typedBits{end: uint16(len(lane)), used: uint8(shift)}
+				got, ok := reader.take(want, width)
+				if !ok || got != value&(uint64(1)<<width-1) ||
+					int(reader.at)*8+int(reader.used) != shift+width {
+					t.Fatalf("width=%d shift=%d suffix=%d: read %x, ok=%t, state=%+v", width, shift, suffix, got, ok, reader)
+				}
+				if end > 0 && width > 0 {
+					truncated := typedBits{end: uint16(end - 1), used: uint8(shift)}
+					if _, ok := truncated.take(want, width); ok {
+						t.Fatalf("width=%d shift=%d: read exceeded lane", width, shift)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestPackedDecimalDigits(t *testing.T) {
 	check := func(value uint64) {
 		t.Helper()

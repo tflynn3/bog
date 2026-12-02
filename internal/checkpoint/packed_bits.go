@@ -30,6 +30,14 @@ func (p *typedBits) take(data []byte, width int) (uint64, bool) {
 	if width > int(p.end-p.at)*8-int(p.used) {
 		return 0, false
 	}
+	shift := int(p.used)
+	if width >= 16 && width+shift <= 64 && p.end-p.at >= 8 {
+		word := binary.LittleEndian.Uint64(data[p.at:])
+		bits := width + shift
+		p.at += uint16(bits / 8)
+		p.used = uint8(bits % 8)
+		return word >> shift & (uint64(1)<<width - 1), true
+	}
 	var value uint64
 	for written := 0; written < width; {
 		n := min(8-int(p.used), width-written)
@@ -49,6 +57,15 @@ func (p typedBits) done(data []byte) bool {
 }
 
 func writeTypedBits(dst []byte, width, at int, value uint64) {
+	offset, shift := at/8, at%8
+	if width >= 16 && width+shift <= 64 && len(dst)-offset >= 8 {
+		// Preserve neighboring bits in the same word. The final bytes
+		// of a lane still use the bounded byte writer below.
+		word := dst[offset:]
+		v := (value & (uint64(1)<<width - 1)) << shift
+		binary.LittleEndian.PutUint64(word, binary.LittleEndian.Uint64(word)|v)
+		return
+	}
 	for width > 0 {
 		n := min(8-at%8, width)
 		dst[at/8] |= byte(value&uint64(1<<n-1)) << (at % 8)

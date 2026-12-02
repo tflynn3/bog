@@ -40,6 +40,7 @@ type Log struct {
 	cond       *sync.Cond
 	queue      []*appendRequest
 	preparing  int
+	receiving  int // admitted HTTP requests still reading or validating their body
 	replacing  bool
 	groupWake  chan struct{}
 	appendPeak int

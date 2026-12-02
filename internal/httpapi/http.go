@@ -238,6 +238,17 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		return
 	}
 	defer reserved.release()
+	var appendValidated func(context.Context, store.ValidatedBatch) error
+	if canAppendValidated {
+		appendValidated = validated.AppendValidatedContext
+		if prep, ok := a.wal.(interface {
+			PrepareIngest() (func(context.Context, store.ValidatedBatch) error, func())
+		}); ok {
+			var release func()
+			appendValidated, release = prep.PrepareIngest()
+			defer release()
+		}
+	}
 	var buffer []byte
 	if r.ContentLength >= 0 {
 		if reuseBody {
@@ -281,7 +292,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		}
 	}
 	if canAppendValidated {
-		err = validated.AppendValidatedContext(r.Context(), batch)
+		err = appendValidated(r.Context(), batch)
 	} else if w, ok := a.wal.(contextualAppender); ok {
 		err = w.AppendContext(r.Context(), b, rows)
 	} else {

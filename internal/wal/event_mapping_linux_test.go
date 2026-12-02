@@ -86,7 +86,7 @@ func TestEventMappingCatchesUpWholeFramesOnSameInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts, err := l.beginPreparation()
+	opts, err := l.beginPreparation(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

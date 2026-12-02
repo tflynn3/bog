@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -85,5 +87,69 @@ func TestIngestDiagnosticsEmptyBatch(t *testing.T) {
 		if appender.calls != 0 {
 			t.Fatalf("empty body reached Append %d times", appender.calls)
 		}
+	}
+}
+
+type trackedIngestAppender struct {
+	ingestDiagnosticsAppender
+	tracked, used int
+}
+
+func (a *trackedIngestAppender) AppendValidatedContext(context.Context, store.ValidatedBatch) error {
+	panic("tracked ingest bypassed its preparation")
+}
+
+func (a *trackedIngestAppender) PrepareIngest() (func(context.Context, store.ValidatedBatch) error, func()) {
+	a.tracked++
+	return func(_ context.Context, batch store.ValidatedBatch) error {
+		a.used++
+		return a.Append(batch.Borrow())
+	}, func() { a.tracked-- }
+}
+
+type trackedIngestReader struct {
+	io.Reader
+	check func()
+}
+
+func (r trackedIngestReader) Read(b []byte) (int, error) {
+	r.check()
+	return r.Reader.Read(b)
+}
+
+func TestIngestTracksOnlyAdmittedPreparation(t *testing.T) {
+	const valid = `{"ts":"2025-01-01T00:00:00Z","line":"valid"}`
+	for _, tc := range []struct {
+		name, body string
+		size       int64
+		status     int
+	}{
+		{"oversize", valid, store.MaxBatch + 1, http.StatusRequestEntityTooLarge},
+		{"short body", valid, int64(len(valid)) + 1, http.StatusBadRequest},
+		{"invalid", "bad", 3, http.StatusBadRequest},
+		{"durable", valid, int64(len(valid)), http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := new(trackedIngestAppender)
+			read := false
+			body := trackedIngestReader{strings.NewReader(tc.body), func() {
+				read = true
+				if a.tracked != 1 {
+					t.Errorf("body read with %d active preparations", a.tracked)
+				}
+			}}
+			req := httptest.NewRequest(http.MethodPost, "/ingest", body)
+			req.ContentLength = tc.size
+			response := httptest.NewRecorder()
+			New(&a.store, a).ServeHTTP(response, req)
+			wantUsed := 0
+			if tc.status == http.StatusNoContent {
+				wantUsed = 1
+			}
+			if response.Code != tc.status || a.tracked != 0 || a.used != wantUsed ||
+				read != (tc.status != http.StatusRequestEntityTooLarge) {
+				t.Fatalf("response=%d active=%d appends=%d body read=%t", response.Code, a.tracked, a.used, read)
+			}
+		})
 	}
 }

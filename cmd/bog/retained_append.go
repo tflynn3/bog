@@ -22,6 +22,15 @@ func (s *retained) AppendContext(ctx context.Context, payload []byte, rows []sto
 
 var _ store.ValidatedBatchAppender = (*retained)(nil)
 
+// PrepareIngest accounts for an HTTP handler from body admission through the
+// first append attempt, including validation that can fail before any append.
+func (s *retained) PrepareIngest() (appendBatch func(context.Context, store.ValidatedBatch) error, release func()) {
+	preparation := s.wal.TrackIngestPreparation()
+	return func(ctx context.Context, batch store.ValidatedBatch) error {
+		return s.appendWithCapacityRetry(ctx, nil, func() error { return preparation.AppendValidated(batch) })
+	}, preparation.Close
+}
+
 func (s *retained) AppendValidatedContext(ctx context.Context, batch store.ValidatedBatch) error {
 	return s.appendWithCapacityRetry(ctx, nil, func() error { return s.wal.AppendValidated(batch) })
 }

@@ -149,7 +149,7 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 		wait      time.Duration
 		peak      int
 	}{
-		{"idle peers", 0, refillWindow, 7},
+		{"idle peers", 0, refillGrace, 7},
 		{"active peers", 7, refillWindow, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -175,7 +175,7 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
-		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8}
+		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8, preparing: 5}
 		elapsed := make(chan time.Duration, 1)
 		go func() {
 			var timer *time.Timer
@@ -190,6 +190,7 @@ func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 		for range 5 {
 			time.Sleep(gap)
 			l.mu.Lock()
+			l.preparing--
 			l.queue = append(l.queue, req)
 			l.wakeGroup()
 			l.mu.Unlock()
@@ -201,7 +202,7 @@ func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 	})
 }
 
-func TestUnderfilledGroupGivesLatePeersTimeToRefill(t *testing.T) {
+func TestUnderfilledGroupWaitsForAdmittedHTTPPeers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
 		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8}
@@ -215,14 +216,51 @@ func TestUnderfilledGroupGivesLatePeersTimeToRefill(t *testing.T) {
 			elapsed <- time.Since(start)
 		}()
 		synctest.Wait()
+		// Only one of the missing peers has more data. Its validation
+		// can outlast the idle grace without waiting for the other four.
+		time.Sleep(refillGrace / 2)
+		preparation := l.TrackIngestPreparation()
+		synctest.Wait()
 		const refillTime = 4 * time.Millisecond
-		time.Sleep(refillTime)
+		time.Sleep(refillTime - refillGrace/2)
 		l.mu.Lock()
-		l.queue = append(l.queue, req, req, req, req, req)
-		l.wakeGroup()
+		l.queue = append(l.queue, req)
 		l.mu.Unlock()
+		preparation.Close()
+		preparation.Close()
 		if got := <-elapsed; got != refillTime {
 			t.Fatalf("group dispatched after %v, want %v", got, refillTime)
+		}
+		if l.receiving != 0 || l.appendPeak != 7 {
+			t.Fatalf("HTTP requests preparing = %d, concurrency estimate = %d", l.receiving, l.appendPeak)
+		}
+	})
+}
+
+func TestPartialRefillCanCollectLateReadyPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+		l := &Log{queue: []*appendRequest{req}, appendPeak: 4}
+		elapsed := make(chan time.Duration, 1)
+		go func() {
+			var timer *time.Timer
+			l.mu.Lock()
+			start := time.Now()
+			l.coalesce(&timer)
+			l.mu.Unlock()
+			elapsed <- time.Since(start)
+		}()
+		synctest.Wait()
+		const gap = 3 * refillGrace / 4
+		for _, peers := range [][]*appendRequest{{req, req}, {req}} {
+			time.Sleep(gap)
+			l.mu.Lock()
+			l.queue = append(l.queue, peers...)
+			l.wakeGroup()
+			l.mu.Unlock()
+		}
+		if got := <-elapsed; got != 2*gap {
+			t.Fatalf("group dispatched after %v, want %v", got, 2*gap)
 		}
 	})
 }
@@ -248,10 +286,46 @@ func TestCoalescingReturnsToSingleWriter(t *testing.T) {
 	})
 }
 
+func TestIngestPreparationTransfersWhenWALHasRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Log{queue: make([]*appendRequest, maxGroup)}
+		preparation := l.TrackIngestPreparation()
+		defer preparation.Close()
+		done := make(chan error, 1)
+		go func() {
+			_, err := l.beginPreparation(preparation)
+			done <- err
+		}()
+		synctest.Wait()
+		l.mu.Lock()
+		if l.receiving != 1 || l.preparing != 0 {
+			t.Errorf("while awaiting capacity: receiving=%d preparing=%d", l.receiving, l.preparing)
+		}
+		l.queue = l.queue[:maxGroup-1]
+		l.cond.Broadcast()
+		l.mu.Unlock()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if l.receiving != 0 || l.preparing != 1 || l.admittedAppends() != maxGroup {
+			t.Fatalf("after handoff: receiving=%d preparing=%d admitted=%d", l.receiving, l.preparing, l.admittedAppends())
+		}
+		if err := l.finishPreparation(preparedBatch{}, syscall.EIO); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("finish preparation = %v", err)
+		}
+		preparation.Close()
+		if l.receiving != 0 || l.preparing != 0 {
+			t.Fatalf("after rejection: receiving=%d preparing=%d", l.receiving, l.preparing)
+		}
+	})
+}
+
 func TestLargeBatchRefillStopsAtAbsoluteDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
 		l := &Log{queue: []*appendRequest{req}, appendPeak: maxGroup}
+		preparation := l.TrackIngestPreparation()
+		defer preparation.Close()
 		elapsed := make(chan time.Duration, 1)
 		go func() {
 			var timer *time.Timer

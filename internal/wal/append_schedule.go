@@ -13,6 +13,7 @@ import (
 const (
 	maxGroup     = 16
 	groupWindow  = 400 * time.Microsecond
+	refillGrace  = 2 * time.Millisecond
 	refillWindow = 6 * time.Millisecond
 	writerIdle   = 25 * time.Millisecond
 )
@@ -23,10 +24,52 @@ type appendRequest struct {
 	done         chan error
 }
 
+// IngestPreparation tracks an admitted handler until it enters WAL preparation
+// or abandons the request. It does not reserve a WAL slot. Its state is
+// protected by the owner's mutex.
+type IngestPreparation struct {
+	log    *Log
+	active bool
+}
+
+func (l *Log) TrackIngestPreparation() *IngestPreparation {
+	l.mu.Lock()
+	l.receiving++
+	l.wakeGroup()
+	l.mu.Unlock()
+	return &IngestPreparation{log: l, active: true}
+}
+
+// Close abandons an outstanding preparation. It is safe after AppendValidated
+// and may run more than once.
+func (p *IngestPreparation) Close() {
+	p.log.mu.Lock()
+	defer p.log.mu.Unlock()
+	if p.finish() {
+		p.log.wakeGroup()
+	}
+}
+
+// finish is called with the owner's mutex held.
+func (p *IngestPreparation) finish() bool {
+	if p == nil || !p.active {
+		return false
+	}
+	p.active = false
+	p.log.receiving--
+	return true
+}
+
+// AppendValidated transfers the tracked request to the WAL. A caller can
+// retry after a capacity refusal, which leaves the preparation consumed.
+func (p *IngestPreparation) AppendValidated(batch store.ValidatedBatch) error {
+	return p.log.appendValidated(batch, p)
+}
+
 // Append waits for admission and for its entire batch to become durable and visible.
 // Callers must keep payload and rows unmodified until Append returns.
 func (l *Log) Append(payload []byte, rows []store.Row) error {
-	opts, err := l.beginPreparation()
+	opts, err := l.beginPreparation(nil)
 	if err != nil {
 		return err
 	}
@@ -38,7 +81,11 @@ func (l *Log) Append(payload []byte, rows []store.Row) error {
 
 // AppendValidated waits for durable publication of an already validated batch.
 func (l *Log) AppendValidated(batch store.ValidatedBatch) error {
-	opts, err := l.beginPreparation()
+	return l.appendValidated(batch, nil)
+}
+
+func (l *Log) appendValidated(batch store.ValidatedBatch, preparation *IngestPreparation) error {
+	opts, err := l.beginPreparation(preparation)
 	if err != nil {
 		return err
 	}
@@ -54,12 +101,17 @@ func (l *Log) AppendValidated(batch store.ValidatedBatch) error {
 
 // Reserve one slot before constructing artifacts. The owner has at most
 // maxGroup prepared or preparing requests behind a group of at most maxGroup.
-func (l *Log) beginPreparation() (prepareOptions, error) {
+func (l *Log) beginPreparation(preparation *IngestPreparation) (prepareOptions, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.initCond()
 	for l.preparing+len(l.queue) >= maxGroup && l.admissionError() == nil {
 		l.cond.Wait()
+	}
+	// Keep the request counted while waiting for a slot, and transfer the
+	// count under the same lock so coalescing sees exactly one preparation.
+	if preparation.finish() {
+		l.wakeGroup()
 	}
 	if err := l.admissionError(); err != nil {
 		return prepareOptions{}, err
@@ -68,7 +120,7 @@ func (l *Log) beginPreparation() (prepareOptions, error) {
 		l.appendPeak = 0
 	}
 	l.preparing++
-	l.appendPeak = max(l.appendPeak, l.preparing+len(l.queue)+l.committing)
+	l.appendPeak = max(l.appendPeak, l.admittedAppends()+l.committing)
 	return l.prepareOptions(), nil
 }
 
@@ -137,6 +189,10 @@ func (l *Log) run() {
 		group := l.queue
 		l.queue = nil
 		l.committing = len(group)
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "wal.dispatch", "ready=%d preparing=%d peak=%d",
+				len(group), l.preparing+l.receiving, l.appendPeak)
+		}
 		l.cond.Broadcast()
 		l.mu.Unlock()
 
@@ -173,11 +229,10 @@ func (l *Log) run() {
 	}
 }
 
-// A lone writer proceeds immediately. During a burst, use the observed
-// number of concurrent writers to let peers finish preparation or refill
-// their queues after the previous acknowledgment. Keep the recent concurrency
-// estimate across a partial refill. A single late peer can otherwise split
-// every subsequent group as writers continue to refill on different commits.
+// A lone writer proceeds immediately. During a burst, let recent peers
+// refill after acknowledgment. Spend the longer window on admitted work
+// that is still reading or preparing. Partial refills get another short
+// grace period within the same absolute deadline.
 // The caller holds mu without taking ioMu.
 func (l *Log) coalesce(timer **time.Timer) {
 	goal := min(l.appendPeak, maxGroup)
@@ -187,31 +242,59 @@ func (l *Log) coalesce(timer **time.Timer) {
 	if l.groupWake == nil {
 		l.groupWake = make(chan struct{}, 1)
 	}
-	wait := groupWindow
-	refill := goal >= 4 && l.queue[0].frame.End >= 64<<10
-	if refill {
-		wait = refillWindow
+	grace, window := groupWindow, groupWindow
+	if goal >= 4 && l.queue[0].frame.End >= 64<<10 {
+		grace, window = refillGrace, refillWindow
 	}
+	start := time.Now()
 	if *timer == nil {
-		*timer = time.NewTimer(wait)
+		*timer = time.NewTimer(grace)
 	} else {
-		(*timer).Reset(wait)
+		(*timer).Reset(grace)
 	}
 	defer (*timer).Stop()
+	observed := l.admittedAppends()
+	refill := false
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
+		admitted := l.admittedAppends()
+		if refill && admitted == len(l.queue) {
+			l.observeMissedRefill(admitted)
+			return
+		}
 		l.mu.Unlock()
 		select {
 		case <-(*timer).C:
 			l.mu.Lock()
-			if l.admissionError() == nil && len(l.queue)+l.preparing < l.appendPeak {
-				// Adjust gradually when writers really leave. One
-				// delayed request must not collapse the refill target.
-				l.appendPeak--
+			remaining, admitted := window-time.Since(start), l.admittedAppends()
+			switch {
+			case remaining <= 0:
+				l.observeMissedRefill(admitted)
+				return
+			case admitted > len(l.queue):
+				refill = true
+				(*timer).Reset(remaining)
+			case admitted > observed:
+				observed = admitted
+				(*timer).Reset(min(grace, remaining))
+			default:
+				l.observeMissedRefill(admitted)
+				return
 			}
-			return
 		case <-l.groupWake:
 			l.mu.Lock()
 		}
+	}
+}
+
+func (l *Log) admittedAppends() int {
+	return len(l.queue) + l.preparing + l.receiving
+}
+
+func (l *Log) observeMissedRefill(admitted int) {
+	if l.admissionError() == nil && admitted < l.appendPeak {
+		// Adjust gradually when writers really leave. A delayed peer
+		// should not collapse the refill target for the next group.
+		l.appendPeak--
 	}
 }
 

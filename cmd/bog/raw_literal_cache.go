@@ -1,0 +1,155 @@
+package main
+
+import (
+	"container/list"
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	"bog/internal/checkpoint"
+	"bog/internal/history"
+	"bog/internal/store"
+)
+
+// Each owner has a small LRU of exhaustive literal scans. These limits include
+// empty results and bound memory independently of the request's page size.
+const (
+	rawLiteralMaxKeyBytes   = 256
+	rawLiteralMaxEntries    = 256
+	rawLiteralMaxBytes      = 512 << 10
+	rawLiteralMaxEntryBytes = 16 << 10
+	rawLiteralMaxEntryRows  = 64
+	rawLiteralMaxFills      = 2
+
+	// Include both map and list metadata, and spare capacity in the row slice.
+	rawLiteralEntryOverhead = 512
+	rawLiteralRowOverhead   = 128
+)
+
+type rawLiteralKey struct {
+	// Drained identifies this installation without retaining a reader or a
+	// file descriptor, including if the same manifest is installed again.
+	generation <-chan struct{}
+	boundary   history.Boundary
+	start, end time.Time
+	literal    string
+}
+
+type rawLiteralEntry struct {
+	key  rawLiteralKey
+	rows []checkpoint.BlockRow
+	size int
+}
+
+type rawLiteralCache struct {
+	mu      sync.Mutex
+	entries map[rawLiteralKey]*list.Element
+	lru     list.List
+	bytes   int
+	filling map[rawLiteralKey]struct{}
+}
+
+// lookup returns a hit, grants a fill, or leaves the caller on the exact scan
+// path. Concurrent requests never wait for a scan to populate the cache.
+func (c *rawLiteralCache) lookup(key rawLiteralKey) (*rawLiteralEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if node := c.entries[key]; node != nil {
+		c.lru.MoveToFront(node)
+		return node.Value.(*rawLiteralEntry), false
+	}
+	if _, busy := c.filling[key]; busy || len(c.filling) >= rawLiteralMaxFills {
+		return nil, false
+	}
+	if c.filling == nil {
+		c.filling = make(map[rawLiteralKey]struct{})
+	}
+	c.filling[key] = struct{}{}
+	return nil, true
+}
+
+func (c *rawLiteralCache) finish(key rawLiteralKey, entry *rawLiteralEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.filling, key)
+	if entry == nil {
+		return
+	}
+	for len(c.entries) >= rawLiteralMaxEntries || c.bytes+entry.size > rawLiteralMaxBytes {
+		last := c.lru.Back()
+		old := c.lru.Remove(last).(*rawLiteralEntry)
+		delete(c.entries, old.key)
+		c.bytes -= old.size
+	}
+	if c.entries == nil {
+		c.entries = make(map[rawLiteralKey]*list.Element)
+	}
+	c.entries[entry.key] = c.lru.PushFront(entry)
+	c.bytes += entry.size
+}
+
+func (v *retainedView) scanPageHistory(ctx context.Context, q history.Query, visit func(checkpoint.BlockRow) error, work *store.QueryWork, cache *rawLiteralCache) error {
+	if cache == nil || q.After != nil || q.Contains == "" || len(q.Contains) > rawLiteralMaxKeyBytes {
+		return v.reader.ScanWithWork(ctx, q, visit, work)
+	}
+	generation := v.reader.Generation()
+	if generation.Drained == nil || [32]byte(generation.ID) != v.point.Generation ||
+		generation.Boundary.CoveredOffset != v.point.CoveredOffset || generation.Boundary.NextOrdinal != v.point.NextOrdinal {
+		return v.reader.ScanWithWork(ctx, q, visit, work)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key := rawLiteralKey{generation.Drained, generation.Boundary, q.Start.UTC(), q.End.UTC(), q.Contains}
+	entry, fill := cache.lookup(key)
+	if entry != nil {
+		if err := work.Charge(1); err != nil {
+			return err
+		}
+		for _, row := range entry.rows {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := work.Charge(1); err != nil {
+				return err
+			}
+			if err := visit(row); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	if !fill {
+		return v.reader.ScanWithWork(ctx, q, visit, work)
+	}
+
+	size := rawLiteralEntryOverhead + len(key.literal)
+	var rows []checkpoint.BlockRow
+	var completed *rawLiteralEntry
+	defer func() { cache.finish(key, completed) }()
+	err := v.reader.ScanWithWork(ctx, q, func(row checkpoint.BlockRow) error {
+		if err := visit(row); err != nil {
+			return err
+		}
+		if size <= rawLiteralMaxEntryBytes {
+			size += len(row.Row.Line) + rawLiteralRowOverhead
+			if size > rawLiteralMaxEntryBytes || len(rows) == rawLiteralMaxEntryRows {
+				size = rawLiteralMaxEntryBytes + 1
+				rows = nil
+			} else {
+				// ScanWithWork supplies owned line strings and ordinal positions.
+				rows = append(rows, row)
+			}
+		}
+		return nil
+	}, work)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && size <= rawLiteralMaxEntryBytes {
+		completed = &rawLiteralEntry{key: key, rows: rows, size: size}
+		completed.key.literal = strings.Clone(key.literal)
+	}
+	return err
+}

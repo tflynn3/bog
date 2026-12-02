@@ -37,6 +37,7 @@ type retained struct {
 	catalog              *history.Catalog
 	budget               *checkpoint.Budget
 	projector            *ingest.EventProjector
+	rawLiterals          rawLiteralCache
 	historical           bool
 	eventSpoolRoot       *os.Root
 	eventSpoolDir        *os.File

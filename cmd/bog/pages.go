@@ -26,7 +26,8 @@ const aggregateScanBytes = 72 << 20
 
 // A frame reservation includes the encoded payload, JSON decoder scratch,
 // and temporary line copies. The remaining charge covers history seek pages,
-// both merge prefixes (including a row considered for lookahead), and positions.
+// the retained literal cache fill, both merge prefixes (including a row
+// considered for lookahead), and positions.
 func scanBound(limit, frame, line int) uint64 {
 	// Reserve the uint64 probe positions for the WAL and history scans.
 	const probeBytes = 8 * (2*store.MaxRetainedByteGramProbes + store.MaxLongByteGramProbes)
@@ -331,22 +332,42 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 	if v.original != nil {
 		return v.mergedPage(ctx, req, after, work)
 	}
-	return v.localPage(ctx, req, after, work)
+	var cache *rawLiteralCache
+	if !req.Snapshot && req.Capture == "" && after == nil && v.s != nil {
+		cache = &v.s.rawLiterals
+	}
+	return v.localPageWithCache(ctx, req, after, work, cache)
 }
 
 func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (httpapi.PageResult, error) {
+	return v.localPageWithCache(ctx, req, after, work, nil)
+}
+
+func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork, cache *rawLiteralCache) (httpapi.PageResult, error) {
 	q := req.Filter
 	if !q.Start.Before(q.End) {
 		return httpapi.PageResult{}, nil
 	}
-	if err := work.Charge(v.tail.SeekWork()); err != nil {
+	tail, err := v.scanPageTail(ctx, req, after, work)
+	if err != nil {
 		return httpapi.PageResult{}, err
 	}
+	query := history.Query{Start: q.Start, End: q.End, Contains: q.Contains, After: after}
+	return mergeLocalPage(req.Limit, tail, work, func(visit func(checkpoint.BlockRow) error) error {
+		return v.scanPageHistory(ctx, query, visit, work, cache)
+	})
+}
+
+func (v *retainedView) scanPageTail(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (tailPrefix, error) {
+	var tail tailPrefix
+	if err := work.Charge(v.tail.SeekWork()); err != nil {
+		return tail, err
+	}
+	q := req.Filter
 	lower := q.Start
 	if after != nil && after.Time.After(lower) {
 		lower = after.Time
 	}
-	var tail tailPrefix
 	orderedTail := v.tail.Ordered()
 	// Charge for the byte-gram probes before building or testing
 	// them. A frame without a summary still needs the exact scan below.
@@ -406,27 +427,31 @@ func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, a
 		return nil
 	})
 	if err != nil && err != io.EOF {
-		return httpapi.PageResult{}, err
+		return tailPrefix{}, err
 	}
 	if !orderedTail {
 		slices.SortFunc(tail.rows, compareRows)
 	}
-	result := httpapi.PageResult{Rows: make([]httpapi.PageRow, 0, req.Limit)}
+	return tail, nil
+}
+
+func mergeLocalPage(limit int, tail tailPrefix, work *store.QueryWork, scanHistory func(func(checkpoint.BlockRow) error) error) (httpapi.PageResult, error) {
+	result := httpapi.PageResult{Rows: make([]httpapi.PageRow, 0, limit)}
 	var positions pagePositions
 	bytes, i := 0, 0
 	add := func(row checkpoint.BlockRow) error {
-		if len(result.Rows) == req.Limit || len(result.Rows) > 0 && len(row.Row.Line) > pageLineBytes-bytes {
+		if len(result.Rows) == limit || len(result.Rows) > 0 && len(row.Row.Line) > pageLineBytes-bytes {
 			return io.EOF // This known additional match proves More.
 		}
 		if err := work.Charge(1); err != nil {
 			return err
 		}
-		position := positions.add(row.Row.TS, row.Ordinal, req.Limit-len(result.Rows))
+		position := positions.add(row.Row.TS, row.Ordinal, limit-len(result.Rows))
 		result.Rows = append(result.Rows, httpapi.PageRow{Row: row.Row, Position: position})
 		bytes += len(row.Row.Line)
 		return nil
 	}
-	err = v.reader.ScanWithWork(ctx, history.Query{Start: q.Start, End: q.End, Contains: q.Contains, After: after}, func(row checkpoint.BlockRow) error {
+	err := scanHistory(func(row checkpoint.BlockRow) error {
 		for i < len(tail.rows) && compareRows(tail.rows[i], row) < 0 {
 			if err := add(tail.rows[i]); err != nil {
 				return err
@@ -440,7 +465,7 @@ func (v *retainedView) localPage(ctx context.Context, req httpapi.PageRequest, a
 			}
 		}
 		return add(row)
-	}, work)
+	})
 	if err == nil {
 		for ; i < len(tail.rows); i++ {
 			if err = add(tail.rows[i]); err != nil {

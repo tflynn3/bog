@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -156,32 +155,17 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 	defer a.captures.finishQuery()
 
 	resources := a.initResources()
-	bounded, ok := source.(EventSourceScanBound)
-	if !ok {
-		writeQueryError(w, ErrQueryScanCapacityExhausted)
-		return
-	}
-	req.ScanBytes = bounded.EventScanBytes(req)
-	if req.ScanBytes == math.MaxUint64 {
-		writeQueryError(w, ErrQueryScanCapacityExhausted)
-		return
-	}
-	scan := queryReservation{budget: &resources.scan}
-	if err := scan.grow(req.ScanBytes); err != nil {
-		writeQueryError(w, err)
-		return
-	}
-	defer scan.release()
-	slot, err := a.captures.reserve(resources.captures)
-	if err != nil {
-		writeQueryError(w, err)
-		return
-	}
-	defer a.captures.done(slot, true)
-
+	admission := eventAdmission{scan: queryReservation{budget: &resources.scan}}
+	defer admission.release()
 	ctx := r.Context()
 	work := store.NewQueryWork(ctx, a.queryWorkBudget)
-	capture, err := source.OpenEvents(ctx, req, work)
+	capture, err := admission.open(ctx, source, &req, work, func() (func(), error) {
+		slot, err := a.captures.reserve(resources.captures)
+		if err != nil {
+			return nil, err
+		}
+		return func() { a.captures.done(slot, true) }, nil
+	})
 	if err != nil {
 		writeEventSourceError(w, err)
 		return
@@ -205,7 +189,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 		}
 		return response.appendEvent(row, work)
 	})
-	scan.release()
+	admission.scan.release()
 	if err == nil || errors.Is(err, errEventResponseFull) {
 		err = response.reserveDelivery(work)
 	}

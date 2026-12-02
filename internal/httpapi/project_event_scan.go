@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"math"
 	"time"
 
 	"bog/internal/ingest"
@@ -51,26 +50,15 @@ func (h *projectHandler) withProjectEventCapture(ctx context.Context, id string,
 	}
 	defer api.captures.finishQuery()
 
-	bounded, ok := source.(EventSourceScanBound)
-	if !ok {
-		return ErrQueryScanCapacityExhausted
-	}
-	req.ScanBytes = bounded.EventScanBytes(req)
-	if req.ScanBytes == math.MaxUint64 {
-		return ErrQueryScanCapacityExhausted
-	}
 	resources := h.timeline.resources.queries
-	scan := queryReservation{budget: &resources.scan}
-	if err := scan.grow(req.ScanBytes); err != nil {
-		return err
-	}
-	defer scan.release()
-	if err := resources.reserveSharedCapture(); err != nil {
-		return err
-	}
-	defer resources.releaseSharedCapture()
-
-	capture, err := source.OpenEvents(ctx, req, work)
+	admission := eventAdmission{scan: queryReservation{budget: &resources.scan}}
+	defer admission.release()
+	capture, err := admission.open(ctx, source, &req, work, func() (func(), error) {
+		if err := resources.reserveSharedCapture(); err != nil {
+			return nil, err
+		}
+		return resources.releaseSharedCapture, nil
+	})
 	if err != nil {
 		return err
 	}

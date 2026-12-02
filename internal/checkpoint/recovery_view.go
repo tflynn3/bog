@@ -103,8 +103,8 @@ func (p *publication) verifyViewSegments(ctx context.Context, m *Manifest) error
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := verifyPreviousSegment(p.dir, s, &scratch); err != nil {
-			return fmt.Errorf("%w: validate installed segment %s: %w", ErrIntegrity, s.Name, err)
+		if err := p.verifyPreviousSegment(ctx, s, &scratch); err != nil {
+			return err
 		}
 		bytes += s.Size
 	}

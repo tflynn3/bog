@@ -37,6 +37,46 @@ func requirePublicationOK(t *testing.T, err error) {
 	}
 }
 
+func TestVerifyPreviousSegment(t *testing.T) {
+	_, l, _ := capturedPublicationFixture(t)
+	p := l.publication()
+	const name = segmentPrefix + "11111111111111111111111111111111"
+	data := bytes.Repeat([]byte("immutable segment"), 5_000)
+	changed := bytes.Clone(data)
+	changed[len(changed)-1] ^= 1
+	meta := segmentMeta{Name: name, Size: int64(len(data)), SHA256: digest(data)}
+	for _, tc := range []struct {
+		name     string
+		contents []byte
+		cancel   bool
+		want     error
+	}{
+		{"exact", data, false, nil},
+		{"short", data[:len(data)-1], false, ErrIntegrity},
+		{"extra byte", append(bytes.Clone(data), 0), false, ErrIntegrity},
+		{"same size with changed digest", changed, false, ErrIntegrity},
+		{"cancel during read", data, true, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requirePublicationOK(t, l.root.WriteFile(name, tc.contents, 0600))
+			t.Cleanup(func() { requirePublicationOK(t, l.root.Remove(name)) })
+			var scratch [32 << 10]byte
+			ctx := t.Context()
+			if tc.cancel {
+				cancelCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				// The first check allows one chunk of the multi-chunk
+				// read. Cancel before the next read.
+				ctx = &packingPollContext{Context: cancelCtx, cancel: cancel, cancelAt: 2}
+			}
+			err := p.verifyPreviousSegment(ctx, meta, &scratch)
+			if !errors.Is(err, tc.want) || tc.cancel && errors.Is(err, ErrIntegrity) {
+				t.Fatalf("verify predecessor = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestDefinitivePublicationFailureCleansOnlyAttempt(t *testing.T) {
 	dir, _, _ := fixture(t)
 	l, err := OpenLegacy(dir)

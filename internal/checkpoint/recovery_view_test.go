@@ -36,6 +36,15 @@ func (v testRecoveryView) OpenSuffix() (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(v.suffix)), nil
 }
 
+type preparedTestView struct{ testRecoveryView }
+
+func (v preparedTestView) ScanCheckpointPrefix(ctx context.Context, cutoff int64, ordinal uint64,
+	visit func(uint64, []store.Row) error,
+) ([32]byte, error) {
+	consumed, _, err := scanView(ctx, v, v.point, cutoff, ordinal, visit)
+	return consumed, err
+}
+
 func newRecoveryFixture(t *testing.T, budget Limits) (string, *Legacy, *Publisher, testRecoveryView) {
 	t.Helper()
 	dir, l, wal := capturedPublicationFixture(t)
@@ -181,25 +190,58 @@ func TestRecoveryViewInterruptedCleanup(t *testing.T) {
 }
 
 func TestRecoveryViewSelectorRefusalCleansUp(t *testing.T) {
-	dir, l, pub, view := newRecoveryFixture(t, Limits{StagingBytes: 1 << 20, ReplayTailBytes: 1 << 20})
-	before := checkpointNames(t, dir)
-	m, err := pub.PublishRecoveryView(t.Context(), view, view.point.CommittedEnd, view.point.CommittedOrdinal,
-		func(context.Context, RecoveryPoint) error { return errors.Join(ErrSelectionUnchanged, syscall.ENOSPC) })
-	if m != nil || !errors.Is(err, syscall.ENOSPC) || errors.Is(err, ErrPublicationUncertain) {
-		t.Fatalf("publication = %v, %v", m, err)
-	}
-	requirePublicationOK(t, CheckPublication(l.dir))
-	if got := checkpointNames(t, dir); !slices.Equal(got, before) {
-		t.Fatalf("refused selection left files: %v, want %v", got, before)
-	}
-	if used := pub.stage.budget.Usage().InUse[StagingBytes]; used != 0 {
-		t.Fatalf("refused selection kept %d bytes charged", used)
-	}
-	m, err = pub.PublishRecoveryView(t.Context(), view, view.point.CommittedEnd, view.point.CommittedOrdinal,
-		func(context.Context, RecoveryPoint) error { return nil })
-	requirePublicationOK(t, err)
-	if m == nil {
-		t.Fatal("retry did not publish a checkpoint")
+	for _, prepared := range []bool{false, true} {
+		name := "recovery"
+		if prepared {
+			name = "live prepared"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, l, pub, view := newRecoveryFixture(t, Limits{StagingBytes: 1 << 20, ReplayTailBytes: 1 << 20})
+			pub.packed = prepared
+			before := checkpointNames(t, dir)
+			predecessor := readFixture(t, dir, view.manifest)
+			publish := func(ctx context.Context, selectGeneration func([32]byte) error) (*Manifest, error) {
+				if prepared {
+					return pub.PublishPreparedRecoveryView(ctx, preparedTestView{view}, view.point.CommittedEnd, view.point.CommittedOrdinal,
+						func(_ context.Context, id [32]byte) error { return selectGeneration(id) })
+				}
+				return pub.PublishRecoveryView(ctx, view, view.point.CommittedEnd, view.point.CommittedOrdinal,
+					func(_ context.Context, point RecoveryPoint) error { return selectGeneration(point.Generation) })
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			m, err := publish(ctx, func(id [32]byte) error {
+				if _, err := l.root.Stat(GenerationManifestName(id)); err != nil {
+					t.Errorf("successor manifest at selection: %v", err)
+				}
+				if used := pub.stage.budget.Usage().InUse[StagingBytes]; used == 0 {
+					t.Error("selection ran without a staging reservation")
+				}
+				cancel()
+				return errors.Join(ErrSelectionUnchanged, syscall.ENOSPC)
+			})
+			if m != nil || !errors.Is(err, ErrSelectionUnchanged) || !errors.Is(err, syscall.ENOSPC) || errors.Is(err, ErrPublicationUncertain) {
+				t.Fatalf("publication = %v, %v", m, err)
+			}
+			requirePublicationOK(t, CheckPublication(l.dir))
+			if got := checkpointNames(t, dir); !slices.Equal(got, before) {
+				t.Fatalf("refused selection left files: %v, want %v", got, before)
+			}
+			if got := readFixture(t, dir, view.manifest); !bytes.Equal(got, predecessor) {
+				t.Fatal("refused selection changed the predecessor manifest")
+			}
+			if _, err := l.OpenPublished(); err != nil {
+				t.Fatalf("predecessor no longer valid: %v", err)
+			}
+			if used := pub.stage.budget.Usage().InUse[StagingBytes]; used != 0 {
+				t.Fatalf("refused selection kept %d bytes charged", used)
+			}
+			m, err = publish(t.Context(), func([32]byte) error { return nil })
+			requirePublicationOK(t, err)
+			if m == nil || m.NextOrdinal != view.point.CommittedOrdinal {
+				t.Fatalf("retry published unexpected manifest: %+v", m)
+			}
+		})
 	}
 }
 

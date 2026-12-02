@@ -186,22 +186,30 @@ func (p *publication) checkPrevious(ctx context.Context, previous *Manifest) err
 			return fmt.Errorf("%w: repeated segment %s", ErrIntegrity, s.Name)
 		}
 		seen[s.Name] = struct{}{}
-		if err := verifyPreviousSegment(p.dir, s, &scratch); err != nil {
-			return fmt.Errorf("%w: referenced segment %s: %v", ErrIntegrity, s.Name, err)
+		if err := p.verifyPreviousSegment(ctx, s, &scratch); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func verifyPreviousSegment(dir *os.File, s segmentMeta, scratch *[32 << 10]byte) (err error) {
-	f, err := openPublicationFile(dir, s.Name)
+func (p *publication) verifyPreviousSegment(ctx context.Context, s segmentMeta, scratch *[32 << 10]byte) (err error) {
+	defer func() {
+		if err != nil && !errors.Is(err, ctx.Err()) {
+			err = fmt.Errorf("%w: verify predecessor segment %s: %w", ErrIntegrity, s.Name, err)
+		}
+	}()
+	f, err := openPublicationFile(p.dir, s.Name)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	h := sha256.New()
-	n, err := io.CopyBuffer(h, io.LimitReader(f, s.Size+1), scratch[:])
+	n, err := io.CopyBuffer(h, io.LimitReader(recoveryReader{ctx, f}, s.Size+1), scratch[:])
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if n != s.Size || hex.EncodeToString(h.Sum(nil)) != s.SHA256 {

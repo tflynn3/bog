@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -142,4 +143,50 @@ func TestWarmExactEventRechecksPackedSegment(t *testing.T) {
 	if w := eventRequest(t, h, http.MethodGet, lookup); w.Code != http.StatusInternalServerError {
 		t.Fatalf("lookup with missing segment = %d %q", w.Code, w.Body)
 	}
+}
+
+func TestSelectiveEventTimeWindowAcrossPackedCutover(t *testing.T) {
+	s, h := eventServer(t, t.TempDir(), 8<<20)
+	stamp := func(i int) time.Time { return eventEpoch.Add(time.Duration(i) * time.Millisecond) }
+	row := func(i int, user string, pid int) store.Row {
+		return store.Row{TS: stamp(i), Line: fmt.Sprintf(
+			"Jan 2 00:00:00 edge sshd[%d]: Accepted password for %s from 192.0.2.23 port 2222 ssh2", pid, user)}
+	}
+	seed := make([]store.Row, 1400)
+	for i := range seed {
+		seed[i] = row(i, fmt.Sprintf("u%016x", i), i)
+	}
+	old := row(99, "Alice", 1)
+	seed[98], seed[99], seed[100] = row(99, "alice", 1), old, row(100, "Alice", 2)
+	// Leave a timestamp tie across projection pages. The time shortcut
+	// must fall back to postings when a window can extend into a later page.
+	for i := 500; i < 530; i++ {
+		seed[i] = row(515, "Alice", i)
+	}
+	post := func(rows ...store.Row) {
+		t.Helper()
+		if w := eventRequest(t, h, http.MethodPost, "/ingest", rows...); w.Code != http.StatusNoContent {
+			t.Fatalf("ingest = %d %q", w.Code, w.Body)
+		}
+	}
+	query := func(start, end int, user string, rows ...store.Row) {
+		t.Helper()
+		q := url.Values{
+			"start": {stamp(start).Format(time.RFC3339Nano)}, "end": {stamp(end).Format(time.RFC3339Nano)},
+			"class_uid": {"3002"}, "user.name": {user},
+		}
+		requireEvents(t, eventRequest(t, h, http.MethodGet, "/events?"+q.Encode()), rows...)
+	}
+	post(seed...)
+	query(99, 100, "Alice", old)
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(seed))}))
+	if s.current.PackedRows != uint64(len(seed)) {
+		t.Fatalf("expected all seed rows packed, got %d", s.current.PackedRows)
+	}
+	newer := row(99, "Alice", 3)
+	post(newer, newer, row(100, "Alice", 4))
+	query(99, 100, "Alice", old, newer, newer)
+	query(99, 100, "alice", seed[98])
+	query(99, 100, "ALICE")
+	query(515, 516, "Alice", seed[500:530]...)
 }

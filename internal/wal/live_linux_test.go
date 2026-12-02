@@ -39,12 +39,18 @@ func subscribeLive(t *testing.T, l *Log) *LiveSubscription {
 	return s
 }
 
+func nextLiveRow(ctx context.Context, s *LiveSubscription) (store.Row, error) {
+	var row [1]store.Row
+	_, err := s.NextBatch(ctx, row[:])
+	return row[0], err
+}
+
 func expectLiveRows(t *testing.T, s *LiveSubscription, rows []store.Row) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	for i, want := range rows {
-		got, err := s.Next(ctx)
+		got, err := nextLiveRow(ctx, s)
 		if err != nil || got != want {
 			t.Fatalf("row %d: got timestamp %s, %d line bytes, error %v; want timestamp %s and %d line bytes (exact match: %t)",
 				i, got.TS, len(got.Line), err, want.TS, len(want.Line), got.Line == want.Line)
@@ -96,7 +102,7 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	waitCaptureTest(t, entered)
 	during := subscribeLive(t, l)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
-	if _, err := during.Next(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := nextLiveRow(ctx, during); !errors.Is(err, context.DeadlineExceeded) {
 		cancel()
 		t.Fatalf("before durable commit: %v", err)
 	}
@@ -143,7 +149,7 @@ func TestLiveSkipsFailedCommits(t *testing.T) {
 			if uncertain {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
-				if _, err := sub.Next(ctx); !errors.Is(err, ErrUncertain) {
+				if _, err := nextLiveRow(ctx, sub); !errors.Is(err, ErrUncertain) {
 					t.Fatalf("uncertain commit yielded %v", err)
 				}
 				if _, err := l.SubscribeLive(); !errors.Is(err, ErrUncertain) {
@@ -172,7 +178,7 @@ func TestLiveOverflowAndAdmission(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, err := slow.Next(ctx); !errors.Is(err, ErrLiveOverflow) {
+	if _, err := nextLiveRow(ctx, slow); !errors.Is(err, ErrLiveOverflow) {
 		t.Fatalf("overflow: %v", err)
 	}
 	for range maxLiveSubscribers - 2 {
@@ -195,7 +201,7 @@ func TestLiveNextCancellationAndClose(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				_, err := sub.Next(ctx)
+				_, err := nextLiveRow(ctx, sub)
 				done <- err
 			}()
 			want := io.EOF
@@ -214,5 +220,71 @@ func TestLiveNextCancellationAndClose(t *testing.T) {
 				t.Fatalf("got %v, want %v", err, want)
 			}
 		})
+	}
+}
+
+func TestLiveBatchDrainAcrossCommits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	l := openLiveTestLog(t, t.TempDir())
+	a, b := subscribeLive(t, l), subscribeLive(t, l)
+	first, firstRows := testBatch(t, "first")
+	empty, emptyRows := testBatch(t, "")
+	last, lastRows := testBatch(t, "last")
+	lastBatch := append(append(empty, '\n'), last...)
+	lastBatchRows := append(emptyRows, lastRows...)
+	want := append(slices.Clone(firstRows), lastBatchRows...)
+	if err := l.Append(first, firstRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(lastBatch, lastBatchRows); err != nil {
+		t.Fatal(err)
+	}
+	clear(firstRows)
+	clear(lastBatchRows)
+	dst := make([]store.Row, 2)
+	for _, s := range []*LiveSubscription{a, b} {
+		for _, batch := range [][]store.Row{want[:2], want[2:]} {
+			n, err := s.NextBatch(ctx, dst)
+			if err != nil || !slices.Equal(dst[:n], batch) {
+				t.Fatalf("batch = %+v, %v; want %+v", dst[:n], err, batch)
+			}
+			clear(dst[:n])
+		}
+	}
+}
+
+func TestLiveBatchChargesBackingUntilNextDrain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	l := openLiveTestLog(t, t.TempDir())
+	stalled, draining := subscribeLive(t, l), subscribeLive(t, l)
+	p, rows := testBatch(t, strings.Repeat("x", 3<<20))
+	for range 2 {
+		if err := l.Append(p, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst := make([]store.Row, 3)
+	n, err := stalled.NextBatch(ctx, dst)
+	if err != nil || n != 1 || dst[0] != rows[0] {
+		t.Fatalf("oversize row drain = %d, %v", n, err)
+	}
+	for range 2 {
+		n, err := draining.NextBatch(ctx, dst[1:])
+		if err != nil || n != 1 || dst[1] != rows[0] {
+			t.Fatalf("draining subscriber = %d, %v", n, err)
+		}
+		clear(dst[1:])
+	}
+	if err := l.Append(p, rows); err != nil {
+		t.Fatal(err)
+	}
+	clear(dst)
+	if _, err := stalled.NextBatch(ctx, dst); !errors.Is(err, ErrLiveOverflow) {
+		t.Fatalf("in-flight and queued batches did not overflow: %v", err)
+	}
+	if n, err := draining.NextBatch(ctx, dst); err != nil || n != 1 || dst[0] != rows[0] {
+		t.Fatalf("fast subscriber lost its final row: %d, %v", n, err)
 	}
 }

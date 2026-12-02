@@ -21,16 +21,63 @@ type testLiveSource struct {
 	closed chan struct{}
 }
 
-func (s *testLiveSource) Next(ctx context.Context) (store.Row, error) {
+func (s *testLiveSource) NextBatch(ctx context.Context, dst []store.Row) (int, error) {
 	select {
-	case row := <-s.rows:
-		return row, nil
+	case dst[0] = <-s.rows:
 	case <-ctx.Done():
-		return store.Row{}, ctx.Err()
+		return 0, ctx.Err()
 	}
+	n := 1
+	for n < len(dst) {
+		select {
+		case dst[n] = <-s.rows:
+			n++
+		default:
+			return n, nil
+		}
+	}
+	return n, nil
 }
 
 func (s *testLiveSource) Close() { close(s.closed) }
+
+type testLiveWriter struct {
+	*httptest.ResponseRecorder
+	flushes int
+	cancel  context.CancelFunc
+}
+
+func (w *testLiveWriter) SetWriteDeadline(time.Time) error { return nil }
+
+func (w *testLiveWriter) Flush() {
+	w.ResponseRecorder.Flush()
+	w.flushes++
+	if w.flushes == 2 {
+		w.cancel()
+	}
+}
+
+func TestLiveHandlerFlushesReadyAndDrainedBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	source := &testLiveSource{make(chan store.Row, 3), make(chan struct{})}
+	stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, line := range []string{"first", "second", "third"} {
+		source.rows <- store.Row{TS: stamp, Line: line}
+	}
+	writer := &testLiveWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+	handler := NewLiveHandler(ctx, func() (LiveSubscription, error) { return source, nil })
+	handler.ServeHTTP(writer, httptest.NewRequestWithContext(ctx, http.MethodGet, "/tail", nil))
+
+	want := "event: ready\ndata: {}\n\n" +
+		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"first\"}\n\n" +
+		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"second\"}\n\n" +
+		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"third\"}\n\n"
+	if got := writer.Body.String(); writer.flushes != 2 || got != want {
+		t.Fatalf("flushes=%d, body=%q", writer.flushes, got)
+	}
+	waitForAdmission(t, source.closed, "drained stream to close")
+}
 
 func TestLiveHandlerStream(t *testing.T) {
 	lifetime, stop := context.WithCancel(t.Context())

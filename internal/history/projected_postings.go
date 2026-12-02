@@ -1,6 +1,7 @@
 package history
 
 import (
+	"context"
 	"encoding/binary"
 	"math/bits"
 	"sort"
@@ -114,6 +115,74 @@ type projectedPostings struct {
 	next    uint64
 }
 
+const eventTimeCandidates = 8
+
+// Prune short time windows before probing dense postings, which can require
+// decoding several unrelated locator pages to recover their comparison keys.
+// Try at most one locator page and keep only a few value locators per run.
+// Address keys already have a seek path that does not reconstruct other keys.
+func (p projectedPostings) pruneByTime(ctx context.Context, run *ingest.EventRun, key uint64, start, end time.Time) error {
+	if key&ingest.SourceIPKeyBit != 0 {
+		return nil
+	}
+	pages := p.index.pages
+	if err := p.work.Charge(uint64(bits.Len(uint(len(pages))))); err != nil {
+		return err
+	}
+	pageID := sort.Search(len(pages), func(i int) bool { return !pages[i].lastTime.Before(start) })
+	if pageID == len(pages) {
+		run.Count = 0
+		return nil
+	}
+	page := pages[pageID]
+	if pageID+1 < len(pages) && page.lastTime.Before(end) {
+		return nil
+	}
+
+	var candidates [eventTimeCandidates]ingest.Posting
+	n, examined := 0, 0
+	for id := page.first; id < page.first+page.count; id++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := p.work.Charge(1); err != nil {
+			return err
+		}
+		row, err := p.row(id, true, false)
+		if err != nil {
+			return err
+		}
+		if !row.key.Time.Before(end) {
+			break
+		}
+		if row.key.Time.Before(start) {
+			continue
+		}
+		if examined == len(candidates) {
+			return nil
+		}
+		examined++
+		row, err = p.row(id, true, true)
+		if err != nil {
+			return err
+		}
+		keys := eventProjectionKeys(row.event)
+		for _, k := range keys.keys[:keys.count] {
+			if k == key {
+				candidates[n] = row.posting(key, id)
+				n++
+				break
+			}
+		}
+	}
+	run.Count = n
+	run.SeekKey, run.ReadCandidate = nil, nil
+	if n != 0 {
+		run.ReadPosting = func(i int) (ingest.Posting, error) { return candidates[i], nil }
+	}
+	return nil
+}
+
 func (p projectedPostings) readCandidate(at int, key uint64, work *store.QueryWork) (ingest.Posting, error) {
 	if err := work.Charge(1); err != nil {
 		return ingest.Posting{}, err
@@ -142,6 +211,9 @@ func (p projectedPostings) seek(key uint64, start time.Time, work *store.QueryWo
 	if i == len(postPages) {
 		return p.index.postings, nil
 	}
+	if postPages[i].firstKey > key {
+		return p.index.postings, nil
+	}
 	lo, hi := postPages[i].first, postPages[i].first+postPages[i].count
 	for lo < hi {
 		if err := work.Charge(1); err != nil {
@@ -163,8 +235,11 @@ func (p projectedPostings) seek(key uint64, start time.Time, work *store.QueryWo
 
 func (p projectedPostings) reference(at int, target uint64, keyed bool) (projectedPosting, error) {
 	page := p.index.postPage[at/postingPageRows]
-	if keyed && page.firstKey == page.lastPosting.key && page.firstKey != target {
+	if keyed && target < page.firstKey {
 		return projectedPosting{key: page.firstKey}, nil
+	}
+	if keyed && target > page.lastPosting.key {
+		return page.lastPosting, nil
 	}
 	s := p.scratch
 	if s.postIndex != p.index || s.postPage != page {
@@ -228,9 +303,13 @@ func (p projectedPostings) posting(at int, key uint64, keyed bool) (ingest.Posti
 	if err != nil {
 		return ingest.Posting{}, err
 	}
-	offset, skip := row.at.Coordinates()
-	return ingest.Posting{Key: ref.key, Ordinal: row.key.Ordinal, Seconds: row.key.Time.Unix(),
-		Nanos: uint32(row.key.Time.Nanosecond()), Offset: offset, Aux: skip, Check: uint32(ref.row)}, nil
+	return row.posting(ref.key, ref.row), nil
+}
+
+func (r projectedRow) posting(key uint64, id int) ingest.Posting {
+	offset, skip := r.at.Coordinates()
+	return ingest.Posting{Key: key, Ordinal: r.key.Ordinal, Seconds: r.key.Time.Unix(),
+		Nanos: uint32(r.key.Time.Nanosecond()), Offset: offset, Aux: skip, Check: uint32(id)}
 }
 
 func (p projectedPostings) project(post ingest.Posting, work *store.QueryWork) (ingest.OCSFEvent, error) {

@@ -501,6 +501,19 @@ func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting
 func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
+	return r.eventCandidateRuns(ctx, start, end, nil, work, scratch, visit)
+}
+
+// EventQueryRuns supplies candidates for one fixed key and time range.
+func (r *Reader) EventQueryRuns(ctx context.Context, start, end time.Time, key uint64, work *store.QueryWork,
+	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
+) error {
+	return r.eventCandidateRuns(ctx, start, end, &key, work, scratch, visit)
+}
+
+func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, key *uint64, work *store.QueryWork,
+	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
+) error {
 	r.mu.Lock()
 	g := r.gen
 	if g == nil {
@@ -521,8 +534,11 @@ func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, w
 			return err
 		}
 		s := &g.segments[i]
+		if s.hi.Before(start) || !s.lo.Before(end) {
+			continue
+		}
 		events := mapping.segment(s, i)
-		if events.count == 0 || s.hi.Before(start) || !s.lo.Before(end) {
+		if events.count == 0 {
 			continue
 		}
 		source := eventSegmentSource{seg: s, dir: g.dir, events: events}
@@ -537,6 +553,14 @@ func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, w
 			run.ReadCandidate = postings.readCandidate
 			run.Project = postings.project
 			run.ReadPosting = postings.readPosting
+			if key != nil && events.projection.dense {
+				if err := postings.pruneByTime(ctx, &run, *key, start, end); err != nil {
+					return fmt.Errorf("search segment %s: %w", s.name, err)
+				}
+				if run.Count == 0 {
+					continue
+				}
+			}
 		}
 		if err := visit(run); err != nil {
 			return fmt.Errorf("search segment %s: %w", s.name, err)

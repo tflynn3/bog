@@ -5,7 +5,7 @@ package main
 import (
 	"context"
 	"errors"
-	"math"
+	"runtime/trace"
 
 	"bog/internal/httpapi"
 	"bog/internal/store"
@@ -18,11 +18,11 @@ var (
 )
 
 func (s *retained) OpenEventsWithScanReservation(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, reserve func(uint64) error) (httpapi.EventCapture, error) {
-	return openEventsWithScanReservation(ctx, req, work, reserve, s.EventAvailability, s.pin, s)
+	return openEventsWithScanReservation(ctx, work, reserve, s.EventAvailability, s.pin, s)
 }
 
 func (s *volumeSource) OpenEventsWithScanReservation(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, reserve func(uint64) error) (httpapi.EventCapture, error) {
-	return openEventsWithScanReservation(ctx, req, work, reserve, s.EventAvailability, s.pin, s.active)
+	return openEventsWithScanReservation(ctx, work, reserve, s.EventAvailability, s.pin, s.active)
 }
 
 // Both serving modes pass the storage source through the pattern runtime.
@@ -34,27 +34,24 @@ func (p *patternRuntime) OpenEventsWithScanReservation(ctx context.Context, req 
 	return source.OpenEventsWithScanReservation(ctx, req, work, reserve)
 }
 
-func openEventsWithScanReservation(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, reserve func(uint64) error,
+func openEventsWithScanReservation(ctx context.Context, work *store.QueryWork, reserve func(uint64) error,
 	available func() error, pin func(context.Context) (*retainedView, error), owner *retained,
 ) (httpapi.EventCapture, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Open the view without a preflight limit. No scan work is allowed until
-	// HTTP has charged the full bound of this exact view.
-	req.ScanBytes = math.MaxUint64
-	capture, err := openRetainedEvents(ctx, req, work, available, pin, owner)
+	// Compute the scan bound once from the exact pinned view.
+	capture, err := pinEventCapture(ctx, work, available, pin, owner)
 	if err != nil {
 		return nil, err
-	}
-	pinned, ok := capture.(*eventCapture)
-	if !ok {
-		return nil, errors.Join(errors.New("unexpected retained event capture"), capture.Close())
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, capture.Close())
 	}
-	if err := reserve(pinned.view.eventScanBytes()); err != nil {
+	region := trace.StartRegion(ctx, "events scan reservation")
+	err = reserve(capture.view.eventScanBytes())
+	region.End()
+	if err != nil {
 		return nil, errors.Join(err, capture.Close())
 	}
 	if err := ctx.Err(); err != nil {

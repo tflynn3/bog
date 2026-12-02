@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 
 	"bog/internal/checkpoint"
 	"bog/internal/history"
+	"bog/internal/httpapi"
 	"bog/internal/ingest"
 	"bog/internal/store"
 	"bog/internal/wal"
@@ -122,24 +124,25 @@ func TestActiveCheckpointBytes(t *testing.T) {
 		name             string
 		suffix, physical int64
 		frames           int
-		since, cost      time.Duration
+		since, cooldown  time.Duration
 		want             int64
 	}{
 		{"small tail", 512 << 10, 512 << 10, 1, maintenanceActiveInterval, 0, 512 << 10},
 		{"active burst", 16 << 20, 16 << 20, 120, maintenanceActiveInterval, 0, 1 << 20},
 		{"growing backlog", 64 << 20, 64 << 20, 460, maintenanceActiveInterval, 0, 2 << 20},
 		{"paced between advances", 64 << 20, 64 << 20, 460, maintenanceActiveInterval - time.Nanosecond, 0, 0},
-		{"expensive previous advance", 128 << 20, 128 << 20, 920, maintenanceActiveInterval, 200 * time.Millisecond, 0},
-		{"expensive advance cooldown elapsed", 128 << 20, 128 << 20, 920, 600 * time.Millisecond, 200 * time.Millisecond, 2 << 20},
-		{"growing suffix extends cooldown", wal.MaxTailBytes / 2, wal.MaxTailBytes / 2, 1400, maintenanceActiveInterval, 0, 0},
-		{"large suffix after cooldown", wal.MaxTailBytes / 2, wal.MaxTailBytes / 2, 1400, 750 * time.Millisecond, 0, 2 << 20},
+		{"expensive previous advance", 64 << 20, 64 << 20, 460, maintenanceActiveInterval, 200 * time.Millisecond, 0},
+		{"expensive advance cooldown elapsed", 64 << 20, 64 << 20, 460, 200 * time.Millisecond, 200 * time.Millisecond, 2 << 20},
+		{"growth cannot extend cooldown", 96 << 20, 96 << 20, 690, maintenanceActiveInterval, 0, 2 << 20},
+		{"exact active reread limit", maintenanceActiveSuffixLimit + 2<<20, 98 << 20, 700, maintenanceActiveInterval, 0, 2 << 20},
+		{"above active reread limit", maintenanceActiveSuffixLimit + 2<<20 + 1, 99 << 20, 700, time.Second, 0, 0},
 		{"avoid rereading a large suffix before rebase", 256 << 20, 256 << 20, 1850, 2 * time.Second, 0, 0},
 		{"rebase with short covered prefix", 256 << 20, wal.TailRebaseBytes, 1850, 0, time.Second, 64 << 20},
 		{"rebase with long covered prefix", 140 << 20, wal.TailRebaseBytes, 1050, 0, time.Second, 2 << 20},
 		{"frame pressure bypasses pacing", 16 << 20, 16 << 20, wal.MaxLiveFrames * 3 / 4, 0, time.Second, 16 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := activeCheckpointBytes(tc.suffix, tc.physical, tc.frames, tc.since, tc.cost); got != tc.want {
+			if got := activeCheckpointBytes(tc.suffix, tc.physical, tc.frames, tc.since, tc.cooldown); got != tc.want {
 				t.Fatalf("active cutoff bytes = %d, want %d", got, tc.want)
 			}
 		})
@@ -203,10 +206,54 @@ func TestActiveCheckpointRetainsTailAcrossRestart(t *testing.T) {
 	}
 	requireCheckpointOK(t, old.Release())
 	appendRow("second suffix row")
+	checkPage := func() {
+		t.Helper()
+		view, err := s.pin(ctx)
+		requireCheckpointOK(t, err)
+		defer func() { requireCheckpointOK(t, view.close()) }()
+		stamp := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+		req := httpapi.PageRequest{Filter: httpapi.PageFilter{Start: stamp, End: stamp.Add(time.Second)}, Limit: 10}
+		page, err := view.page(ctx, req, nil, store.NewQueryWork(ctx, 4<<20))
+		requireCheckpointOK(t, err)
+		var got []store.Row
+		for _, row := range page.Rows {
+			got = append(got, row.Row)
+		}
+		want := []store.Row{
+			{TS: stamp, Line: "seed"},
+			{TS: stamp, Line: "covered by active checkpoint"},
+			{TS: stamp, Line: "first suffix row"},
+			{TS: stamp, Line: "second suffix row"},
+		}
+		if page.More || !slices.Equal(got, want) {
+			t.Fatalf("page across cutover = %+v, want %+v", got, want)
+		}
+	}
+	checkPage()
+	last, err := s.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
 	requireCheckpointOK(t, s.close(ctx))
+	s = nil
+
+	// Simulate process death after bytes reach the selected inode but
+	// before that batch can install its committed boundary.
+	tail, err := os.OpenFile(filepath.Join(dir, last.Tail), os.O_WRONLY, 0)
+	requireCheckpointOK(t, err)
+	interrupted := []byte(`{"ts":"2026-01-02T00:00:00Z","line":"interrupted`)
+	n, writeErr := tail.WriteAt(interrupted, last.CommittedEnd-last.TailBase)
+	requireCheckpointOK(t, errors.Join(writeErr, tail.Sync(), tail.Close()))
+	if n != len(interrupted) {
+		t.Fatal(io.ErrShortWrite)
+	}
 
 	s, err = openRetained(dir)
 	requireCheckpointOK(t, err)
+	info, err := s.root.Stat(last.Tail)
+	requireCheckpointOK(t, err)
+	if info.Size() != last.CommittedEnd-last.TailBase {
+		t.Fatalf("recovery left interrupted bytes in the selected tail, size=%d", info.Size())
+	}
+	checkPage()
 	recovered, err := s.wal.Capture(ctx)
 	requireCheckpointOK(t, err)
 	defer func() { requireCheckpointOK(t, recovered.Release()) }()

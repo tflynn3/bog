@@ -600,6 +600,82 @@ func TestPreparedEventSpoolRetainsPostingOrder(t *testing.T) {
 	}
 }
 
+func TestGroupedEventSpoolAcrossFallback(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	if err := l.EnableEventSearch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"ts":"2026-01-02T00:00:00Z","line":"type=ADD_USER id=1 addr=192.0.2.1 res=success"}`)
+	batch, err := store.DecodeValidatedBatch(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AppendValidated(batch); err != nil {
+		t.Fatal(err)
+	}
+	before := mustCapture(t, l)
+	spool := l.captures.events.file
+	run := func(wantErr error) {
+		t.Helper()
+		var group []*appendRequest
+		defer func() {
+			for _, req := range group {
+				req.release()
+			}
+		}()
+		options := l.prepareOptions()
+		for i := range 5 {
+			options.events = i != 2 // Rebuild one frame between two prepared runs.
+			b, err := l.prepareValidatedBatch(batch, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			group = append(group, &appendRequest{preparedBatch: b})
+		}
+		l.ioMu.Lock()
+		op, err := l.appendGroup(group)
+		l.ioMu.Unlock()
+		if !errors.Is(err, wantErr) || errors.Is(err, ErrUncertain) {
+			t.Fatalf("append group at %s = %v, want %v", op, err, wantErr)
+		}
+	}
+	l.captures.events.file = &failingEventSpool{eventSpool: spool, writeErr: syscall.ENOSPC}
+	run(syscall.ENOSPC)
+	l.captures.events.file = spool
+	afterFailure := mustCapture(t, l)
+	info, err := spool.(*os.File).Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterFailure.NextOrdinal() != 1 || info.Size() != before.lease.eventEnd {
+		t.Fatalf("posting failure left %d visible rows and %d spool bytes", afterFailure.NextOrdinal(), info.Size())
+	}
+	run(nil)
+	after := mustCapture(t, l)
+	want := batch.Rows()[0]
+	key := (ingest.EventFilter{ClassUID: ingest.AccountChange}).IndexKey()
+	ordinal := uint64(0)
+	err = after.EventRuns(want.TS, want.TS.Add(time.Second), nil, func(run ingest.EventRun) error {
+		index, err := run.Seek(key, want.TS, nil)
+		if err != nil {
+			return err
+		}
+		p, err := run.Read(index, nil)
+		if err != nil {
+			return err
+		}
+		row, err := run.Load(p, nil)
+		if err == nil && (row != want || p.Key != key || p.Ordinal != ordinal) {
+			t.Errorf("posting %d resolved to row %+v at ordinal %d", ordinal, row, p.Ordinal)
+		}
+		ordinal++
+		return err
+	})
+	if err != nil || ordinal != 6 || before.NextOrdinal() != 1 {
+		t.Fatalf("after retry: %d runs, prior ordinal %d, error %v", ordinal, before.NextOrdinal(), err)
+	}
+}
+
 func TestEventSpoolWritesPreparedFramesInOneChunk(t *testing.T) {
 	for _, count := range []int{maxPreparedPostings, maxPreparedPostings + 1} {
 		postings := make([]ingest.Posting, count)

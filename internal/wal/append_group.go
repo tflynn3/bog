@@ -8,6 +8,7 @@ import (
 	"hash"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"runtime"
 	"runtime/trace"
@@ -105,29 +106,8 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		}
 		return l.rollback(cause)
 	}
-	for i, req := range group {
-		if err := req.waitIndexes(); err != nil {
-			return "event_index", abort(err)
-		}
-		f := &prepared[i]
-		if tail != nil && tail.search != nil {
-			f.search, f.requests = req.frame.search, req.frame.requests
-		} else {
-			f.search, f.requests = nil, nil
-		}
-		if events != nil {
-			f.eventIPs, f.eventRowBytes = req.frame.eventIPs, req.frame.eventRowBytes
-			var err error
-			if req.options.events && req.options.projector.MappingIdentity() == events.projector.MappingIdentity() {
-				err = events.writePrepared(f, req.postings)
-			} else {
-				f.eventIPs = eventIPSummary{}
-				err = events.index(f, req.payload, req.rows)
-			}
-			if err != nil {
-				return "event_index", abort(err)
-			}
-		}
+	if err := prepareGroupIndexes(tail, events, prepared[:len(group)], group); err != nil {
+		return "event_index", abort(err)
 	}
 	if operation, err := l.commitGroup(staged, synced); err != nil {
 		if !errors.Is(err, ErrUncertain) {
@@ -177,6 +157,51 @@ type groupRecord struct {
 	walGroupIO
 }
 
+func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Frame, group []*appendRequest) error {
+	var pending [maxGroup][]byte
+	count := 0
+	var offset int64
+	for i, req := range group {
+		if err := req.waitIndexes(); err != nil {
+			return err
+		}
+		f := &frames[i]
+		if tail != nil && tail.search != nil {
+			f.search, f.requests = req.frame.search, req.frame.requests
+		} else {
+			f.search, f.requests = nil, nil
+		}
+		if events == nil {
+			continue
+		}
+		if req.options.events && req.options.projector.MappingIdentity() == events.projector.MappingIdentity() {
+			f.eventIPs, f.eventRowBytes = req.frame.eventIPs, req.frame.eventRowBytes
+			if len(req.postings) != 0 {
+				if count == 0 {
+					offset = events.next
+				}
+				f.eventBase, f.eventCount = events.next, len(req.postings)/walEventPostingSize
+				events.next += int64(len(req.postings))
+				pending[count] = req.postings
+				count++
+			}
+			continue
+		}
+		if err := events.writePreparedGroup(pending[:count], offset); err != nil {
+			return err
+		}
+		count = 0
+		f.eventIPs = eventIPSummary{}
+		if err := events.index(f, req.payload, req.rows); err != nil {
+			return err
+		}
+	}
+	if count != 0 {
+		return events.writePreparedGroup(pending[:count], offset)
+	}
+	return nil
+}
+
 func writeGroupFrames(f file, group []*appendRequest) error {
 	defer trace.StartRegion(context.Background(), "wal.write").End()
 	if disk, ok := f.(*os.File); ok && len(group) >= 2 {
@@ -201,14 +226,7 @@ func writeGroupFrames(f file, group []*appendRequest) error {
 			if n == 0 {
 				return io.ErrShortWrite
 			}
-			for len(remaining) > 0 && n >= uintptr(remaining[0].Len) {
-				n -= uintptr(remaining[0].Len)
-				remaining = remaining[1:]
-			}
-			if n > 0 {
-				remaining[0].Base = (*byte)(unsafe.Add(unsafe.Pointer(remaining[0].Base), n))
-				remaining[0].SetLen(int(remaining[0].Len) - int(n))
-			}
+			remaining = consumeVectors(remaining, n)
 		}
 		return nil
 	}
@@ -221,6 +239,18 @@ func writeGroupFrames(f file, group []*appendRequest) error {
 		}
 	}
 	return nil
+}
+
+func consumeVectors(remaining []syscall.Iovec, n uintptr) []syscall.Iovec {
+	for len(remaining) > 0 && n >= uintptr(remaining[0].Len) {
+		n -= uintptr(remaining[0].Len)
+		remaining = remaining[1:]
+	}
+	if n > 0 {
+		remaining[0].Base = (*byte)(unsafe.Add(unsafe.Pointer(remaining[0].Base), n))
+		remaining[0].SetLen(int(remaining[0].Len) - int(n))
+	}
+	return remaining
 }
 
 func (l *Log) syncGroupWAL() error {
@@ -295,12 +325,15 @@ func (l *Log) rollback(cause error) error {
 	return cause
 }
 
-func (w *eventTailWriter) writePrepared(f *Frame, data []byte) error {
-	if len(data) == 0 {
+// Consecutive prepared frames already own contiguous ranges in the private
+// spool. Write those buffers in one syscall without copying or repacking.
+func (w *eventTailWriter) writePreparedGroup(batch [][]byte, offset int64) error {
+	if len(batch) == 0 {
 		return nil
 	}
 	w.dirty = true
-	n, err := w.tail.file.WriteAt(data, w.next)
+	defer trace.StartRegion(context.Background(), "wal.event-spool-write").End()
+	err := writePostingVectors(w.tail.file, batch, offset)
 	if err != nil {
 		cause := fmt.Errorf("write WAL event postings: %w", err)
 		if errors.Is(err, syscall.ENOSPC) {
@@ -308,10 +341,44 @@ func (w *eventTailWriter) writePrepared(f *Frame, data []byte) error {
 		}
 		return cause
 	}
-	if n != len(data) {
-		return io.ErrShortWrite
+	return nil
+}
+
+func writePostingVectors(f eventSpool, batch [][]byte, offset int64) error {
+	if disk, ok := f.(*os.File); ok && len(batch) > 1 {
+		var vectors [maxGroup]syscall.Iovec
+		defer runtime.KeepAlive(batch)
+		for i, data := range batch {
+			vectors[i].Base = &data[0]
+			vectors[i].SetLen(len(data))
+		}
+		for remaining := vectors[:len(batch)]; len(remaining) > 0; {
+			high := uintptr(uint64(offset) >> (bits.UintSize - 1) >> 1)
+			n, _, err := syscall.Syscall6(syscall.SYS_PWRITEV, disk.Fd(), uintptr(unsafe.Pointer(&remaining[0])),
+				uintptr(len(remaining)), uintptr(offset), high, 0)
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != 0 {
+				return &os.PathError{Op: "pwritev", Path: disk.Name(), Err: err}
+			}
+			if n == 0 {
+				return io.ErrShortWrite
+			}
+			offset += int64(n)
+			remaining = consumeVectors(remaining, n)
+		}
+		return nil
 	}
-	f.eventBase, f.eventCount = w.next, n/walEventPostingSize
-	w.next += int64(n)
+	for _, data := range batch {
+		n, err := f.WriteAt(data, offset)
+		if err != nil {
+			return err
+		}
+		if n != len(data) {
+			return io.ErrShortWrite
+		}
+		offset += int64(n)
+	}
 	return nil
 }

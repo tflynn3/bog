@@ -82,13 +82,14 @@ func TestLiveHandlerFlushesReadyAndDrainedBatch(t *testing.T) {
 func TestAppendLiveRowRoundTrip(t *testing.T) {
 	zone := time.FixedZone("test offset", 1*60*60+30*60)
 	stamp := time.Date(2026, 1, 2, 3, 4, 5, 6, zone)
+	var encoder liveRowEncoder
 	for _, line := range []string{
 		"",
 		"  <tag>&雪\r\n\t\u2028\x00  ",
 		strings.Repeat("a", liveBufferBytes) + " \"end\"",
 	} {
 		want := store.Row{TS: stamp, Line: line}
-		got, err := appendLiveRow([]byte("prefix"), want)
+		got, err := encoder.appendRow([]byte("prefix"), want)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,8 +103,25 @@ func TestAppendLiveRowRoundTrip(t *testing.T) {
 		}
 	}
 	invalid := store.Row{TS: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}
-	if _, err := appendLiveRow(nil, invalid); err == nil {
+	if _, err := encoder.appendRow(nil, invalid); err == nil {
 		t.Fatal("encoded a timestamp outside RFC3339")
+	}
+}
+
+func TestLiveTimestampCache(t *testing.T) {
+	second := time.Date(2026, 1, 2, 23, 59, 59, 0, time.UTC)
+	var encoder liveRowEncoder
+	for _, stamp := range []time.Time{
+		second, second.Add(1), second.Add(1001), second.Add(200 * time.Millisecond),
+		second.Add(time.Second), second.Add(time.Second).Add(987654321),
+		second.In(time.FixedZone("offset", -3600)), second, time.Time{},
+		time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{},
+	} {
+		want, wantErr := stamp.AppendText(nil)
+		got, err := encoder.appendTime(nil, stamp)
+		if (err == nil) != (wantErr == nil) || err == nil && string(got) != string(want) {
+			t.Errorf("encode %v = %q, %v, want %q, %v", stamp, got, err, want, wantErr)
+		}
 	}
 }
 

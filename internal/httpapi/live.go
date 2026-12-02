@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"bog/internal/store"
@@ -75,6 +76,7 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		output := bufio.NewWriterSize(w, liveBufferBytes)
 		var record []byte
 		var rows [liveBatchRows]store.Row
+		var encoder liveRowEncoder
 		for {
 			n, err := sub.NextBatch(ctx, rows[:])
 			now := time.Now()
@@ -97,7 +99,7 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 				if direct {
 					dst = output.AvailableBuffer()
 				}
-				wire, err := appendLiveRow(dst, row)
+				wire, err := encoder.appendRow(dst, row)
 				if err != nil {
 					panic(http.ErrAbortHandler)
 				}
@@ -123,9 +125,17 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 	})
 }
 
-func appendLiveRow(dst []byte, row store.Row) ([]byte, error) {
+// Successive rows often share a UTC second. Cache its formatted date and
+// time for this stream while preserving nanoseconds and the exact wire form.
+type liveRowEncoder struct {
+	stamp  [len("2006-01-02T15:04:05Z")]byte
+	second int64
+	cached bool
+}
+
+func (e *liveRowEncoder) appendRow(dst []byte, row store.Row) ([]byte, error) {
 	dst = append(dst, `data: {"ts":"`...)
-	dst, err := row.TS.AppendText(dst)
+	dst, err := e.appendTime(dst, row.TS)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +145,33 @@ func appendLiveRow(dst []byte, row store.Row) ([]byte, error) {
 		return nil, err
 	}
 	return append(dst, "}\n\n"...), nil
+}
+
+func (e *liveRowEncoder) appendTime(dst []byte, ts time.Time) ([]byte, error) {
+	if ts.Location() != time.UTC {
+		return ts.AppendText(dst)
+	}
+	second := ts.Unix()
+	if !e.cached || e.second != second {
+		e.cached = false
+		if _, err := ts.Truncate(time.Second).AppendText(e.stamp[:0]); err != nil {
+			return nil, err
+		}
+		e.second, e.cached = second, true
+	}
+	nanos := ts.Nanosecond()
+	if nanos == 0 {
+		return append(dst, e.stamp[:]...), nil
+	}
+	dst = append(dst, e.stamp[:len(e.stamp)-1]...)
+	point := len(dst)
+	// Leading 1 preserves all nine fractional digits, including zeros.
+	dst = strconv.AppendInt(dst, int64(nanos)+1e9, 10)
+	dst[point] = '.'
+	for dst[len(dst)-1] == '0' {
+		dst = dst[:len(dst)-1]
+	}
+	return append(dst, 'Z'), nil
 }
 
 func appendLiveText(dst []byte, text string) ([]byte, error) {

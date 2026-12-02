@@ -16,9 +16,10 @@ import (
 )
 
 type compactionJob struct {
-	cutoff uint64
-	delay  time.Duration
-	active bool
+	cutoff     uint64
+	delay      time.Duration
+	active     bool
+	suffixRead int64
 }
 
 var errCompactionUnavailable = errors.New("compaction unavailable")
@@ -26,10 +27,11 @@ var errCompactionUnavailable = errors.New("compaction unavailable")
 const maintenanceInterval = 50 * time.Millisecond
 const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
-const maintenanceActiveInterval = 350 * time.Millisecond
+const maintenanceActiveInterval = 100 * time.Millisecond
 
-// Limit repeated verification of a growing suffix during intake. A small
-// active advance still has to read the remaining suffix to bind its digest.
+// Small advances reread the remaining suffix. Bound each reread and charge
+// its estimated cost to the cooldown before the next advance.
+const maintenanceActiveSuffixLimit = 96 << 20
 const maintenanceSuffixBytesPerSecond = 256 << 20
 
 // idleObservation belongs exclusively to the maintenance worker.
@@ -38,7 +40,7 @@ type idleObservation struct {
 	since          time.Time
 	thresholdSince time.Time
 	lastActive     time.Time
-	activeCost     time.Duration
+	activeCooldown time.Duration
 }
 
 // Give active writers a bounded period to clear a burst before starting an
@@ -179,7 +181,8 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 		// A discarded attempt also spent time reading or staging the tail.
 		// Pace the next attempt while capacity still allows it.
 		idle.lastActive = time.Now()
-		idle.activeCost = idle.lastActive.Sub(started)
+		readCost := time.Duration(job.suffixRead) * time.Second / maintenanceSuffixBytesPerSecond
+		idle.activeCooldown = max(2*idle.lastActive.Sub(started), readCost)
 	}
 	s.mu.Lock()
 	if s.requested == job.cutoff {
@@ -189,7 +192,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	s.mu.Unlock()
 	if err == nil {
 		if job.active {
-			*idle = idleObservation{lastActive: idle.lastActive, activeCost: idle.activeCost}
+			*idle = idleObservation{lastActive: idle.lastActive, activeCooldown: idle.activeCooldown}
 		} else {
 			*idle = idleObservation{}
 		}
@@ -240,11 +243,18 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		c.CommittedEnd()-covered < 2*checkpointBytes && frames < checkpointFrames
 	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
+	var suffixRead int64
 	if due && threshold && active {
-		size := activeCheckpointBytes(c.CommittedEnd()-covered, physical, frames, now.Sub(idle.lastActive), idle.activeCost)
+		size := activeCheckpointBytes(c.CommittedEnd()-covered, physical, frames, now.Sub(idle.lastActive), idle.activeCooldown)
 		due = size > 0
 		if due {
 			cutoff = c.CheckpointOrdinal(covered, covered+size)
+			// Charge the surviving captured extent after rounding the
+			// cutoff to a whole frame.
+			offset, ok := c.Cutoff(cutoff)
+			if ok {
+				suffixRead = c.CommittedEnd() - offset
+			}
 		}
 	}
 	if err := c.Release(); err != nil {
@@ -254,10 +264,10 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		return compactionJob{}
 	}
 	s.running, s.requested = true, cutoff
-	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal}
+	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal, suffixRead: suffixRead}
 }
 
-func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, lastCost time.Duration) int64 {
+func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldown time.Duration) int64 {
 	if frames >= wal.MaxLiveFrames*3/4 {
 		return suffix
 	}
@@ -268,17 +278,14 @@ func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, lastCo
 		return min(suffix, max(2<<20, suffix-wal.MaxTailBytes/2))
 	}
 	size := min(suffix, max(1<<20, min(2<<20, (suffix-2*checkpointBytes)/16)))
-	if suffix-size >= wal.MaxTailBytes/2 {
-		// Packing a short prefix here would verify most of the same bytes
-		// again at rebase with little gain in headroom. Wait for capacity
-		// pressure or an idle pass that can pack a useful range.
+	if suffix-size > maintenanceActiveSuffixLimit {
+		// Defer low-yield rereads once the backlog warrants packing a
+		// substantial range at rebase or when intake is idle.
 		return 0
 	}
-	// Account for the next pass as well as the last one. The suffix can
-	// grow substantially between attempts, even after a cheap advance.
-	// Idle and capacity-pressure checkpoints bypass this pacing.
-	nextRead := time.Duration(suffix-size) * time.Second / maintenanceSuffixBytesPerSecond
-	if sinceLast < max(maintenanceActiveInterval, 3*lastCost, nextRead) {
+	// The cooldown depends on work already attempted. A moving estimate
+	// of the next suffix can grow faster than elapsed time during intake.
+	if sinceLast < max(maintenanceActiveInterval, cooldown) {
 		return 0
 	}
 	return size

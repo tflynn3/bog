@@ -56,9 +56,13 @@ func (v *retainedView) planEventCandidates(ctx context.Context, req httpapi.Even
 		}
 		return err
 	}
-	if err := v.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, add); err != nil {
+	region := trace.StartRegion(ctx, "events WAL planning")
+	err := v.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, add)
+	region.End()
+	if err != nil {
 		return err
 	}
+	defer trace.StartRegion(ctx, "events retained planning").End()
 	filter := req.Filter
 	selectiveText := filter.ClassUID == ingest.Authentication && filter.User != "" ||
 		filter.ClassUID == ingest.HTTPActivity && filter.Path != ""

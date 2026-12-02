@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -115,7 +116,7 @@ type projectedPostings struct {
 
 const eventTimeCandidates = 8
 
-// Prune short time windows before probing dense postings, which can require
+// Prune short time windows before probing postings, which can require
 // decoding several unrelated locator pages to recover their comparison keys.
 // Try at most one locator page and keep only a few value locators per run.
 // Address keys already have a seek path that does not reconstruct other keys.
@@ -183,7 +184,8 @@ func (p projectedPostings) pruneByTime(ctx context.Context, run *ingest.EventRun
 	run.Count = n
 	run.SeekKey, run.ReadCandidate = nil, nil
 	if n != 0 {
-		run.ReadPosting = func(i int) (ingest.Posting, error) { return candidates[i], nil }
+		matches := slices.Clone(candidates[:n])
+		run.ReadPosting = func(i int) (ingest.Posting, error) { return matches[i], nil }
 	}
 	return nil
 }
@@ -387,11 +389,7 @@ func (p projectedPostings) loadLocatorPage(page projectedPage) error {
 	}
 	s.locatorIndex = nil
 	if s.locatorStat != nil && s.locatorPage == page && sameSegment(s.locatorStat, p.index.stat) {
-		f, err := p.index.openCaptured()
-		if err != nil {
-			return err
-		}
-		if err := f.Close(); err != nil {
+		if err := p.index.checkCachedIdentity(); err != nil {
 			return err
 		}
 		s.locatorIndex = p.index

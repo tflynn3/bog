@@ -10,6 +10,7 @@ import (
 type eventPart struct {
 	text   string
 	escape bool
+	plain  bool
 }
 
 func literal(s string) eventPart { return eventPart{text: s} }
@@ -22,10 +23,11 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 	}
 
 	e := row.Event
-	parts := []eventPart{
+	var eventParts [24]eventPart
+	parts := append(eventParts[:0],
 		literal(queryRecordPrefix), literal(string(stamp)), literal(`,"line":`), quoted(row.Raw.Line),
 		literal(`,"event":{"class_uid":`), literal(strconv.Itoa(e.ClassUID)),
-	}
+	)
 	if e.SourceIP != "" {
 		parts = append(parts, literal(`,"src_endpoint":{"ip":`), quoted(e.SourceIP), literal(`}`))
 	}
@@ -66,7 +68,8 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 	parts = append(parts, literal("}}\n"))
 
 	size := 0
-	for _, part := range parts {
+	for i := range parts {
+		part := &parts[i]
 		if !part.escape {
 			size += len(part.text)
 			continue
@@ -79,6 +82,11 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 			n := queryChunkEnd(value)
 			if err := work.Charge(uint64(n)); err != nil {
 				return err
+			}
+			if n == len(part.text) && plainEventText(value) {
+				part.plain = true
+				size += n
+				break
 			}
 			payload, err := b.escapeChunk(value[:n])
 			if err != nil {
@@ -107,7 +115,15 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 			continue
 		}
 		record = append(record, '"')
-		for value := part.text; len(value) != 0; {
+		value := part.text
+		if part.plain {
+			if err := work.Charge(); err != nil {
+				return err
+			}
+			record = append(record, value...)
+			value = ""
+		}
+		for len(value) != 0 {
 			if err := work.Charge(); err != nil {
 				return err
 			}
@@ -124,4 +140,17 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 	b.rows = append(b.rows, record)
 	b.size += size
 	return nil
+}
+
+// Plain ASCII needs no transformation under the query encoder's JSON,
+// HTML and JavaScript escaping rules. Other strings use the same encoder
+// as raw responses, including its handling of malformed UTF-8.
+func plainEventText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < ' ' || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
 }

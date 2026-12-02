@@ -185,6 +185,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 	defer response.release()
 	visited := 0
 	err = capture.Scan(ctx, req, work, func(row EventRow) error {
+		defer trace.StartRegion(ctx, "events response preparation").End()
 		visited++
 		if visited > req.Limit {
 			return errPageSourceContract

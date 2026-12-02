@@ -15,9 +15,25 @@ import (
 )
 
 func TestSelectiveProjectionReusesLocatorPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		dense bool
+	}{
+		{name: "explicit keys", count: projectedPageRows + 47},
+		{name: "dense keys", count: denseEventRows + 47, dense: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSelectiveProjection(t, tc.count, tc.dense)
+		})
+	}
+}
+
+func testSelectiveProjection(t *testing.T, count int, dense bool) {
+	t.Helper()
 	ctx := t.Context()
 	stamp := func(i int) time.Time { return epoch.Add(time.Duration(i) * time.Millisecond) }
-	rows := make([]checkpoint.BlockRow, denseEventRows+47)
+	rows := make([]checkpoint.BlockRow, count)
 	for i := range rows {
 		path, status := "/Mixed", 200
 		if i%2 == 0 {
@@ -34,18 +50,22 @@ func TestSelectiveProjectionReusesLocatorPrefix(t *testing.T) {
 	reader, err := catalog.AcquireCurrent()
 	requireOK(t, err)
 	cleanup(t, reader.Close)
-	if !reader.gen.segments[0].events.projection.dense {
-		t.Fatal("fixture did not produce dense postings")
+	index := reader.gen.segments[0].events.projection
+	if index.dense != dense || len(index.pages) < 2 {
+		t.Fatalf("fixture produced dense=%t with %d pages", index.dense, len(index.pages))
 	}
 
 	var scratch EventCandidateScratch
 	defer scratch.Close()
 	filter := ingest.EventFilter{ClassUID: ingest.HTTPActivity, Path: "/Mixed", Code: 200}
-	query := func(first, last int, work *store.QueryWork, want ...uint64) error {
+	query := func(first, last int, work *store.QueryWork, byTime bool, want ...uint64) error {
 		t.Helper()
 		scratch.locatorIndex = nil // Start a new scan with the cached page.
 		var got []uint64
 		err := reader.EventQueryRuns(ctx, stamp(first), stamp(last), filter.IndexKey(), filter, work, &scratch, func(run ingest.EventRun) error {
+			if (run.SeekKey == nil) != byTime {
+				t.Fatalf("window [%d,%d) used time pruning=%t, want %t", first, last, run.SeekKey == nil, byTime)
+			}
 			cursor, err := run.Candidates(ctx, filter.IndexKey(), stamp(first), stamp(last), work)
 			if err != nil {
 				return err
@@ -75,23 +95,33 @@ func TestSelectiveProjectionReusesLocatorPrefix(t *testing.T) {
 		return err
 	}
 
-	requireOK(t, query(350, 352, nil, 351))
+	requireOK(t, query(350, 352, nil, true, 351))
 	if scratch.located < 352 {
 		t.Fatalf("only %d projection states cached", scratch.located)
 	}
-	requireOK(t, query(352, 353, nil))
-	requireOK(t, query(19, 22, nil, 19, 21))
+	requireOK(t, query(352, 353, nil, true))
+	requireOK(t, query(19, 22, nil, true, 19, 21))
+	requireOK(t, query(19, 28, nil, false, 19, 21, 23, 25, 27))
+	requireOK(t, query(511, 514, nil, false, 511, 513))
 	filter.Code = 404
-	requireOK(t, query(19, 22, nil))
+	requireOK(t, query(19, 22, nil, true))
 	filter.Code = 200
-	if err := query(349, 350, store.NewQueryWork(ctx, 10), 349); !errors.Is(err, store.ErrQueryWorkExhausted) {
+	if err := query(349, 350, store.NewQueryWork(ctx, 10), true, 349); !errors.Is(err, store.ErrQueryWorkExhausted) {
 		t.Fatalf("warm lookup with insufficient work = %v", err)
 	}
 
 	// A warm page must still use the sidecar belonging to this pin.
+	requireOK(t, query(349, 350, nil, true, 349))
 	sidecar := filepath.Join(dir, manifest.Segments[0].Name+eventIndexSuffix)
-	requireOK(t, os.Rename(sidecar, sidecar+".hidden"))
-	if err := query(349, 350, nil, 349); !errors.Is(err, os.ErrNotExist) {
+	retired := sidecar + ".hidden"
+	requireOK(t, os.Rename(sidecar, retired))
+	if err := query(349, 350, nil, true, 349); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("warm lookup with missing sidecar = %v", err)
+	}
+	data, err := os.ReadFile(retired)
+	requireOK(t, err)
+	requireOK(t, os.WriteFile(sidecar, data, 0600))
+	if err := query(349, 350, nil, true, 349); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("warm lookup with substituted sidecar = %v", err)
 	}
 }

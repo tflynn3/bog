@@ -3,7 +3,9 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -289,6 +291,107 @@ func TestEventResponseIsPreparedBeforeHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEventResponseStringEncodingAndLimits(t *testing.T) {
+	stamp := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ name, value string }{
+		{"plain ASCII", "user-012Aa!?"},
+		{"empty", ""},
+		{"escaped ASCII", "\b\n\t\"\\<>&"},
+		{"Unicode", "sé⌛\u2028\u2029"},
+		{"malformed UTF-8", "user\xff"},
+		{"chunk boundary", strings.Repeat("x", queryStringChunk-1) + "é<"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := EventRow{
+				Raw: store.Row{TS: stamp, Line: tc.value},
+				Event: ingest.OCSFEvent{Event: ingest.Event{
+					ClassUID: ingest.Authentication, User: tc.value, Status: ingest.Success,
+				}},
+			}
+			var encoder queryResponse
+			payload, err := encoder.escapeChunk(tc.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("{\"ts\":\"2026-01-02T00:00:00Z\",\"line\":\"%s\",\"event\":{\"class_uid\":3002,\"user\":{\"name\":\"%s\"},\"status_id\":1}}\n", payload, payload)
+			budget := queryByteBudget{limit: uint64(len(want)), err: ErrQueryResponseCapacityExhausted}
+			b := queryResponse{maxBytes: len(want), reserved: queryReservation{budget: &budget}}
+			defer b.release()
+			work := store.NewQueryWork(t.Context(), 2*uint64(len(tc.value))+queryDeliveryWork(len(want)))
+			if err := b.appendEvent(row, work); err != nil {
+				t.Fatal(err)
+			}
+			if len(b.rows) != 1 || string(b.rows[0]) != want || b.size != len(want) || budget.used != uint64(len(want)) {
+				t.Fatalf("encoded record count=%d size=%d, want one exact record of %d bytes", len(b.rows), b.size, len(want))
+			}
+			if err := work.Charge(1); !errors.Is(err, store.ErrQueryWorkExhausted) {
+				t.Fatalf("encoding left work uncharged: %v", err)
+			}
+			if err := b.appendEvent(row, nil); !errors.Is(err, errEventResponseFull) {
+				t.Fatalf("append beyond response cap = %v", err)
+			}
+			b.release()
+			b.size, b.maxBytes = 0, len(want)-1
+			var oversized *oversizedQueryRecord
+			if err := b.appendEvent(row, nil); !errors.As(err, &oversized) || oversized.required != len(want) {
+				t.Fatalf("oversized first record = %v", err)
+			}
+		})
+	}
+}
+
+func TestEventResponseReleasesCaptureAfterInterruptedDelivery(t *testing.T) {
+	for _, writeErr := range []error{io.ErrClosedPipe, nil} {
+		name := "short write"
+		if writeErr != nil {
+			name = "write error"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			source := &testEventSource{legacyPageSource: &legacyPageSource{store: &store.Store{}}}
+			source.scan = func(_ *store.QueryWork, visit func(EventRow) error) error {
+				return visit(EventRow{
+					Raw: store.Row{TS: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), Line: "event"},
+					Event: ingest.OCSFEvent{Event: ingest.Event{
+						ClassUID: ingest.Authentication, User: "user", Status: ingest.Success,
+					}},
+				})
+			}
+			a := NewWithPageSourceAndQueryResources(source, nil, 1024, 1, 4096, DefaultQueryResourceLimits())
+			closeRetirementTestAPI(t, a)
+			writer := &interruptedEventWriter{
+				ResponseRecorder: httptest.NewRecorder(),
+				write: func() {
+					if source.opened != 1 || source.closed != 0 {
+						t.Errorf("delivery owns %d opened and %d closed captures", source.opened, source.closed)
+					}
+					cancel()
+				},
+				err: writeErr,
+			}
+			a.ServeHTTP(writer, httptest.NewRequestWithContext(ctx, http.MethodGet, testAuthenticationURL, nil))
+			res := a.initResources()
+			if writer.Code != http.StatusOK || ctx.Err() == nil || source.closed != 1 ||
+				len(a.captures.live) != 0 || res.scan.used != 0 || res.response.used != 0 {
+				t.Fatalf("after interrupted write code=%d cancelled=%t closed=%d live=%d scan=%d response=%d",
+					writer.Code, ctx.Err() != nil, source.closed, len(a.captures.live), res.scan.used, res.response.used)
+			}
+		})
+	}
+}
+
+type interruptedEventWriter struct {
+	*httptest.ResponseRecorder
+	write func()
+	err   error
+}
+
+func (w *interruptedEventWriter) Write([]byte) (int, error) {
+	w.write()
+	return 0, w.err
 }
 
 func TestEventsShareRawQueryAdmission(t *testing.T) {

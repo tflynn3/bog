@@ -49,7 +49,7 @@ func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *sto
 			if err := work.Charge(1); err != nil {
 				return store.Row{}, err
 			}
-			if err := s.seg.checkIdentity(s.dir); err != nil {
+			if err := s.seg.checkCachedRequestSource(s.dir); err != nil {
 				return store.Row{}, err
 			}
 			r.source.seg, r.source.dir = s.seg, s.dir
@@ -105,7 +105,7 @@ func (r *eventLineReader) loadExact(s eventSegmentSource, p ingest.Posting, work
 		}
 		// A capture pins a verified segment identity. Check it even when
 		// there are no raw bytes to read for this locator.
-		if err := s.seg.checkIdentity(s.dir); err != nil {
+		if err := s.seg.checkCachedRequestSource(s.dir); err != nil {
 			return store.Row{}, err
 		}
 		return row, nil

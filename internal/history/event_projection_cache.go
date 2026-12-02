@@ -44,11 +44,7 @@ func (p projectedPostings) cachedProjection(id int, work *store.QueryWork) (proj
 	if err := work.Charge(1, value.textWork); err != nil {
 		return projectedRow{}, false, err
 	}
-	f, err := p.index.openCaptured()
-	if err != nil {
-		return projectedRow{}, false, err
-	}
-	if err := f.Close(); err != nil {
+	if err := p.index.checkCachedIdentity(); err != nil {
 		return projectedRow{}, false, err
 	}
 	return value.row, true, nil

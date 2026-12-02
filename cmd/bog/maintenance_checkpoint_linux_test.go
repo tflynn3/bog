@@ -15,9 +15,107 @@ import (
 
 	"bog/internal/checkpoint"
 	"bog/internal/history"
+	"bog/internal/ingest"
 	"bog/internal/store"
 	"bog/internal/wal"
 )
+
+func TestReclaimCheckpointSidecarsAndRetry(t *testing.T) {
+	ctx := t.Context()
+	dir := privateDataDir(t)
+	s, err := openRetained(dir)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, s.close(context.Background())) })
+	advance := func(i int) {
+		t.Helper()
+		rows := []store.Row{eventTestRow(i, "/reclaim")}
+		requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+		requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(i + 1)}))
+	}
+	checkFiles := func(exist bool, names ...string) {
+		t.Helper()
+		for _, name := range names {
+			_, err := s.root.Stat(name)
+			if exist && err != nil || !exist && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stat %s: %v (want present=%t)", name, err, exist)
+			}
+		}
+	}
+	advance(0)
+	segment := selectedCheckpointManifest(t, s).Segments[0].Name
+	projector, err := ingest.CompileEventMappings([]byte(shippedMappings))
+	requireCheckpointOK(t, err)
+	view, err := s.pin(ctx)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, view.close()) })
+	mapping, err := view.reader.BuildEventMapping(ctx, s.root, s.budget, projector)
+	requireCheckpointOK(t, err)
+	_, release := s.catalog.InstallMapping(mapping)
+	requireCheckpointOK(t, errors.Join(release(), view.close()))
+	caches, err := filepath.Glob(filepath.Join(dir, ".bog-mapping-events-*"))
+	requireCheckpointOK(t, err)
+	if len(caches) != 1 {
+		t.Fatalf("mapping caches = %v, want one", caches)
+	}
+	cache := filepath.Base(caches[0])
+	advance(1)
+	pin, err := s.pin(ctx)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, pin.close()) })
+	advance(2)
+	suffix := []store.Row{eventTestRow(3, "/uncovered")}
+	requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, suffix), suffix))
+	if len(s.retired) != 3 {
+		t.Fatalf("retired generations = %d, want three", len(s.retired))
+	}
+	ordinary, eligible, pinned := s.retired[0], s.retired[1], s.retired[2]
+	orphan := "bog-segment-" + strings.Repeat("0", 32)
+	defaultOrphan, mappedOrphan := orphan+".events", filepath.Join(cache, orphan+".projected")
+	blockedPrune := filepath.Join(cache, orphan+".events")
+	for _, name := range []string{defaultOrphan, mappedOrphan} {
+		requireCheckpointOK(t, os.WriteFile(filepath.Join(dir, name), []byte("orphan sidecar"), 0600))
+	}
+	requireCheckpointOK(t, s.root.Mkdir(blockedPrune, 0700))
+	if err := s.reclaim(ctx); !errors.Is(err, history.ErrIntegrity) || !strings.Contains(err.Error(), filepath.Base(blockedPrune)) {
+		t.Fatalf("reclaim with invalid mapped sidecar: %v", err)
+	}
+	if len(s.retired) != 3 || s.checkpointStatus().OrdinaryWALRetired {
+		t.Fatalf("sidecar failure changed retirement accounting: retired=%d status=%+v", len(s.retired), s.checkpointStatus())
+	}
+	checkFiles(false, defaultOrphan)
+	checkFiles(true, ordinary.tail.Name, "bog.commit", eligible.tail.Name, eligible.manifest, pinned.tail.Name, pinned.manifest)
+	requireCheckpointOK(t, s.root.Remove(blockedPrune))
+
+	// Interrupt per-entry cleanup after the ordinary WAL has retired and
+	// the next WAL has been unlinked, but before its manifest can be removed.
+	savedManifest := eligible.manifest + ".saved"
+	requireCheckpointOK(t, s.root.Rename(eligible.manifest, savedManifest))
+	requireCheckpointOK(t, s.root.Mkdir(eligible.manifest, 0700))
+	err = s.reclaim(ctx)
+	requireCheckpointOK(t, errors.Join(s.root.Remove(eligible.manifest), s.root.Rename(savedManifest, eligible.manifest)))
+	if err == nil || !strings.Contains(err.Error(), eligible.manifest) || len(s.retired) != 2 || !s.checkpointStatus().OrdinaryWALRetired {
+		t.Fatalf("partial retirement: err=%v retired=%d status=%+v", err, len(s.retired), s.checkpointStatus())
+	}
+	checkFiles(false, mappedOrphan, ordinary.tail.Name, "bog.commit", eligible.tail.Name)
+	requireCheckpointOK(t, s.reclaim(ctx))
+	if len(s.retired) != 1 || s.retired[0] != pinned {
+		t.Fatalf("retired entries after retry = %+v, want only pinned predecessor", s.retired)
+	}
+	checkFiles(false, eligible.manifest)
+	checkFiles(true, pinned.tail.Name, pinned.manifest, segment+".events", filepath.Join(cache, segment+".events"))
+	requireCheckpointOK(t, pin.close())
+	requireCheckpointOK(t, s.reclaim(ctx))
+	if len(s.retired) != 0 || s.checkpointStatus().Rows != 3 {
+		t.Fatalf("final retirement: retired=%d status=%+v", len(s.retired), s.checkpointStatus())
+	}
+	authority, err := s.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
+	if authority.NextOrdinal != 3 || authority.CommittedOrdinal != 4 {
+		t.Fatalf("final authority selected %d and committed %d rows, want 3 and 4", authority.NextOrdinal, authority.CommittedOrdinal)
+	}
+	checkFiles(false, pinned.tail.Name, pinned.manifest)
+	checkFiles(true, s.manifest, segment+".events", filepath.Join(cache, segment+".events"))
+}
 
 func TestActiveCheckpointBytes(t *testing.T) {
 	for _, tc := range []struct {

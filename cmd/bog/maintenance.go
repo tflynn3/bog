@@ -314,6 +314,12 @@ func (s *retained) reclaim(ctx context.Context) error {
 	if err := s.catalog.ReclaimSelected(ctx, s.dir, current); err != nil {
 		return err
 	}
+	// The catalog handles all eligible segment retirements in one pass.
+	// Prune their sidecars before removing any retirement entries so a failed
+	// prune can be retried even if the catalog has no segments left to reclaim.
+	if err := s.pruneEventIndexes(ctx); err != nil {
+		return err
+	}
 	for len(retired) > 0 {
 		old := retired[0]
 		if !drained(old.generation.Drained) || !drained(old.tail.Drained) {
@@ -331,9 +337,6 @@ func (s *retained) reclaim(ctx context.Context) error {
 			if err := s.removeRuntimeFile(old.manifest); err != nil {
 				return err
 			}
-		}
-		if err := s.pruneEventIndexes(ctx); err != nil {
-			return err
 		}
 		if err := s.dir.Sync(); err != nil {
 			return err

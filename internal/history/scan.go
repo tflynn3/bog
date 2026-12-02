@@ -117,9 +117,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	}
 
 	var h scanHeap
-	// All cursors share the same bounded probe scratch.
-	var probeBuffer [store.MaxRetainedByteGramProbes]uint64
-	var longProbeBuffer [store.MaxLongByteGramProbes]uint64
+	// All cursors share probes, allocated when the first index needs them.
 	var probes searchProbes
 	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
 	longWork := store.LongByteGramPreparationWork(q.Contains)
@@ -158,35 +156,33 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		if err := work.Charge(uint64(bits.Len(uint(len(s.points))))); err != nil {
 			return err
 		}
-		j := sort.Search(len(s.points), func(i int) bool {
-			return !s.points[i].key.less(lower)
-		})
-		c := &cursor{source: segmentSource{seg: s, dir: g.dir}}
-		point := s.points[max(j-1, 0)]
-		c.decoder = s.block.Cursor(&c.source, point.position)
 		if q.Contains == "" && s.lo.After(lower.Time) {
 			if err := s.checkIdentity(g.dir); err != nil {
 				return err
 			}
-			// The earliest possible key is enough to merge this segment until
-			// it reaches the front. A short page often ends before that.
-			c.key = Position{Time: s.lo}
-			c.pending = true
-			h = append(h, c)
+			// Only the lower bound is needed until this segment reaches the
+			// front. A short page can leave most of these segments unread.
+			h = append(h, scanHead{pending: s})
 			continue
 		}
+		j := sort.Search(len(s.points), func(i int) bool {
+			return !s.points[i].key.less(lower)
+		})
+		point := s.points[max(j-1, 0)]
+		c := &cursor{source: segmentSource{seg: s, dir: g.dir}}
+		c.decoder = s.block.Cursor(&c.source, point.position)
 		if probeCount != 0 && len(s.search) != 0 {
 			if probes.short.Count() == 0 {
 				if err := work.Charge(probeCount); err != nil {
 					return err
 				}
-				probes.short = store.PrepareRetainedByteGramProbes(probeBuffer[:], q.Contains)
+				probes.short = store.PrepareRetainedByteGramProbes(make([]uint64, probeCount), q.Contains)
 			}
 			if len(probes.long) == 0 && longWork != 0 && s.search[0].long != nil {
 				if err := work.Charge(longWork); err != nil {
 					return err
 				}
-				probes.long = store.AppendLongByteGramProbes(longProbeBuffer[:0], q.Contains)
+				probes.long = store.AppendLongByteGramProbes(make([]uint64, 0, store.LongByteGramProbeCount(q.Contains)), q.Contains)
 			}
 			if err := work.Charge(uint64(bits.Len(uint(len(s.search))))); err != nil {
 				return err
@@ -206,7 +202,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			return err
 		}
 		if c.ready {
-			h = append(h, c)
+			h = append(h, scanHead{active: c})
 		}
 	}
 	heap.Init(&h)
@@ -216,12 +212,14 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		c := h[0]
-		if c.pending {
-			c.pending = false
+		c := h[0].active
+		if s := h[0].pending; s != nil {
+			c = &cursor{source: segmentSource{seg: s, dir: g.dir}}
+			c.decoder = s.block.Cursor(&c.source, s.block.Start())
+			h[0] = scanHead{active: c}
 			// The first row is already above the lower bound. Reorder the
 			// heap by its exact key before emitting any equal-time rows.
-			if err := c.advance(ctx, end, probes, work, decodeScratch(c.source.seg)); err != nil {
+			if err := c.advance(ctx, end, probes, work, decodeScratch(s)); err != nil {
 				return err
 			}
 		} else {
@@ -264,7 +262,6 @@ type cursor struct {
 	lineLen   int
 	nextRange int
 	ready     bool
-	pending   bool
 }
 
 func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time.Time, probes searchProbes, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
@@ -381,17 +378,29 @@ func (s *segment) openCaptured(dir *os.File) (*os.File, error) {
 	return f, nil
 }
 
-type scanHeap []*cursor
+type scanHead struct {
+	pending *segment
+	active  *cursor
+}
+
+func (h scanHead) key() Position {
+	if h.pending != nil {
+		return Position{Time: h.pending.lo}
+	}
+	return h.active.key
+}
+
+type scanHeap []scanHead
 
 func (h scanHeap) Len() int           { return len(h) }
-func (h scanHeap) Less(i, j int) bool { return h[i].key.less(h[j].key) }
+func (h scanHeap) Less(i, j int) bool { return h[i].key().less(h[j].key()) }
 func (h scanHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *scanHeap) Push(x any)        { *h = append(*h, x.(*cursor)) }
+func (h *scanHeap) Push(x any)        { *h = append(*h, x.(scanHead)) }
 
 func (h *scanHeap) Pop() any {
 	last := len(*h) - 1
 	c := (*h)[last]
-	(*h)[last] = nil
+	(*h)[last] = scanHead{}
 	*h = (*h)[:last]
 	return c
 }

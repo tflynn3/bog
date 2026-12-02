@@ -4,18 +4,21 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"bog/internal/checkpoint"
+	"bog/internal/httpapi"
 	"bog/internal/store"
 )
 
@@ -58,6 +61,65 @@ func TestRetainedOrderedTailPrefix(t *testing.T) {
 	}
 }
 
+func TestRetainedPagePositionAllocations(t *testing.T) {
+	const limit = 1000
+	var positions [limit]httpapi.PagePosition
+	stamp := packedJourneyStart.Add(time.Nanosecond)
+	allocated := testing.AllocsPerRun(10, func() {
+		var page pagePositions
+		for i := range positions {
+			positions[i] = page.add(stamp, math.MaxUint64-uint64(i), limit-i)
+		}
+	})
+	if allocated > 10 {
+		t.Errorf("allocated %.0f times for %d page positions, want at most 10", allocated, limit)
+	}
+	for i, got := range positions {
+		if want := pagePosition(stamp, math.MaxUint64-uint64(i)); got != want {
+			t.Fatalf("position %d = %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestRetainedEventPublicationAllocations(t *testing.T) {
+	const (
+		total        = 12_000
+		maxAllocated = 140 << 20
+	)
+	s, err := openRetained(t.TempDir())
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, s.close(context.Background())) })
+	const batchSize = 1000
+	batch := make([]store.Row, batchSize)
+	for first := 0; first < total; first += batchSize {
+		for j := range batch {
+			i := first + j
+			batch[j] = store.Row{
+				TS:   packedJourneyStart.Add(time.Duration(i/3) * time.Millisecond),
+				Line: retainedMemoryEventLine(i),
+			}
+		}
+		requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, batch), batch))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: total}))
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if allocated > maxAllocated {
+		t.Errorf("checkpoint publication and activation allocated %d bytes, want at most %d", allocated, maxAllocated)
+	}
+	t.Logf("checkpoint publication and activation allocated %d bytes", allocated)
+	if s.current.EventSegments != 1 || s.current.PackedRows != total {
+		t.Fatalf("expected one packed event segment covering %d rows, got %+v", total, s.current)
+	}
+}
+
+func retainedMemoryEventLine(i int) string {
+	return fmt.Sprintf("Jan  2 00:00:01 edge sshd[%d]: Accepted password for user%d from 192.0.2.%d port %d ssh2",
+		i, i%67, 1+i%254, 2000+i)
+}
+
 func TestRetainedRuntimeMemory(t *testing.T) {
 	const (
 		total     = 200_000
@@ -96,7 +158,13 @@ func TestRetainedRuntimeMemory(t *testing.T) {
 	// Timestamp ties straddle frame, checkpoint and page boundaries.
 	lines := make([]string, 4096)
 	for i := range lines {
-		lines[i] = checkpointJourneyRow(i).Line
+		if i%4 == 0 {
+			lines[i] = checkpointJourneyRow(i).Line
+		} else {
+			// Dense event segments exercise projection and posting growth
+			// while the publisher still owns its checkpoint scratch.
+			lines[i] = retainedMemoryEventLine(i)
+		}
 	}
 	row := func(i int) store.Row {
 		return store.Row{TS: packedJourneyStart.Add(time.Duration(i/3) * time.Millisecond), Line: lines[i%len(lines)]}
@@ -121,7 +189,7 @@ func TestRetainedRuntimeMemory(t *testing.T) {
 				s := decodeCheckpointStatus(t, header, body)
 				return s.Rows == uint64(bounds[1]) && s.OrdinaryWALRetired && s.PackedRows > 0
 			})
-			checkRetainedPeak(t, p, fmt.Sprintf("publication and activation through %d", bounds[1]))
+			checkRetainedPeak(t, p, fmt.Sprintf("publication, activation and WAL retirement through %d", bounds[1]))
 		}()
 	}
 	walk := func(p *child, phase string) {

@@ -1,7 +1,7 @@
 # Operator guide
 
 Bog runs on Linux with a service-owned local data directory. Start with the
-[quickstart](../../README.md#quickstart), including its storage preflight, then
+[quickstart](../../README.md#30-second-quickstart), including its storage preflight, then
 choose the deployment and maintenance procedures for your installation.
 
 ## Deploy and ingest

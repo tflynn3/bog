@@ -28,6 +28,10 @@ const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
 const maintenanceActiveInterval = 350 * time.Millisecond
 
+// Limit repeated verification of a growing suffix during intake. A small
+// active advance still has to read the remaining suffix to bind its digest.
+const maintenanceSuffixBytesPerSecond = 256 << 20
+
 // idleObservation belongs exclusively to the maintenance worker.
 type idleObservation struct {
 	ordinal        uint64
@@ -263,14 +267,21 @@ func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, lastCo
 	if physical >= wal.TailRebaseBytes {
 		return min(suffix, max(2<<20, suffix-wal.MaxTailBytes/2))
 	}
-	// Small advances reread most of the same suffix. As preparation gets
-	// more expensive, give writers at least three times the last advance's
-	// duration before paying for another pass. Idle and capacity-pressure
-	// checkpoints still run without this cooldown.
-	if sinceLast < max(maintenanceActiveInterval, 3*lastCost) {
+	size := min(suffix, max(1<<20, min(2<<20, (suffix-2*checkpointBytes)/16)))
+	if suffix-size >= wal.MaxTailBytes/2 {
+		// Packing a short prefix here would verify most of the same bytes
+		// again at rebase with little gain in headroom. Wait for capacity
+		// pressure or an idle pass that can pack a useful range.
 		return 0
 	}
-	return min(suffix, max(1<<20, min(2<<20, (suffix-2*checkpointBytes)/16)))
+	// Account for the next pass as well as the last one. The suffix can
+	// grow substantially between attempts, even after a cheap advance.
+	// Idle and capacity-pressure checkpoints bypass this pacing.
+	nextRead := time.Duration(suffix-size) * time.Second / maintenanceSuffixBytesPerSecond
+	if sinceLast < max(maintenanceActiveInterval, 3*lastCost, nextRead) {
+		return 0
+	}
+	return size
 }
 
 // An unordered suffix can require a full re-scan for each certified page.

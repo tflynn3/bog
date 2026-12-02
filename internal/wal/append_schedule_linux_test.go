@@ -2,6 +2,7 @@ package wal
 
 import (
 	"errors"
+	"os"
 	"slices"
 	"syscall"
 	"testing"
@@ -83,20 +84,17 @@ func TestCoalescingCollectsPeersWithoutIOFence(t *testing.T) {
 func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		last      int
 		preparing int
 		wait      time.Duration
 		peak      int
 	}{
-		{"first group", 0, 0, largeGroupWindow, 8},
-		{"full group", 8, 0, largeGroupWindow, 8},
-		{"partial group with idle peers", 5, 0, refillWindow, 1},
-		{"partial group with active peers", 5, 1, refillWindow, 8},
+		{"idle peers", 0, refillWindow, 1},
+		{"active peers", 1, refillWindow, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 64 << 10}}}
-				l := &Log{queue: []*appendRequest{req}, appendPeak: 8, lastGroupSize: tc.last, preparing: tc.preparing}
+				l := &Log{queue: []*appendRequest{req}, appendPeak: 8, preparing: tc.preparing}
 				l.mu.Lock()
 				var timer *time.Timer
 				start := time.Now()
@@ -113,10 +111,10 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 	}
 }
 
-func TestLargeBatchRefillRejoinsSplitGroup(t *testing.T) {
+func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
-		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8, lastGroupSize: 5}
+		l := &Log{queue: []*appendRequest{req, req, req}, appendPeak: 8}
 		elapsed := make(chan time.Duration, 1)
 		go func() {
 			var timer *time.Timer
@@ -134,12 +132,12 @@ func TestLargeBatchRefillRejoinsSplitGroup(t *testing.T) {
 		l.wakeGroup()
 		l.mu.Unlock()
 		if got := <-elapsed; got != refill {
-			t.Fatalf("split group dispatched after %v, want %v", got, refill)
+			t.Fatalf("group dispatched after %v, want %v", got, refill)
 		}
 	})
 }
 
-func TestValidatedGroupENOSPCRetryAndReplay(t *testing.T) {
+func TestValidatedGroupFailureRetryAndReplay(t *testing.T) {
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
 	inputs := []string{
@@ -160,7 +158,7 @@ func TestValidatedGroupENOSPCRetryAndReplay(t *testing.T) {
 	if err := l.AppendValidated(batches[0]); err != nil {
 		t.Fatal(err)
 	}
-	runGroup := func(wantErr error) {
+	runGroup := func(t *testing.T, wantErr error) {
 		t.Helper()
 		l.mu.Lock()
 		group := make([]*appendRequest, 0, 3)
@@ -182,15 +180,26 @@ func TestValidatedGroupENOSPCRetryAndReplay(t *testing.T) {
 		}
 	}
 	old := mustCapture(t, l)
-	original := l.f
-	l.f = &eventSyncFailure{file: original}
-	runGroup(syscall.ENOSPC)
-	afterFailure := mustCapture(t, l)
-	if afterFailure.NextOrdinal() != 1 || afterFailure.CommittedEnd() != old.CommittedEnd() {
-		t.Fatal("failed group changed the committed boundary")
+	for _, tc := range []struct {
+		name string
+		fail func()
+		err  error
+	}{
+		{"commit record creation", func() { l.dir = l.f.(*os.File) }, syscall.ENOTDIR},
+		{"WAL sync", func() { l.f = &eventSyncFailure{file: l.f} }, syscall.ENOSPC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalFile, originalDir := l.f, l.dir
+			defer func() { l.f, l.dir = originalFile, originalDir }()
+			tc.fail()
+			runGroup(t, tc.err)
+			afterFailure := mustCapture(t, l)
+			if afterFailure.NextOrdinal() != 1 || afterFailure.CommittedEnd() != old.CommittedEnd() {
+				t.Fatal("failed group changed the committed boundary")
+			}
+		})
 	}
-	l.f = original
-	runGroup(nil)
+	runGroup(t, nil)
 	if current := mustCapture(t, l); current.NextOrdinal() != 4 || old.NextOrdinal() != 1 {
 		t.Fatal("retry did not publish the whole group or changed the prior capture")
 	}

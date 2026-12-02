@@ -23,7 +23,7 @@ func CompactQueryWire(payload []byte, rows int, work *QueryWork) ([]byte, bool, 
 			return nil, false, nil
 		}
 		payload = rest
-		stamp, raw, ok := wireFields(record)
+		stamp, raw, compact, ok := wireFields(record)
 		if !ok {
 			return nil, false, nil
 		}
@@ -32,7 +32,13 @@ func CompactQueryWire(payload []byte, rows int, work *QueryWork) ([]byte, bool, 
 				return nil, false, err
 			}
 		}
-		dst = appendWireFields(dst, stamp, raw)
+		if compact && (len(stamp) == 20 || stamp[len(stamp)-2] != '0') {
+			// Most timestamps and strings are already canonical. Move the
+			// complete row once even if an earlier record shortened dst.
+			dst = append(dst, record...)
+		} else {
+			dst = appendWireFields(dst, stamp, raw)
+		}
 		dst = append(dst, '\n')
 		count++
 	}
@@ -55,13 +61,15 @@ func appendWireFields(dst, stamp, raw []byte) []byte {
 	return append(dst, `"}`...)
 }
 
-func wireFields(record []byte) (stamp, raw []byte, ok bool) {
-	if fields, compact := bytes.CutPrefix(record, []byte(wireTimestamp)); compact && bytes.HasSuffix(fields, []byte(`"}`)) {
+func wireFields(record []byte) (stamp, raw []byte, compact, ok bool) {
+	fields, prefix := bytes.CutPrefix(record, []byte(wireTimestamp))
+	if prefix && bytes.HasSuffix(fields, []byte(`"}`)) {
 		stamp, raw, ok = bytes.Cut(fields[:len(fields)-2], []byte(wireLine))
+		compact = true
 	} else {
 		stamp, raw, ok = spacedWireFields(record)
 	}
-	return stamp, raw, ok && timestampFormat(string(stamp)) && stamp[len(stamp)-1] == 'Z' && canonicalQueryString(raw)
+	return stamp, raw, compact, ok && timestampFormat(string(stamp)) && stamp[len(stamp)-1] == 'Z' && canonicalQueryString(raw)
 }
 
 // This path accepts the whitespace produced by ordinary JSON encoders.

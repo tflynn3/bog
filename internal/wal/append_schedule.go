@@ -11,11 +11,10 @@ import (
 )
 
 const (
-	maxGroup         = 16
-	groupWindow      = 400 * time.Microsecond
-	largeGroupWindow = 1500 * time.Microsecond
-	refillWindow     = 6 * time.Millisecond
-	writerIdle       = 5 * time.Millisecond
+	maxGroup     = 16
+	groupWindow  = 400 * time.Microsecond
+	refillWindow = 6 * time.Millisecond
+	writerIdle   = 5 * time.Millisecond
 )
 
 type appendRequest struct {
@@ -204,7 +203,6 @@ func (l *Log) run() {
 			l.diagnoseRollback(outcome)
 		}
 		l.committing = 0
-		l.lastGroupSize = len(group)
 		l.lastGroup = outcome.At
 		if len(group) == 1 && len(l.queue) == 0 && l.preparing == 0 {
 			l.appendPeak = 1
@@ -226,13 +224,11 @@ func (l *Log) coalesce(timer **time.Timer) {
 	goal := min(l.appendPeak, maxGroup)
 	window := groupWindow
 	if goal >= 4 && l.queue[0].frame.End >= 64<<10 {
-		window = largeGroupWindow
-		if l.lastGroupSize > 1 && l.lastGroupSize < goal {
-			// Some peers may already be queued while the writers in the
-			// previous group are receiving their ACKs and sending their
-			// next bodies. Let a split cohort join before the next sync.
-			window = refillWindow
-		}
+		// Large requests refill at different speeds as peers receive their
+		// ACKs, send bodies, and prepare frames. Give even a previously
+		// complete group time to refill. Dispatch immediately when all
+		// peers are ready to avoid turning a short skew into split syncs.
+		window = refillWindow
 	}
 	if !l.shouldCoalesce(goal) {
 		return

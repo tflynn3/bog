@@ -25,6 +25,9 @@ const (
 	liveBatchRows     = 1024
 	liveBufferBytes   = 128 << 10
 	liveFlushInterval = 10 * time.Millisecond
+	// A quoted JSON string can expand to six bytes per input byte. The
+	// envelope includes an RFC3339 timestamp with nanoseconds and offset.
+	liveRecordOverhead = len(`data: {"ts":"","line":""}`) + len(time.RFC3339Nano) + 2
 	// Leave time for HTTP and storage to drain after a stalled write.
 	liveWriteTimeout = time.Second
 )
@@ -85,15 +88,24 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 				if ctx.Err() != nil {
 					break
 				}
-				record, err = appendLiveRow(record[:0], row)
+				// Encode directly into spare output buffer capacity when
+				// even the worst-case escaping fits. Large or boundary
+				// records use one reusable scratch slice.
+				dst := record[:0]
+				direct := len(row.Line) <= (output.Available()-liveRecordOverhead)/6 &&
+					output.Available() >= liveRecordOverhead
+				if direct {
+					dst = output.AvailableBuffer()
+				}
+				wire, err := appendLiveRow(dst, row)
 				if err != nil {
 					panic(http.ErrAbortHandler)
 				}
-				if n, err := output.Write(record); err != nil || n != len(record) {
+				if n, err := output.Write(wire); err != nil || n != len(wire) {
 					panic(http.ErrAbortHandler)
 				}
-				if cap(record) > liveBufferBytes {
-					record = nil
+				if !direct && cap(wire) <= liveBufferBytes {
+					record = wire
 				}
 				if i%64 == 63 && time.Now().After(nextFlush) {
 					flushLiveBatch(output, stream)

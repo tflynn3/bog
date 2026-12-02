@@ -10,7 +10,7 @@ Bog is a durable raw-log service for Linux. One process owns a local database an
 - Durably acknowledge complete NDJSON batches and recover acknowledged logs after restart. Concurrent ingest requests can share a durable commit, while each success still acknowledges its whole batch. Packed checkpoints compress repeated message templates and typed values while preserving exact raw lines; derived OCSF projections support indexed event search.
 - Import and follow timestamped application log files, including rename-and-replace rotation, and Linux journal entries; assign local sources to projects in shared mode.
 - Search raw lines by time and literal substring; walk a pinned snapshot with continuation cursors. Explore recurring patterns and search inferred fields without writing parsing rules.
-- Find selective request IDs and error phrases in retained history and newly committed logs. Search summaries can skip irrelevant checkpoint ranges and WAL frames; exact matching still checks the original lines. Performance depends on the data and available summaries.
+- Trace an exact service and request ID across retained history and newly acknowledged logs; find selective error phrases with raw search. Search summaries can skip irrelevant checkpoint ranges and WAL frames; exact matching still checks the original lines. Performance depends on the data and available summaries.
 - Keep ordinary raw searches available when paginated captures fill their allowance, subject to the other query limits.
 - Search indexed OCSF Process Activity, Account Change, Authentication, and HTTP Activity events derived from supported log lines, including Linux audit and OpenSSH public-key sign-ins. Define local mappings for your own formats; preview and apply per-project mappings while a shared installation is running.
 - Reconstruct an incident across local sources or authorized shared projects in a browser timeline, inspect neighboring raw lines and mapped fields, and download selected entries as an offline HTML report. Compare OCSF event counts across searchable projects and drill into original lines. Compare adjacent windows to find new and sharply rising log patterns across services.
@@ -83,6 +83,7 @@ The routes below describe standalone mode. Shared mode exposes project operation
 | --- | --- |
 | `POST /ingest` | Append a validated NDJSON batch; 204 on durable success |
 | `GET /query` | Search raw lines by time and substring, with optional snapshot pagination |
+| `GET /query/requests` | Find raw lines with an exact service and request ID in a time window |
 | `DELETE /query?cursor=TOKEN` | Release a paginated query capture |
 | `GET /events` | Search supported indexed OCSF events |
 | `GET /patterns` | Explore inferred patterns and fields in the browser |
@@ -105,7 +106,7 @@ curl 'http://127.0.0.1:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:
 curl http://127.0.0.1:8080/metrics
 ```
 
-See the [HTTP and OCSF API guide](docs/guides/http-api.md) for input validation, pagination, errors, event classes, and filters. The [monitoring guide](docs/guides/monitoring.md) describes metrics and shared installation status.
+For exact request tracing, see the [request search guide](docs/guides/request-search.md). See the [HTTP and OCSF API guide](docs/guides/http-api.md) for input validation, pagination, errors, event classes, and filters. The [monitoring guide](docs/guides/monitoring.md) describes metrics and shared installation status.
 
 ## Browser UI
 
@@ -131,6 +132,7 @@ For v7.1.0 typed packing, fixture-specific capacity measurements, counters, and 
 - [Pagination walkthrough](docs/examples/pagination/README.md), [response limits](docs/query-response-limits.md), and [query admission](docs/query-admission.md)
 - [Packed checkpoints and event projections](docs/guides/packed-checkpoints.md) for storage and observability
 - [Query captures and retirement](docs/guides/query-captures.md)
+- [Request search](docs/guides/request-search.md) for exact service and request ID tracing
 - [Searching raw logs for incident markers](docs/guides/raw-search.md) and [inferred pattern search](docs/guides/pattern-search.md)
 - [Ingest and retries](docs/guides/ingest.md) for durable acknowledgments, concurrent writes, and ambiguous outcomes; [staged keyed retry design](docs/ingest-retries.md)
 - [Exporter](cmd/bog-export/README.md) and [backup verifier](cmd/bog-verify/README.md)

@@ -260,6 +260,9 @@ func checkCheckpointProcessMemory(t *testing.T, p *child) {
 
 // This developer check keeps the payload generator and HTTP driver identical
 // when measuring the baseline and candidate on the same Linux filesystem.
+// Set BOG_DURABLE_INGEST_LEG=baseline or candidate when using a pinned binary.
+// Candidates can take the baseline's reported rate and allocation through
+// BOG_DURABLE_INGEST_BASELINE_RATE and BOG_DURABLE_INGEST_BASELINE_BYTES.
 func TestSustainedCheckpointThroughput(t *testing.T) {
 	if os.Getenv("BOG_DURABLE_INGEST_CHECK") != "1" {
 		t.Skip("set BOG_DURABLE_INGEST_CHECK=1 to measure eight-writer durable ingest")
@@ -289,13 +292,64 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 	defer cancel()
 	dir := privateDataDir(t)
 	var base string
-	var checkpointRows func(context.Context) (uint64, error)
+	type observation struct {
+		Selected  uint64  `json:"selected"`
+		Packed    uint64  `json:"packed"`
+		Committed *uint64 `json:"committed"`
+	}
+	result := struct {
+		Leg             string       `json:"leg"`
+		BinarySHA256    string       `json:"binary_sha256"`
+		SeedACKs        int          `json:"seed_acks"`
+		ExpectedSeed    int          `json:"expected_seed_acks"`
+		TimedACKs       int          `json:"timed_acks"`
+		ExpectedTimed   int          `json:"expected_timed_acks"`
+		Seed            observation  `json:"seed"`
+		Coverage        observation  `json:"coverage"`
+		Eventual        *observation `json:"eventual,omitempty"`
+		RowsPerSecond   float64      `json:"rows_per_second"`
+		Advances        int          `json:"advances_before_last_ack"`
+		ExactInTime     int          `json:"exact_on_both_routes_within_one_second"`
+		AllocatedBytes  int64        `json:"allocated_bytes"`
+		FirstFailedGate string       `json:"first_failed_gate"`
+	}{
+		Leg: os.Getenv("BOG_DURABLE_INGEST_LEG"), ExpectedSeed: seed / batch, ExpectedTimed: (total - seed) / batch,
+	}
+	executable := os.Getenv("BOG_DURABLE_INGEST_EXECUTABLE")
+	if result.Leg == "" {
+		result.Leg = "in-process"
+		if executable != "" {
+			result.Leg = "external"
+		}
+	}
+	stage := "startup"
+	var firstFailure sync.Once
+	fail := func(gate, format string, args ...any) {
+		firstFailure.Do(func() { result.FirstFailedGate = gate })
+		t.Errorf("%s: %s", gate, fmt.Sprintf(format, args...))
+	}
+	defer func() {
+		if t.Failed() {
+			firstFailure.Do(func() { result.FirstFailedGate = stage })
+		}
+		report, err := json.Marshal(result)
+		requireCheckpointOK(t, err)
+		t.Logf("sustained ingest evidence %s", report)
+	}()
+	path := executable
+	if path == "" {
+		path = os.Args[0]
+	}
+	digest, err := exec.CommandContext(ctx, "sha256sum", path).Output()
+	requireCheckpointOK(t, err)
+	fields := bytes.Fields(digest)
+	if len(fields) == 0 || len(fields[0]) != 2*sha256.Size {
+		t.Fatalf("unexpected binary digest: %q", digest)
+	}
+	result.BinarySHA256 = string(fields[0])
 	c := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 20}}
 	defer c.CloseIdleConnections()
-	if executable := os.Getenv("BOG_DURABLE_INGEST_EXECUTABLE"); executable != "" {
-		digest, err := exec.CommandContext(ctx, "sha256sum", executable).Output()
-		requireCheckpointOK(t, err)
-		t.Logf("executable SHA-256 and path: %s", bytes.TrimSpace(digest))
+	if executable != "" {
 		probe, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		requireCheckpointOK(t, err)
 		addr := probe.Addr().(*net.TCPAddr)
@@ -304,14 +358,16 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 		client := newServiceClient(addr.String())
 		defer client.http.CloseIdleConnections()
 		health, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
 		waitForCrashTestHealth(t, health, client, p, addr.Port)
 		stop()
+		client.http.CloseIdleConnections()
 		base = client.base
 		defer func() {
 			c.CloseIdleConnections()
 			start := time.Now()
 			if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
-				t.Errorf("shutdown: %v\n%s", err, p.logs.String())
+				fail("shutdown", "%v\n%s", err, p.logs.String())
 			} else {
 				t.Logf("SIGTERM to exit zero: %s", time.Since(start))
 				if t.Failed() {
@@ -319,22 +375,6 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 				}
 			}
 		}()
-		checkpointRows = func(ctx context.Context) (uint64, error) {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/checkpointz", nil)
-			if err != nil {
-				return 0, err
-			}
-			res, err := c.Do(req)
-			if err != nil {
-				return 0, err
-			}
-			var status checkpointStatus
-			if res.StatusCode != http.StatusOK {
-				return 0, errors.Join(fmt.Errorf("checkpointz: %s", res.Status), res.Body.Close())
-			}
-			err = json.NewDecoder(res.Body).Decode(&status)
-			return status.Rows, errors.Join(err, res.Body.Close())
-		}
 	} else {
 		t.Logf("executable: in-process fixture (%s)", os.Args[0])
 		// Go test can trace the publisher in-process. Keep the same query
@@ -343,47 +383,98 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 		requireCheckpointOK(t, err)
 		s, err := openRetained(dir)
 		requireCheckpointOK(t, err)
-		t.Cleanup(func() {
+		defer func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			requireCheckpointOK(t, s.close(ctx))
-		})
+			if err := s.close(ctx); err != nil {
+				fail("shutdown", "%v", err)
+			}
+		}()
 		probe, err := s.root.Open(".")
 		requireCheckpointOK(t, err)
 		h, api := newReadyHandler(ctx, config, s, probe, false)
-		t.Cleanup(func() {
+		defer func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			requireCheckpointOK(t, errors.Join(api.Close(ctx), probe.Close()))
-		})
+			if err := errors.Join(api.Close(ctx), probe.Close()); err != nil {
+				fail("shutdown", "%v", err)
+			}
+		}()
 		s.startMaintenance(false)
 		defer s.stopMaintenance()
 		server := httptest.NewServer(h)
 		defer server.Close()
 		base = server.URL
-		checkpointRows = func(context.Context) (uint64, error) { return s.checkpointStatus().Rows, nil }
 	}
-	progress := func(ctx context.Context) (uint64, uint64, error) {
-		selected, err := checkpointRows(ctx)
+	readStatus := func(ctx context.Context) (checkpointStatus, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/checkpointz", nil)
 		if err != nil {
-			return 0, 0, err
+			return checkpointStatus{}, err
 		}
-		// The atomically replaced WAL selector records committed rows
-		// independently of the HTTP endpoint's selected checkpoint.
-		data, err := os.ReadFile(filepath.Join(dir, wal.AuthorityName))
+		res, err := c.Do(req)
 		if err != nil {
-			return selected, 0, err
+			return checkpointStatus{}, err
+		}
+		var status checkpointStatus
+		if res.StatusCode != http.StatusOK {
+			return checkpointStatus{}, errors.Join(fmt.Errorf("checkpointz: %s", res.Status), res.Body.Close())
+		}
+		err = json.NewDecoder(res.Body).Decode(&status)
+		return status, errors.Join(err, res.Body.Close())
+	}
+	progress := func(ctx context.Context) (observation, error) {
+		status, err := readStatus(ctx)
+		if err != nil {
+			return observation{}, err
+		}
+		sample := observation{Selected: status.Rows, Packed: status.PackedRows}
+		// The atomically replaced WAL selector records the committed ordinal
+		// independently of the HTTP endpoint's selected checkpoint. The
+		// ordinary WAL's marker records only a byte position.
+		data, err := os.ReadFile(filepath.Join(dir, wal.AuthorityName))
+		if errors.Is(err, os.ErrNotExist) && status.Rows == 0 {
+			return sample, nil
+		}
+		if err != nil {
+			return sample, err
 		}
 		var record struct {
 			Payload wal.Authority `json:"payload"`
 		}
 		if err := json.Unmarshal(data, &record); err != nil {
-			return selected, 0, err
+			return sample, err
 		}
-		return selected, record.Payload.CommittedOrdinal, nil
+		sample.Committed = &record.Payload.CommittedOrdinal
+		return sample, nil
+	}
+	observeUntil := func(ctx context.Context, rows uint64) (observation, error) {
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		var last observation
+		for ctx.Err() == nil {
+			sample, err := progress(ctx)
+			if err != nil {
+				if ctx.Err() != nil {
+					break
+				}
+				return last, err
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			last = sample
+			if sample.Selected == rows {
+				return last, nil
+			}
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+			}
+		}
+		return last, fmt.Errorf("checkpoint at %d waiting for %d: %w", last.Selected, rows, ctx.Err())
 	}
 
-	send := func(ctx context.Context, first, last, n int, ack func(int)) {
+	send := func(ctx context.Context, gate string, first, last, n int, ack func(int)) {
 		t.Helper()
 		var group sync.WaitGroup
 		for writer := range n {
@@ -393,18 +484,18 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 				for i := first + writer; i < last; i += n {
 					req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/ingest", bytes.NewReader(payloads[i]))
 					if err != nil {
-						t.Error(err)
+						fail(gate, "batch %d: %v", i, err)
 						return
 					}
 					req.GetBody = nil
 					res, err := client.Do(req)
 					if err != nil {
-						t.Error(err)
+						fail(gate, "batch %d: %v", i, err)
 						return
 					}
 					b, err := io.ReadAll(res.Body)
 					if err := errors.Join(err, res.Body.Close()); err != nil || res.StatusCode != http.StatusNoContent || len(b) != 0 {
-						t.Errorf("ingest batch %d: %d %q %v", i, res.StatusCode, b, err)
+						fail(gate, "batch %d: %d %q %v", i, res.StatusCode, b, err)
 						return
 					}
 					if ack != nil {
@@ -415,37 +506,19 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 		}
 		group.Wait()
 	}
-	wait := func(ctx context.Context, rows uint64) error {
-		tick := time.NewTicker(20 * time.Millisecond)
-		defer tick.Stop()
-		var last uint64
-		for {
-			got, err := checkpointRows(ctx)
-			if err != nil {
-				return fmt.Errorf("checkpoint last observed at %d waiting for %d: %w", last, rows, err)
-			}
-			last = got
-			if got == rows {
-				return nil
-			}
-			select {
-			case <-tick.C:
-			case <-ctx.Done():
-				return fmt.Errorf("checkpoint at %d waiting for %d: %w", got, rows, ctx.Err())
-			}
-		}
-	}
+	stage = "seed"
 	seedStart := time.Now()
 	seedCtx, stopSeed := context.WithTimeout(ctx, seedDeadline)
 	defer stopSeed()
-	var seedACKs int
-	send(seedCtx, 0, seed/batch, 1, func(int) { seedACKs++ })
-	if err := wait(seedCtx, seed); err != nil || seedACKs != seed/batch {
-		t.Fatalf("first failed gate: seed completed empty 204s=%d/%d after %s, %v",
-			seedACKs, seed/batch, time.Since(seedStart), err)
+	send(seedCtx, stage, 0, seed/batch, 1, func(int) { result.SeedACKs++ })
+	result.Seed, err = observeUntil(seedCtx, seed)
+	if err != nil || result.SeedACKs != result.ExpectedSeed {
+		t.Fatalf("seed completed empty 204s=%d/%d after %s: %v",
+			result.SeedACKs, result.ExpectedSeed, time.Since(seedStart), err)
 	}
 	stopSeed()
 	t.Logf("seed checkpoint at %d after %s", seed, time.Since(seedStart))
+	stage = "tail readiness"
 	query := func(ctx context.Context, first, end time.Time, contains string) ([]store.Row, error) {
 		params := url.Values{"start": {first.Format(time.RFC3339Nano)}, "end": {end.Format(time.RFC3339Nano)}}
 		if contains != "" {
@@ -543,9 +616,10 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 		for {
 			select {
 			case <-tick.C:
-				rows, err := checkpointRows(pollCtx)
+				status, err := readStatus(pollCtx)
+				rows := status.Rows
 				if err != nil && pollCtx.Err() == nil {
-					t.Error(err)
+					fail("checkpoint polling", "%v", err)
 				}
 				if rows > last {
 					values = append(values, advance{rows, time.Now()})
@@ -561,7 +635,7 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 					}
 					got, err := query(pollCtx, packedJourneyStart, packedJourneyStart.Add(time.Second), key)
 					if pollCtx.Err() == nil && (err != nil || hit && (len(got) != 1 || got[0] != wantRows[0][i]) || !hit && len(got) != 0) {
-						t.Errorf("seed query %d, hit %t: %v %v", i, hit, got, err)
+						fail("seed query", "row %d, hit %t: %v %v", i, hit, got, err)
 					}
 					probe++
 				}
@@ -584,7 +658,7 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 					got, err := query(ctx, want[0].TS, want[batch-1].TS.Add(time.Millisecond), "")
 					if err != nil || !slices.Equal(got, want) {
 						queryFailure.Do(func() {
-							t.Errorf("query batch %d: %d rows (want %d), %v", i, len(got), len(want), err)
+							fail("raw visibility", "batch %d: %d rows (want %d), %v", i, len(got), len(want), err)
 						})
 						continue
 					}
@@ -596,10 +670,11 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 			})
 		}
 	}
+	stage = "timed ingest"
 	timedCtx, timedTask := trace.NewTask(ctx, "sustained-ingest")
 	start := time.Now()
 	ingestCtx, stopIngest := context.WithTimeout(ctx, ingestDeadline)
-	send(ingestCtx, seed/batch, len(payloads), writers, func(i int) {
+	send(ingestCtx, stage, seed/batch, len(payloads), writers, func(i int) {
 		acks[i] = time.Now()
 		if checkQueries && liveDone != nil {
 			completed <- i
@@ -641,59 +716,48 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 	timedTask.End()
 	t.Logf("durable ingest %.0f rows/s in %s, completed empty 204s=%d/%d, ACK timeline %v, checkpoint advances before last ACK %v",
 		rate, elapsed, len(timeline), len(acks)-seed/batch, ackProgress, selected)
-	fullACKs := len(timeline) == len(acks)-seed/batch
+	result.TimedACKs, result.RowsPerSecond, result.Advances = len(timeline), rate, len(selected)
+	fullACKs := result.TimedACKs == result.ExpectedTimed
 	if !fullACKs {
-		t.Error("first failed gate: timed ingest did not acknowledge every request")
+		fail(stage, "acknowledged %d/%d requests", result.TimedACKs, result.ExpectedTimed)
 	} else if liveDone != nil && total == 2_200_000 && (len(selected) < 2 || rate < 1_152_865) {
-		t.Error("first failed gate: candidate requires two checkpoint advances and at least 1,152,865 durable rows/s")
+		fail("throughput and checkpoint advances", "got %.0f durable rows/s and %d advances", rate, len(selected))
 	}
+	if reference := os.Getenv("BOG_DURABLE_INGEST_BASELINE_RATE"); reference != "" {
+		baseline, err := strconv.ParseFloat(reference, 64)
+		if err != nil || !(baseline > 0) {
+			fail("baseline rate", "invalid reference %q", reference)
+		} else if rate <= 2*baseline {
+			fail("throughput ratio", "%.0f rows/s must exceed twice %.0f rows/s", rate, baseline)
+		}
+	}
+
 	type coverageResult struct {
-		selected, committed uint64
-		elapsed             time.Duration
-		err                 error
+		observation
+		elapsed time.Duration
+		err     error
 	}
 	observed := make(chan coverageResult, 1)
 	go func() {
-		tick := time.NewTicker(20 * time.Millisecond)
-		defer tick.Stop()
 		deadline := lastACK.Add(coverageDeadline)
 		if !fullACKs {
 			deadline = start.Add(ingestDeadline + coverageDeadline)
 		}
 		finalCtx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
-		var last coverageResult
-		for {
-			selected, committed, err := progress(finalCtx)
-			if err == nil {
-				last = coverageResult{selected, committed, time.Since(lastACK), nil}
-				if fullACKs && selected == uint64(total) {
-					observed <- last
-					return
-				}
-			} else if finalCtx.Err() == nil {
-				last.err = err
-				observed <- last
-				return
-			}
-			select {
-			case <-tick.C:
-			case <-finalCtx.Done():
-				last.err = finalCtx.Err()
-				observed <- last
-				return
-			}
-		}
+		sample, err := observeUntil(finalCtx, uint64(total))
+		observed <- coverageResult{sample, time.Since(lastACK), err}
 	}()
+
 	if liveDone != nil {
 		select {
 		case err := <-liveDone:
-			t.Errorf("tail ended after %d rows: %v", liveRows.Load(), err)
+			fail("tail visibility", "ended after %d rows: %v", liveRows.Load(), err)
 		case <-time.After(time.Until(lastACK.Add(time.Second))):
 			t.Logf("tail received %d rows within one second of the last ACK", liveRows.Load())
 			stopLive()
 			if err := <-liveDone; err != nil && !errors.Is(err, context.Canceled) {
-				t.Error(err)
+				fail("tail visibility", "%v", err)
 			}
 		}
 	}
@@ -710,23 +774,29 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 			}
 		}
 		ackedRows := len(timeline) * batch
+		result.ExactInTime = both
 		t.Logf("exact within one second of ACK: tail=%d raw=%d both=%d out of %d", timely, visible.Load(), both, ackedRows)
 		if both*100 < ackedRows*99 {
-			t.Error("fewer than 99% of acknowledged rows visible within one second")
+			fail("joint visibility", "fewer than 99%% of acknowledged rows visible within one second")
 		}
 	}
-	result := <-observed
-	t.Logf("coverage observation: selected=%d committed=%d after %s from last ACK, err=%v",
-		result.selected, result.committed, result.elapsed, result.err)
+	stage = "coverage"
+	coverage := <-observed
+	result.Coverage = coverage.observation
+	t.Logf("coverage observation after %s from last ACK: %v", coverage.elapsed, coverage.err)
 	if !fullACKs {
 		return
 	}
-	if result.err != nil {
-		t.Errorf("16-second coverage deadline: selected %d of %d rows: %v", result.selected, total, result.err)
-		// Keep observing to distinguish slow progress from a stuck publisher.
-		requireCheckpointOK(t, wait(ctx, uint64(total)))
+	if coverage.err != nil {
+		fail("16-second coverage deadline", "%v", coverage.err)
+		// Record eventual completion separately so it cannot replace the
+		// last observation made inside the deadline.
+		eventual, err := observeUntil(ctx, uint64(total))
+		result.Eventual = &eventual
+		requireCheckpointOK(t, err)
 	}
 	t.Logf("checkpoint reached %d rows after %s from the last ACK", total, time.Since(lastACK))
+	stage = "allocation"
 	select {
 	case <-time.After(time.Second):
 	case <-ctx.Done():
@@ -735,11 +805,21 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 	allocated, classes := packedAllocation(t, dir)
 	du, err := exec.CommandContext(ctx, "du", "-s", "-B1", dir).Output()
 	requireCheckpointOK(t, err)
-	fields := bytes.Fields(du)
+	fields = bytes.Fields(du)
 	if len(fields) != 2 {
 		t.Fatalf("unexpected du output: %q", du)
 	}
-	t.Logf("allocated %d bytes by class: %v; du: %s", allocated, classes, fields[0])
+	result.AllocatedBytes, err = strconv.ParseInt(string(fields[0]), 10, 64)
+	requireCheckpointOK(t, err)
+	t.Logf("allocated %d bytes by class: %v; du: %d", allocated, classes, result.AllocatedBytes)
+	if reference := os.Getenv("BOG_DURABLE_INGEST_BASELINE_BYTES"); reference != "" {
+		baseline, err := strconv.ParseInt(reference, 10, 64)
+		if err != nil || baseline <= 0 {
+			fail("baseline allocation", "invalid reference %q", reference)
+		} else if float64(result.AllocatedBytes)/float64(baseline) > 1.10 {
+			fail("allocation ratio", "%d bytes exceeds 110%% of %d bytes", result.AllocatedBytes, baseline)
+		}
+	}
 }
 
 func TestEncodedQueryPageUsesWholeCapturedFrame(t *testing.T) {
@@ -800,7 +880,7 @@ func sustainedCheckpointRow(i int) store.Row {
 	var line string
 	switch i % 4 {
 	case 0:
-		line = fmt.Sprintf("Jan  2 00:%02d:%02d edge sshd[%d]: %s password for u%s from %s port 2222 ssh2",
+		line = fmt.Sprintf("Jan 2 00:%02d:%02d edge sshd[%d]: %s password for u%s from %s port 2222 ssh2",
 			ts.Minute(), ts.Second(), u, [...]string{"Accepted", "Failed"}[d%2], key, ip)
 	case 1:
 		line = fmt.Sprintf("%s - - [02/Jan/2026:00:%02d:%02d +0000] \"GET /api/%d/%s HTTP/1.1\" 200 %d",

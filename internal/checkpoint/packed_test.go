@@ -316,6 +316,71 @@ func TestTypedColumnChecks(t *testing.T) {
 	}
 }
 
+func TestPackedSplitPredictors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pair func(uint64, uint64) (uint64, uint64)
+		wide uint32
+		mode byte
+	}{
+		{"narrow source", func(hi, _ uint64) (uint64, uint64) { return hi, hi }, 0, typedXOR},
+		{"high word", func(hi, lo uint64) (uint64, uint64) { return hi<<32 | lo, hi }, 1, typedXORHigh},
+		{"low word", func(hi, lo uint64) (uint64, uint64) { return hi<<32 | lo, lo }, 1, typedXORLow},
+		{"wide target", func(hi, lo uint64) (uint64, uint64) { return hi, lo<<32 | hi }, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const count = 32
+			var rows [count]BlockRow
+			var pairs [count][2]uint64
+			for i := range rows {
+				hi := uint64(uint32(i) * 0x9e3779b9)
+				lo := uint64(uint32(i) * 0xd31a24a7)
+				first, second := tc.pair(hi, lo)
+				pairs[i] = [2]uint64{first, second}
+				rows[i] = BlockRow{
+					Row:     store.Row{TS: minBlockTime, Line: fmt.Sprintf("from=%d to=%d", first, second)},
+					Ordinal: uint64(i),
+				}
+			}
+			for _, grouped := range []bool{false, true} {
+				var w typedRestartWriter
+				var plan typedBlockPlan
+				ids, templates, layout, _, err := typedDictionary(t.Context(), rows[:], grouped, &plan)
+				requirePublicationOK(t, err)
+				if _, n := w.encode(rows[:], 0, &plan, ids, templates, layout, nil, packedRestartBytes, grouped); n != count {
+					t.Fatalf("encoded %d rows, want %d", n, count)
+				}
+				g := w.groups[layout[1]]
+				if g.wideSlots != tc.wide {
+					t.Fatalf("wide slots = %b, want %b", g.wideSlots, tc.wide)
+				}
+				data := w.encodeLane(g, 1, 0, grouped)
+				if tc.wide != 2 && data[0] != tc.mode {
+					t.Fatalf("grouped=%v mode=%d, want %d", grouped, data[0], tc.mode)
+				}
+				if tc.wide == 2 && data[0] >= typedXORHigh && data[0] < typedModeEnd {
+					t.Fatalf("split predictor selected for a wide target: %d", data[0])
+				}
+				var lane typedReadLane
+				if !lane.open(data, 0, 1, 0, grouped) {
+					t.Fatalf("could not open grouped=%v lane", grouped)
+				}
+				for i, pair := range pairs {
+					fields := [1]PackedField{{Value: pair[0]}}
+					want := pair[1]
+					field, _, ok := lane.next(data, 0, fields[:])
+					if !ok || field.Value != want {
+						t.Fatalf("row %d = %d, %v, want %d", i, field.Value, ok, want)
+					}
+				}
+				if !lane.bits.done(data) {
+					t.Fatal("encoded lane has unconsumed values")
+				}
+			}
+		})
+	}
+}
+
 func TestMixedBlockVersionsValidateGeneration(t *testing.T) {
 	stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	var m Manifest

@@ -389,6 +389,7 @@ func packedLayout(dst []byte, shape string) []byte {
 type typedWriteGroup struct {
 	first, last uint16 // Row links are one-based.
 	slots       int
+	wideSlots   uint32 // Slots with at least one value above 32 bits.
 }
 
 type typedWriteRow struct {
@@ -478,6 +479,11 @@ func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBl
 			}
 			g.last = link
 			if id != 0 {
+				for slot, value := range parsed {
+					if value.value>>32 != 0 {
+						g.wideSlots |= 1 << slot
+					}
+				}
 				w.values = append(w.values, parsed...)
 			}
 		}
@@ -539,6 +545,13 @@ func (w *typedRestartWriter) encodeLane(g typedWriteGroup, slot int, code byte, 
 	// Compare nearby earlier columns. The wire format allows any prior
 	// slot, while the writer bounds correlation trials per value.
 	from := max(0, slot-8)
+	var splitPredictors uint32
+	if g.wideSlots&(1<<slot) == 0 {
+		// A split predictor requires a 32-bit target in every row.
+		// For narrow predictors, high is identical to the absolute lane
+		// and low is identical to the full XOR. Those earlier modes win ties.
+		splitPredictors = g.wideSlots & ((1<<slot - 1) &^ (1<<from - 1))
+	}
 	for link := g.first; link != 0; link = w.rows[link-1].next {
 		at := int(w.rows[link-1].start)
 		v := w.values[at+slot]
@@ -564,10 +577,12 @@ func (w *typedRestartWriter) encodeLane(g typedWriteGroup, slot int, code byte, 
 				sparse[i+1].add(x)
 			}
 			predictions[typedSubtract+i].add(v.value - other)
-			if v.value <= 0xffffffff {
-				predictions[typedXORHigh+i].add(v.value ^ (other >> 32))
-				predictions[typedXORLow+i].add(v.value ^ uint64(uint32(other)))
-			}
+		}
+		for split := splitPredictors; split != 0; split &= split - 1 {
+			i := bits.TrailingZeros32(split)
+			other := w.values[at+i].value
+			predictions[typedXORHigh+i].add(v.value ^ (other >> 32))
+			predictions[typedXORLow+i].add(v.value ^ uint64(uint32(other)))
 		}
 	}
 	mode, size := 0, predictions[0].size()

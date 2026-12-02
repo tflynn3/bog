@@ -411,11 +411,8 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 func verifyAppendSegments(ctx context.Context, segments []segment, metas []checkpoint.Segment,
 	builder segmentIndexBuilder, maxSize, searchBudget int, base uint64,
 ) error {
-	// Shared segments already prove [0, base). Serialize only access to the
-	// new ordinal bitmap so duplicates spanning workers are detected too.
-	ordinals := make([]byte, (builder.nextOrdinal-base+7)/8)
-	var ordinalMu sync.Mutex
-	prepare := func(ctx context.Context, segments []segment, metas []checkpoint.Segment) error {
+	bitmapSize := (builder.nextOrdinal - base + 7) / 8
+	prepare := func(ctx context.Context, segments []segment, metas []checkpoint.Segment, ordinals []byte) error {
 		builder := builder
 		data := make([]byte, maxSize)
 		for i, meta := range metas {
@@ -431,10 +428,7 @@ func verifyAppendSegments(ctx context.Context, segments []segment, metas []check
 			if s.first < base {
 				return corrupt(meta.Name, "new segment overlaps predecessor ordinals")
 			}
-			ordinalMu.Lock()
-			err := verifyAppendOrdinals(ctx, s, b, &builder.scratch, ordinals, base, builder.nextOrdinal)
-			ordinalMu.Unlock()
-			if err != nil {
+			if err := verifyAppendOrdinals(ctx, s, b, &builder.scratch, ordinals, base, builder.nextOrdinal); err != nil {
 				return err
 			}
 			if builder.requests && s.block.Info.Rows > 1 {
@@ -445,25 +439,38 @@ func verifyAppendSegments(ctx context.Context, segments []segment, metas []check
 		}
 		return nil
 	}
-	if len(segments) < 32 || builder.nextOrdinal-base < 256<<10 || runtime.GOMAXPROCS(0) < 4 {
-		return prepare(ctx, segments, metas)
+	first := make([]byte, bitmapSize)
+	if len(segments) < 8 || builder.nextOrdinal-base < 64<<10 || runtime.GOMAXPROCS(0) < 4 {
+		return prepare(ctx, segments, metas, first)
 	}
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	second := make([]byte, bitmapSize)
 	split := len(segments) / 2
 	done := make(chan error, 1)
 	go func() {
-		err := prepare(workCtx, segments[split:], metas[split:])
+		err := prepare(workCtx, segments[split:], metas[split:], second)
 		if err != nil {
 			cancel()
 		}
 		done <- err
 	}()
-	err := prepare(workCtx, segments[:split], metas[:split])
+	err := prepare(workCtx, segments[:split], metas[:split], first)
 	if err != nil {
 		cancel()
 	}
-	return errors.Join(err, <-done)
+	if err := errors.Join(err, <-done); err != nil {
+		return err
+	}
+	// Independently decode sparse ordinal runs before comparing the
+	// bounded bitmaps. A bit set in both halves is a duplicate even if
+	// the segment count and ordinal bounds match the manifest.
+	for i := range first {
+		if first[i]&second[i] != 0 {
+			return fmt.Errorf("%w: duplicate append ordinal across successor segments", ErrIntegrity)
+		}
+	}
+	return ctx.Err()
 }
 
 func verifyAppendOrdinals(ctx context.Context, s *segment, data []byte, scratch *checkpoint.BlockScratch,

@@ -53,7 +53,14 @@ func (b *queryResponse) appendRow(row store.Row, work *store.QueryWork) (bool, i
 	if err != nil || !complete || size > b.maxBytes-b.size {
 		return false, size, err
 	}
-	if err := b.appendMeasuredRow(stamp, row.Line, size, nil, work); err != nil {
+	var escaped []byte
+	if len(row.Line) != 0 && len(row.Line) <= queryStringChunk {
+		if err := work.Charge(); err != nil {
+			return false, 0, err
+		}
+		escaped = b.escapedChunkPayload()
+	}
+	if err := b.appendMeasuredRow(stamp, row.Line, size, escaped, work); err != nil {
 		return false, 0, err
 	}
 	return true, 0, nil

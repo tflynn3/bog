@@ -89,22 +89,30 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 	defer s.mu.Unlock()
 	if req.Capture != "" {
 		if v := s.views[req.Capture]; v != nil {
-			return v.scanBound(req.Limit)
+			return v.pageScanBound(req)
 		}
 		return scanBound(req.Limit, 0, 0)
 	}
-	return s.pageScanBytesLocked(req.Limit)
-}
-
-func (s *retained) pageScanBytesLocked(limit int) uint64 {
 	frame, line := s.wal.ScanBounds()
-	return scanBound(limit, frame, max(line, s.current.MaxLineBytes)) + s.current.RestartBytes
+	restarts := s.catalog.ScanRestartBytes(req.Filter.Start, req.Filter.End)
+	return scanBound(req.Limit, frame, max(line, s.current.MaxLineBytes)) + restarts
 }
 
 func (v *retainedView) scanBound(limit int) uint64 {
-	n := v.localScanBound(limit)
+	n := v.localScanBound(limit) + v.reader.Generation().RestartBytes
 	if v.original != nil {
-		return pairedPageScanBytes(limit, n, v.original.localScanBound(limit))
+		original := v.original.localScanBound(limit) + v.original.reader.Generation().RestartBytes
+		return pairedPageScanBytes(limit, n, original)
+	}
+	return n
+}
+
+func (v *retainedView) pageScanBound(req httpapi.PageRequest) uint64 {
+	start, end := req.Filter.Start, req.Filter.End
+	n := v.localScanBound(req.Limit) + v.reader.ScanRestartBytes(start, end)
+	if v.original != nil {
+		original := v.original.localScanBound(req.Limit) + v.original.reader.ScanRestartBytes(start, end)
+		return pairedPageScanBytes(req.Limit, n, original)
 	}
 	return n
 }
@@ -112,7 +120,7 @@ func (v *retainedView) scanBound(limit int) uint64 {
 func (v *retainedView) localScanBound(limit int) uint64 {
 	frame, line := v.tail.ScanBounds()
 	g := v.reader.Generation()
-	return scanBound(limit, frame, max(line, g.MaxLineBytes)) + g.RestartBytes
+	return scanBound(limit, frame, max(line, g.MaxLineBytes))
 }
 
 func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (result httpapi.PageResult, err error) {
@@ -161,8 +169,15 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 	}
 	// The view may have advanced since HTTP computed the reservation. Check
 	// the pinned view before allocating any frame, merge or result backing.
-	if req.ScanBytes != 0 && v.scanBound(req.Limit) > req.ScanBytes {
-		return result, httpapi.ErrQueryScanCapacityExhausted
+	if req.ScanBytes != 0 || req.GrowScan != nil {
+		if need := v.pageScanBound(req); need > req.ScanBytes {
+			if req.GrowScan == nil {
+				return result, httpapi.ErrQueryScanCapacityExhausted
+			}
+			if err := req.GrowScan(need); err != nil {
+				return result, err
+			}
+		}
 	}
 	result, err = v.page(ctx, req, after, work)
 	if err != nil || req.Capture != "" {

@@ -67,6 +67,7 @@ type resourceScanGateKey struct{}
 
 type resourcePageSource struct {
 	rows      []PageRow
+	scanBytes uint64
 	transient bool
 	calls     atomic.Int32
 	releases  atomic.Int32
@@ -96,6 +97,11 @@ func (*resourcePageSource) PageScanBytes(PageRequest) uint64 { return fixtureSca
 
 func (s *resourcePageSource) Page(ctx context.Context, req PageRequest, work *store.QueryWork) (PageResult, error) {
 	s.calls.Add(1)
+	if s.scanBytes != 0 {
+		if err := req.GrowScan(s.scanBytes); err != nil {
+			return PageResult{}, err
+		}
+	}
 	if err := work.Charge(1); err != nil {
 		return PageResult{}, err
 	}
@@ -146,6 +152,37 @@ func (s *resourcePageSource) Page(ctx context.Context, req PageRequest, work *st
 	}
 	copy(out.Rows, scratch)
 	return out, nil
+}
+
+func TestQueryScanReservationCanGrowForPinnedView(t *testing.T) {
+	source := newResourcePageSource()
+	source.scanBytes = fixtureScanBytes + 1
+	a := NewWithPageSourceAndQueryResources(source, nil, 512, 2, 32768, QueryResourceLimits{512, source.scanBytes, 2})
+	closeRetirementTestAPI(t, a)
+	err := a.withPage(t.Context(), PageRequest{Limit: 1}, nil, func(PageResult) error {
+		err := a.withPage(t.Context(), PageRequest{Limit: 1}, nil, func(PageResult) error {
+			t.Error("another scan was admitted while the larger reservation was live")
+			return nil
+		})
+		if !errors.Is(err, ErrQueryScanCapacityExhausted) {
+			t.Errorf("overlapping scan: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.withPage(t.Context(), PageRequest{Limit: 1}, nil, func(PageResult) error { return nil }); err != nil {
+		t.Fatalf("released reservation: %v", err)
+	}
+
+	source.scanBytes++
+	if err := a.withPage(t.Context(), PageRequest{Limit: 1}, nil, func(PageResult) error {
+		t.Error("the oversized pinned scan was admitted")
+		return nil
+	}); !errors.Is(err, ErrQueryScanCapacityExhausted) {
+		t.Fatalf("oversized scan: %v", err)
+	}
 }
 
 func (s *resourcePageSource) Release(id string) error {

@@ -194,19 +194,46 @@ func eventKey(class, number int, text [32]byte) uint64 {
 	return binary.LittleEndian.Uint64(sum[:]) &^ SourceIPKeyBit
 }
 
+var (
+	authClassKeys = [3]uint64{
+		eventKey(Authentication, 0, [32]byte{}),
+		eventKey(Authentication, Success, [32]byte{}),
+		eventKey(Authentication, Failure, [32]byte{}),
+	}
+	httpClassKeys = func() [600]uint64 {
+		var keys [600]uint64
+		for code := range keys {
+			keys[code] = eventKey(HTTPActivity, code, [32]byte{})
+		}
+		return keys
+	}()
+)
+
+func classAndNumberKeys(class, number int) (uint64, uint64) {
+	switch {
+	case class == Authentication && number >= 0 && number < len(authClassKeys):
+		return authClassKeys[0], authClassKeys[number]
+	case class == HTTPActivity && number >= 0 && number < len(httpClassKeys):
+		return httpClassKeys[0], httpClassKeys[number]
+	default:
+		return eventKey(class, 0, [32]byte{}), eventKey(class, number, [32]byte{})
+	}
+}
+
 func (e Event) indexKeys() [4]uint64 {
-	class := eventKey(e.ClassUID, 0, [32]byte{})
 	value, number := e.User, e.Status
 	if e.ClassUID == HTTPActivity {
 		value, number = e.Path, e.Code
 	}
-	if value == "" && number == 0 {
-		return [4]uint64{class, class, class, class}
+	class, numeric := classAndNumberKeys(e.ClassUID, number)
+	if value == "" {
+		return [4]uint64{class, class, numeric, numeric}
 	}
-	var text [32]byte
-	if value != "" {
-		text = sha256.Sum256([]byte(value))
+	text := sha256.Sum256([]byte(value))
+	textKey := eventKey(e.ClassUID, 0, text)
+	combined := textKey
+	if number != 0 {
+		combined = eventKey(e.ClassUID, number, text)
 	}
-	return [4]uint64{class, eventKey(e.ClassUID, 0, text),
-		eventKey(e.ClassUID, number, text), eventKey(e.ClassUID, number, [32]byte{})}
+	return [4]uint64{class, textKey, combined, numeric}
 }

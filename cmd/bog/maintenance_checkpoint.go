@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
 	"runtime/trace"
 	"time"
 
@@ -14,6 +15,12 @@ import (
 )
 
 func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
+	if trace.IsEnabled() {
+		var task *trace.Task
+		ctx, task = trace.NewTask(ctx, "checkpoint")
+		defer task.End()
+	}
+	defer trace.StartRegion(ctx, "checkpoint.advance").End()
 	if !s.EventIndexReady() {
 		return errCompactionUnavailable
 	}
@@ -50,18 +57,15 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 		predecessor = hex.EncodeToString(view.point.Generation[:])
 	}
 	if trace.IsEnabled() {
-		trace.Logf(ctx, "checkpoint.cutoff", "covered=%d cutoff=%d committed=%d",
-			view.point.NextOrdinal, job.cutoff, view.point.CommittedOrdinal)
+		trace.Logf(ctx, "checkpoint.cutoff", "covered=%d cutoff=%d committed=%d packed_input_bytes=%d rehashed_suffix_bytes=%d",
+			view.point.NextOrdinal, job.cutoff, view.point.CommittedOrdinal, cutoff-view.point.CoveredOffset, view.point.CommittedEnd-cutoff)
 	}
 	var selected bool
 	var closeErr error
 	published, err := s.publisher.PublishPreparedRecoveryView(ctx, &view.recoveryView, cutoff, job.cutoff,
 		func(ctx context.Context, point checkpoint.RecoveryPoint) error {
-			selectErr := ticket.WithPreparedSuccessor(ctx, s.dir, point.Generation, func(pin func() error, install func() history.Generation) error {
-				var err error
-				selected, err = s.selectCheckpoint(ctx, point, sequence, predecessor, selectAt, pin, install)
-				return err
-			})
+			var selectErr error
+			selected, selectErr = s.prepareCheckpoint(ctx, ticket, point, sequence, predecessor, selectAt)
 			if selected {
 				closeErr = selectErr
 				return nil
@@ -87,40 +91,98 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	return errors.Join(err, closeErr)
 }
 
-func (s *retained) selectCheckpoint(ctx context.Context, point checkpoint.RecoveryPoint, sequence uint64,
-	predecessor string, selectAt time.Time, pin func() error, install func() history.Generation,
-) (_ bool, err error) {
-	// Explicit observation schedules small replacements in a bounded window
-	// so a status poll and overlapping ingest can observe admitted work.
-	if remaining := time.Until(selectAt); remaining > 0 {
-		timer := time.NewTimer(remaining)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-timer.C:
-		}
-	}
+func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replacement, point checkpoint.RecoveryPoint,
+	sequence uint64, predecessor string, selectAt time.Time,
+) (selected bool, err error) {
 	a := wal.Authority{
 		Sequence: sequence, Generation: hex.EncodeToString(point.Generation[:]), CoveredOffset: point.CoveredOffset,
 		NextOrdinal: point.NextOrdinal, CommittedEnd: point.CommittedEnd, CommittedOrdinal: point.CommittedOrdinal,
 		SuffixSHA256: hex.EncodeToString(point.SuffixSHA256[:]),
 	}
-	if predecessor != "" {
-		if err := pin(); err != nil {
-			return false, err
+	prepare := func(ctx context.Context) (*wal.PreparedReplacement, error) {
+		defer trace.StartRegion(ctx, "checkpoint.prepare-suffix").End()
+		return s.wal.PrepareReplacement(ctx, a, predecessor)
+	}
+	var prepared *wal.PreparedReplacement
+	defer func() {
+		if prepared != nil {
+			err = errors.Join(err, prepared.Close())
 		}
-		pin = nil
+	}()
+	if predecessor != "" && point.CommittedEnd-point.CoveredOffset >= 8<<20 && runtime.GOMAXPROCS(0) >= 4 {
+		// Copy while the catalog verifies the installed segments and
+		// builds derived indexes. Join the copy before settling intent,
+		// including when the catalog refuses the generation.
+		type copyResult struct {
+			prepared *wal.PreparedReplacement
+			err      error
+		}
+		copyCtx, cancel := context.WithCancel(ctx)
+		done := make(chan copyResult, 1)
+		copySuffix := prepare
+		go func() {
+			replacement, err := copySuffix(copyCtx)
+			done <- copyResult{replacement, err}
+		}()
+		joined := false
+		defer func() {
+			cancel()
+			if !joined {
+				result := <-done
+				prepared = result.prepared
+				err = errors.Join(err, result.err)
+			}
+		}()
+		prepare = func(context.Context) (*wal.PreparedReplacement, error) {
+			result := <-done
+			joined = true
+			return result.prepared, result.err
+		}
 	}
-	prepared, err := s.wal.PrepareReplacement(ctx, a, predecessor)
-	if err != nil {
-		return false, err
-	}
-	defer func() { err = errors.Join(err, prepared.Close()) }()
+
+	err = ticket.WithPreparedSuccessor(ctx, s.dir, point.Generation, func(pin func() error, install func() history.Generation) error {
+		// Explicit observation schedules small replacements in a bounded
+		// window so status and overlapping ingest can see admitted work.
+		if remaining := time.Until(selectAt); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if predecessor != "" {
+			if err := pin(); err != nil {
+				return err
+			}
+			pin = nil
+		}
+		var err error
+		prepared, err = prepare(ctx)
+		if err != nil {
+			return err
+		}
+		selected, err = s.selectCheckpoint(ctx, prepared, point, sequence, pin, install)
+		return err
+	})
+	return selected, err
+}
+
+func (s *retained) selectCheckpoint(ctx context.Context, prepared *wal.PreparedReplacement, point checkpoint.RecoveryPoint,
+	sequence uint64, pin func() error, install func() history.Generation,
+) (bool, error) {
+	// Catch-up copies only newly committed frames. Allow a few bounded
+	// retries so an append group arriving during one sync does not force
+	// maintenance to rebuild an otherwise ready generation.
+	const maxCatchUps = 4
 	for attempt := 0; ; attempt++ {
 		selected, err := s.publishPreparedCheckpoint(ctx, prepared, pin, install, point, sequence)
-		if !errors.Is(err, wal.ErrReplacementDelta) || attempt == 2 {
+		if !errors.Is(err, wal.ErrReplacementDelta) || attempt == maxCatchUps {
 			return selected, err
+		}
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "checkpoint.retry", "cutoff=%d attempt=%d reason=%v", point.NextOrdinal, attempt+1, err)
 		}
 		if err := prepared.CatchUp(ctx); err != nil {
 			return false, err
@@ -131,7 +193,9 @@ func (s *retained) selectCheckpoint(ctx context.Context, point checkpoint.Recove
 func (s *retained) publishPreparedCheckpoint(ctx context.Context, prepared *wal.PreparedReplacement,
 	pin func() error, install func() history.Generation, point checkpoint.RecoveryPoint, sequence uint64,
 ) (bool, error) {
+	wait := trace.StartRegion(ctx, "checkpoint.writer-lock-wait")
 	replacement := s.wal.BeginReplacement()
+	wait.End()
 	defer replacement.Close()
 	region := trace.StartRegion(ctx, "checkpoint.writer-fence")
 	defer region.End()
@@ -150,7 +214,7 @@ func (s *retained) publishPreparedCheckpoint(ctx context.Context, prepared *wal.
 	s.ordinal = sequence
 	s.running, s.failed = false, nil
 	if trace.IsEnabled() {
-		trace.Logf(ctx, "checkpoint.selected", "rows=%d", point.NextOrdinal)
+		trace.Logf(ctx, "checkpoint.selected", "rows=%d retired_pins=%d", point.NextOrdinal, len(s.retired))
 	}
 	return true, err
 }

@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	maxGroup    = 16
-	groupWindow = 400 * time.Microsecond
-	writerIdle  = 5 * time.Millisecond
+	maxGroup         = 16
+	groupWindow      = 400 * time.Microsecond
+	largeGroupWindow = 2 * time.Millisecond
+	writerIdle       = 5 * time.Millisecond
 )
 
 type appendRequest struct {
@@ -120,7 +121,9 @@ func (l *Log) run() {
 		// Leave prepared requests available for grouping while a checkpoint
 		// or mapping publication holds the I/O fence. The durable append
 		// rechecks the fence and capacity against the authority it acquires.
+		wait := trace.StartRegion(context.Background(), "wal.writer-lock-wait")
 		l.ioMu.Lock()
+		wait.End()
 		l.mu.Lock()
 		group := l.queue
 		l.queue = nil
@@ -175,10 +178,17 @@ func (l *Log) coalesce(timer **time.Timer) {
 	if l.groupWake == nil {
 		l.groupWake = make(chan struct{}, 1)
 	}
+	window := groupWindow
+	if l.appendPeak >= 4 && l.queue[0].frame.End >= 64<<10 {
+		// Large batches take longer for peers to validate and index.
+		// Give an observed cohort time to refill before paying for
+		// another file sync and durable selector update.
+		window = largeGroupWindow
+	}
 	if *timer == nil {
-		*timer = time.NewTimer(groupWindow)
+		*timer = time.NewTimer(window)
 	} else {
-		(*timer).Reset(groupWindow)
+		(*timer).Reset(window)
 	}
 	defer (*timer).Stop()
 	for l.shouldCoalesce() {

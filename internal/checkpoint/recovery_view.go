@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"runtime/trace"
 	"syscall"
 
@@ -180,6 +181,47 @@ func scanViewSuffix(ctx context.Context, view RecoveryView, point RecoveryPoint,
 	return consumed, [32]byte(part.Sum(nil)), ctx.Err()
 }
 
+// Decode ahead of the packed block writer for large advances. Keep at most
+// one queued whole frame, preserve append order and join the reader before
+// settling publication or releasing the view.
+func scanPreparedView(ctx context.Context, view RecoveryView, point RecoveryPoint, cutoff int64, ordinal uint64,
+	visit func(uint64, []store.Row) error,
+) ([32]byte, [32]byte, error) {
+	type batch struct {
+		first uint64
+		rows  []store.Row
+	}
+	type result struct {
+		consumed, remaining [32]byte
+		err                 error
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	batches := make(chan batch, 1)
+	done := make(chan result, 1)
+	go func() {
+		consumed, remaining, err := scanViewSuffix(scanCtx, view, point, cutoff, ordinal, func(first uint64, rows []store.Row) error {
+			select {
+			case batches <- batch{first, rows}:
+				return nil
+			case <-scanCtx.Done():
+				return scanCtx.Err()
+			}
+		}, true)
+		close(batches)
+		done <- result{consumed, remaining, err}
+	}()
+	var err error
+	for b := range batches {
+		if err = visit(b.first, b.rows); err != nil {
+			cancel()
+			break
+		}
+	}
+	r := <-done
+	return r.consumed, r.remaining, errors.Join(err, r.err)
+}
+
 // ErrSelectionUnchanged marks a selector refusal that left the predecessor
 // authoritative. The publisher can remove the unselected successor.
 var ErrSelectionUnchanged = errors.New("checkpoint selector left authority unchanged")
@@ -260,7 +302,13 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 	pub.selectionValidatesBlocks = prepared
 	pub.dictionary, pub.packed = p.dictionary, p.packed
 	return pub.publishGeneration(ctx, m, &ordinal, func(visit func(uint64, []store.Row) error) error {
-		consumed, remaining, err := scanViewSuffix(ctx, view, point, cutoff, ordinal, visit, prepared)
+		var consumed, remaining [32]byte
+		var err error
+		if prepared && pub.packed && point.CommittedEnd-point.CoveredOffset >= 32<<20 && runtime.GOMAXPROCS(0) >= 4 {
+			consumed, remaining, err = scanPreparedView(ctx, view, point, cutoff, ordinal, visit)
+		} else {
+			consumed, remaining, err = scanViewSuffix(ctx, view, point, cutoff, ordinal, visit, prepared)
+		}
 		m.Advance.ConsumedSHA256 = hex.EncodeToString(consumed[:])
 		successor.SuffixSHA256 = remaining
 		return err

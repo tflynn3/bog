@@ -530,7 +530,7 @@ func packedAllocation(t *testing.T, dir string) (int64, map[string]int64) {
 	t.Helper()
 	classes := make(map[string]int64)
 	var total int64
-	err := filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
@@ -547,6 +547,9 @@ func packedAllocation(t *testing.T, dir string) (int64, map[string]int64) {
 		name := entry.Name()
 		class := "other"
 		switch {
+		case strings.HasPrefix(path, filepath.Join(dir, ".bog-checkpoint-stage")+string(filepath.Separator)),
+			strings.HasPrefix(name, ".bog-commit-"), strings.HasSuffix(name, ".events.tmp"), strings.HasSuffix(name, ".projected.tmp"):
+			class = "staging"
 		case entry.IsDir():
 			class = "directories"
 		case strings.HasSuffix(name, ".events"), strings.HasSuffix(name, ".projected"):

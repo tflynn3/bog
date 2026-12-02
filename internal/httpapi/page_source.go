@@ -51,6 +51,10 @@ type PageRequest struct {
 	Capture   string       // empty on the initial call, set to reuse a view
 	After     PagePosition // exclusive, empty at the beginning
 	ScanBytes uint64       // reservation passed to the source by the issuing API
+	// GrowScan may increase the total reservation if the pinned view needs
+	// more bytes than the preflight estimate. Call synchronously before
+	// allocating scan buffers. Admission still uses the API's shared budget.
+	GrowScan func(total uint64) error
 }
 
 // PagePosition identifies an emitted row within its capture, in timestamp

@@ -2,7 +2,9 @@ package store
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -140,7 +142,7 @@ func visitBatch(data []byte, ingest bool, visit func(Row) error) error {
 }
 
 func decodeRow(line []byte, ingest bool) (Row, error) {
-	ts, text, ok := fastRow(line, ingest)
+	ts, text, ok := fastRow(line)
 	if !ok {
 		var err error
 		ts, text, err = decodeJSONRow(line, ingest)
@@ -214,7 +216,7 @@ func decodeJSONRow(line []byte, ingest bool) (ts, text string, err error) {
 
 // fastRow handles the two-string-field form directly and decodes escaped
 // strings individually. The full decoder supplies diagnostics on failure.
-func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
+func fastRow(b []byte) (ts, line string, ok bool) {
 	i := 0
 	space := func() {
 		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
@@ -236,6 +238,7 @@ func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
 		}
 		i++
 		start := i
+		i += jsonPlainPrefix(b[i:])
 		escaped := false
 		for i < len(b) && b[i] != '"' {
 			if b[i] < 0x20 {
@@ -253,11 +256,14 @@ func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
 		if escaped {
 			raw := b[start-1 : i+1]
 			i++
-			var value string
-			if json.Unmarshal(raw, &value) != nil || ingest && !validSurrogates(raw) {
-				return "", false
+			var scratch [256]byte
+			value, err := jsontext.AppendUnquote(scratch[:0], raw)
+			if err == nil {
+				return string(value), true
 			}
-			return value, true
+			// The strict decoder also rejects unpaired surrogates. Let
+			// the full decoder retain replay compatibility and diagnostics.
+			return "", false
 		}
 		v := string(b[start:i])
 		i++
@@ -301,6 +307,21 @@ func fastRow(b []byte, ingest bool) (ts, line string, ok bool) {
 	}
 	space()
 	return ts, line, i == len(b)
+}
+
+// Skip ordinary bytes eight at a time. The caller already validated UTF-8.
+func jsonPlainPrefix(b []byte) int {
+	const ones = 0x0101010101010101
+	const high = 0x8080808080808080
+	zeroByte := func(word uint64) bool { return (word-ones)&^word&high != 0 }
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		word := binary.LittleEndian.Uint64(b[i:])
+		if zeroByte(word&0xe0e0e0e0e0e0e0e0) || zeroByte(word^('"'*ones)) || zeroByte(word^('\\'*ones)) {
+			break
+		}
+	}
+	return i
 }
 
 func checkedTime(ts string) (time.Time, error) {

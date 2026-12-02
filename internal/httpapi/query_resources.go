@@ -251,6 +251,12 @@ func (a *API) withPage(ctx context.Context, req PageRequest, work *store.QueryWo
 		return err
 	}
 	req.ScanBytes = bound
+	req.GrowScan = func(total uint64) error {
+		if total <= scan.bytes {
+			return nil
+		}
+		return scan.grow(total - scan.bytes)
+	}
 	result, err := source.Page(ctx, req, work)
 	if err != nil {
 		return err

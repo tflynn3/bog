@@ -97,6 +97,32 @@ func TestBorrowedBatchRowsSurviveBufferReuse(t *testing.T) {
 	}
 }
 
+func TestValidatedBatchBounds(t *testing.T) {
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	const first = `{"ts":"2026-01-02T00:00:00Z","line":"é"}`
+	const tied = `{"ts":"2026-01-02T01:00:00+01:00","line":"abc"}`
+	const later = `{"ts":"2026-01-02T00:00:01Z","line":""}`
+	for _, tc := range []struct {
+		input   string
+		ordered bool
+	}{
+		{first + "\n\r\n" + tied + "\n" + later, true},
+		{later + "\n" + first + "\n" + tied, false},
+	} {
+		batch, err := DecodeValidatedBatch([]byte(tc.input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := BatchBounds{
+			MinTime: start, MaxTime: start.Add(time.Second),
+			LineBytes: 5, MaxLineBytes: 3, Ordered: tc.ordered,
+		}
+		if got := batch.Bounds(); got != want {
+			t.Errorf("batch bounds = %+v, want %+v", got, want)
+		}
+	}
+}
+
 func TestBatchClockMatchesTimestampValidation(t *testing.T) {
 	var clock batchClock
 	for _, ts := range []string{

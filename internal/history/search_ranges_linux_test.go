@@ -53,6 +53,37 @@ func TestSearchRangePrefixReusePreservesEveryGram(t *testing.T) {
 	}
 }
 
+func TestSearchRangeChunkReusePreservesEveryGram(t *testing.T) {
+	const shared = " path=/worker/café with request state=running and queue ready "
+	lines := [][]byte{
+		[]byte(strings.Repeat(shared, 5)),
+		[]byte(strings.Repeat(shared, 3) + "test boundary between cached and new text"),
+		[]byte(strings.Repeat(shared, 3) + "test boundary between cached and new text!"),
+		append(make([]byte, 3*searchChunkSize), []byte(shared)...),
+	}
+	for _, tier := range []store.RetainedByteGramTier{
+		store.RetainedByteGramsThroughSix, store.RetainedByteGramsThroughNine,
+	} {
+		b := searchRangeBuilder{
+			ranges: make([]searchRange, 0, 2), target: 1, packed: true, tier: tier,
+		}
+		want := store.NewRetainedByteGramFilter(tier)
+		for i, line := range lines {
+			b.add(Position{Time: epoch, Ordinal: uint64(i)}, checkpoint.BlockPosition{}, line)
+			want.AddLine(line)
+			if i == 0 {
+				if !reflect.DeepEqual(b.ranges[0].filter, want) {
+					t.Fatalf("tier %d first range differs from full-line indexing", tier)
+				}
+				want = store.NewRetainedByteGramFilter(tier)
+			}
+		}
+		if len(b.ranges) != 2 || !reflect.DeepEqual(b.ranges[1].filter, want) {
+			t.Fatalf("tier %d second range differs from full-line indexing", tier)
+		}
+	}
+}
+
 func retainedSearchRows() []checkpoint.BlockRow {
 	rows := make([]checkpoint.BlockRow, 640)
 	padding := strings.Repeat(" worker=health path=/live", 39)

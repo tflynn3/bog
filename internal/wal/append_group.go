@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/trace"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -63,6 +64,46 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		}
 		a.CommittedEnd, a.CommittedOrdinal = next, ordinal
 	}
+	if operation, err := l.writeAndCommitGroup(&a, digest, tail, events, prepared[:len(group)], group, next); err != nil {
+		return operation, err
+	}
+	if l.s != nil {
+		for _, req := range group {
+			l.s.Publish(req.rows)
+		}
+	}
+	l.mu.Lock()
+	l.offset, l.suffix, l.authority = next-a.TailBase, digest, a
+	l.committed = captureBoundary{next, ordinal}
+	if l.s == nil {
+		for i, frame := range prepared[:len(group)] {
+			if frame.search != nil {
+				tail.search.attach(frame.search)
+				group[i].frame.search = nil
+			}
+			if frame.requests != nil {
+				tail.search.attachRequest(frame.requests)
+				group[i].frame.requests = nil
+			}
+			l.addFrame(frame)
+		}
+	}
+	if events != nil {
+		events.tail.end = events.next
+	}
+	l.publishLive(group)
+	l.mu.Unlock()
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "wal.committed", "ordinal=%d end=%d frames=%d", ordinal, next, len(group))
+	}
+	return "commit", nil
+}
+
+// writeAndCommitGroup owns the staged marker and joins all I/O and index
+// preparation on every path. The caller publishes only on success.
+func (l *Log) writeAndCommitGroup(a *Authority, digest hash.Cloner, tail *captureFile, events *eventTailWriter,
+	frames []Frame, group []*appendRequest, next int64,
+) (string, error) {
 	synced := make(chan walGroupIO, 1)
 	var walWritten, recordWritten chan struct{}
 	if l.root != nil {
@@ -101,65 +142,22 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 				a.SuffixSHA256 = hex.EncodeToString(digest.Sum(sum[:0]))
 				region.End()
 			}
-			staged <- l.stageGroupRecord(a, next, recordWritten, walWritten)
+			staged <- l.stageGroupRecord(*a, next, recordWritten, walWritten)
 		}()
 	}
-	abort := func(cause error) error {
-		if result := <-synced; result.err != nil {
-			cause = errors.Join(cause, result.err)
-		}
-		if staged != nil {
-			record := <-staged
-			if record.err != nil {
-				cause = errors.Join(cause, record.err)
-			}
-			if record.name != "" {
-				if err := l.removeStage(record.name); err != nil {
-					cause = errors.Join(cause, err)
-				}
-			}
-		}
-		return l.rollback(cause)
+	// Let both writes reach the filesystem before running CPU-heavy
+	// index preparation on the only Go processor. The syncs can then
+	// progress while that processor builds the private posting spool.
+	if walWritten != nil && runtime.GOMAXPROCS(0) == 1 {
+		<-walWritten
+		<-recordWritten
 	}
-	if err := prepareGroupIndexes(tail, events, prepared[:len(group)], group); err != nil {
-		return "event_index", abort(err)
+	indexErr := prepareGroupIndexes(tail, events, frames, group)
+	operation, err := l.commitGroup(staged, synced, indexErr)
+	if err != nil && !errors.Is(err, ErrUncertain) {
+		err = l.rollback(err)
 	}
-	if operation, err := l.commitGroup(staged, synced); err != nil {
-		if !errors.Is(err, ErrUncertain) {
-			err = l.rollback(err)
-		}
-		return operation, err
-	}
-	if l.s != nil {
-		for _, req := range group {
-			l.s.Publish(req.rows)
-		}
-	}
-	l.mu.Lock()
-	l.offset, l.suffix, l.authority = next-a.TailBase, digest, a
-	l.committed = captureBoundary{next, ordinal}
-	if l.s == nil {
-		for i, frame := range prepared[:len(group)] {
-			if frame.search != nil {
-				tail.search.attach(frame.search)
-				group[i].frame.search = nil
-			}
-			if frame.requests != nil {
-				tail.search.attachRequest(frame.requests)
-				group[i].frame.requests = nil
-			}
-			l.addFrame(frame)
-		}
-	}
-	if events != nil {
-		events.tail.end = events.next
-	}
-	l.publishLive(group)
-	l.mu.Unlock()
-	if trace.IsEnabled() {
-		trace.Logf(context.Background(), "wal.committed", "ordinal=%d end=%d frames=%d", ordinal, next, len(group))
-	}
-	return "commit", nil
+	return operation, err
 }
 
 type walGroupIO struct {
@@ -173,13 +171,17 @@ type groupRecord struct {
 }
 
 func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Frame, group []*appendRequest) error {
+	opts := prepareOptions{search: tail != nil && tail.search != nil, events: events != nil}
+	if events != nil {
+		opts.projector = events.projector
+	}
+	if err := buildGroupIndexes(group, opts); err != nil {
+		return err
+	}
 	var pending [maxGroup][]byte
 	count := 0
 	var offset int64
 	for i, req := range group {
-		if err := req.waitIndexes(); err != nil {
-			return err
-		}
 		f := &frames[i]
 		if tail != nil && tail.search != nil {
 			f.search, f.requests = req.frame.search, req.frame.requests
@@ -215,6 +217,36 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 		return events.writePreparedGroup(pending[:count], offset)
 	}
 	return nil
+}
+
+// Only the selected group builds deferred indexes. A refused group never
+// starts workers, and all started workers settle before its batch is released.
+func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
+	parallel := len(group) > 1 && runtime.GOMAXPROCS(0) > 1
+	var workers sync.WaitGroup
+	var failures [maxGroup]error
+	for i, req := range group {
+		if !req.needsIndexes {
+			continue
+		}
+		// Use the fence's active projector. A queued request may have
+		// validated its raw rows before a mapping or tail replacement.
+		req.options.search, req.options.events, req.options.projector = opts.search, opts.events, opts.projector
+		build := func() {
+			defer trace.StartRegion(context.Background(), "wal.prepare-indexes").End()
+			failures[i] = req.buildIndexes()
+		}
+		if parallel {
+			workers.Go(build)
+		} else {
+			build()
+			if failures[i] != nil {
+				return failures[i]
+			}
+		}
+	}
+	workers.Wait()
+	return errors.Join(failures[:len(group)]...)
 }
 
 func writeGroupFrames(f file, group []*appendRequest) error {
@@ -315,20 +347,26 @@ func (l *Log) stageGroupRecord(a Authority, offset int64, written chan<- struct{
 
 // Recovery ignores the staged name. Rename only after both syncs complete,
 // then sync the directory before acknowledging any request.
-func (l *Log) commitGroup(staged <-chan groupRecord, synced <-chan walGroupIO) (string, error) {
+func (l *Log) commitGroup(staged <-chan groupRecord, synced <-chan walGroupIO, indexErr error) (string, error) {
 	result := <-synced
+	if indexErr != nil {
+		if result.err != nil {
+			indexErr = errors.Join(indexErr, result.err)
+		}
+		result = walGroupIO{"event_index", indexErr}
+	}
 	if staged == nil {
 		return result.operation, result.err
 	}
 	record := <-staged
 	if result.err != nil {
 		if record.name != "" {
-			record.err = l.removeStage(record.name)
+			record.err = errors.Join(record.err, l.removeStage(record.name))
 		}
-		if record.err == nil {
-			return result.operation, result.err
+		if record.err != nil {
+			result.err = errors.Join(result.err, record.err)
 		}
-		return result.operation, errors.Join(result.err, record.err)
+		return result.operation, result.err
 	}
 	if record.err != nil {
 		return record.operation, record.err

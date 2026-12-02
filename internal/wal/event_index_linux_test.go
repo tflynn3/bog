@@ -706,11 +706,17 @@ func TestGroupedEventSpoolAcrossFallback(t *testing.T) {
 		options := l.prepareOptions()
 		for i := range 5 {
 			options.events = i != 2 // Rebuild one frame between two prepared runs.
-			b, err := l.prepareValidatedBatch(batch, options)
+			// Mix the results of eager preparation with an index that
+			// the selected group builds while its WAL is being synced.
+			prepare := l.prepareValidatedBatch
+			if i == 4 {
+				prepare = prepareValidatedFrames
+			}
+			b, err := prepare(batch, options)
 			if err != nil {
 				t.Fatal(err)
 			}
-			group = append(group, &appendRequest{preparedBatch: b})
+			group = append(group, &appendRequest{preparedBatch: b, needsIndexes: i == 4})
 		}
 		l.ioMu.Lock()
 		op, err := l.appendGroup(group)
@@ -753,6 +759,61 @@ func TestGroupedEventSpoolAcrossFallback(t *testing.T) {
 	})
 	if err != nil || ordinal != 6 || before.NextOrdinal() != 1 {
 		t.Fatalf("after retry: %d runs, prior ordinal %d, error %v", ordinal, before.NextOrdinal(), err)
+	}
+}
+
+func TestDeferredIndexesKeepDurablePublicationTogether(t *testing.T) {
+	dir := t.TempDir()
+	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	if err := l.EnableEventSearch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	const record = `{"ts":"2026-01-02T00:00:00Z","line":"Jan  2 00:00:00 edge sshd[7]: Accepted password for ana from 192.0.2.1 port 2222 ssh2"}` + "\n"
+	const count = 600
+	batch, err := store.DecodeValidatedBatch([]byte(strings.Repeat(record, count)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrote, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	l.captures.events.file = &pausedEventSpool{eventSpool: l.captures.events.file, wrote: wrote, resume: resume}
+	sub, err := l.SubscribeLive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	done := make(chan error, 1)
+	go func() { done <- l.AppendValidated(batch) }()
+	waitCaptureTest(t, wrote)
+	before := mustCapture(t, l)
+	l.mu.Lock()
+	livePending := sub.head != nil
+	l.mu.Unlock()
+	end, _, err := committedEnd(l.dir, before.CommittedEnd())
+	if err != nil || end != before.CommittedEnd() || before.NextOrdinal() != 0 || livePending {
+		t.Fatalf("publication while indexes were private: marker=%d, ordinal=%d, live=%t, err=%v",
+			end, before.NextOrdinal(), livePending, err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("append returned while postings were private: %v", err)
+	default:
+	}
+	release()
+	if err := waitCaptureTest(t, done); err != nil {
+		t.Fatal(err)
+	}
+	after := mustCapture(t, l)
+	frames, _ := after.EventScanStats()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var rows [1]store.Row
+	n, err := sub.NextBatch(ctx, rows[:])
+	if before.NextOrdinal() != 0 || after.NextOrdinal() != count || frames != 1 ||
+		err != nil || n != 1 || rows[0] != batch.Rows()[0] {
+		t.Fatalf("after commit: prior ordinal=%d, ordinal=%d, event frames=%d, live=%+v (%d, %v)",
+			before.NextOrdinal(), after.NextOrdinal(), frames, rows, n, err)
 	}
 }
 

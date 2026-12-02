@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"time"
 )
 
 // ValidatedBatch binds an immutable NDJSON payload to its canonical rows. Its
@@ -12,9 +13,17 @@ type ValidatedBatch struct {
 	payload []byte
 	rows    []Row
 	spans   []recordSpan
+	bounds  BatchBounds
 }
 
 type recordSpan struct{ start, end uint32 }
+
+// BatchBounds describes the validated rows in wire order.
+type BatchBounds struct {
+	MinTime, MaxTime        time.Time
+	LineBytes, MaxLineBytes int
+	Ordered                 bool
+}
 
 // ValidatedBatchAppender is the ingest operation for a batch already decoded
 // by the request handler. Success confirms durable, query-visible publication.
@@ -51,8 +60,26 @@ func DecodeBorrowedValidatedBatch(payload []byte) (ValidatedBatch, error) {
 		payload: payload,
 		rows:    make([]Row, 0, capacity),
 		spans:   make([]recordSpan, 0, capacity),
+		bounds:  BatchBounds{Ordered: true},
 	}
 	if err := visitBatch(payload, true, func(row Row, offset int, line []byte) error {
+		bounds := &b.bounds
+		switch {
+		case len(b.rows) == 0:
+			bounds.MinTime, bounds.MaxTime = row.TS, row.TS
+		case bounds.Ordered && !row.TS.Before(bounds.MaxTime):
+			bounds.MaxTime = row.TS
+		default:
+			bounds.Ordered = false
+			if row.TS.Before(bounds.MinTime) {
+				bounds.MinTime = row.TS
+			}
+			if row.TS.After(bounds.MaxTime) {
+				bounds.MaxTime = row.TS
+			}
+		}
+		bounds.LineBytes += len(row.Line)
+		bounds.MaxLineBytes = max(bounds.MaxLineBytes, len(row.Line))
 		b.rows = append(b.rows, row)
 		b.spans = append(b.spans, recordSpan{uint32(offset), uint32(offset + len(line))})
 		return nil
@@ -83,6 +110,9 @@ func (b ValidatedBatch) Borrow() ([]byte, []Row) {
 
 // RecordCount returns the number of validated records, or zero for an invalid batch.
 func (b ValidatedBatch) RecordCount() int { return len(b.rows) }
+
+// Bounds returns metadata computed during validation.
+func (b ValidatedBatch) Bounds() BatchBounds { return b.bounds }
 
 // Record returns the original bytes of row i and their byte offset in the
 // payload. Line separators and blank records are excluded. The bytes follow

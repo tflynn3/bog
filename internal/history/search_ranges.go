@@ -51,12 +51,18 @@ type searchRangeBuilder struct {
 	longLeft int // Complete filters available for the first ranges.
 	packed   bool
 	prefixes [128]searchPrefix
+	chunks   [512][searchChunkSize]byte
 }
 
 type searchPrefix struct {
 	data [32]byte
 	size uint8
 }
+
+// Each cached chunk includes the overlap needed to cover every short
+// gram. Exact equality is required before skipping any windows.
+const searchChunkSize = 32
+const searchChunkOverlap = 8
 
 var searchPrefixSeed = maphash.MakeSeed()
 
@@ -106,6 +112,7 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 		}
 		b.bytes = 0
 		clear(b.prefixes[:])
+		clear(b.chunks[:])
 	}
 	r := &b.ranges[len(b.ranges)-1]
 	b.addShortGrams(&r.filter, line)
@@ -135,7 +142,28 @@ func (b *searchRangeBuilder) addShortGrams(filter *store.RetainedByteGramFilter,
 		copy(slot.data[:], prefix)
 		slot.size = uint8(len(prefix))
 	}
-	filter.AddLine(line[max(0, common-overlap):])
+	b.addShortChunks(filter, line[max(0, common-overlap):])
+}
+
+// Batch adjacent misses in one call so only cache hits break the
+// filter's window scan. Overlapping the chunks also covers the windows
+// that straddle a skipped chunk and the unprocessed tail.
+func (b *searchRangeBuilder) addShortChunks(filter *store.RetainedByteGramFilter, line []byte) {
+	const stride = searchChunkSize - searchChunkOverlap
+	pending := 0
+	for i := 0; i+searchChunkSize <= len(line); i += stride {
+		chunk := [searchChunkSize]byte(line[i:])
+		slot := &b.chunks[maphash.Bytes(searchPrefixSeed, chunk[:])%uint64(len(b.chunks))]
+		if *slot == chunk && chunk != ([searchChunkSize]byte{}) {
+			if pending < i {
+				filter.AddLine(line[pending : i+searchChunkOverlap])
+			}
+			pending = i + stride
+		} else {
+			*slot = chunk
+		}
+	}
+	filter.AddLine(line[pending:])
 }
 
 // selectRange tests ranges before the decoder reads a header or a dictionary

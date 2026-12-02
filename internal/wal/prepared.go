@@ -98,13 +98,14 @@ func prepareValidatedFrames(validated store.ValidatedBatch, opts prepareOptions)
 	if len(rows) == 0 {
 		return preparedBatch{}, errors.New("invalid WAL batch: empty batch")
 	}
-	batch := preparedBatch{payload: payload, rows: rows, records: validated, options: opts, liveBytes: liveBackingBytes(payload)}
-	var last time.Time
-	for _, row := range rows {
-		batch.liveBytes += liveRowBytes + len(row.Line)
-		if err := batch.frame.add(row, &last); err != nil {
-			return preparedBatch{}, err
-		}
+	bounds := validated.Bounds()
+	batch := preparedBatch{
+		payload: payload, rows: rows, records: validated, options: opts,
+		liveBytes: liveBackingBytes(payload) + liveRowBytes*len(rows) + bounds.LineBytes,
+		frame: Frame{
+			NextOrdinal: uint64(len(rows)), MinTime: bounds.MinTime, MaxTime: bounds.MaxTime,
+			MaxLineBytes: bounds.MaxLineBytes, Ordered: bounds.Ordered,
+		},
 	}
 	prepareFrameHeader(&batch)
 	return batch, nil
@@ -134,22 +135,32 @@ func prepareFrameHeader(batch *preparedBatch) {
 }
 
 func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
+	if err := batch.buildIndexes(); err != nil {
+		batch.release()
+		return preparedBatch{}, err
+	}
+	return batch, nil
+}
+
+// buildIndexes changes only derived metadata. The commit I/O can read
+// header and payload concurrently without taking ownership of these indexes.
+func (batch *preparedBatch) buildIndexes() error {
 	f := &batch.frame
 	if batch.options.events {
 		scratch := preparedPostingScratch.Get().(*[maxPreparedPostings + ingest.MaxEventPostings]ingest.Posting)
 		defer preparedPostingScratch.Put(scratch)
-		postings, rowBytes, err := collectFramePostings(nil, batch.options.projector, scratch[:0], batch.payload, &batch, f.NextOrdinal, maxPreparedPostings)
+		postings, rowBytes, err := collectFramePostings(nil, batch.options.projector, scratch[:0], batch.payload, batch, f.NextOrdinal, maxPreparedPostings)
 		switch {
 		case err == errPreparedPostingsLimit:
 			batch.options.events = false
 		case err != nil:
-			return preparedBatch{}, err
+			return err
 		case len(postings) > 0:
 			buf := eventPostingBuffers.Get().(*eventPostingBuffer)
 			encoded := buf[:len(postings)*walEventPostingSize]
 			if err := encodePreparedEventPostings(encoded, f, postings); err != nil {
 				eventPostingBuffers.Put(buf)
-				return preparedBatch{}, err
+				return err
 			}
 			batch.postings, f.eventRowBytes = encoded, rowBytes
 		}
@@ -175,7 +186,7 @@ func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
 			f.requests = requests.publish()
 		}
 	}
-	return batch, nil
+	return nil
 }
 
 func (b *preparedBatch) release() {

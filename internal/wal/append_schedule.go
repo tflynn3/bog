@@ -19,37 +19,8 @@ const (
 
 type appendRequest struct {
 	preparedBatch
-	indexes chan batchIndexes
-	done    chan error
-}
-
-type batchIndexes struct {
-	batch preparedBatch
-	err   error
-}
-
-func (r *appendRequest) waitIndexes() error {
-	if r.indexes == nil {
-		return nil
-	}
-	result := <-r.indexes
-	r.indexes = nil
-	if result.err == nil {
-		r.frame.search = result.batch.frame.search
-		r.frame.requests = result.batch.frame.requests
-		r.frame.eventIPs = result.batch.frame.eventIPs
-		r.frame.eventRowBytes = result.batch.frame.eventRowBytes
-		r.options = result.batch.options
-		r.postings = result.batch.postings
-	}
-	return result.err
-}
-
-func (r *appendRequest) release() {
-	// A refusal can precede index preparation. Join before releasing its
-	// scratch, even when the indexes won't be published.
-	_ = r.waitIndexes()
-	r.preparedBatch.release()
+	needsIndexes bool
+	done         chan error
 }
 
 // Append waits for admission and for its entire batch to become durable and visible.
@@ -73,7 +44,7 @@ func (l *Log) AppendValidated(batch store.ValidatedBatch) error {
 	}
 	region := trace.StartRegion(context.Background(), "wal.prepare")
 	prepared, err := prepareValidatedFrames(batch, opts)
-	deferIndexes := opts.contended && prepared.frame.End >= 64<<10
+	deferIndexes := prepared.frame.End >= 64<<10
 	if err == nil && !deferIndexes {
 		prepared, err = prepareBatchIndexes(prepared)
 	}
@@ -118,12 +89,7 @@ func (l *Log) finishPreparationWithIndexes(batch preparedBatch, err error, defer
 		l.mu.Unlock()
 		return err
 	}
-	req := &appendRequest{preparedBatch: batch, done: make(chan error, 1)}
-	var indexes chan batchIndexes
-	if deferIndexes {
-		indexes = make(chan batchIndexes, 1)
-		req.indexes = indexes
-	}
+	req := &appendRequest{preparedBatch: batch, needsIndexes: deferIndexes, done: make(chan error, 1)}
 	l.queue = append(l.queue, req)
 	l.wakeGroup()
 	if !l.running {
@@ -131,12 +97,6 @@ func (l *Log) finishPreparationWithIndexes(batch preparedBatch, err error, defer
 		go l.run()
 	}
 	l.mu.Unlock()
-	if indexes != nil {
-		region := trace.StartRegion(context.Background(), "wal.prepare-indexes")
-		indexed, err := prepareBatchIndexes(batch)
-		region.End()
-		indexes <- batchIndexes{indexed, err}
-	}
 	return <-req.done
 }
 

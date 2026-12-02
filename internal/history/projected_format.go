@@ -785,15 +785,23 @@ func (s *segment) loadProjected(ctx context.Context, dir *os.File, name string, 
 }
 
 func (p *projectedIndex) readAt(dst []byte, offset int64) (err error) {
-	f, stat, err := openRegular(p.dir, p.name)
+	f, err := p.openCaptured()
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	if !sameSegment(p.stat, stat) {
-		return corrupt(p.name, "projection changed after acquisition")
-	}
 	return readExactAt(f, dst, offset)
+}
+
+func (p *projectedIndex) openCaptured() (*os.File, error) {
+	f, stat, err := openRegular(p.dir, p.name)
+	if err != nil {
+		return nil, err
+	}
+	if !sameSegment(p.stat, stat) {
+		return nil, errors.Join(corrupt(p.name, "projection changed after acquisition"), f.Close())
+	}
+	return f, nil
 }
 
 func chargeProjectionPage(work *store.QueryWork, page projectedPage) error {

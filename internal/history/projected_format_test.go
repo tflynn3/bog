@@ -3,7 +3,10 @@ package history
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -243,7 +246,7 @@ func TestEventCandidateScratchReuseAcrossSegments(t *testing.T) {
 	for worker := range 4 {
 		t.Run(fmt.Sprint(worker), func(t *testing.T) {
 			t.Parallel()
-			for _, index := range []int{count - 5 - worker, 17 + worker, projectedPageRows + 71 + worker, 3 + worker} {
+			for _, index := range []int{count - 5 - worker, 17 + worker, projectedPageRows + 71 + worker, count - 5 - worker} {
 				func() {
 					scratch := AcquireEventCandidateScratch()
 					defer scratch.Release()
@@ -284,5 +287,68 @@ func TestEventCandidateScratchReuseAcrossSegments(t *testing.T) {
 				}()
 			}
 		})
+	}
+}
+
+func TestWarmExactProjectionRechecksSidecar(t *testing.T) {
+	const count = projectedPageRows + 17
+	const target = count - 1
+	var rows []checkpoint.BlockRow
+	for i := range count {
+		line := fmt.Sprintf(`type=USER_CMD cmd="stat /srv/%d" addr=10.0.%d.%d res=success`, i, i/256, i%256)
+		rows = append(rows, row(epoch.Add(time.Duration(i)*time.Millisecond), uint64(i), line))
+	}
+	dir, manifest := segmentFixture(t, [][]checkpoint.BlockRow{rows})
+	catalog := NewEventCatalog(nil)
+	cleanup(t, catalog.Close)
+	ctx := t.Context()
+	_, err := catalog.Replace(ctx, dir)
+	requireOK(t, err)
+	reader, err := catalog.AcquireCurrent()
+	requireOK(t, err)
+	cleanup(t, reader.Close)
+	filter := ingest.OCSFFilter{
+		EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity},
+		SourceIP:    fmt.Sprintf("10.0.%d.%d", target/256, target%256),
+		CommandLine: fmt.Sprintf("stat /srv/%d", target),
+	}
+	end := epoch.Add(time.Minute)
+	for _, warm := range []bool{false, true} {
+		var scratch EventCandidateScratch
+		defer scratch.Close()
+		work := store.NewQueryWork(ctx, 1<<20)
+		err := reader.EventCandidateRuns(ctx, epoch, end, work, &scratch, func(run ingest.EventRun) error {
+			cursor, err := run.Candidates(ctx, filter.IndexKey(), epoch, end, work)
+			requireOK(t, err)
+			post, ok, err := cursor.Next()
+			requireOK(t, err)
+			if !ok || post.Ordinal != target {
+				t.Fatalf("got posting %+v, present %t", post, ok)
+			}
+			event, err := run.Project(post, work)
+			requireOK(t, err)
+			if !filter.Matches(event) {
+				t.Fatalf("got projection %+v", event)
+			}
+			if !warm {
+				return nil
+			}
+			if scratch.locatorIndex != nil {
+				t.Fatal("warm lookup decoded the locator page")
+			}
+			if _, err := run.Project(post, store.NewQueryWork(ctx, 1)); !errors.Is(err, store.ErrQueryWorkExhausted) {
+				t.Fatalf("cached projection with insufficient work returned %v", err)
+			}
+			path := filepath.Join(dir, manifest.Segments[0].Name+eventIndexSuffix)
+			data, err := os.ReadFile(path)
+			requireOK(t, err)
+			requireOK(t, os.Rename(path, path+".old"))
+			requireOK(t, os.WriteFile(path, data, 0600))
+			if _, err := run.Project(post, work); !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("cached projection with replaced sidecar returned %v", err)
+			}
+			return nil
+		})
+		requireOK(t, err)
 	}
 }

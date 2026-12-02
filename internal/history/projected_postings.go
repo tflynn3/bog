@@ -217,7 +217,14 @@ func (p projectedPostings) posting(at int, key uint64, keyed bool) (ingest.Posti
 	if err != nil || keyed && ref.key != key {
 		return ingest.Posting{Key: ref.key}, err
 	}
-	row, err := p.row(ref.row, true, false)
+	var row projectedRow
+	var cached bool
+	if ref.key&ingest.SourceIPKeyBit != 0 {
+		row, cached, err = p.cachedProjection(ref.row, p.work)
+	}
+	if err == nil && !cached {
+		row, err = p.row(ref.row, true, false)
+	}
 	if err != nil {
 		return ingest.Posting{}, err
 	}
@@ -230,7 +237,17 @@ func (p projectedPostings) project(post ingest.Posting, work *store.QueryWork) (
 	if err := work.Charge(1); err != nil {
 		return ingest.OCSFEvent{}, err
 	}
-	row, err := p.row(int(post.Check), false, false)
+	id := int(post.Check)
+	exact := post.Key&ingest.SourceIPKeyBit != 0
+	if exact {
+		if row, ok, err := p.cachedProjection(id, work); ok || err != nil {
+			return row.event, err
+		}
+	}
+	row, err := p.row(id, false, false)
+	if err == nil && exact {
+		p.rememberProjection(id, row)
+	}
 	return row.event, err
 }
 

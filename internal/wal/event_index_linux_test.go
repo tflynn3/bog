@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -573,3 +574,44 @@ func TestEventSpoolRoundTripsFrameRelativeLocators(t *testing.T) {
 		}
 	}
 }
+
+func TestEventSpoolWritesPreparedFramesInOneChunk(t *testing.T) {
+	for _, count := range []int{maxPreparedPostings, maxPreparedPostings + 1} {
+		postings := make([]ingest.Posting, count)
+		for i := range postings {
+			postings[i] = ingest.Posting{
+				Key: ingest.SourceIPKeyBit | uint64(i), Ordinal: uint64(i), Aux: 1,
+			}
+		}
+		frame := Frame{FirstOrdinal: 7, NextOrdinal: uint64(7 + count)}
+		var dst bytes.Buffer
+		writes := 0
+		err := writeFrameEventPostings(eventSpoolWriterFunc(func(data []byte) (int, error) {
+			want := min(maxPreparedPostings, count-writes*maxPreparedPostings) * walEventPostingSize
+			if len(data) != want {
+				t.Fatalf("write %d size = %d, want %d", writes, len(data), want)
+			}
+			writes++
+			return dst.Write(data)
+		}), &frame, postings)
+		if err != nil || dst.Len() != count*walEventPostingSize {
+			t.Fatalf("encoded %d bytes for %d postings: %v", dst.Len(), count, err)
+		}
+		last, err := readFrameEventPosting(bytes.NewReader(dst.Bytes()), &frame, count-1)
+		want := postings[count-1]
+		want.Ordinal += frame.FirstOrdinal
+		if err != nil || last != want {
+			t.Fatalf("last posting = %+v, %v, want %+v", last, err, want)
+		}
+		err = writeFrameEventPostings(eventSpoolWriterFunc(func(data []byte) (int, error) {
+			return len(data) - 1, nil
+		}), &frame, postings)
+		if !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("short write returned %v", err)
+		}
+	}
+}
+
+type eventSpoolWriterFunc func([]byte) (int, error)
+
+func (f eventSpoolWriterFunc) Write(data []byte) (int, error) { return f(data) }

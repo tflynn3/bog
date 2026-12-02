@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 
 	"bog/internal/ingest"
 	"bog/internal/store"
@@ -18,8 +19,15 @@ const (
 	eventCoordinateMask = 1<<eventCoordinateBits - 1
 )
 
+// One write covers a prepared frame. Larger frames are written in chunks
+// using the same bounded buffer.
+var eventPostingBuffers = sync.Pool{
+	New: func() any { return new([walEventPostingSize * maxPreparedPostings]byte) },
+}
+
 func writeFrameEventPostings(w io.Writer, f *Frame, postings []ingest.Posting) error {
-	var buf [walEventPostingSize * 128]byte
+	buf := eventPostingBuffers.Get().(*[walEventPostingSize * maxPreparedPostings]byte)
+	defer eventPostingBuffers.Put(buf)
 	for len(postings) != 0 {
 		count := min(len(postings), len(buf)/walEventPostingSize)
 		for i, p := range postings[:count] {

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"slices"
+	"sort"
 	"time"
 
 	"bog/internal/store"
@@ -37,6 +38,10 @@ type Posting struct {
 func (p Posting) Time() time.Time { return time.Unix(p.Seconds, int64(p.Nanos)).UTC() }
 
 func ComparePostings(a, b Posting) int {
+	return comparePostingPosition(&a, &b)
+}
+
+func comparePostingPosition(a, b *Posting) int {
 	if a.Seconds != b.Seconds {
 		return cmp.Compare(a.Seconds, b.Seconds)
 	}
@@ -46,8 +51,25 @@ func ComparePostings(a, b Posting) int {
 	return cmp.Compare(a.Ordinal, b.Ordinal)
 }
 
+var (
+	processClassKey = eventKey(ProcessActivity, 0, [32]byte{})
+	accountClassKey = eventKey(AccountChange, 0, [32]byte{})
+)
+
 func AppendPostings(dst []Posting, event Event, ts time.Time, ordinal uint64, offset, aux, check uint32) []Posting {
 	p := Posting{Ordinal: ordinal, Seconds: ts.Unix(), Nanos: uint32(ts.Nanosecond()), Offset: offset, Aux: aux, Check: check}
+	// Audit projections pass only the class here. Reuse the class key
+	// instead of hashing it for every row in the batch.
+	if event.User == "" && event.Status == 0 {
+		switch event.ClassUID {
+		case ProcessActivity:
+			p.Key = processClassKey
+			return append(dst, p)
+		case AccountChange:
+			p.Key = accountClassKey
+			return append(dst, p)
+		}
+	}
 	keys := event.indexKeys()
 	for i, key := range keys {
 		if slices.Contains(keys[:i], key) {
@@ -60,13 +82,25 @@ func AppendPostings(dst []Posting, event Event, ts time.Time, ordinal uint64, of
 }
 
 func CompareIndex(a, b Posting) int {
+	return comparePostingIndex(&a, &b)
+}
+
+func comparePostingIndex(a, b *Posting) int {
 	if a.Key != b.Key {
 		return cmp.Compare(a.Key, b.Key)
 	}
-	return ComparePostings(a, b)
+	return comparePostingPosition(a, b)
 }
 
-func SortPostings(postings []Posting) { slices.SortFunc(postings, CompareIndex) }
+// Compare by index so each comparison can inspect the key and position
+// in place. Only swaps move the full posting records.
+func SortPostings(postings []Posting) { sort.Sort(postingOrder(postings)) }
+
+type postingOrder []Posting
+
+func (p postingOrder) Len() int           { return len(p) }
+func (p postingOrder) Less(i, j int) bool { return comparePostingIndex(&p[i], &p[j]) < 0 }
+func (p postingOrder) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }
 
 func (p Posting) Encode(b []byte) {
 	binary.LittleEndian.PutUint64(b, p.Key)

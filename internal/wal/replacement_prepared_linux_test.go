@@ -217,6 +217,51 @@ func TestPreparedReplacementReconcilesAppends(t *testing.T) {
 	}
 }
 
+func TestPreparedReplacementStagesLargeByteDeltaWithoutFence(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	payload, rows := testBatch(t, "checkpointed")
+	if err := l.Append(payload, rows); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := mustCapture(t, l)
+	prepared, err := l.PrepareReplacement(t.Context(), emptySuccessor(cutoff), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := prepared.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	payload, rows = testBatch(t, strings.Repeat("x", replacementDeltaBytes/2))
+	for range 2 {
+		if err := l.Append(payload, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selectTail := func() (RetiredTail, error) {
+		r := l.BeginReplacement()
+		defer r.Close()
+		return r.SelectPrepared(t.Context(), prepared, nil, nil)
+	}
+	if retired, err := selectTail(); retired.Drained != nil || !errors.Is(err, ErrReplacementDelta) {
+		t.Fatalf("fenced copy of oversized byte delta: %+v %v", retired, err)
+	}
+	if prepared.a.CommittedEnd != cutoff.CommittedEnd() || len(prepared.frames) != 0 {
+		t.Fatal("oversized delta changed the staged tail inside the fence")
+	}
+	if err := prepared.CatchUp(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := selectTail(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := l.ReadAuthority()
+	if err != nil || a.NextOrdinal != 1 || a.CommittedOrdinal != 3 || a.CommittedEnd-a.CoveredOffset != 2*int64(len(payload)+frameHeader) {
+		t.Fatalf("selected authority after catch-up: %+v %v", a, err)
+	}
+}
+
 func TestPreparedReplacementFailedSelectorFences(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	payload, rows := testBatch(t, "one")

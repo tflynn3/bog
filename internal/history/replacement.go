@@ -411,11 +411,8 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 func verifyAppendSegments(ctx context.Context, segments []segment, metas []checkpoint.Segment,
 	builder segmentIndexBuilder, maxSize, searchBudget int, base uint64,
 ) error {
-	// Shared segments already prove [0, base). Serialize only access to the
-	// new ordinal bitmap so duplicates spanning workers are detected too.
-	ordinals := make([]byte, (builder.nextOrdinal-base+7)/8)
-	var ordinalMu sync.Mutex
-	prepare := func(ctx context.Context, segments []segment, metas []checkpoint.Segment) error {
+	bitmapSize := (builder.nextOrdinal - base + 7) / 8
+	prepare := func(ctx context.Context, segments []segment, metas []checkpoint.Segment, ordinals []byte) error {
 		builder := builder
 		data := make([]byte, maxSize)
 		for i, meta := range metas {
@@ -431,57 +428,118 @@ func verifyAppendSegments(ctx context.Context, segments []segment, metas []check
 			if s.first < base {
 				return corrupt(meta.Name, "new segment overlaps predecessor ordinals")
 			}
-			ordinalMu.Lock()
-			err := verifyAppendOrdinals(ctx, s, b, &builder.scratch, ordinals, base, builder.nextOrdinal)
-			ordinalMu.Unlock()
-			if err != nil {
+			if err := verifyAppendOrdinals(ctx, s, b, &builder.scratch, ordinals, base, builder.requests); err != nil {
 				return err
 			}
 			if builder.requests && s.block.Info.Rows > 1 {
-				if err := s.indexWatchOrdinals(ctx, builder.dir, b, &builder.scratch); err != nil {
+				if err := s.checkIdentity(builder.dir); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	if len(segments) < 32 || builder.nextOrdinal-base < 256<<10 || runtime.GOMAXPROCS(0) < 4 {
-		return prepare(ctx, segments, metas)
+	first := make([]byte, bitmapSize)
+	if len(segments) < 8 || builder.nextOrdinal-base < 64<<10 || runtime.GOMAXPROCS(0) < 4 {
+		return prepare(ctx, segments, metas, first)
 	}
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	second := make([]byte, bitmapSize)
 	split := len(segments) / 2
 	done := make(chan error, 1)
 	go func() {
-		err := prepare(workCtx, segments[split:], metas[split:])
+		err := prepare(workCtx, segments[split:], metas[split:], second)
 		if err != nil {
 			cancel()
 		}
 		done <- err
 	}()
-	err := prepare(workCtx, segments[:split], metas[:split])
+	err := prepare(workCtx, segments[:split], metas[:split], first)
 	if err != nil {
 		cancel()
 	}
-	return errors.Join(err, <-done)
+	if err := errors.Join(err, <-done); err != nil {
+		return err
+	}
+	// Independently decode sparse ordinal runs before comparing the
+	// bounded bitmaps. A bit set in both halves is a duplicate even if
+	// the segment count and ordinal bounds match the manifest.
+	for i := range first {
+		if first[i]&second[i] != 0 {
+			return fmt.Errorf("%w: duplicate append ordinal across successor segments", ErrIntegrity)
+		}
+	}
+	return ctx.Err()
 }
 
 func verifyAppendOrdinals(ctx context.Context, s *segment, data []byte, scratch *checkpoint.BlockScratch,
-	bitmap []byte, base, end uint64,
+	bitmap []byte, base uint64, watch bool,
 ) error {
+	const maxRanges = 32
+	watch = watch && s.block.Info.Rows > 1
 	if s.dense {
 		for ord := s.first; ord <= s.last; ord++ {
 			if !markOrdinal(bitmap, ord-base) {
 				return corrupt(s.name, "duplicate append ordinal")
 			}
 		}
+		if watch {
+			// Validation has proved that timestamps and consecutive ordinals
+			// advance in the same row order. The verified seek points bound
+			// each watch range without decoding those rows a second time.
+			stride := (len(s.points) + maxRanges - 1) / maxRanges
+			s.watch = make([]watchOrdinalRange, 0, (len(s.points)+stride-1)/stride)
+			for i := 0; i < len(s.points); i += stride {
+				point := s.points[i]
+				last := s.last
+				if i+stride < len(s.points) {
+					last = s.points[i+stride].key.Ordinal - 1
+				}
+				s.watch = append(s.watch, watchOrdinalRange{start: point.position, first: point.key.Ordinal, last: last})
+			}
+		}
 		return nil
 	}
-	if err := s.markOrdinals(ctx, bytes.NewReader(data), scratch, bitmap, base, end); err != nil {
-		return err
+
+	// The validation walk already checked this buffer's row count and
+	// bounds. Use one cursor pass for both sparse ordinal verification
+	// and the live-watch index, without rereading the installed block.
+	var ranges []watchOrdinalRange
+	if watch {
+		ranges = make([]watchOrdinalRange, 0, min(maxRanges, s.block.Info.Rows))
 	}
+	target := (s.block.Info.DecodedSize + maxRanges - 1) / maxRanges
+	size := 0
+	cursor := s.block.Cursor(bytes.NewReader(data), s.block.Start())
+	for i := range s.block.Info.Rows {
+		if i%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		start := cursor.Position()
+		row, err := cursor.Next(scratch)
+		if err != nil {
+			return segmentError(s.name, err)
+		}
+		if !markOrdinal(bitmap, row.Ordinal-base) {
+			return corrupt(s.name, "duplicate append ordinal")
+		}
+		if watch {
+			_, skip := start.Coordinates()
+			if len(ranges) == 0 || (skip == 0 && size >= target && len(ranges) < cap(ranges)) {
+				ranges = append(ranges, watchOrdinalRange{start: start, first: row.Ordinal, last: row.Ordinal})
+				size = 0
+			}
+			r := &ranges[len(ranges)-1]
+			r.first, r.last = min(r.first, row.Ordinal), max(r.last, row.Ordinal)
+			size += row.LineBytes + 24 // Raw block row header.
+		}
+	}
+	s.watch = ranges
 	s.dense = s.last-s.first == uint64(s.block.Info.Rows-1)
-	return nil
+	return ctx.Err()
 }
 
 // Each generation keeps its own allowance for the immutable backing. If

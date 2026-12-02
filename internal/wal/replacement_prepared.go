@@ -23,8 +23,8 @@ import (
 
 // Limit the work added to the writer fence by commits made during staging.
 const (
-	replacementDeltaBytes  = 8 << 20
-	replacementDeltaFrames = 64
+	replacementDeltaBytes  = store.MaxBatch + frameHeader
+	replacementDeltaFrames = 32
 	replacementCopyBytes   = 1 << 20
 	replacementWriteback   = 16 << 20
 )
@@ -341,6 +341,9 @@ func (p *PreparedReplacement) CatchUp(ctx context.Context) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Release()) }()
+	if c.CommittedEnd() == p.a.CommittedEnd && c.NextOrdinal() == p.a.CommittedOrdinal {
+		return ctx.Err()
+	}
 	if err := p.extend(ctx, c, c.CommittedEnd(), c.NextOrdinal()); err != nil {
 		p.selected = true // A failed copy cannot be resumed.
 		return err
@@ -364,9 +367,12 @@ func (p *PreparedReplacement) captureDelta(bounded bool) (*Capture, error) {
 		l.committed.end < p.a.CommittedEnd || l.committed.nextOrdinal < p.a.CommittedOrdinal {
 		return nil, ErrReplacementStale
 	}
-	if bounded && (l.committed.end-p.a.CommittedEnd > replacementDeltaBytes ||
-		len(l.frames)-sort.Search(len(l.frames), func(i int) bool { return l.frames[i].End > p.a.CommittedEnd }) > replacementDeltaFrames) {
-		return nil, ErrReplacementDelta
+	if bounded {
+		bytes := l.committed.end - p.a.CommittedEnd
+		frames := len(l.frames) - sort.Search(len(l.frames), func(i int) bool { return l.frames[i].End > p.a.CommittedEnd })
+		if bytes > replacementDeltaBytes || frames > replacementDeltaFrames {
+			return nil, fmt.Errorf("%w: %d bytes in %d frames", ErrReplacementDelta, bytes, frames)
+		}
 	}
 	return l.captureLocked(), nil
 }

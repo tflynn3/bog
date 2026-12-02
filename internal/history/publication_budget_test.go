@@ -542,3 +542,93 @@ func TestEventSidecarStagingAdmitsEncodedBytes(t *testing.T) {
 		t.Fatalf("staging usage = %+v", usage)
 	}
 }
+
+func TestParallelSuccessorRejectsDuplicateOrdinals(t *testing.T) {
+	previousProcs := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(previousProcs)
+	const blocks, rowsPerBlock, base = 8, 8192, 3
+	for _, duplicate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("duplicate=%t", duplicate), func(t *testing.T) {
+			path := privateDir(t)
+			dir, err := os.Open(path)
+			requireOK(t, err)
+			cleanup(t, dir.Close)
+			var segments [blocks]segment
+			var metas [blocks]checkpoint.Segment
+			var maxSize int
+			for i := range blocks {
+				rows := make([]checkpoint.BlockRow, rowsPerBlock)
+				for j := range rows {
+					// Descending ordinals force the exact sparse
+					// check instead of the dense-run shortcut.
+					ord := uint64(base + (i+1)*rowsPerBlock - 1 - j)
+					rows[j] = row(epoch.Add(time.Duration(j)), ord, "line")
+				}
+				if duplicate && i == blocks-1 {
+					rows[0].Ordinal = base
+				}
+				data, err := checkpoint.EncodeBlock(rows)
+				requireOK(t, err)
+				name := fmt.Sprintf("bog-segment-%032x", i)
+				writeFile(t, filepath.Join(path, name), data)
+				sum := sha256.Sum256(data)
+				segments[i] = segment{name: name, digest: sum}
+				metas[i] = checkpoint.Segment{Name: name, SHA256: fmt.Sprintf("%x", sum), Size: int64(len(data))}
+				maxSize = max(maxSize, len(data))
+			}
+			builder := segmentIndexBuilder{dir: dir, nextOrdinal: base + blocks*rowsPerBlock, requests: true}
+			err = verifyAppendSegments(t.Context(), segments[:], metas[:], builder, maxSize, 0, base)
+			if duplicate {
+				if !errors.Is(err, ErrIntegrity) || !strings.Contains(err.Error(), "across successor segments") {
+					t.Fatalf("cross-worker duplicate: %v", err)
+				}
+			} else {
+				requireOK(t, err)
+				for _, s := range segments {
+					got := s.watch
+					requireOK(t, s.indexWatchOrdinals(t.Context(), dir, make([]byte, s.stat.Size()), &builder.scratch))
+					if !slices.Equal(got, s.watch) {
+						t.Fatalf("successor ordinal ranges differ from the catalog's ranges for %s", s.name)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDenseSuccessorWatchRanges(t *testing.T) {
+	const count, base = 1024, 17
+	rows := make([]checkpoint.BlockRow, count)
+	for i := range rows {
+		rows[i] = row(epoch.Add(time.Duration(i)), uint64(base+i), "line")
+	}
+	data, err := checkpoint.EncodeBlock(rows)
+	requireOK(t, err)
+	path := privateDir(t)
+	dir, err := os.Open(path)
+	requireOK(t, err)
+	cleanup(t, dir.Close)
+	name := "bog-segment-00000000000000000000000000000000"
+	writeFile(t, filepath.Join(path, name), data)
+	s := segment{name: name, digest: sha256.Sum256(data)}
+	meta := checkpoint.Segment{Name: name, SHA256: fmt.Sprintf("%x", s.digest), Size: int64(len(data))}
+	segments := []segment{s}
+	builder := segmentIndexBuilder{dir: dir, nextOrdinal: base + count, requests: true}
+	requireOK(t, verifyAppendSegments(t.Context(), segments, []checkpoint.Segment{meta}, builder, len(data), 0, base))
+	s = segments[0]
+	if !s.dense || len(s.watch) < 2 {
+		t.Fatalf("dense successor has %d watch ranges", len(s.watch))
+	}
+	from, through := s.watch[1].first-1, s.watch[1].last+2
+	var got []checkpoint.BlockRow
+	block := checkpoint.NewIndexedBlockScratch(nil)
+	options := WatchScanOptions{Scratch: &WatchScanScratch{block: &block}}
+	err = s.scanWatchOrdinals(t.Context(), dir, Query{Start: epoch, End: epoch.Add(time.Second)}, from, through, nil, options, func(row checkpoint.BlockRow) error {
+		got = append(got, row)
+		return nil
+	})
+	requireOK(t, err)
+	if !slices.Equal(got, rows[from-base:through-base]) {
+		t.Fatalf("watch ranges returned %d rows, want %d", len(got), through-from)
+	}
+}

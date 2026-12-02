@@ -50,7 +50,6 @@ const httpMethodPattern = "[!#$%&'*+.^_\x60|~0-9A-Za-z-]+"
 var (
 	sshHeader      = regexp.MustCompile(`^([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) ([^[:space:]]+) sshd\[[0-9]+\]: `)
 	sshFingerprint = regexp.MustCompile(`^: [^[:space:]]+ (?:SHA256|MD5):[^[:space:]]+$`)
-	commonLog      = regexp.MustCompile(`^([^[:space:]]+) [^[:space:]]+ [^[:space:]]+ \[([^\]\r\n]+)\] "(` + httpMethodPattern + `) (/[^[:space:]"]*) HTTP/[0-9]+\.[0-9]+" ([0-9]{3}) ([0-9]+|-)$`)
 	httpMethod     = regexp.MustCompile("^" + httpMethodPattern + "$")
 )
 
@@ -137,22 +136,76 @@ type commonLogFields struct {
 }
 
 func parseCommonLog(line string) (commonLogFields, bool) {
-	if !strings.Contains(line, " HTTP/") {
+	host, identity, ok := commonLogWord(line)
+	if !ok {
 		return commonLogFields{}, false
 	}
-	m := commonLog.FindStringSubmatch(line)
-	if m == nil {
+	_, user, ok := commonLogWord(identity)
+	if !ok {
 		return commonLogFields{}, false
 	}
-	if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2]); err != nil {
+	_, date, ok := commonLogWord(user)
+	if !ok || !strings.HasPrefix(date, "[") {
 		return commonLogFields{}, false
 	}
-	code, err := strconv.Atoi(m[5])
-	if err != nil || code < 100 || code > 599 {
+	stamp, request, ok := strings.Cut(date[1:], `] "`)
+	if !ok {
 		return commonLogFields{}, false
 	}
-	path, query, _ := strings.Cut(m[4], "?")
-	return commonLogFields{host: m[1], method: m[3], path: path, query: query, code: code}, true
+	method, target, ok := commonLogWord(request)
+	if !ok || !validCommonLogMethod(method) {
+		return commonLogFields{}, false
+	}
+	path, version, ok := commonLogWord(target)
+	if !ok || path[0] != '/' || strings.Contains(path, `"`) {
+		return commonLogFields{}, false
+	}
+	protocol, response, ok := strings.Cut(version, `" `)
+	if !ok || !strings.HasPrefix(protocol, "HTTP/") {
+		return commonLogFields{}, false
+	}
+	major, minor, ok := strings.Cut(protocol[len("HTTP/"):], ".")
+	if !ok || !commonLogDigits(major) || !commonLogDigits(minor) {
+		return commonLogFields{}, false
+	}
+	status, size, ok := strings.Cut(response, " ")
+	if !ok || len(status) != 3 || status[0] < '1' || status[0] > '5' ||
+		!commonLogDigits(status) || size != "-" && !commonLogDigits(size) {
+		return commonLogFields{}, false
+	}
+	if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", stamp); err != nil {
+		return commonLogFields{}, false
+	}
+	code := int(status[0]-'0')*100 + int(status[1]-'0')*10 + int(status[2]-'0')
+	path, query, _ := strings.Cut(path, "?")
+	return commonLogFields{host: host, method: method, path: path, query: query, code: code}, true
+}
+
+func commonLogWord(s string) (word, rest string, ok bool) {
+	word, rest, ok = strings.Cut(s, " ")
+	return word, rest, ok && word != "" && !strings.ContainsAny(word, "\t\n\f\r")
+}
+
+func commonLogDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) != 0
+}
+
+func validCommonLogMethod(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case strings.IndexByte("!#$%&'*+.^_`|~-", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func mapCommonLog(line string) (eventFields, bool) {
@@ -194,19 +247,46 @@ func eventKey(class, number int, text [32]byte) uint64 {
 	return binary.LittleEndian.Uint64(sum[:]) &^ SourceIPKeyBit
 }
 
+var (
+	authClassKeys = [3]uint64{
+		eventKey(Authentication, 0, [32]byte{}),
+		eventKey(Authentication, Success, [32]byte{}),
+		eventKey(Authentication, Failure, [32]byte{}),
+	}
+	httpClassKeys = func() [600]uint64 {
+		var keys [600]uint64
+		for code := range keys {
+			keys[code] = eventKey(HTTPActivity, code, [32]byte{})
+		}
+		return keys
+	}()
+)
+
+func classAndNumberKeys(class, number int) (uint64, uint64) {
+	switch {
+	case class == Authentication && number >= 0 && number < len(authClassKeys):
+		return authClassKeys[0], authClassKeys[number]
+	case class == HTTPActivity && number >= 0 && number < len(httpClassKeys):
+		return httpClassKeys[0], httpClassKeys[number]
+	default:
+		return eventKey(class, 0, [32]byte{}), eventKey(class, number, [32]byte{})
+	}
+}
+
 func (e Event) indexKeys() [4]uint64 {
-	class := eventKey(e.ClassUID, 0, [32]byte{})
 	value, number := e.User, e.Status
 	if e.ClassUID == HTTPActivity {
 		value, number = e.Path, e.Code
 	}
-	if value == "" && number == 0 {
-		return [4]uint64{class, class, class, class}
+	class, numeric := classAndNumberKeys(e.ClassUID, number)
+	if value == "" {
+		return [4]uint64{class, class, numeric, numeric}
 	}
-	var text [32]byte
-	if value != "" {
-		text = sha256.Sum256([]byte(value))
+	text := sha256.Sum256([]byte(value))
+	textKey := eventKey(e.ClassUID, 0, text)
+	combined := textKey
+	if number != 0 {
+		combined = eventKey(e.ClassUID, number, text)
 	}
-	return [4]uint64{class, eventKey(e.ClassUID, 0, text),
-		eventKey(e.ClassUID, number, text), eventKey(e.ClassUID, number, [32]byte{})}
+	return [4]uint64{class, textKey, combined, numeric}
 }

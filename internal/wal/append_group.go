@@ -33,7 +33,9 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		prepared[i] = f
 		next, ordinal = f.End, f.NextOrdinal
 	}
-	if l.s == nil && (next-max(int64(len(magic)), a.CoveredOffset) > MaxTailBytes ||
+	// A short active checkpoint can keep its covered prefix in the same
+	// inode. Count the physical prefix against the existing byte ceiling.
+	if l.s == nil && (next-max(int64(len(magic)), a.TailBase) > MaxTailBytes ||
 		len(l.frames)+len(group) > MaxLiveFrames) {
 		return "admission", ErrCapacity
 	}

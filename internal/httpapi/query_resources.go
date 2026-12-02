@@ -48,8 +48,9 @@ func DefaultQueryResourceLimits() QueryResourceLimits {
 // PageSourceScanBound is implemented by PageSource adapters that declare their
 // own conservative peak byte bound for a Page call. HTTP obtains the bound
 // before admitting Page. Computing it must be concurrency-safe, must perform
-// no scan or capture acquisition, and must remain valid if the view changes
-// before Page starts. Include simultaneous source scratch and result backing,
+// no scan or capture acquisition. If the estimate depends on the current
+// view, Page must recheck the charge against its pinned view and grow the
+// reservation before allocating. Include simultaneous scratch and result backing,
 // such as seek/merge and decode buffers, copied line and position bytes, and row
 // slice capacities, including buffers borrowed until consumption. Shared data
 // already budgeted by storage and state owned by a capture are covered by
@@ -251,6 +252,12 @@ func (a *API) withPage(ctx context.Context, req PageRequest, work *store.QueryWo
 		return err
 	}
 	req.ScanBytes = bound
+	req.GrowScan = func(total uint64) error {
+		if total <= scan.bytes {
+			return nil
+		}
+		return scan.grow(total - scan.bytes)
+	}
 	result, err := source.Page(ctx, req, work)
 	if err != nil {
 		return err

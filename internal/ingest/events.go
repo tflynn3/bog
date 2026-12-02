@@ -3,6 +3,7 @@ package ingest
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"hash/maphash"
 	"regexp"
 	"strconv"
 	"strings"
@@ -325,6 +326,10 @@ func classAndNumberKeys(class, number int) (uint64, uint64) {
 		return authClassKeys[0], authClassKeys[number]
 	case class == HTTPActivity && number >= 0 && number < len(httpClassKeys):
 		return httpClassKeys[0], httpClassKeys[number]
+	case class == ProcessActivity && number == 0:
+		return processClassKey, processClassKey
+	case class == AccountChange && number == 0:
+		return accountClassKey, accountClassKey
 	default:
 		return eventKey(class, 0, [32]byte{}), eventKey(class, number, [32]byte{})
 	}
@@ -346,4 +351,38 @@ func (e Event) indexKeys() [4]uint64 {
 		combined = eventKey(e.ClassUID, number, text)
 	}
 	return [4]uint64{class, textKey, combined, numeric}
+}
+
+// Tail postings are process-private and rebuilt from the committed raw
+// frames on restart. Use a seeded text hash for that index, independently
+// of the stable keys written to retained checkpoint sidecars.
+var tailEventTextSeed = maphash.MakeSeed()
+
+func (f EventFilter) tailIndexKey() uint64 {
+	value, number := f.User, f.Status
+	if f.ClassUID == HTTPActivity {
+		value, number = f.Path, f.Code
+	}
+	_, numeric := classAndNumberKeys(f.ClassUID, number)
+	if value == "" {
+		return numeric
+	}
+	return tailEventTextKey(numeric, maphash.String(tailEventTextSeed, value))
+}
+
+func tailEventTextKey(numeric, text uint64) uint64 {
+	return (numeric ^ text) &^ SourceIPKeyBit
+}
+
+func (e Event) tailIndexKeys() [4]uint64 {
+	value, number := e.User, e.Status
+	if e.ClassUID == HTTPActivity {
+		value, number = e.Path, e.Code
+	}
+	class, numeric := classAndNumberKeys(e.ClassUID, number)
+	if value == "" {
+		return [4]uint64{class, class, numeric, numeric}
+	}
+	text := maphash.String(tailEventTextSeed, value)
+	return [4]uint64{class, tailEventTextKey(class, text), tailEventTextKey(numeric, text), numeric}
 }

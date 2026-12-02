@@ -28,9 +28,6 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 	next, ordinal := l.offset+a.TailBase, l.committed.nextOrdinal
 	var prepared [maxGroup]Frame
 	for i, req := range group {
-		if req.indexErr != nil {
-			return "event_index", req.indexErr
-		}
 		f := req.frame
 		if next > math.MaxInt64-f.End || f.NextOrdinal > math.MaxUint64-ordinal {
 			return "admission", ErrCapacity
@@ -114,6 +111,11 @@ func (l *Log) writeAndCommitGroup(a *Authority, digest hash.Cloner, tail *captur
 	}
 	go func() {
 		err := writeGroupFrames(l.f, group)
+		if err == nil && l.root != nil && next-a.TailBase-l.offset >= 256<<10 {
+			if disk, ok := l.f.(*os.File); ok {
+				err = startWALWriteback(disk, l.offset, next-a.TailBase)
+			}
+		}
 		if walWritten != nil {
 			close(walWritten)
 		}
@@ -301,6 +303,23 @@ func consumeVectors(remaining []syscall.Iovec, n uintptr) []syscall.Iovec {
 		remaining[0].SetLen(int(remaining[0].Len) - int(n))
 	}
 	return remaining
+}
+
+// Initiate data writeback while the authority is staged. Only the subsequent
+// fdatasync is a durability barrier. Filesystems without range writeback
+// continue directly to fdatasync.
+func startWALWriteback(f *os.File, start, end int64) error {
+	const syncFileRangeWrite = 2
+	for {
+		switch err := syscall.SyncFileRange(int(f.Fd()), start, end-start, syncFileRangeWrite); err {
+		case nil, syscall.ENOSYS, syscall.EOPNOTSUPP, syscall.EINVAL:
+			return nil
+		case syscall.EINTR:
+			continue
+		default:
+			return &os.PathError{Op: "start WAL writeback", Path: f.Name(), Err: err}
+		}
+	}
 }
 
 func (l *Log) syncGroupWAL() error {

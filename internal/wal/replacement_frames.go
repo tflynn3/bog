@@ -23,7 +23,7 @@ func reuseSuffix(ctx context.Context, input io.ReaderAt, a Authority, source *ca
 			return errors.New("copied WAL suffix has an unexpected frame")
 		}
 		f := frames[i]
-		if f.Start != start || f.End != end || f.FirstOrdinal != ordinal || f.digest != frameDigest(header, payload) {
+		if f.Start != start || f.End != end || f.FirstOrdinal != ordinal || f.fingerprint != fingerprintFrame(*header, payload) {
 			return fmt.Errorf("copied WAL frame differs from committed frame at %d", start)
 		}
 		ordinal, checked = f.NextOrdinal, i+1

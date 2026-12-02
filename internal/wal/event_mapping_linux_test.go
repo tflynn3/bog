@@ -122,7 +122,7 @@ func TestEventMappingCatchesUpWholeFramesOnSameInode(t *testing.T) {
 
 	check := func(capture *Capture, status int, want []store.Row) {
 		t.Helper()
-		key := (ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: status}).IndexKey()
+		key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: status}}).TailIndexKey()
 		var got []store.Row
 		err := capture.EventRuns(ts, ts.Add(time.Second), nil, func(run ingest.EventRun) error {
 			i, err := run.Seek(key, ts, nil)

@@ -221,7 +221,7 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 		}
 		if event, ok := projections.Project(projector, row.Line); ok {
 			rowBytes = max(rowBytes, len(line))
-			postings = event.AppendPostings(postings, row.TS, ordinal,
+			postings = event.AppendTailPostings(postings, row.TS, ordinal,
 				uint32(off), uint32(len(line)), crc32.Checksum(line, table))
 		}
 		ordinal++

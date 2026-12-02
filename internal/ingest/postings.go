@@ -70,12 +70,19 @@ func AppendPostings(dst []Posting, event Event, ts time.Time, ordinal uint64, of
 			return append(dst, p)
 		}
 	}
-	keys := event.indexKeys()
+	return appendPostingKeys(dst, p, event.indexKeys(), 0)
+}
+
+func appendPostingKeys(dst []Posting, p Posting, keys [4]uint64, addressKey uint64) []Posting {
 	for i, key := range keys {
 		if slices.Contains(keys[:i], key) {
 			continue
 		}
 		p.Key = key
+		dst = append(dst, p)
+	}
+	if addressKey != 0 {
+		p.Key = addressKey
 		dst = append(dst, p)
 	}
 	return dst

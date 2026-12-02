@@ -265,7 +265,7 @@ func TestPreparedReplacementReconcilesAppends(t *testing.T) {
 			if fresh.Identity() == old.Identity() || fresh.NextOrdinal() != uint64(2+extra) || old.NextOrdinal() != 2 {
 				t.Fatal("replacement changed a pin or missed acknowledged rows")
 			}
-			key := (ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: ingest.Failure}).IndexKey()
+			key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: ingest.Failure}}).TailIndexKey()
 			checkEvents := func(c *Capture, want []uint64) {
 				t.Helper()
 				var got []uint64

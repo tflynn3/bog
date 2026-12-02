@@ -14,27 +14,39 @@ import (
 func TestIdleObservation(t *testing.T) {
 	var o idleObservation
 	now := time.Now()
-	if o.due(now, 0, 0, true) {
+	if o.due(now, 0, 0, true, false) {
 		t.Fatal("empty suffix due")
 	}
-	if o.due(now, 1, 0, false) {
+	if o.due(now, 1, 0, false, false) {
 		t.Fatal("new suffix due")
 	}
-	if o.due(now.Add(maintenanceIdleInterval-time.Millisecond), 1, 0, false) {
+	if o.due(now.Add(maintenanceIdleInterval-time.Millisecond), 1, 0, false, false) {
 		t.Fatal("early suffix due")
 	}
-	if o.due(now.Add(maintenanceIdleInterval), 2, 0, false) {
+	if o.due(now.Add(maintenanceIdleInterval), 2, 0, false, false) {
 		t.Fatal("append did not reset idle")
 	}
-	if !o.due(now.Add(2*maintenanceIdleInterval), 2, 0, false) {
+	if !o.due(now.Add(2*maintenanceIdleInterval), 2, 0, false, false) {
 		t.Fatal("quiet suffix not due")
 	}
-	if !o.due(now, 3, 2, true) {
+	if !o.due(now, 3, 2, true, false) {
 		t.Fatal("threshold not immediate")
 	}
-	if o.due(now, 3, 3, true) {
+	if o.due(now, 3, 3, true, false) {
 		t.Fatal("covered suffix due")
 	}
+	var stalled idleObservation
+	if stalled.due(now, 1, 0, false, false) ||
+		stalled.due(now.Add(3*maintenanceIdleInterval), 1, 0, false, true) {
+		t.Fatal("slow append was classified as idle")
+	}
+	if !stalled.due(now.Add(4*maintenanceIdleInterval), 1, 0, false, false) {
+		t.Fatal("quiet period after append was not observed")
+	}
+	if !stalled.due(now, 1, 0, true, true) {
+		t.Fatal("pending append held back a threshold checkpoint")
+	}
+
 }
 
 func TestIdleCheckpointPinAndRestart(t *testing.T) {

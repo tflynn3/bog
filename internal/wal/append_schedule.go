@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"runtime"
 	"runtime/trace"
 	"time"
 
@@ -14,7 +13,7 @@ import (
 const (
 	maxGroup     = 16
 	groupWindow  = 400 * time.Microsecond
-	refillGrace  = 2 * time.Millisecond
+	refillGrace  = 750 * time.Microsecond
 	refillWindow = 6 * time.Millisecond
 	writerIdle   = 25 * time.Millisecond
 )
@@ -22,7 +21,6 @@ const (
 type appendRequest struct {
 	preparedBatch
 	needsIndexes bool
-	indexErr     error
 	done         chan error
 }
 
@@ -255,8 +253,6 @@ func (l *Log) coalesce(timer **time.Timer) {
 		(*timer).Reset(grace)
 	}
 	defer (*timer).Stop()
-	prepareDuringRefill := window == refillWindow && runtime.GOMAXPROCS(0) == 1
-	prepared := 0
 	observed := l.admittedAppends()
 	refill := false
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
@@ -264,24 +260,6 @@ func (l *Log) coalesce(timer **time.Timer) {
 		if refill && admitted == len(l.queue) {
 			l.observeMissedRefill(admitted)
 			return
-		}
-		// On one processor the group's index work can outlast its syncs.
-		// Prepare bounded ready frames while waiting for peers, checking
-		// the dispatch conditions between frames. Maintenance can still
-		// acquire the writer fence while this work runs.
-		if prepareDuringRefill && prepared < len(l.queue) && time.Since(start) < grace {
-			req := l.queue[prepared]
-			prepared++
-			if req.needsIndexes && req.frame.End <= 256<<10 && len(req.rows) <= 1024 &&
-				req.options.projector.ScanScratchBytes() == 0 {
-				l.mu.Unlock()
-				req.indexErr = req.prepareIndexes()
-				// Give the HTTP handlers sharing this processor a chance
-				// to finish their refill before preparing another frame.
-				runtime.Gosched()
-				l.mu.Lock()
-			}
-			continue
 		}
 		l.mu.Unlock()
 		select {
@@ -312,6 +290,13 @@ func (r *appendRequest) prepareIndexes() error {
 	defer trace.StartRegion(context.Background(), "wal.prepare-indexes").End()
 	r.needsIndexes = false
 	return r.buildIndexes()
+}
+
+// AppendPending reports admitted body reads, preparation, or publication.
+func (l *Log) AppendPending() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.admittedAppends()+l.committing != 0
 }
 
 func (l *Log) admittedAppends() int {

@@ -46,7 +46,7 @@ func TestEventPostingsFollowCommittedFrames(t *testing.T) {
 	}
 	start := rows[0].TS
 	end := start.Add(time.Second)
-	key := (ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: ingest.Failure}).IndexKey()
+	key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: ingest.Failure}}).TailIndexKey()
 	count := func(c *Capture) int {
 		t.Helper()
 		n := 0
@@ -276,7 +276,7 @@ func TestPreparedEventPostingTimestampWidths(t *testing.T) {
 			if len(batch.postings) == 0 || f.shortEventTimes != tc.short {
 				t.Fatalf("posting bytes = %d, short = %t, want %t", len(batch.postings), f.shortEventTimes, tc.short)
 			}
-			key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication}, SourceIP: "192.0.2.10"}).IndexKey()
+			key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication}, SourceIP: "192.0.2.10"}).TailIndexKey()
 			input := bytes.NewReader(batch.postings)
 			var matched []ingest.Posting
 			for i := range len(batch.postings) / int(f.eventPostingSize()) {
@@ -558,7 +558,7 @@ func TestEventIndexPublicationDuringRawCaptures(t *testing.T) {
 				t.Fatalf("published scan bounds = %d, %d", n, size)
 			}
 			seen := 0
-			key := (ingest.EventFilter{ClassUID: ingest.Authentication}).IndexKey()
+			key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication}}).TailIndexKey()
 			if err := current.EventRuns(start, end, nil, func(run ingest.EventRun) error {
 				seen++
 				first, err := run.Seek(key, start, nil)
@@ -673,9 +673,9 @@ func TestEventCandidateRunsPruneUnrelatedKeysAndPinBackfill(t *testing.T) {
 		t.Helper()
 		filter := ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.AccountChange}, SourceIP: ip}
 		work := store.NewQueryWork(t.Context(), 2048)
-		err := c.EventCandidateRuns(t.Context(), start, end, filter.IndexKey(), work, func(run ingest.EventRun) error {
+		err := c.EventCandidateRuns(t.Context(), start, end, filter.TailIndexKey(), work, func(run ingest.EventRun) error {
 			runs++
-			cursor, err := run.Candidates(t.Context(), filter.IndexKey(), start, end, work)
+			cursor, err := run.Candidates(t.Context(), filter.TailIndexKey(), start, end, work)
 			if err != nil {
 				return err
 			}
@@ -820,7 +820,7 @@ func TestGroupedEventSpoolAcrossFallback(t *testing.T) {
 	run(nil)
 	after := mustCapture(t, l)
 	want := batch.Rows()[0]
-	key := (ingest.EventFilter{ClassUID: ingest.AccountChange}).IndexKey()
+	key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.AccountChange}}).TailIndexKey()
 	ordinal := uint64(0)
 	err = after.EventRuns(want.TS, want.TS.Add(time.Second), nil, func(run ingest.EventRun) error {
 		index, err := run.Seek(key, want.TS, nil)

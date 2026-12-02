@@ -6,14 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"bog/internal/ingest"
 	"bog/internal/store"
 )
 
@@ -71,6 +72,86 @@ func TestGroupWritesSelectorBeforeSync(t *testing.T) {
 	selected, err := os.ReadFile(filepath.Join(dir, markerName))
 	if err != nil || !bytes.Equal(selected, next[:]) || syncs != 1 {
 		t.Fatalf("selected=%x, error=%v, WAL syncs=%d", selected, err, syncs)
+	}
+}
+
+func TestDeferredGroupPublishesIndexesAfterSelectorSync(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	if err := l.EnableEventSearch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	const row = `{"ts":"2026-01-02T00:00:00Z","line":"Jan 2 00:00:00 host sshd[42]: Accepted password for ana from 192.0.2.10 port 4242 ssh2"}` + "\n"
+	const rowsPerBatch = 600
+	batch, err := store.DecodeValidatedBatch(bytes.Repeat([]byte(row), rowsPerBatch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := make([]*appendRequest, 2)
+	for i := range group {
+		// A deferred preparation can have been admitted under a different
+		// index configuration. Build using the active tail at commit.
+		prepared, err := prepareValidatedFrames(batch, prepareOptions{contended: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		group[i] = &appendRequest{preparedBatch: prepared, needsIndexes: true, done: make(chan error, 1)}
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	syncDir := l.syncDir
+	l.syncDir = func() error {
+		close(entered)
+		<-release
+		return syncDir()
+	}
+	l.mu.Lock()
+	l.initCond()
+	l.queue, l.running = group, true
+	l.mu.Unlock()
+	go l.run()
+	waitCaptureTest(t, entered)
+	before := mustCapture(t, l)
+	if n, _ := before.EventScanStats(); before.NextOrdinal() != 0 || n != 0 {
+		t.Fatal("capture saw a group before the selector sync")
+	}
+	for _, req := range group {
+		select {
+		case err := <-req.done:
+			t.Fatalf("append completed before selector sync: %v", err)
+		default:
+		}
+	}
+	resume()
+	for _, req := range group {
+		if err := waitCaptureTest(t, req.done); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := mustCapture(t, l)
+	start := batch.Bounds().MinTime
+	end := start.Add(time.Second)
+	filter := ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: ingest.Success}}
+	key := filter.TailIndexKey()
+	var seen uint64
+	err = after.EventCandidateRuns(t.Context(), start, end, key, nil, func(run ingest.EventRun) error {
+		cursor, err := run.Candidates(t.Context(), key, start, end, nil)
+		if err != nil {
+			return err
+		}
+		for {
+			p, ok, err := cursor.Next()
+			if err != nil || !ok {
+				return err
+			}
+			if p.Ordinal != seen {
+				t.Errorf("posting ordinal = %d, want %d", p.Ordinal, seen)
+			}
+			seen++
+		}
+	})
+	if err != nil || seen != 2*rowsPerBatch || after.NextOrdinal() != seen || before.NextOrdinal() != 0 {
+		t.Fatalf("after selection: %d postings, %d rows, err %v", seen, after.NextOrdinal(), err)
 	}
 }
 
@@ -171,49 +252,6 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestSingleProcessorPreparesReadyFramesDuringRefill(t *testing.T) {
-	prior := runtime.GOMAXPROCS(1)
-	defer runtime.GOMAXPROCS(prior)
-	synctest.Test(t, func(t *testing.T) {
-		const line = `{"ts":"2026-01-02T00:00:00Z","line":"Jan 2 00:00:00 host sshd[42]: Accepted password for ana from 192.0.2.10 port 4242 ssh2"}` + "\n"
-		validated, err := store.DecodeValidatedBatch(bytes.Repeat([]byte(line), 750))
-		if err != nil {
-			t.Fatal(err)
-		}
-		batch, err := prepareValidatedFrames(validated, prepareOptions{events: true, contended: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		first := &appendRequest{preparedBatch: batch, needsIndexes: true}
-		second := &appendRequest{preparedBatch: batch, needsIndexes: true}
-		defer first.release()
-		defer second.release()
-		l := &Log{queue: []*appendRequest{first, second}, appendPeak: 8, preparing: 6}
-		elapsed := make(chan time.Duration, 1)
-		go func() {
-			var timer *time.Timer
-			start := time.Now()
-			l.mu.Lock()
-			l.coalesce(&timer)
-			l.mu.Unlock()
-			elapsed <- time.Since(start)
-		}()
-		synctest.Wait()
-		for i, req := range l.queue {
-			if req.needsIndexes || req.indexErr != nil || len(req.postings) == 0 {
-				t.Fatalf("ready frame %d was not prepared during refill", i)
-			}
-		}
-		if !l.ioMu.TryLock() {
-			t.Fatal("refill held the writer fence")
-		}
-		l.ioMu.Unlock()
-		if got := <-elapsed; got != refillWindow {
-			t.Fatalf("coalescing deadline = %s, want %s", got, refillWindow)
-		}
-	})
 }
 
 func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {

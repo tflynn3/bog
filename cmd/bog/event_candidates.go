@@ -45,8 +45,8 @@ func (v *retainedView) planEventCandidates(ctx context.Context, req httpapi.Even
 	work *store.QueryWork, scratch *history.EventCandidateScratch, runs *eventHeap,
 ) error {
 	defer trace.StartRegion(ctx, "events candidate planning").End()
-	add := func(run ingest.EventRun) error {
-		cursor, err := run.Candidates(ctx, key, req.Start, req.End, work)
+	addFor := func(indexKey uint64, run ingest.EventRun) error {
+		cursor, err := run.Candidates(ctx, indexKey, req.Start, req.End, work)
 		if err != nil {
 			return err
 		}
@@ -57,12 +57,16 @@ func (v *retainedView) planEventCandidates(ctx context.Context, req httpapi.Even
 		return err
 	}
 	region := trace.StartRegion(ctx, "events WAL planning")
-	err := v.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, add)
+	tailKey := req.Filter.TailIndexKey()
+	err := v.tail.EventCandidateRuns(ctx, req.Start, req.End, tailKey, work, func(run ingest.EventRun) error {
+		return addFor(tailKey, run)
+	})
 	region.End()
 	if err != nil {
 		return err
 	}
 	defer trace.StartRegion(ctx, "events retained planning").End()
+	add := func(run ingest.EventRun) error { return addFor(key, run) }
 	filter := req.Filter
 	selectiveText := filter.ClassUID == ingest.Authentication && filter.User != "" ||
 		filter.ClassUID == ingest.HTTPActivity && filter.Path != ""

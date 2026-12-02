@@ -131,7 +131,7 @@ func prepareFrameHeader(batch *preparedBatch) {
 	binary.LittleEndian.PutUint32(batch.header[4:], ^n)
 	binary.LittleEndian.PutUint32(batch.header[8:], crc32.Checksum(batch.payload, table))
 	binary.LittleEndian.PutUint32(batch.header[12:], crc32.Checksum(batch.header[:12], table))
-	f.digest = frameDigest(&batch.header, batch.payload)
+	f.fingerprint = fingerprintFrame(batch.header, batch.payload)
 }
 
 func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {

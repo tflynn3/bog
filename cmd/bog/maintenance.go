@@ -62,12 +62,12 @@ func (o *idleObservation) thresholdDue(now time.Time, threshold, deferForBurst b
 	return now.Sub(o.thresholdSince) >= maintenanceBurstGrace
 }
 
-func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold bool) bool {
+func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold, pending bool) bool {
 	if ordinal <= covered {
 		o.ordinal, o.since, o.thresholdSince = 0, time.Time{}, time.Time{}
 		return false
 	}
-	if o.since.IsZero() || o.ordinal != ordinal {
+	if pending || o.since.IsZero() || o.ordinal != ordinal {
 		o.ordinal, o.since = ordinal, now
 	}
 	return threshold || now.Sub(o.since) >= maintenanceIdleInterval
@@ -252,11 +252,14 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	physical := c.TailBytes()
 	frames := c.FrameCount()
 	last := s.wal.LastCommitOutcome()
-	active := last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval
+	// A long body read or sync can leave the committed head unchanged for
+	// several ticks. A quiet head alone does not mean the intake is idle.
+	pending := s.wal.AppendPending()
+	active := pending || last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval
 	deferForBurst := active && physical < wal.TailRebaseBytes &&
 		c.CommittedEnd()-covered < 2*checkpointBytes && frames < checkpointFrames
 	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered), deferForBurst)
-	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold)
+	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold, pending)
 	var suffixRead int64
 	end := c.CommittedEnd()
 	if due && threshold && active {

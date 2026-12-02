@@ -243,7 +243,7 @@ func (p *PreparedReplacement) extend(ctx context.Context, c *Capture, end int64,
 }
 
 // Read and write whole-frame runs to keep large suffix rebases sequential.
-// The published digest verifies each frame's header and payload together.
+// The published fingerprint verifies each frame against its captured metadata.
 func (p *PreparedReplacement) copyFrames(ctx context.Context, input io.ReaderAt, frames []Frame,
 	start int64, next uint64, end int64, ordinal uint64,
 ) error {
@@ -276,7 +276,7 @@ func (p *PreparedReplacement) copyFrames(ctx context.Context, input io.ReaderAt,
 			if frame.Start != start || frame.FirstOrdinal != next || length < frameHeader || length > int64(len(part)) {
 				return errors.New("replacement suffix is discontinuous")
 			}
-			if sha256.Sum256(part[:length]) != frame.digest {
+			if !frame.fingerprint.matches(part[:length]) {
 				// Diagnose a malformed header only after an integrity
 				// failure. The usual path verifies the complete extent
 				// against the frame that was admitted or recovered.

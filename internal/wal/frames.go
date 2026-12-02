@@ -3,11 +3,11 @@ package wal
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"hash/maphash"
 	"io"
 	"math/bits"
 	"time"
@@ -26,8 +26,8 @@ type Frame struct {
 	MaxLineBytes              int
 	Ordered                   bool
 	shortEventTimes           bool
-	// Bind cached metadata to the exact header and payload bytes.
-	digest        [sha256.Size]byte
+	// Bind cached metadata to the verified header and payload.
+	fingerprint   frameFingerprint
 	eventBase     int64
 	eventCount    int
 	eventRowBytes int
@@ -99,16 +99,36 @@ func framePayloadLength(header []byte, pos, end int64) (int, error) {
 	return int(n), nil
 }
 
-func frameDigest(header *[frameHeader]byte, payload []byte) (sum [sha256.Size]byte) {
-	h := sha256.New()
-	h.Write(header[:])
-	h.Write(payload)
-	h.Sum(sum[:0])
-	return sum
+// A fingerprint protects process-local frame metadata from changes to its
+// backing bytes. The directory is trusted and exclusively owned. The durable
+// selector, checkpoint proofs, and recovery continue to use their SHA-256
+// digests and the checksums in the original WAL format.
+type frameFingerprint struct {
+	header  [frameHeader]byte
+	payload [2]uint64
+}
+
+var frameSeeds = [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()}
+
+func fingerprintFrame(header [frameHeader]byte, payload []byte) frameFingerprint {
+	return frameFingerprint{
+		header: header,
+		payload: [2]uint64{
+			maphash.Bytes(frameSeeds[0], payload),
+			maphash.Bytes(frameSeeds[1], payload),
+		},
+	}
+}
+
+func (f frameFingerprint) matches(data []byte) bool {
+	return len(data) >= frameHeader &&
+		[frameHeader]byte(data) == f.header &&
+		maphash.Bytes(frameSeeds[0], data[frameHeader:]) == f.payload[0] &&
+		maphash.Bytes(frameSeeds[1], data[frameHeader:]) == f.payload[1]
 }
 
 // Captures can read a known complete extent in one operation. Matching
-// the digest also verifies the frame header checked at append or replay.
+// the fingerprint also verifies the frame header checked at append or replay.
 func (f *Frame) readVerified(input io.ReaderAt, data []byte) error {
 	n, err := input.ReadAt(data, f.Start)
 	if err != nil {
@@ -117,7 +137,7 @@ func (f *Frame) readVerified(input io.ReaderAt, data []byte) error {
 	if n != len(data) {
 		return io.ErrUnexpectedEOF
 	}
-	if sha256.Sum256(data) != f.digest {
+	if !f.fingerprint.matches(data) {
 		return fmt.Errorf("WAL frame differs from committed frame at %d", f.Start)
 	}
 	return nil
@@ -127,7 +147,7 @@ func scanFrames(ctx context.Context, input io.ReaderAt, start, end int64, ordina
 	visit func([]byte) error, index func(Frame) error, events *eventTailWriter, search *frameSearch,
 ) error {
 	return walkFramePayloads(ctx, input, start, end, func(i int, pos, end int64, header *[frameHeader]byte, payload []byte) error {
-		frame := Frame{Start: pos, End: end, FirstOrdinal: ordinal, NextOrdinal: ordinal, digest: frameDigest(header, payload)}
+		frame := Frame{Start: pos, End: end, FirstOrdinal: ordinal, NextOrdinal: ordinal, fingerprint: fingerprintFrame(*header, payload)}
 		if i < MaxLiveFrames {
 			frame.search = search.prepare()
 		}

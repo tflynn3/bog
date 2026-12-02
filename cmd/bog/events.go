@@ -144,7 +144,7 @@ func (v *retainedView) scanProjectedTail(ctx context.Context, req httpapi.EventR
 	if err := chargeEventFilter(work, filter); err != nil {
 		return err
 	}
-	key := filter.IndexKey()
+	key := filter.TailIndexKey()
 	return v.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, func(run ingest.EventRun) error {
 		cursor, err := run.Candidates(ctx, key, req.Start, req.End, work)
 		if err != nil {

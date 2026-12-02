@@ -99,6 +99,19 @@ func (f OCSFFilter) IndexKey() uint64 {
 	}
 }
 
+// TailIndexKey selects candidates in the process-private WAL index.
+func (f OCSFFilter) TailIndexKey() uint64 {
+	if f.SourceIP != "" {
+		return sourceIPKey(f.ClassUID, f.SourceIP)
+	}
+	switch f.ClassUID {
+	case ProcessActivity, AccountChange:
+		return (EventFilter{ClassUID: f.ClassUID}).tailIndexKey()
+	default:
+		return f.EventFilter.tailIndexKey()
+	}
+}
+
 // IPv4 keys preserve address order for compact deltas. IPv6 hashes use a
 // distinct range. Exact filtering verifies any hash collisions.
 func sourceIPKey(class int, ip string) uint64 {
@@ -129,4 +142,20 @@ func (e OCSFEvent) AppendPostings(dst []Posting, ts time.Time, ordinal uint64, o
 		dst = append(dst, p)
 	}
 	return dst
+}
+
+// AppendTailPostings adds the same candidate combinations as AppendPostings,
+// using keys private to the live WAL. Exact predicates still verify each hit.
+func (e OCSFEvent) AppendTailPostings(dst []Posting, ts time.Time, ordinal uint64, offset, aux, check uint32) []Posting {
+	event := e.Event
+	switch e.ClassUID {
+	case ProcessActivity, AccountChange:
+		event = Event{ClassUID: e.ClassUID}
+	}
+	var addressKey uint64
+	if e.SourceIP != "" {
+		addressKey = sourceIPKey(e.ClassUID, e.SourceIP)
+	}
+	p := Posting{Ordinal: ordinal, Seconds: ts.Unix(), Nanos: uint32(ts.Nanosecond()), Offset: offset, Aux: aux, Check: check}
+	return appendPostingKeys(dst, p, event.tailIndexKeys(), addressKey)
 }

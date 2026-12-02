@@ -94,7 +94,7 @@ func TestPreparedBatchCrossesTailReplacement(t *testing.T) {
 		frames[0].eventBase != 0 || frames[1].FirstOrdinal != 2 || current.NextOrdinal() != 4 {
 		t.Fatalf("unexpected replacement frames: %+v", frames)
 	}
-	key := (ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: ingest.Failure}).IndexKey()
+	key := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana", Status: ingest.Failure}}).TailIndexKey()
 	start, end := rows[0].TS, rows[0].TS.Add(time.Second)
 	check := func(c *Capture, want []uint64) {
 		t.Helper()
@@ -215,7 +215,7 @@ func TestPreparedPostingLimitFallsBackToOwner(t *testing.T) {
 	if !ok {
 		t.Fatal("fixture did not project")
 	}
-	perRow := len(event.AppendPostings(nil, row[0].TS, 0, 0, 0, 0))
+	perRow := len(event.AppendTailPostings(nil, row[0].TS, 0, 0, 0, 0))
 	if perRow == 0 {
 		t.Fatal("fixture has no postings")
 	}
@@ -284,5 +284,28 @@ func TestContendedPreparationUsesExactScanForLargeFrame(t *testing.T) {
 	})
 	if err != nil || !slices.Equal(got, validated.Rows()[256:257]) {
 		t.Fatalf("exact fallback = %v, %v", got, err)
+	}
+}
+
+func TestFrameFingerprintRejectsBackedDataChanges(t *testing.T) {
+	payload, _ := testBatch(t, "original")
+	wire := replayTestFrame(payload)
+	fingerprint := fingerprintFrame([frameHeader]byte(wire), wire[frameHeader:])
+	if !fingerprint.matches(wire) {
+		t.Fatal("fingerprint did not match original bytes")
+	}
+	for _, at := range []int{0, frameHeader - 1, frameHeader, len(wire) - 1} {
+		changed := slices.Clone(wire)
+		changed[at] ^= 1
+		if fingerprint.matches(changed) {
+			t.Errorf("fingerprint accepted a difference at byte %d", at)
+		}
+	}
+	rewritten := replayTestFrame([]byte(strings.Replace(string(payload), "original", "modified", 1)))
+	if fingerprint.matches(rewritten) {
+		t.Fatal("fingerprint accepted rewritten checksums and payload")
+	}
+	if fingerprint.matches(wire[:frameHeader-1]) {
+		t.Fatal("fingerprint accepted a short header")
 	}
 }

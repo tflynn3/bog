@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +20,99 @@ import (
 	"bog/internal/httpapi"
 	"bog/internal/store"
 )
+
+func TestRawLiteralWarmHTTPQueriesDuringIntake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s := openRawLiteralTestStorage(t)
+	api := httpapi.NewWithPageSourceAndQueryResources(s, s, httpapi.DefaultQueryMaxResponseBytes,
+		httpapi.DefaultQueryConcurrency, httpapi.DefaultQueryWorkBudget, httpapi.DefaultQueryResourceLimits())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		requireCheckpointOK(t, api.Close(ctx))
+	})
+	start := packedJourneyStart
+	tie, end := start.Add(time.Second), start.Add(2*time.Second)
+	const hit, miss = "rid=α0001", "rid=α0002"
+	retainedRow := store.Row{TS: tie, Line: " retained " + hit + " "}
+	seed := []store.Row{retainedRow, {TS: tie, Line: "RID=α0002"}}
+	requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, seed), seed))
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(len(seed))}))
+
+	query := func(literal string, rows ...store.Row) {
+		t.Helper()
+		params := url.Values{"start": {start.Format(time.RFC3339Nano)}, "end": {end.Format(time.RFC3339Nano)},
+			"contains": {literal}, "limit": {"10"}}
+		out := httptest.NewRecorder()
+		api.ServeHTTP(out, httptest.NewRequestWithContext(ctx, http.MethodGet, "/query?"+params.Encode(), nil))
+		if want := encodeCheckpointBatch(t, rows); out.Code != http.StatusOK || !bytes.Equal(out.Body.Bytes(), want) {
+			t.Fatalf("GET %s = %d %q, want 200 %q", literal, out.Code, out.Body.Bytes(), want)
+		}
+	}
+	withPostInFlight := func(rows []store.Row, check func()) {
+		t.Helper()
+		var group sync.WaitGroup
+		body, send := io.Pipe()
+		defer group.Wait()
+		defer func() { requireCheckpointOK(t, errors.Join(send.Close(), body.Close())) }()
+		post := httptest.NewRequestWithContext(ctx, http.MethodPost, "/ingest", body)
+		out := httptest.NewRecorder()
+		payload := encodeCheckpointBatch(t, rows)
+		read := make(chan error, 1)
+		finished := make(chan struct{})
+		group.Go(func() {
+			defer close(finished)
+			api.ServeHTTP(out, post)
+		})
+		group.Go(func() {
+			_, err := send.Write(payload)
+			read <- err
+		})
+		select {
+		case err := <-read:
+			requireCheckpointOK(t, err)
+		case <-finished:
+			t.Fatalf("POST completed before the body was read: %d %s", out.Code, out.Body)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		// Ingest has read the bytes and is waiting for EOF before it can
+		// commit. The queries use the durable boundary during this POST.
+		check()
+		requireCheckpointOK(t, send.Close())
+		select {
+		case <-finished:
+			if out.Code != http.StatusNoContent {
+				t.Fatalf("POST = %d %s, want 204", out.Code, out.Body)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+
+	query(hit, retainedRow)
+	query(miss)
+	outside := store.Row{TS: end, Line: hit + " " + miss}
+	withPostInFlight([]store.Row{outside}, func() {
+		query(hit, retainedRow)
+		query(miss)
+	})
+	early := store.Row{TS: start, Line: hit + " backfill"}
+	duplicate := store.Row{TS: tie, Line: " \"" + hit + "\" tail "}
+	newMatch := store.Row{TS: tie, Line: "dispatch " + miss}
+	withPostInFlight([]store.Row{duplicate, early, newMatch, duplicate}, func() {
+		query(hit, retainedRow)
+		query(miss)
+	})
+	withPostInFlight([]store.Row{outside}, func() {
+		query(hit, early, retainedRow, duplicate, duplicate)
+		query(miss, newMatch)
+	})
+	if got := s.checkpointStatus().Rows; got != uint64(len(seed)) {
+		t.Fatalf("checkpoint contains %d rows, want %d", got, len(seed))
+	}
+}
 
 func openRawLiteralTestStorage(t *testing.T) *retained {
 	t.Helper()

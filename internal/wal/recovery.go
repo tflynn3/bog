@@ -366,6 +366,9 @@ func (l *Log) addFrame(frame Frame) {
 		previous = &l.frames[len(l.frames)-1]
 	}
 	l.bounds.add(frame, previous)
+	if l.captures != nil {
+		l.captures.times.add(frame, l.frames)
+	}
 	l.frames = append(l.frames, frame)
 }
 

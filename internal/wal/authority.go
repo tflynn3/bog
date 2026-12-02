@@ -450,9 +450,11 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		return RetiredTail{}, fmt.Errorf("validate copied WAL suffix: %w", err)
 	}
 	var bounds frameBounds
+	var times frameTimeIndex
 	var previous *Frame
 	for i := range frames {
 		bounds.add(frames[i], previous)
+		times.add(frames[i], frames[:i])
 		previous = &frames[i]
 	}
 	if err := errors.Join(f.Chmod(0600), f.Sync()); err != nil {
@@ -463,6 +465,7 @@ func (l *Log) replaceTail(ctx context.Context, a Authority, input io.ReaderAt, v
 		return RetiredTail{}, err
 	}
 	reader.base = a.TailBase
+	reader.times = times
 	if events != nil {
 		events.tail.end = events.next
 		reader.events = events.tail

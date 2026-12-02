@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -356,83 +355,6 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 	return mergeLocalPage(req.Limit, tail, work, func(visit func(checkpoint.BlockRow) error) error {
 		return v.scanPageHistory(ctx, query, visit, work, cache)
 	})
-}
-
-func (v *retainedView) scanPageTail(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (tailPrefix, error) {
-	var tail tailPrefix
-	if err := work.Charge(v.tail.SeekWork()); err != nil {
-		return tail, err
-	}
-	q := req.Filter
-	lower := q.Start
-	if after != nil && after.Time.After(lower) {
-		lower = after.Time
-	}
-	orderedTail := v.tail.Ordered()
-	// Charge for the byte-gram probes before building or testing
-	// them. A frame without a summary still needs the exact scan below.
-	var probes store.RetainedByteGramProbes
-	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
-	err := v.tail.Scan(lower, q.End, func(frame wal.Frame) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if err := work.Charge(1); err != nil {
-			return false, err
-		}
-		if frame.MaxTime.Before(q.Start) || !frame.MinTime.Before(q.End) ||
-			after != nil && (frame.MaxTime.Before(after.Time) ||
-				frame.MaxTime.Equal(after.Time) && frame.NextOrdinal-1 <= after.Ordinal) {
-			return false, nil
-		}
-		if probeCount != 0 {
-			probeWork := probeCount
-			if probes.Count() == 0 {
-				probeWork += probeCount // Prepare the shared probes once.
-			}
-			if err := work.Charge(probeWork); err != nil {
-				return false, err
-			}
-			if probes.Count() == 0 {
-				probes = store.PrepareRetainedByteGramProbes(make([]uint64, probeCount), q.Contains)
-			}
-			if !frame.MayContain(probes) {
-				return false, nil
-			}
-		}
-		// Reserve the frame read and per-row decode/positioning work
-		// before opening the payload. Matching bytes are charged below.
-		return true, work.Charge(uint64(frame.End-frame.Start+4095)/4096, frame.NextOrdinal-frame.FirstOrdinal)
-	}, func(ordinal uint64, row store.Row) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if row.TS.Before(q.Start) || !row.TS.Before(q.End) ||
-			after != nil && (row.TS.Before(after.Time) || row.TS.Equal(after.Time) && ordinal <= after.Ordinal) {
-			return nil
-		}
-		if q.Contains != "" {
-			if err := work.Charge(uint64(len(row.Line))); err != nil {
-				return err
-			}
-			if !strings.Contains(row.Line, q.Contains) {
-				return nil
-			}
-		}
-		candidate := checkpoint.BlockRow{Row: row, Ordinal: ordinal}
-		if orderedTail {
-			return tail.addOrdered(candidate, req.Limit)
-		}
-		tail.add(candidate, req.Limit)
-		return nil
-	})
-	if err != nil && err != io.EOF {
-		return tailPrefix{}, err
-	}
-	if !orderedTail {
-		slices.SortFunc(tail.rows, compareRows)
-	}
-	return tail, nil
 }
 
 func mergeLocalPage(limit int, tail tailPrefix, work *store.QueryWork, scanHistory func(func(checkpoint.BlockRow) error) error) (httpapi.PageResult, error) {

@@ -1,6 +1,8 @@
 package wal
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"slices"
@@ -31,18 +33,130 @@ func appendSearchLine(t *testing.T, l *Log, line string) {
 	}
 }
 
-func scanSearchTest(c *Capture, literal string) ([]store.Row, error) {
-	probes := store.PrepareRetainedByteGramProbes(nil, literal)
-	var rows []store.Row
-	err := c.Scan(time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), func(f Frame) (bool, error) {
-		return f.MayContain(probes), nil
-	}, func(_ uint64, row store.Row) error {
-		if strings.Contains(row.Line, literal) {
-			rows = append(rows, row)
+func appendFrameSearchRows(t *testing.T, l *Log, rows ...store.Row) {
+	t.Helper()
+	var payload []byte
+	for _, row := range rows {
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
 		}
+		payload = append(append(payload, encoded...), '\n')
+	}
+	if err := l.Append(payload, rows); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func scanSearchTest(c *Capture, literal string) ([]store.Row, error) {
+	var rows []store.Row
+	err := c.ScanLiteral(context.Background(), time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), literal, nil, nil, func(_ uint64, row store.Row) error {
+		rows = append(rows, row)
 		return nil
 	})
 	return rows, err
+}
+
+func TestFrameLiteralSeeksInterleavedTimes(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Second)
+	const literal = "café"
+	original := store.Row{TS: start, Line: " café \"original\" "}
+	for i := range 96 {
+		appendFrameSearchRows(t, l, store.Row{TS: end.Add(time.Duration(i) * time.Second), Line: "café future"})
+		if i == 0 {
+			// Time is unordered within and between frames. Only the two
+			// identical lower-bound rows match.
+			appendFrameSearchRows(t, l, store.Row{TS: end, Line: "café at upper bound"},
+				original, original, store.Row{TS: start, Line: "CAFÉ"})
+		}
+	}
+	c := mustCapture(t, l)
+	if c.Ordered() {
+		t.Fatal("expected an unordered tail")
+	}
+	visits := 0
+	if err := c.visitLiteralFrames(start, end, nil, func(*Frame) error {
+		visits++
+		return nil
+	}); err != nil || visits != 1 {
+		t.Fatalf("visited %d of %d frames, err=%v; want one frame", visits, c.FrameCount(), err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		literal string
+		after   *store.TailPosition
+		budget  uint64
+		want    []uint64
+		wantErr error
+	}{
+		{name: "case-sensitive duplicates", literal: literal, budget: 64, want: []uint64{2, 3}},
+		{name: "exclusive cursor tie", literal: literal, after: &store.TailPosition{Time: start, Ordinal: 2}, budget: 64, want: []uint64{3}},
+		{name: "miss", literal: "absent", budget: 64},
+		{name: "seek budget", literal: literal, budget: 1, wantErr: store.ErrQueryWorkExhausted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []uint64
+			work := store.NewQueryWork(t.Context(), tc.budget)
+			err := c.ScanLiteral(t.Context(), start, end, tc.literal, tc.after, work, func(ordinal uint64, row store.Row) error {
+				if row != original {
+					t.Fatalf("row %d = %#v, want %#v", ordinal, row, original)
+				}
+				got = append(got, ordinal)
+				return nil
+			})
+			if !errors.Is(err, tc.wantErr) || !slices.Equal(got, tc.want) {
+				t.Fatalf("scan got %v, %v, want %v, %v", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	visited := 0
+	err := c.ScanLiteral(ctx, start, end, literal, nil, nil, func(uint64, store.Row) error {
+		visited++
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || visited != 1 {
+		t.Fatalf("canceled scan visited %d rows, err=%v", visited, err)
+	}
+
+	// An older view with missing time or gram metadata still scans exactly.
+	c.lease.times = frameTimeIndex{}
+	frames := slices.Clone(c.lease.frames)
+	frames[1].search = nil
+	c.lease.frames = frames
+	if got, err := scanSearchTest(c, original.Line); err != nil || !slices.Equal(got, []store.Row{original, original}) {
+		t.Fatalf("fallback scan = %v, %v", got, err)
+	}
+}
+
+func TestFrameTimeIndexOverflow(t *testing.T) {
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := &Capture{lease: &captureLease{bounds: frameBounds{unordered: true}}}
+	for i := range len(c.lease.times.runs) + 1 {
+		// Decreasing maxima require separate runs even when the starts tie.
+		frame := Frame{MinTime: base, MaxTime: base.Add(time.Duration(10-i) * time.Second)}
+		c.lease.times.add(frame, c.lease.frames)
+		c.lease.frames = append(c.lease.frames, frame)
+	}
+	want := c.lease.frames[len(c.lease.frames)-1]
+	if len(c.lease.times.overflow) != 1 {
+		t.Fatalf("expected one overflow frame, got %v", c.lease.times.overflow)
+	}
+	start := want.MaxTime.Add(time.Nanosecond)
+	seen := false
+	err := c.visitLiteralFrames(start, start.Add(time.Nanosecond), nil, func(frame *Frame) error {
+		seen = seen || frame.MaxTime.Equal(want.MaxTime)
+		return nil
+	})
+	if err != nil || !seen {
+		t.Fatalf("overflow did not reach the exact frame check, seen=%t err=%v", seen, err)
+	}
 }
 
 func TestFrameSearchAppendAndOrdinaryRecovery(t *testing.T) {
@@ -205,9 +319,12 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 	decoys := strings.Join(windows, " ")
 	fullBytes := int64(store.RetainedByteGramsThroughNine.BitmapBytes())
 	surviving := decoys + " incident=" + hit
-	appendSearchLine(t, l, decoys)
+	appendFrameSearchRows(t, l, store.Row{TS: time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC), Line: decoys})
 	appendSearchLine(t, l, surviving)
 	old := mustCapture(t, l)
+	if old.Ordered() {
+		t.Fatal("expected to retain an unordered predecessor")
+	}
 	cutoff, ok := old.Cutoff(1)
 	if !ok {
 		t.Fatal("missing first frame boundary")
@@ -241,16 +358,20 @@ func TestFrameSearchRetargetAndSelectedRecovery(t *testing.T) {
 	started, resume := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- old.Scan(time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), func(f Frame) (bool, error) {
-			if f.FirstOrdinal == 0 {
-				close(started)
-				<-resume
-			}
-			if f.MayContain(absent) {
-				return false, errors.New("in-flight scan lost summary")
-			}
-			return true, nil
-		}, func(uint64, store.Row) error { return nil })
+		seen := 0
+		err := old.ScanLiteral(t.Context(), time.Time{}, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+			decoys[:8], nil, nil, func(ordinal uint64, _ store.Row) error {
+				if ordinal == 0 {
+					close(started)
+					<-resume
+				}
+				seen++
+				return nil
+			})
+		if err == nil && seen != 2 {
+			err = errors.New("in-flight scan lost captured rows")
+		}
+		done <- err
 	}()
 	defer func() { close(resume) }()
 	waitCaptureTest(t, started)

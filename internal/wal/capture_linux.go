@@ -36,6 +36,7 @@ type captureFile struct {
 	base     int64
 	events   *eventTail
 	search   *frameSearch
+	times    frameTimeIndex // append and capture under Log.mu, or private during staging
 	drained  chan struct{}
 	mu       sync.Mutex
 	refs     int
@@ -96,6 +97,7 @@ type captureLease struct {
 	frames   []Frame
 	events   *eventTail
 	bounds   frameBounds
+	times    frameTimeIndex
 	released bool // protected by file.mu
 }
 
@@ -148,7 +150,7 @@ func (l *Log) captureLocked() *Capture {
 	events := f.events
 	events.retain()
 	f.mu.Unlock()
-	return &Capture{lease: &captureLease{file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds, events: events}}
+	return &Capture{lease: &captureLease{file: f, boundary: l.committed, frames: l.frames, bounds: l.bounds, times: f.times, events: events}}
 }
 
 // Cutoff locates an exact whole-frame boundary in the captured tail.
@@ -182,29 +184,40 @@ func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), vi
 		if err != nil {
 			return err
 		}
-		var header [frameHeader]byte
-		var payload []byte
-		for _, frame := range frames {
-			selected, err := allow(frame)
+		reader := frameRowReader{input: input}
+		for i := range frames {
+			frame := &frames[i]
+			selected, err := allow(*frame)
 			if err != nil {
 				return err
 			}
 			if !selected {
 				continue
 			}
-			if err := readFrame(io.NewSectionReader(input, frame.Start, frame.End-frame.Start), frame.Start, frame.End, &header, &payload); err != nil {
-				return err
-			}
-			next := frame.FirstOrdinal
-			if err := store.VisitDecoded(payload, func(row store.Row) error {
-				err := visit(next, row)
-				next++
-				return err
-			}); err != nil {
+			if err := reader.scan(frame, visit); err != nil {
 				return err
 			}
 		}
 		return nil
+	})
+}
+
+type frameRowReader struct {
+	input   io.ReaderAt
+	header  [frameHeader]byte
+	payload []byte
+}
+
+func (r *frameRowReader) scan(frame *Frame, visit func(uint64, store.Row) error) error {
+	input := io.NewSectionReader(r.input, frame.Start, frame.End-frame.Start)
+	if err := readFrame(input, frame.Start, frame.End, &r.header, &r.payload); err != nil {
+		return err
+	}
+	next := frame.FirstOrdinal
+	return store.VisitDecoded(r.payload, func(row store.Row) error {
+		err := visit(next, row)
+		next++
+		return err
 	})
 }
 

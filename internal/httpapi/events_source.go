@@ -30,11 +30,21 @@ type EventSourceScanBound interface {
 	EventScanBytes(EventRequest) uint64
 }
 
+// EventSourceScanReservation optionally admits a scan against its pinned view.
+// HTTP holds a capture slot before calling OpenEventsWithScanReservation. The
+// source pins the view, then synchronously calls reserve once with the full
+// bound (including encoding scratch) before starting any candidate work.
+// The source releases its view on failure, including reservation refusal or
+// cancellation. A successful return transfers capture ownership to HTTP.
+type EventSourceScanReservation interface {
+	OpenEventsWithScanReservation(context.Context, EventRequest, *store.QueryWork, func(uint64) error) (EventCapture, error)
+}
+
 type EventRequest struct {
 	Start, End time.Time
 	Filter     ingest.OCSFFilter
 	Limit      int    // A positive limit caps matches. Zero requests an exhaustive scan.
-	ScanBytes  uint64 // Reserved by HTTP before OpenEvents.
+	ScanBytes  uint64 // Bound reserved by HTTP, supplied to Scan and to legacy OpenEvents.
 }
 
 type EventRow struct {

@@ -272,13 +272,18 @@ func scrapeTestMetrics(t *testing.T, a *API) map[string]float64 {
 
 func TestSearchHistogramBuckets(t *testing.T) {
 	a := new(API)
-	for _, bound := range []time.Duration{10 * time.Millisecond, 100 * time.Millisecond, time.Second, 5 * time.Second} {
+	for _, bound := range []time.Duration{
+		500 * time.Microsecond, time.Millisecond, 2 * time.Millisecond,
+		10 * time.Millisecond, 100 * time.Millisecond, time.Second, 5 * time.Second,
+	} {
 		a.search.observe(searchRouteQuery, searchResultMatch, bound)
 		a.search.observe(searchRouteQuery, searchResultMatch, bound+time.Nanosecond)
 	}
 	samples := scrapeTestMetrics(t, a)
 	const bucket = `bog_search_duration_seconds_bucket{route="query",result="match",le=`
-	for bound, count := range map[string]float64{"0.01": 1, "0.1": 3, "1": 5, "5": 7, "+Inf": 8} {
+	for bound, count := range map[string]float64{
+		"0.0005": 1, "0.001": 3, "0.002": 5, "0.01": 7, "0.1": 9, "1": 11, "5": 13, "+Inf": 14,
+	} {
 		requireMetric(t, samples, bucket+strconv.Quote(bound)+"}", count)
 	}
 }
@@ -301,7 +306,9 @@ func TestSearchHistogramConcurrentScrapes(t *testing.T) {
 		const labels = `route="events",result="empty"`
 		count := samples["bog_search_duration_seconds_count{"+labels+"}"]
 		requireMetric(t, samples, "bog_search_duration_seconds_sum{"+labels+"}", count/8)
-		for bound, want := range map[string]float64{"0.01": 0, "0.1": 0, "1": count, "5": count, "+Inf": count} {
+		for bound, want := range map[string]float64{
+			"0.0005": 0, "0.001": 0, "0.002": 0, "0.01": 0, "0.1": 0, "1": count, "5": count, "+Inf": count,
+		} {
 			requireMetric(t, samples, "bog_search_duration_seconds_bucket{"+labels+",le="+strconv.Quote(bound)+"}", want)
 		}
 		return count

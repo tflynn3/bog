@@ -166,7 +166,10 @@ var (
 	searchResults = [...]searchResult{
 		searchResultMatch, searchResultEmpty, searchResultWorkBudget, searchResultOther,
 	}
-	searchBucketBounds = [...]time.Duration{10 * time.Millisecond, 100 * time.Millisecond, time.Second, 5 * time.Second}
+	searchBucketBounds = [...]time.Duration{
+		500 * time.Microsecond, time.Millisecond, 2 * time.Millisecond,
+		10 * time.Millisecond, 100 * time.Millisecond, time.Second, 5 * time.Second,
+	}
 )
 
 type searchHistogramSeries struct {

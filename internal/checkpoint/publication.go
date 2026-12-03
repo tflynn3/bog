@@ -275,7 +275,7 @@ func (p *publication) publish(ctx context.Context, m *Manifest, next *uint64, sc
 	return p.publishGeneration(ctx, m, next, scan, nil)
 }
 
-func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *uint64, scan func(func(uint64, []store.Row) error) error, selectGeneration func([32]byte) error) (published *Manifest, err error) {
+func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *uint64, scan func(func(uint64, []store.Row) error) error, selectGeneration func(PreparedGeneration) error) (published *Manifest, err error) {
 	p.cleanupContext = ctx
 	if err := p.root.Mkdir(stageDir, 0700); err != nil {
 		return nil, err
@@ -358,7 +358,8 @@ func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *
 			}
 		}
 		manifestPending = true
-		if err := selectGeneration(id); err != nil {
+		g := PreparedGeneration{id: id, manifest: m, size: a.manifest.Size, digest: a.manifest.SHA256}
+		if err := selectGeneration(g); err != nil {
 			if errors.Is(err, ErrSelectionUnchanged) {
 				manifestPending = false
 				return nil, fmt.Errorf("select checkpoint generation: %w", err)

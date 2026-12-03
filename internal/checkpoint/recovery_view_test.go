@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"syscall"
 	"testing"
@@ -211,7 +212,7 @@ func TestRecoveryViewSelectorRefusalCleansUp(t *testing.T) {
 			publish := func(ctx context.Context, selectGeneration func([32]byte) error) (*Manifest, error) {
 				if prepared {
 					return pub.PublishPreparedRecoveryView(ctx, preparedTestView{view}, view.point.CommittedEnd, view.point.CommittedOrdinal,
-						func(_ context.Context, id [32]byte) error { return selectGeneration(id) })
+						func(_ context.Context, g PreparedGeneration) error { return selectGeneration(g.ID()) })
 				}
 				return pub.PublishRecoveryView(ctx, view, view.point.CommittedEnd, view.point.CommittedOrdinal,
 					func(_ context.Context, point RecoveryPoint) error { return selectGeneration(point.Generation) })
@@ -248,6 +249,59 @@ func TestRecoveryViewSelectorRefusalCleansUp(t *testing.T) {
 			requirePublicationOK(t, err)
 			if m == nil || m.NextOrdinal != view.point.CommittedOrdinal {
 				t.Fatalf("retry published unexpected manifest: %+v", m)
+			}
+		})
+	}
+}
+
+func TestPreparedGenerationVerifiesInstalledManifest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func([]byte) []byte
+	}{
+		{name: "as staged"},
+		{name: "damaged", change: func(b []byte) []byte {
+			b[len(b)/2] ^= 1
+			return b
+		}},
+		{name: "shortened", change: func(b []byte) []byte { return b[:len(b)-1] }},
+		{name: "extended", change: func(b []byte) []byte { return append(b, 0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, l, pub, view := newRecoveryFixture(t, Limits{StagingBytes: 1 << 20, ReplayTailBytes: 1 << 20})
+			pub.archives = true
+			before := checkpointNames(t, dir)
+			checked := false
+			_, err := pub.PublishPreparedRecoveryView(t.Context(), preparedTestView{view}, view.point.CommittedEnd, view.point.CommittedOrdinal,
+				func(ctx context.Context, g PreparedGeneration) error {
+					checked = true
+					name := GenerationManifestName(g.ID())
+					original := readFixture(t, dir, name)
+					if tc.change != nil {
+						requirePublicationOK(t, os.WriteFile(filepath.Join(dir, name), tc.change(bytes.Clone(original)), 0600))
+					}
+					got, err := g.VerifyInstalled(ctx, l.dir)
+					if tc.change != nil {
+						// Restore the owned bytes so the refused attempt can clean up.
+						requirePublicationOK(t, os.WriteFile(filepath.Join(dir, name), original, 0600))
+						if !errors.Is(err, ErrIntegrity) {
+							t.Errorf("verification returned %v, want an integrity error", err)
+						}
+					} else {
+						requirePublicationOK(t, err)
+						want, id, err := DecodeManifest(original)
+						requirePublicationOK(t, err)
+						if g.ID() != id || got.Version != 3 || got.NextOrdinal != want.NextOrdinal || !slices.Equal(got.Segments, want.Segments) {
+							t.Errorf("verified manifest differs from installed archive: %+v, want %+v", got, want)
+						}
+					}
+					return ErrSelectionUnchanged
+				})
+			if !checked || !errors.Is(err, ErrSelectionUnchanged) || errors.Is(err, ErrPublicationUncertain) {
+				t.Fatalf("selection checked=%t, returned %v", checked, err)
+			}
+			if got := checkpointNames(t, dir); !slices.Equal(got, before) {
+				t.Fatalf("refused selection left files: %v, want %v", got, before)
 			}
 		})
 	}

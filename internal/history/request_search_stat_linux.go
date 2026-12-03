@@ -9,21 +9,19 @@ import (
 
 const requestStatNoFollow = 0x100 // AT_SYMLINK_NOFOLLOW
 
-// Cached rows only need to check that the verified immutable source still
-// names the same file. Read metadata relative to the pinned directory in
-// one syscall, without creating a descriptor that the scan cannot use.
-func (s *segment) checkCachedRequestSource(dir *os.File) error {
+// Compare the current name with a previously verified file in one syscall.
+// Content readers still open the file and verify that descriptor's identity.
+func sameNamedFile(dir *os.File, name string, verified os.FileInfo) (bool, error) {
 	var current syscall.Stat_t
-	if err := requestFstatat(int(dir.Fd()), s.name, &current); err != nil {
-		return segmentError(s.name, err)
+	if err := requestFstatat(int(dir.Fd()), name, &current); err != nil {
+		return false, err
 	}
-	verified := s.stat.Sys().(*syscall.Stat_t)
+	previous := verified.Sys().(*syscall.Stat_t)
 	if current.Mode&syscall.S_IFMT != syscall.S_IFREG || current.Nlink != 1 ||
-		current.Uid != verified.Uid || current.Mode&0022 != 0 ||
-		current.Dev != verified.Dev || current.Ino != verified.Ino ||
-		current.Size != verified.Size || current.Mtim != verified.Mtim ||
-		changeTime(&current) != changeTime(verified) {
-		return corrupt(s.name, "segment file changed")
+		current.Uid != previous.Uid || current.Mode&0022 != 0 {
+		return false, corrupt(name, "unsafe file")
 	}
-	return nil
+	return current.Dev == previous.Dev && current.Ino == previous.Ino &&
+		current.Size == previous.Size && current.Mtim == previous.Mtim &&
+		changeTime(&current) == changeTime(previous), nil
 }

@@ -320,6 +320,14 @@ func TestCheckpointRejectsChangedPinnedPredecessor(t *testing.T) {
 			requireCheckpointOK(t, os.WriteFile(name+".replacement", b, 0600))
 			requireCheckpointOK(t, os.Rename(name+".replacement", name))
 		}},
+		{"symlink to original inode", func(t *testing.T, name string) {
+			saved := name + ".saved"
+			requireCheckpointOK(t, os.Rename(name, saved))
+			requireCheckpointOK(t, os.Symlink(filepath.Base(saved), name))
+		}},
+		{"additional hard link", func(t *testing.T, name string) {
+			requireCheckpointOK(t, os.Link(name, name+".alias"))
+		}},
 		{"same inode and mtime with changed bytes", func(t *testing.T, name string) {
 			info, err := os.Stat(name)
 			requireCheckpointOK(t, err)
@@ -409,29 +417,38 @@ func TestCheckpointPreparationRefusalLeavesPredecessor(t *testing.T) {
 		return names
 	}
 	before := tails()
-	capture, err := s.wal.Capture(ctx)
+	view, err := s.pin(ctx)
 	requireCheckpointOK(t, err)
-	defer func() { requireCheckpointOK(t, capture.Release()) }()
-	cutoff, ok := capture.Cutoff(2)
+	defer func() { requireCheckpointOK(t, view.close()) }()
+	cutoff, ok := view.tail.Cutoff(2)
 	if !ok {
 		t.Fatal("missing first committed frame boundary")
 	}
 	ticket, err := s.catalog.ReserveReplacement(ctx)
 	requireCheckpointOK(t, err)
 	defer ticket.Close()
-	point := checkpoint.RecoveryPoint{
-		Generation: [32]byte{1}, CoveredOffset: cutoff, NextOrdinal: 2,
-		CommittedEnd: old.CommittedEnd, CommittedOrdinal: old.CommittedOrdinal,
-	}
-	if point.CommittedEnd-point.CoveredOffset < 8<<20 {
+	if old.CommittedEnd-cutoff < 8<<20 {
 		t.Fatal("fixture does not exercise concurrent suffix preparation")
 	}
-	lock, err := checkpoint.LockPublication(s.dir, true)
-	requireCheckpointOK(t, err)
-	selected, err := s.prepareCheckpoint(ctx, ticket, point, old.Sequence+1, hex.EncodeToString(s.current.ID[:]), time.Now(), capture, false)
-	requireCheckpointOK(t, lock.Close())
-	if selected || err == nil || errors.Is(err, wal.ErrUncertain) {
-		t.Fatalf("missing successor selected=%t, err=%v", selected, err)
+	published, err := s.publisher.PublishPreparedRecoveryView(ctx, view, cutoff, 2,
+		func(ctx context.Context, g checkpoint.PreparedGeneration) error {
+			name := checkpoint.GenerationManifestName(g.ID())
+			saved := name + ".saved"
+			requireCheckpointOK(t, s.root.Rename(name, saved))
+			point := checkpoint.RecoveryPoint{
+				Generation: g.ID(), CoveredOffset: cutoff, NextOrdinal: 2,
+				CommittedEnd: old.CommittedEnd, CommittedOrdinal: old.CommittedOrdinal,
+			}
+			selected, err := s.prepareCheckpoint(ctx, ticket, g, point, old.Sequence+1,
+				hex.EncodeToString(s.current.ID[:]), time.Now(), view.tail, false)
+			requireCheckpointOK(t, s.root.Rename(saved, name))
+			if selected || !errors.Is(err, os.ErrNotExist) || errors.Is(err, wal.ErrUncertain) {
+				t.Errorf("missing successor selected=%t, err=%v", selected, err)
+			}
+			return errors.Join(checkpoint.ErrSelectionUnchanged, err)
+		})
+	if published != nil || !errors.Is(err, checkpoint.ErrSelectionUnchanged) || errors.Is(err, checkpoint.ErrPublicationUncertain) {
+		t.Fatalf("missing successor published=%v, err=%v", published, err)
 	}
 	ticket.Close()
 	if got := tails(); !slices.Equal(got, before) {
@@ -446,7 +463,7 @@ func TestCheckpointPreparationRefusalLeavesPredecessor(t *testing.T) {
 	if got := tails(); len(got) != 2 || !slices.Contains(got, old.Tail) {
 		t.Fatalf("replacement discarded predecessor while captured: %v", got)
 	}
-	requireCheckpointOK(t, capture.Release())
+	requireCheckpointOK(t, view.close())
 	requireCheckpointOK(t, s.reclaim(ctx))
 	if got := tails(); len(got) != 1 || slices.Contains(got, old.Tail) {
 		t.Fatalf("replacement did not reclaim drained predecessor: %v", got)

@@ -19,8 +19,117 @@ import (
 	"testing"
 	"time"
 
+	"bog/internal/checkpoint"
+	"bog/internal/history"
+	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+// Time one live selection with a growing catalog and two admitted scans.
+// Fixture seeding, append, scan setup and retirement run outside the timer.
+func BenchmarkArchivePublicationWithReaders(b *testing.B) {
+	b.StopTimer()
+	ctx := b.Context()
+	dir := b.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		b.Fatal(err)
+	}
+	s, err := openRetained(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() {
+		if err := s.close(context.Background()); err != nil {
+			b.Error(err)
+		}
+	}()
+	appendRow := func(i int) {
+		rows := []store.Row{archiveFixtureRow(i, false, false)}
+		if err := s.Append(encodePackedJourneyBatch(rows), rows); err != nil {
+			b.Fatal(err)
+		}
+	}
+	advance := func(i int) {
+		if err := s.compact(ctx, compactionJob{cutoff: uint64(i + 1)}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	reclaim := func() {
+		if err := s.reclaim(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+	const inherited = 512
+	for i := range inherited {
+		appendRow(i)
+		advance(i)
+		reclaim()
+	}
+	b.ReportAllocs()
+	for i := range b.N {
+		appendRow(inherited + i)
+		func() {
+			raw, err := s.pin(ctx)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer func() {
+				if err := raw.close(); err != nil {
+					b.Error(err)
+				}
+			}()
+			typed, err := s.pin(ctx)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer func() {
+				if err := typed.close(); err != nil {
+					b.Error(err)
+				}
+			}()
+			start, end := packedJourneyStart, packedJourneyStart.Add(time.Hour)
+			ready := make(chan struct{}, 2)
+			release := make(chan struct{})
+			completed := make(chan error, 2)
+			hold := func() error {
+				ready <- struct{}{}
+				<-release
+				return io.EOF
+			}
+			go func() {
+				completed <- raw.reader.Scan(ctx, history.Query{Start: start, End: end}, func(checkpoint.BlockRow) error {
+					return hold()
+				})
+			}()
+			go func() {
+				completed <- typed.reader.ScanProjectedEvents(ctx, start, end, ingest.OCSFFilter{ClassUID: 3002}, nil, func(history.ProjectedEvent) error {
+					return hold()
+				})
+			}()
+			count := 0
+			defer func() {
+				close(release)
+				for ; count < 2; count++ {
+					if err := <-completed; !errors.Is(err, io.EOF) {
+						b.Errorf("held scan returned %v", err)
+					}
+				}
+			}()
+			for range 2 {
+				select {
+				case <-ready:
+				case err := <-completed:
+					count++
+					b.Fatalf("scan did not reach its visitor: %v", err)
+				}
+			}
+			b.StartTimer()
+			advance(inherited + i)
+			b.StopTimer()
+		}()
+		reclaim()
+	}
+}
 
 func TestStandaloneArchiveRollover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
@@ -63,9 +172,14 @@ func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOn
 		h, b := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
 		return decodeCheckpointStatus(t, h, b)
 	}
-	waitArchive := func(want int) checkpointStatus {
+	waitArchive := func(want int, search func()) checkpointStatus {
 		var current checkpointStatus
+		var lastSearch time.Time
 		waitPackedCondition(t, ctx, func() bool {
+			if search != nil && time.Since(lastSearch) >= 200*time.Millisecond {
+				search()
+				lastSearch = time.Now()
+			}
 			current = status()
 			return current.ArchivedRows == uint64(want)
 		})
@@ -89,14 +203,19 @@ func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOn
 		}
 		return client.expectResponseContext(t, ctx, http.MethodGet, path+"?"+values.Encode(), "", code)
 	}
-	rawMatches := func(want []store.Row) {
-		_, b := query("/query", url.Values{"contains": {"rollprobe"}, "limit": {"5"}}, http.StatusOK)
+	rawMatches := func(probe string, want []store.Row) {
+		_, b := query("/query", url.Values{"contains": {probe}, "limit": {"5"}}, http.StatusOK)
 		requireRawEventRows(t, bytes.NewReader(b), want)
 	}
 
 	rows := make([]store.Row, second+2)
 	for i := range rows {
 		rows[i] = archiveFixtureRow(i, rawOnly, i < 2 || i >= second)
+	}
+	sealed := rows[second-2 : second]
+	for i := range sealed {
+		sealed[i] = archiveFixtureRow(second-2+i, rawOnly, true)
+		sealed[i].Line = strings.Replace(sealed[i].Line, "rollprobe", "sealprobe", 1)
 	}
 	typedMatches := func(includeNew, checkMisses bool) {
 		if rawOnly {
@@ -119,21 +238,27 @@ func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOn
 	}
 	p := boot()
 	archiveIngestWave(t, ctx, addr.String(), rows[:first], nil)
-	oldest := waitArchive(first)
-	rawMatches(rows[:2])
+	oldest := waitArchive(first, nil)
+	rawMatches("rollprobe", rows[:2])
 	typedMatches(false, false)
-	archiveIngestWave(t, ctx, addr.String(), rows[first:second], func() {
-		rawMatches(rows[:2])
+	t.Log("after first archive wave")
+	checkPackedVmHWM(t, p, 65_536)
+	searchDuringRollover := func() {
+		rawMatches("rollprobe", rows[:2])
 		typedMatches(false, false)
-	})
-	rolled := waitArchive(second)
+	}
+	started := time.Now()
+	archiveIngestWave(t, ctx, addr.String(), rows[first:second], searchDuringRollover)
+	rolled := waitArchive(second, searchDuringRollover)
+	t.Logf("second ingest wave through archive selection took %s", time.Since(started))
 	if rolled.ArchiveCount <= oldest.ArchiveCount || rolled.OldestArchiveID != oldest.OldestArchiveID {
 		t.Fatalf("archive rollover changed oldest or did not add an archive: before %+v, after %+v", oldest, rolled)
 	}
 	client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(rows[second:])), http.StatusNoContent)
 	want := slices.Concat(rows[:2], rows[second:])
 	check := func() {
-		rawMatches(want)
+		rawMatches("rollprobe", want)
+		rawMatches("sealprobe", sealed)
 		if rawOnly {
 			h, b := query("/events", url.Values{"class_uid": {"3002"}}, http.StatusForbidden)
 			if h.Get("Content-Type") != "text/plain; charset=utf-8" || string(b) != "OCSF disabled\n" {
@@ -147,11 +272,18 @@ func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOn
 			return
 		}
 		typedMatches(true, true)
+		for fixture, row := range sealed {
+			params, field := archiveEventProbe(fixture)
+			params.Set(field, strings.Replace(params.Get(field), "rollprobe", "sealprobe", 1))
+			_, result := query("/events", params, http.StatusOK)
+			requireEventRows(t, bytes.NewReader(result), row)
+		}
 	}
 	check()
 	if current := status(); current.ArchivedRows != uint64(second) {
 		t.Fatalf("tail was expected to be searchable without sealing: %+v", current)
 	}
+	t.Log("after rollover and tail search")
 	checkPackedVmHWM(t, p, 65_536)
 	requireCheckpointOK(t, p.signalAndWait(t, syscall.SIGTERM, 4*time.Second))
 
@@ -181,6 +313,7 @@ func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOn
 	if next != len(rows) {
 		t.Fatalf("raw pagination returned %d of %d rows", next, len(rows))
 	}
+	t.Log("after restart and cursor walk")
 	checkPackedVmHWM(t, p, 65_536)
 	requireCheckpointOK(t, p.signalAndWait(t, syscall.SIGTERM, 4*time.Second))
 	if rawOnly {

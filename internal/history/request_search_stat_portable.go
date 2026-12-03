@@ -4,6 +4,10 @@ package history
 
 import "os"
 
-func (s *segment) checkCachedRequestSource(dir *os.File) error {
-	return s.checkIdentity(dir)
+func sameNamedFile(dir *os.File, name string, verified os.FileInfo) (bool, error) {
+	f, info, err := openRegular(dir, name)
+	if err != nil {
+		return false, err
+	}
+	return sameSegment(verified, info), f.Close()
 }

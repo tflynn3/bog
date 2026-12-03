@@ -273,7 +273,7 @@ func (s *segment) scanRequests(ctx context.Context, g *generation, start, end ti
 			})
 			if found {
 				if f == nil && !checkedCache {
-					if err := s.checkCachedRequestSource(g.dir); err != nil {
+					if err := s.checkIdentity(g.dir); err != nil {
 						return err
 					}
 					checkedCache = true

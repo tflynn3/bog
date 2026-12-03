@@ -471,11 +471,14 @@ func (s *segment) readAt(dir *os.File, b []byte, offset int64) (err error) {
 }
 
 func (s *segment) checkIdentity(dir *os.File) error {
-	f, err := s.openCaptured(dir)
+	same, err := sameNamedFile(dir, s.name, s.stat)
 	if err != nil {
-		return err
+		return segmentError(s.name, err)
 	}
-	return f.Close()
+	if !same {
+		return corrupt(s.name, "segment file changed")
+	}
+	return nil
 }
 
 func (s *segment) openCaptured(dir *os.File) (*os.File, error) {

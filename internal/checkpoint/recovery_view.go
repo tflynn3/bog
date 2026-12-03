@@ -42,6 +42,68 @@ func (a *publicationAttempt) stageGeneration(id [32]byte, b []byte) error {
 	return nil
 }
 
+// PreparedGeneration is the manifest of a live publication attempt. It is
+// valid during the selection callback, while the publisher holds its lock.
+type PreparedGeneration struct {
+	id       [32]byte
+	manifest *Manifest
+	size     int64
+	digest   string
+}
+
+func (g PreparedGeneration) ID() [32]byte { return g.id }
+
+// VerifyInstalled checks that the owned file still contains the exact bytes
+// the publisher encoded and staged. The returned manifest is borrowed and
+// read-only. The caller still validates its referenced blocks and pins the
+// generation before selecting it.
+func (g PreparedGeneration) VerifyInstalled(ctx context.Context, dir *os.File) (_ Manifest, err error) {
+	if g.manifest == nil || dir == nil {
+		return Manifest{}, os.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return Manifest{}, err
+	}
+	name := GenerationManifestName(g.id)
+	if g.manifest.Version != 3 {
+		// The legacy encoder does not validate the manifest before writing it.
+		b, err := readPublicationFile(dir, name, g.size)
+		if err != nil {
+			return Manifest{}, err
+		}
+		if int64(len(b)) != g.size || digest(b) != g.digest {
+			return Manifest{}, fmt.Errorf("%w: installed manifest changed", ErrIntegrity)
+		}
+		m, id, err := DecodeManifest(b)
+		if err != nil {
+			return Manifest{}, err
+		}
+		if id != g.id {
+			return Manifest{}, fmt.Errorf("%w: installed manifest identity changed", ErrIntegrity)
+		}
+		return *m, ctx.Err()
+	}
+	f, err := openPublicationFile(dir, name)
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	h := sha256.New()
+	r := io.LimitReader(recoveryReader{ctx, f}, g.size+1)
+	n, err := io.CopyBuffer(h, r, make([]byte, min(g.size+1, 32<<10)))
+	if err != nil {
+		return Manifest{}, err
+	}
+	var sum [sha256.Size]byte
+	if n != g.size || hex.EncodeToString(h.Sum(sum[:0])) != g.digest {
+		return Manifest{}, fmt.Errorf("%w: installed manifest changed", ErrIntegrity)
+	}
+	if err := ctx.Err(); err != nil {
+		return Manifest{}, err
+	}
+	return *g.manifest, nil
+}
+
 func (p *publication) validateInstalledGeneration(ctx context.Context, id [32]byte) error {
 	name := GenerationManifestName(id)
 	b, err := readPublicationFile(p.dir, name, MaxManifestBytes)
@@ -231,7 +293,12 @@ var ErrSelectionUnchanged = errors.New("checkpoint selector left authority uncha
 // A returned manifest means selection succeeded, even if cleanup failed.
 func (p *Publisher) PublishRecoveryView(ctx context.Context, view RecoveryView, cutoff int64, ordinal uint64,
 	selectSuccessor func(context.Context, RecoveryPoint) error) (*Manifest, error) {
-	return p.publishRecoveryView(ctx, view, cutoff, ordinal, selectSuccessor, nil)
+	if selectSuccessor == nil {
+		return nil, errors.New("checkpoint publication requires a selector")
+	}
+	return p.publishRecoveryView(ctx, view, cutoff, ordinal, func(ctx context.Context, point RecoveryPoint, _ PreparedGeneration) error {
+		return selectSuccessor(ctx, point)
+	}, nil)
 }
 
 // LiveRecoveryView binds checkpoint input to the WAL owner's per-frame
@@ -252,21 +319,21 @@ type livePredecessorVerifier interface {
 // PublishPreparedRecoveryView stages a generation from the verified prefix.
 // The caller keeps its paired pins and must verify the remaining frames of
 // the same capture, validate and pin the installed generation, and durably
-// select both together. The callback receives the installed manifest ID.
+// select both together. The callback receives the prepared manifest.
 func (p *Publisher) PublishPreparedRecoveryView(ctx context.Context, view LiveRecoveryView, cutoff int64, ordinal uint64,
-	selectSuccessor func(context.Context, [32]byte) error) (*Manifest, error) {
+	selectSuccessor func(context.Context, PreparedGeneration) error) (*Manifest, error) {
 	if view == nil || selectSuccessor == nil {
 		return nil, errors.New("prepared checkpoint publication requires a view and selector")
 	}
-	return p.publishRecoveryView(ctx, view, cutoff, ordinal, func(ctx context.Context, point RecoveryPoint) error {
-		return selectSuccessor(ctx, point.Generation)
+	return p.publishRecoveryView(ctx, view, cutoff, ordinal, func(ctx context.Context, _ RecoveryPoint, g PreparedGeneration) error {
+		return selectSuccessor(ctx, g)
 	}, func(ctx context.Context, visit func(uint64, []store.Row) error) ([32]byte, error) {
 		return view.ScanCheckpointPrefix(ctx, cutoff, ordinal, visit)
 	})
 }
 
 func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, cutoff int64, ordinal uint64,
-	selectSuccessor func(context.Context, RecoveryPoint) error, scanPrefix scanCheckpointPrefix) (_ *Manifest, err error) {
+	selectSuccessor func(context.Context, RecoveryPoint, PreparedGeneration) error, scanPrefix scanCheckpointPrefix) (_ *Manifest, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -344,9 +411,9 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 		m.Advance.ConsumedSHA256 = hex.EncodeToString(consumed[:])
 		successor.SuffixSHA256 = remaining
 		return err
-	}, func(id [32]byte) error {
-		successor.Generation = id
-		return selectSuccessor(ctx, successor)
+	}, func(g PreparedGeneration) error {
+		successor.Generation = g.ID()
+		return selectSuccessor(ctx, successor, g)
 	})
 }
 

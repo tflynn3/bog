@@ -28,10 +28,9 @@ const (
 )
 
 type rawLiteralKey struct {
-	// Drained identifies this installation without retaining a reader or a
-	// file descriptor, including if the same manifest is installed again.
-	generation <-chan struct{}
-	boundary   history.Boundary
+	// The version changes whenever a publication can change the retained
+	// rows in this window. It holds no reader or file descriptor.
+	version    <-chan struct{}
 	start, end time.Time
 	literal    string
 }
@@ -103,7 +102,7 @@ func (v *retainedView) scanPageHistory(ctx context.Context, q history.Query, vis
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	key := rawLiteralKey{generation.Drained, generation.Boundary, q.Start.UTC(), q.End.UTC(), q.Contains}
+	key := rawLiteralKey{v.reader.ScanCacheVersion(q.Start, q.End), q.Start.UTC(), q.End.UTC(), q.Contains}
 	entry, fill := cache.lookup(key)
 	if entry != nil {
 		if err := work.Charge(1); err != nil {

@@ -336,6 +336,91 @@ func TestRawLiteralCacheFillRequiresCompleteScan(t *testing.T) {
 	}
 }
 
+func TestRawLiteralCacheAcrossArchivePublication(t *testing.T) {
+	ctx := t.Context()
+	s := openRawLiteralTestStorage(t)
+	start := packedJourneyStart
+	end := start.Add(time.Millisecond)
+	first := store.Row{TS: start, Line: " original café\t "}
+	outside := store.Row{TS: end, Line: "outside"}
+	backfill := store.Row{TS: start, Line: " 雪\t0007 "}
+	appendRows := func(rows ...store.Row) {
+		t.Helper()
+		requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, rows), rows))
+	}
+	advance := func(cutoff uint64) {
+		t.Helper()
+		requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: cutoff}))
+	}
+	req := httpapi.PageRequest{Filter: httpapi.PageFilter{Start: start, End: end}, Limit: 10}
+	page := func(req httpapi.PageRequest, budget uint64) (httpapi.PageResult, error) {
+		t.Helper()
+		result, err := s.Page(ctx, req, store.NewQueryWork(ctx, budget))
+		if !req.Snapshot && req.Capture == "" && result.Capture != "" {
+			requireCheckpointOK(t, s.Release(result.Capture))
+		}
+		return result, err
+	}
+	check := func(result httpapi.PageResult, err error, want ...httpapi.PageRow) {
+		t.Helper()
+		requireCheckpointOK(t, err)
+		if result.More || !slices.Equal(result.Rows, want) {
+			t.Fatalf("page = %+v, want %+v", result, want)
+		}
+	}
+
+	appendRows(first)
+	advance(1)
+	wantFirst := httpapi.PageRow{Row: first, Position: pagePosition(start, 0)}
+	warm, err := page(req, 1<<20)
+	check(warm, err, wantFirst)
+	snapshot := req
+	snapshot.Snapshot = true
+	pinned, err := page(snapshot, 1<<20)
+	check(pinned, err, wantFirst)
+	snapshot.Capture = pinned.Capture
+	t.Cleanup(func() { requireCheckpointOK(t, s.Release(pinned.Capture)) })
+
+	appendRows(outside)
+	var publication sync.WaitGroup
+	var publishErr error
+	publication.Go(func() {
+		publishErr = s.compact(ctx, compactionJob{cutoff: 2})
+	})
+	defer publication.Wait()
+	// The low budget fits a warm cache hit and cannot read the retained
+	// line from disk. It must keep working through disjoint publication.
+	for range 16 {
+		warm, err = page(req, 8)
+		check(warm, err, wantFirst)
+	}
+	publication.Wait()
+	requireCheckpointOK(t, publishErr)
+	if got := s.checkpointStatus().ArchiveCount; got != 2 {
+		t.Fatalf("expected two installed archives, got %d", got)
+	}
+	warm, err = page(req, 8)
+	check(warm, err, wantFirst)
+	replayed, err := page(snapshot, 1<<20)
+	check(replayed, err, wantFirst)
+
+	appendRows(backfill, backfill)
+	before, err := page(req, 1<<20)
+	want := []httpapi.PageRow{wantFirst,
+		{Row: backfill, Position: pagePosition(start, 2)},
+		{Row: backfill, Position: pagePosition(start, 3)},
+	}
+	check(before, err, want...)
+	advance(4)
+	if _, err = page(req, 8); !errors.Is(err, store.ErrQueryWorkExhausted) {
+		t.Fatalf("overlapping publication reused old retained rows: %v", err)
+	}
+	after, err := page(req, 1<<20)
+	check(after, err, want...)
+	replayed, err = page(snapshot, 1<<20)
+	check(replayed, err, wantFirst)
+}
+
 func TestRawLiteralCacheBounds(t *testing.T) {
 	var cache rawLiteralCache
 	storeEntry := func(key rawLiteralKey, size int) {

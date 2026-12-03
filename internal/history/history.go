@@ -86,6 +86,7 @@ type generation struct {
 	stagingBudget   *checkpoint.Budget
 	segments        []segment
 	projector       *ingest.EventProjector
+	scanCache       *scanCacheVersions
 }
 
 func (g *generation) release() error {
@@ -194,7 +195,7 @@ func (c *Catalog) acquire(ctx context.Context, id *GenerationID, deadline time.T
 		mapping.cache.retain()
 		info.EventSegments = mapping.count
 	}
-	return &Reader{gen: g, info: info, deadline: deadline, charge: charge, mapping: mapping}, nil
+	return &Reader{gen: g, info: info, deadline: deadline, charge: charge, mapping: mapping, scanCache: g.scanCache}, nil
 }
 
 // Close retires the current generation and prevents further replacement. It
@@ -219,12 +220,13 @@ func (c *Catalog) Close() error {
 // Reader pins one generation until Close. It supports concurrent scans and
 // must not be copied. Closing a Reader does not interrupt scans already started.
 type Reader struct {
-	mu       sync.Mutex
-	gen      *generation
-	info     Generation
-	deadline time.Time
-	charge   *checkpoint.Reservation
-	mapping  mappingEvents
+	mu        sync.Mutex
+	gen       *generation
+	info      Generation
+	deadline  time.Time
+	charge    *checkpoint.Reservation
+	mapping   mappingEvents
+	scanCache *scanCacheVersions // Immutable for the lifetime of the Reader.
 }
 
 // Generation returns information about the pinned snapshot.

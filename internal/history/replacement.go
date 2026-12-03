@@ -455,6 +455,7 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, m 
 	if total != m.NextOrdinal {
 		return nil, fmt.Errorf("%w: checkpoint row count differs from manifest", ErrIntegrity)
 	}
+	g.scanCache = appendScanCacheVersion(prev, g.drained, g.segments[first:])
 	keep = true
 	return g, nil
 }

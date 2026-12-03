@@ -1,12 +1,12 @@
 package httpapi
 
 import (
-	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"io"
 	"net/http"
+	"runtime/trace"
 	"strconv"
 	"time"
 
@@ -23,9 +23,8 @@ type LiveSubscription interface {
 }
 
 const (
-	liveBatchRows     = 1024
-	liveBufferBytes   = 128 << 10
-	liveFlushInterval = 10 * time.Millisecond
+	liveBatchRows   = 4096
+	liveBufferBytes = 128 << 10
 	// A quoted JSON string can expand to six bytes per input byte. The
 	// envelope includes an RFC3339 timestamp with nanoseconds and offset.
 	liveRecordOverhead = len(`data: {"ts":"","line":""}`) + len(time.RFC3339Nano) + 2
@@ -80,53 +79,26 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		flushLive(stream)
 		clearLiveWriteDeadline(stream)
 
-		output := bufio.NewWriterSize(w, liveBufferBytes)
-		var record []byte
+		output := make([]byte, 0, liveBufferBytes)
 		var rows [liveBatchRows]store.Row
 		var encoder liveRowEncoder
 		for {
 			n, err := sub.NextBatch(ctx, rows[:])
-			now := time.Now()
-			setLiveWriteDeadline(stream, now.Add(liveWriteTimeout))
 			if err != nil {
-				// net/http still writes the end of the response on return.
 				return
 			}
-			nextFlush := now.Add(liveFlushInterval)
-			for i, row := range rows[:n] {
+			for pending := rows[:n]; len(pending) != 0; {
+				wire, encoded, err := encoder.appendBatch(ctx, output, pending)
 				if ctx.Err() != nil {
-					break
+					return
 				}
-				// Encode directly into spare output buffer capacity when
-				// even the worst-case escaping fits. Large or boundary
-				// records use one reusable scratch slice.
-				dst := record[:0]
-				direct := len(row.Line) <= (output.Available()-liveRecordOverhead)/6 &&
-					output.Available() >= liveRecordOverhead
-				if direct {
-					dst = output.AvailableBuffer()
-				}
-				wire, err := encoder.appendRow(dst, row)
 				if err != nil {
 					panic(http.ErrAbortHandler)
 				}
-				if n, err := output.Write(wire); err != nil || n != len(wire) {
-					panic(http.ErrAbortHandler)
-				}
-				if !direct && cap(wire) <= liveBufferBytes {
-					record = wire
-				}
-				if i%64 == 63 && time.Now().After(nextFlush) {
-					flushLiveBatch(output, stream)
-					nextFlush = time.Now().Add(liveFlushInterval)
-				}
+				writeLiveBatch(ctx, w, stream, wire)
+				pending = pending[encoded:]
 			}
-			// Flush the final bytes even when the source is now idle.
-			flushLiveBatch(output, stream)
 			clear(rows[:n])
-			if ctx.Err() != nil {
-				return
-			}
 			clearLiveWriteDeadline(stream)
 		}
 	})
@@ -138,6 +110,30 @@ type liveRowEncoder struct {
 	stamp  [len("2006-01-02T15:04:05Z")]byte
 	second int64
 	cached bool
+}
+
+// Encode a bounded group of complete frames before writing to the socket.
+// A large first row can grow past the buffer and is written on its own.
+func (e *liveRowEncoder) appendBatch(ctx context.Context, dst []byte, rows []store.Row) ([]byte, int, error) {
+	defer trace.StartRegion(ctx, "tail.encode").End()
+	for i, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		remaining := cap(dst) - len(dst)
+		if i != 0 && (remaining < liveRecordOverhead || len(row.Line) > (remaining-liveRecordOverhead)/6) {
+			return dst, i, nil
+		}
+		wire, err := e.appendRow(dst, row)
+		if err != nil {
+			return nil, 0, err
+		}
+		if cap(wire) > liveBufferBytes {
+			return wire, i + 1, nil
+		}
+		dst = wire
+	}
+	return dst, len(rows), nil
 }
 
 func (e *liveRowEncoder) appendRow(dst []byte, row store.Row) ([]byte, error) {
@@ -235,8 +231,10 @@ func writeLiveString(w io.Writer, text string) {
 	}
 }
 
-func flushLiveBatch(output *bufio.Writer, stream *http.ResponseController) {
-	if err := output.Flush(); err != nil {
+func writeLiveBatch(ctx context.Context, w io.Writer, stream *http.ResponseController, wire []byte) {
+	setLiveWriteDeadline(stream, time.Now().Add(liveWriteTimeout))
+	defer trace.StartRegion(ctx, "tail.flush").End()
+	if n, err := w.Write(wire); err != nil || n != len(wire) {
 		panic(http.ErrAbortHandler)
 	}
 	flushLive(stream)

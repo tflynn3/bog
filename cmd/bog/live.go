@@ -16,7 +16,7 @@ func liveHandler(ctx context.Context, owner *wal.Log) http.Handler {
 
 func retainedLiveHandler(ctx context.Context, owner *retained) http.Handler {
 	return httpapi.NewLiveHandler(ctx, func() (httpapi.LiveSubscription, error) {
-		queue, err := owner.wal.SubscribeLive()
+		queue, err := owner.wal.SubscribeLiveWithReplay()
 		if err != nil {
 			return nil, err
 		}

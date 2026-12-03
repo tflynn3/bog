@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,6 +84,66 @@ func TestLiveReplayCaptureAdmissionCancellation(t *testing.T) {
 	}
 }
 
+func TestLiveReplayCheckpointLockCancellation(t *testing.T) {
+	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
+	owner.mu.Lock()
+	release := sync.OnceFunc(owner.mu.Unlock)
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	s := retainedLive{owner: owner}
+	done := make(chan error, 1)
+	go func() {
+		view, err := s.pinReplay(ctx)
+		if view != nil {
+			err = errors.Join(err, view.close(), errors.New("pinned view after cancellation"))
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting for checkpoint selection: %v", err)
+		}
+	case <-time.After(time.Second):
+		release()
+		<-done
+		t.Fatal("pin acquisition waited for selection after cancellation")
+	}
+}
+
+func TestLiveWALReplayWithCaptureBudgetExhausted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
+	queue, err := owner.wal.SubscribeLiveWithReplay()
+	requireCheckpointOK(t, err)
+	s := retainedLive{owner: owner, queue: queue, next: queue.StartOrdinal()}
+	defer s.Close()
+	resource := checkpoint.LiveCaptures
+	held, err := owner.budget.Reserve(ctx, resource, owner.budget.Usage().Limit[resource])
+	requireCheckpointOK(t, err)
+	defer held.Release()
+
+	ts := packedJourneyStart
+	for i := range 3 {
+		row := store.Row{TS: ts, Line: strings.Repeat(string(rune('a'+i)), 3<<20)}
+		requireCheckpointOK(t, owner.wal.Append(encodePackedJourneyBatch([]store.Row{row}), []store.Row{row}))
+	}
+	var dst [2]store.Row
+	for i := range 3 {
+		n, err := s.NextBatch(ctx, dst[:])
+		requireCheckpointOK(t, err)
+		if n != 1 || dst[0].TS != ts || len(dst[0].Line) != 3<<20 || dst[0].Line[0] != byte('a'+i) {
+			t.Fatalf("bad row at ordinal %d: count=%d length=%d", i, n, len(dst[0].Line))
+		}
+		clear(dst[:])
+	}
+	if s.next != 3 || s.through != s.next {
+		t.Fatalf("next=%d replay end=%d, want both 3", s.next, s.through)
+	}
+}
+
 func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -90,11 +151,11 @@ func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
 	owner.startMaintenance(true)
 	t.Cleanup(owner.stopMaintenance)
 	paused, resume := make(chan struct{}), make(chan struct{})
-	pins := make(chan uint64, 1)
+	var pins atomic.Uint64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/tail" {
 			w = &livePauseWriter{ResponseWriter: w, ctx: r.Context(), paused: paused, resume: resume,
-				pins: pins, budget: owner.budget}
+				pins: &pins, budget: owner.budget}
 		}
 		handler.ServeHTTP(w, r)
 	}))
@@ -133,7 +194,7 @@ func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
 	first := store.Row{TS: stamp, Line: "fast path before overflow"}
 	last := store.Row{TS: stamp.Add(-time.Hour), Line: "commit after replay"}
 	const batchRows = 1000
-	backlog := make([]store.Row, 3*batchRows)
+	backlog := make([]store.Row, 5*batchRows)
 	padding := strings.Repeat("x", 3000)
 	for i := range backlog {
 		// Timestamp visits reverse append order within each batch. The
@@ -176,21 +237,14 @@ func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
 	for batch := range slices.Chunk(backlog, batchRows) {
 		appendRows(batch)
 	}
-	const cutoff = 2 + 2*batchRows
+	const cutoff = 2 + 4*batchRows
 	liveSealControl(t, ctx, client, http.MethodPost, "start", cutoff)
 	waitPackedCondition(t, ctx, func() bool {
 		status := liveSealControl(t, ctx, client, http.MethodGet, "status", cutoff)
-		return status.State == "complete" && status.Generation > 0 && status.CoveredRows == cutoff
+		return status.State == "complete" && status.Generation > 0 && status.CoveredRows == cutoff &&
+			owner.budget.Usage().InUse[checkpoint.LiveCaptures] == 0
 	})
 	close(resume)
-	select {
-	case used := <-pins:
-		if used != 0 {
-			t.Fatalf("tail retained %d capture pins into replay delivery", used)
-		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
 	select {
 	case <-backlogRead:
 	case err := <-result:
@@ -204,6 +258,9 @@ func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
 		requireCheckpointOK(t, err)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	if used := pins.Load(); used != 0 {
+		t.Fatalf("tail retained %d capture pins into delivery", used)
 	}
 }
 
@@ -229,7 +286,7 @@ type livePauseWriter struct {
 	ctx    context.Context
 	paused chan<- struct{}
 	resume <-chan struct{}
-	pins   chan<- uint64
+	pins   *atomic.Uint64
 	budget *checkpoint.Budget
 	clears int
 }
@@ -250,9 +307,8 @@ func (w *livePauseWriter) SetWriteDeadline(deadline time.Time) error {
 				return w.ctx.Err()
 			}
 		}
-	} else if w.clears == 2 && w.pins != nil {
-		w.pins <- w.budget.Usage().InUse[checkpoint.LiveCaptures]
-		w.pins = nil
+	} else if w.clears >= 2 && w.pins != nil {
+		w.pins.Store(max(w.pins.Load(), w.budget.Usage().InUse[checkpoint.LiveCaptures]))
 	}
 	return nil
 }

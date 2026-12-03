@@ -134,6 +134,42 @@ func TestAppendLiveRowRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLiveWireBatchesPreserveRecordBoundaries(t *testing.T) {
+	stamp := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
+	escaped := strings.Repeat("\x00", liveBufferBytes/6+1)
+	rows := []store.Row{
+		{TS: stamp, Line: "small"},
+		{TS: stamp.Add(-time.Hour), Line: escaped},
+		{TS: stamp, Line: ""},
+		{TS: stamp, Line: "quote \" backslash \\"},
+	}
+	var encoder liveRowEncoder
+	buffer := make([]byte, 0, liveBufferBytes)
+	for _, want := range [][]store.Row{rows[:1], rows[1:2], rows[2:]} {
+		wire, n, err := encoder.appendBatch(t.Context(), buffer, rows)
+		if err != nil || n != len(want) {
+			t.Fatalf("encoded %d rows, want %d: %v", n, len(want), err)
+		}
+		frames := strings.Split(strings.TrimSuffix(string(wire), "\n\n"), "\n\n")
+		if len(frames) != n {
+			t.Fatalf("encoded %d complete frames, want %d", len(frames), n)
+		}
+		for i, frame := range frames {
+			data, ok := strings.CutPrefix(frame, "data: ")
+			var got store.Row
+			if err := json.Unmarshal([]byte(data), &got); !ok || err != nil || got != want[i] {
+				t.Fatalf("invalid row %d: SSE prefix=%t time=%s line bytes=%d error=%v", i, ok, got.TS, len(got.Line), err)
+			}
+		}
+		rows = rows[n:]
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, n, err := encoder.appendBatch(ctx, buffer, []store.Row{{TS: stamp}}); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled encoder consumed %d rows, error=%v", n, err)
+	}
+}
+
 func TestLiveTimestampCache(t *testing.T) {
 	second := time.Date(2026, 1, 2, 23, 59, 59, 0, time.UTC)
 	var encoder liveRowEncoder

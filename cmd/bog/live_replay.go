@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime/trace"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -13,16 +14,16 @@ import (
 )
 
 const (
-	liveReplayRows  = 1024
+	liveReplayRows  = 4096
 	liveReplayBytes = 512 << 10
 )
 
 type retainedLive struct {
-	owner     *retained
-	queue     *wal.LiveSubscription
-	next      uint64
-	replaying bool
-	scratch   history.WatchScanScratch
+	owner   *retained
+	queue   *wal.LiveSubscription
+	next    uint64
+	through uint64 // End of the gap before the rearmed queue.
+	scratch history.WatchScanScratch
 }
 
 func (s *retainedLive) Close() { s.queue.Close() }
@@ -31,96 +32,123 @@ func (s *retainedLive) NextBatch(ctx context.Context, dst []store.Row) (int, err
 	if len(dst) == 0 {
 		return 0, io.ErrShortBuffer
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if s.next >= s.through {
+		n, err := s.queue.NextBatch(ctx, dst)
+		if !errors.Is(err, wal.ErrLiveOverflow) {
+			s.next += uint64(n)
+			return n, err
 		}
-		if !s.replaying {
-			n, err := s.queue.NextBatch(ctx, dst)
-			if !errors.Is(err, wal.ErrLiveOverflow) {
-				s.next += uint64(n)
-				return n, err
-			}
-			s.replaying = true
-		}
-		resumed, err := s.queue.Resume(s.next)
+		s.through, err = s.queue.Rearm(ctx, s.next)
 		if err != nil {
 			return 0, err
 		}
-		if resumed {
-			s.replaying = false
-			s.scratch = history.WatchScanScratch{}
-			continue
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "tail.replay-gap", "from=%d through=%d", s.next, s.through)
 		}
-		n, err := s.replay(ctx, dst)
-		s.next += uint64(n)
-		return n, err
 	}
+	n, err := s.replay(ctx, dst)
+	s.next += uint64(n)
+	if s.next == s.through {
+		s.scratch = history.WatchScanScratch{}
+	}
+	return n, err
 }
 
-func (s *retainedLive) replay(ctx context.Context, dst []store.Row) (n int, err error) {
-	clear(dst)
-	view, err := s.pinReplay(ctx)
+func (s *retainedLive) replay(ctx context.Context, dst []store.Row) (int, error) {
+	defer trace.StartRegion(ctx, "tail.replay").End()
+	width := min(s.through-s.next, uint64(len(dst)), liveReplayRows)
+	chunk := liveReplayChunk{from: s.next, rows: dst[:width]}
+	wait := trace.StartRegion(ctx, "tail.replay-wal-pin-wait")
+	tail, err := s.queue.CaptureReplayWAL(ctx, s.next)
+	wait.End()
+	switch {
+	case err != nil:
+		return 0, err
+	case tail != nil:
+		err = scanLiveReplayWAL(ctx, tail, &chunk)
+	default:
+		err = s.scanReplayCheckpoint(ctx, &chunk)
+	}
+	if err == nil && chunk.count != len(chunk.rows) {
+		err = errors.New("live replay is missing committed ordinals")
+	}
 	if err != nil {
+		clear(dst[:width])
 		return 0, err
 	}
-	defer func() {
-		err = errors.Join(err, view.close())
-		s.owner.signalPinRelease()
-		if err != nil {
-			clear(dst)
-			n = 0
-		}
-	}()
-	if view.point.CommittedOrdinal <= s.next {
-		return 0, errors.New("live replay capture did not advance")
-	}
-	width := min(view.point.CommittedOrdinal-s.next, uint64(len(dst)), liveReplayRows)
-	chunk := liveReplayChunk{from: s.next, rows: dst[:width]}
-	covered := view.point.NextOrdinal
-	if s.next < covered {
-		options := history.WatchScanOptions{
-			Scratch: &s.scratch,
-			Select: func(_ *checkpoint.BlockCursor, row checkpoint.BlockRecord) (bool, error) {
-				return row.Ordinal < chunk.through(), nil
-			},
-		}
-		if err := view.reader.ScanWatchOrdinals(ctx, s.next, min(covered, chunk.through()), options, func(row checkpoint.BlockRow) error {
-			return chunk.add(row.Ordinal, row.Row)
-		}); err != nil {
-			return 0, err
-		}
-	}
-	if err := view.tail.ScanAppendOrdinals(ctx, max(s.next, covered), chunk.through(), func(ordinal uint64, row store.Row) (bool, error) {
+	return chunk.count, nil
+}
+
+func scanLiveReplayWAL(ctx context.Context, tail *wal.Capture, chunk *liveReplayChunk) (err error) {
+	defer trace.StartRegion(ctx, "tail.replay-wal-pin").End()
+	defer func() { err = errors.Join(err, tail.Release()) }()
+	return tail.ScanAppendOrdinals(ctx, chunk.from, chunk.through(), func(ordinal uint64, row store.Row) (bool, error) {
 		err := chunk.add(ordinal, row)
 		return ordinal+1 < chunk.through(), err
-	}); err != nil {
-		return 0, err
+	})
+}
+
+func (s *retainedLive) scanReplayCheckpoint(ctx context.Context, chunk *liveReplayChunk) (err error) {
+	view, err := s.pinReplay(ctx)
+	if err != nil {
+		return err
 	}
-	if chunk.count != len(chunk.rows) {
-		return 0, errors.New("live replay is missing committed ordinals")
+	pin := trace.StartRegion(ctx, "tail.replay-checkpoint-pin")
+	defer func() {
+		err = errors.Join(err, view.close())
+		pin.End()
+		s.owner.signalMaintenance()
+	}()
+	covered := view.point.NextOrdinal
+	if covered <= chunk.from {
+		return errors.New("live replay checkpoint has no coverage")
 	}
-	return chunk.count, ctx.Err()
+	// Finish this delivery at the checkpoint boundary. A later batch can
+	// read the WAL without holding a generation or projection pin.
+	chunk.rows = chunk.rows[:min(uint64(len(chunk.rows)), covered-chunk.from)]
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "tail.replay-checkpoint-range", "from=%d through=%d covered=%d", chunk.from, chunk.through(), covered)
+	}
+	options := history.WatchScanOptions{
+		Scratch: &s.scratch,
+		Select: func(_ *checkpoint.BlockCursor, row checkpoint.BlockRecord) (bool, error) {
+			return row.Ordinal < chunk.through(), nil
+		},
+	}
+	return view.reader.ScanWatchOrdinals(ctx, chunk.from, chunk.through(), options, func(row checkpoint.BlockRow) error {
+		return chunk.add(row.Ordinal, row.Row)
+	})
 }
 
 func (s *retainedLive) pinReplay(ctx context.Context) (*retainedView, error) {
-	view, err := s.owner.pin(ctx)
-	if !errors.Is(err, checkpoint.ErrExhausted) {
-		return view, err
-	}
-	// Captures for active queries can temporarily fill the shared pin budget.
-	// Wait without a pin or write deadline until a slot opens or HTTP cancels.
-	retry := time.NewTicker(10 * time.Millisecond)
-	defer retry.Stop()
-	for errors.Is(err, checkpoint.ErrExhausted) {
+	defer trace.StartRegion(ctx, "tail.replay-pin-wait").End()
+	// Checkpoint selection can hold the owner lock during durable I/O.
+	// Both that wait and capture-budget retries must be cancellable.
+	var retry *time.Ticker
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if s.owner.mu.TryLock() {
+			view, err := s.owner.pinLocked(ctx)
+			s.owner.mu.Unlock()
+			if !errors.Is(err, checkpoint.ErrExhausted) {
+				return view, err
+			}
+		}
+		if retry == nil {
+			retry = time.NewTicker(2 * time.Millisecond)
+			defer retry.Stop()
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-retry.C:
-			view, err = s.owner.pin(ctx)
 		}
 	}
-	return view, err
 }
 
 // A checkpoint visits rows in timestamp order within each segment. Place

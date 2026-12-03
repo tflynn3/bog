@@ -137,27 +137,37 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	}
 }
 
-func TestLiveResumeDuringPublication(t *testing.T) {
+func TestLiveRearmDuringPublication(t *testing.T) {
 	l := openLiveTestLog(t, t.TempDir())
-	s := subscribeLive(t, l)
+	s, err := l.SubscribeLiveWithReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
 	payload, rows := testBatch(t, strings.Repeat("a", 3<<20))
 	for range 3 {
 		if err := l.Append(payload, rows); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := nextLiveRow(t.Context(), s); !errors.Is(err, ErrLiveOverflow) {
-		t.Fatalf("overflow = %v", err)
+	if _, err := s.Rearm(t.Context(), 0); err == nil {
+		t.Fatal("rearmed before draining the queued prefix")
 	}
-	if resumed, err := s.Resume(2); resumed || err != nil {
-		t.Fatalf("resuming before replay completed = %v, %v", resumed, err)
+	expectLiveRows(t, s, []store.Row{rows[0], rows[0]})
+	if _, err := nextLiveRow(t.Context(), s); !errors.Is(err, ErrLiveOverflow) {
+		t.Fatalf("after draining queued prefix: %v", err)
 	}
 	newPayload, newRows := testBatch(t, "commit before rearm")
 	if err := l.Append(newPayload, newRows); err != nil {
 		t.Fatal(err)
 	}
-	if resumed, err := s.Resume(3); resumed || err != nil {
-		t.Fatalf("commit before rearm did not extend replay: %v, %v", resumed, err)
+	if _, err := s.Rearm(t.Context(), 3); err == nil {
+		t.Fatal("rearmed after skipping a missing ordinal")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.Rearm(ctx, 2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rearm with canceled context: %v", err)
 	}
 
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -175,17 +185,48 @@ func TestLiveResumeDuringPublication(t *testing.T) {
 	waitCaptureTest(t, entered)
 	// The append reached its durability fence, but the subscriber still
 	// rearms at the last published ordinal and must receive this commit.
-	if resumed, err := s.Resume(4); !resumed || err != nil {
-		t.Fatalf("resuming at committed end = %v, %v", resumed, err)
+	end, err := s.Rearm(t.Context(), 2)
+	if end != 4 || err != nil {
+		t.Fatalf("rearmed at %d, err %v, want 4", end, err)
 	}
 	resume()
 	if err := waitCaptureTest(t, done); err != nil {
 		t.Fatal(err)
 	}
-	expectLiveRows(t, s, r)
+	pin, err := s.CaptureReplayWAL(t.Context(), 2)
+	if err != nil || pin == nil {
+		t.Fatalf("pin replay WAL: %v", err)
+	}
+	var replay []store.Row
+	err = pin.ScanAppendOrdinals(t.Context(), 2, end, func(_ uint64, row store.Row) (bool, error) {
+		replay = append(replay, row)
+		return true, nil
+	})
+	if err := errors.Join(err, pin.Release()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(replay, []store.Row{rows[0], newRows[0]}) {
+		t.Fatal("the pinned gap did not contain both missed rows in order")
+	}
+	// The queue can overflow again while the first gap is being replayed.
+	// Its retained prefix begins exactly where the first replay stopped.
+	l.syncDir = syncDir
+	for range 3 {
+		if err := l.Append(payload, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectLiveRows(t, s, []store.Row{r[0], rows[0], rows[0]})
+	if _, err := nextLiveRow(t.Context(), s); !errors.Is(err, ErrLiveOverflow) {
+		t.Fatalf("second overflow: %v", err)
+	}
+	nextEnd, err := s.Rearm(t.Context(), end+3)
+	if nextEnd != end+4 || err != nil {
+		t.Fatalf("second rearm at %d, err %v, want %d", nextEnd, err, end+4)
+	}
 	s.Close()
-	if resumed, err := s.Resume(5); resumed || !errors.Is(err, io.EOF) {
-		t.Fatalf("closed subscriber resumed: %v, %v", resumed, err)
+	if _, err := s.Rearm(t.Context(), nextEnd); !errors.Is(err, io.EOF) {
+		t.Fatalf("closed subscriber rearm: %v", err)
 	}
 }
 

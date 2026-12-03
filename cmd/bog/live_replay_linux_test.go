@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,18 +18,19 @@ import (
 
 	"bog/internal/checkpoint"
 	"bog/internal/store"
+	"bog/internal/wal"
 )
 
 func TestLiveReplayChunk(t *testing.T) {
 	makeRow := func(i, bytes int) store.Row {
 		return store.Row{TS: time.Unix(0, int64(i)).UTC(), Line: strings.Repeat("x", bytes)}
 	}
-	rows := []store.Row{makeRow(0, 150<<10), makeRow(1, 150<<10), makeRow(2, 150<<10), makeRow(3, 150<<10)}
+	rows := []store.Row{makeRow(0, 900<<10), makeRow(1, 900<<10), makeRow(2, 900<<10), makeRow(3, 900<<10)}
 	for i, order := range [][]int{{0, 1, 2, 3}, {3, 2, 1, 0}, {2, 0, 3, 1}} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			const from = 44
 			dst := make([]store.Row, len(rows))
-			chunk := liveReplayChunk{from: from, rows: dst}
+			chunk := liveReplayChunk{from: from, rows: dst, seen: make([]bool, len(dst))}
 			for _, i := range order {
 				if err := chunk.add(from+uint64(i), rows[i]); err != nil {
 					t.Fatal(err)
@@ -41,8 +43,8 @@ func TestLiveReplayChunk(t *testing.T) {
 	}
 	t.Run("oversize and empty", func(t *testing.T) {
 		dst := make([]store.Row, 2)
-		first, second := makeRow(0, liveReplayBytes+1), makeRow(1, 0)
-		chunk := liveReplayChunk{rows: dst}
+		first, second := makeRow(0, liveCheckpointBytes+1), makeRow(1, 0)
+		chunk := liveReplayChunk{rows: dst, seen: make([]bool, len(dst))}
 		if err := chunk.add(1, second); err != nil {
 			t.Fatal(err)
 		}
@@ -68,7 +70,7 @@ func TestLiveReplayCaptureAdmissionCancellation(t *testing.T) {
 	s := retainedLive{owner: owner}
 	view, err := s.pinReplay(ctx)
 	if view != nil {
-		requireCheckpointOK(t, view.close())
+		requireCheckpointOK(t, view.Close())
 		t.Fatal("replay bypassed the capture budget")
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -78,7 +80,7 @@ func TestLiveReplayCaptureAdmissionCancellation(t *testing.T) {
 
 	view, err = s.pinReplay(t.Context())
 	requireCheckpointOK(t, err)
-	requireCheckpointOK(t, view.close())
+	requireCheckpointOK(t, view.Close())
 	if used := owner.budget.Usage().InUse[resource]; used != 0 {
 		t.Fatalf("capture admissions leaked %d slots", used)
 	}
@@ -96,7 +98,7 @@ func TestLiveReplayCheckpointLockCancellation(t *testing.T) {
 	go func() {
 		view, err := s.pinReplay(ctx)
 		if view != nil {
-			err = errors.Join(err, view.close(), errors.New("pinned view after cancellation"))
+			err = errors.Join(err, view.Close(), errors.New("pinned view after cancellation"))
 		}
 		done <- err
 	}()
@@ -118,7 +120,7 @@ func TestLiveWALReplayWithCaptureBudgetExhausted(t *testing.T) {
 	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
 	queue, err := owner.wal.SubscribeLiveWithReplay()
 	requireCheckpointOK(t, err)
-	s := retainedLive{owner: owner, queue: queue, next: queue.StartOrdinal()}
+	s := retainedLive{owner: owner, queue: queue, next: queue.StartOrdinal(), through: queue.StartOrdinal()}
 	defer s.Close()
 	resource := checkpoint.LiveCaptures
 	held, err := owner.budget.Reserve(ctx, resource, owner.budget.Usage().Limit[resource])
@@ -144,18 +146,21 @@ func TestLiveWALReplayWithCaptureBudgetExhausted(t *testing.T) {
 	}
 }
 
-func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
+func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	owner, handler := eventServerWithControl(t, privateDataDir(t), 1<<30, true)
 	owner.startMaintenance(true)
 	t.Cleanup(owner.stopMaintenance)
 	paused, resume := make(chan struct{}), make(chan struct{})
+	replaying, resumeReplay := make(chan struct{}), make(chan struct{})
+	disconnected := make(chan struct{})
 	var pins atomic.Uint64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/tail" {
+			defer close(disconnected)
 			w = &livePauseWriter{ResponseWriter: w, ctx: r.Context(), paused: paused, resume: resume,
-				pins: &pins, budget: owner.budget}
+				replaying: replaying, resumeReplay: resumeReplay, pins: &pins, budget: owner.budget}
 		}
 		handler.ServeHTTP(w, r)
 	}))
@@ -194,7 +199,8 @@ func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
 	first := store.Row{TS: stamp, Line: "fast path before overflow"}
 	last := store.Row{TS: stamp.Add(-time.Hour), Line: "commit after replay"}
 	const batchRows = 1000
-	backlog := make([]store.Row, 5*batchRows)
+	const waveRows = 5 * batchRows
+	backlog := make([]store.Row, 2*waveRows)
 	padding := strings.Repeat("x", 3000)
 	for i := range backlog {
 		// Timestamp visits reverse append order within each batch. The
@@ -234,17 +240,37 @@ func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
 
 	// More than 8 MiB accumulates while the handler is between writes. Once
 	// the checkpoint is selected the gap lives in both storage members.
-	for batch := range slices.Chunk(backlog, batchRows) {
+	publish := func(cutoff int, prior uint64) {
+		t.Helper()
+		liveSealControl(t, ctx, client, http.MethodPost, "start", cutoff)
+		waitPackedCondition(t, ctx, func() bool {
+			status := liveSealControl(t, ctx, client, http.MethodGet, "status", cutoff)
+			return status.State == "complete" && status.Generation > prior && status.CoveredRows == uint64(cutoff) &&
+				owner.budget.Usage().InUse[checkpoint.LiveCaptures] == 0
+		})
+	}
+	for batch := range slices.Chunk(backlog[:waveRows], batchRows) {
 		appendRows(batch)
 	}
-	const cutoff = 2 + 4*batchRows
-	liveSealControl(t, ctx, client, http.MethodPost, "start", cutoff)
-	waitPackedCondition(t, ctx, func() bool {
-		status := liveSealControl(t, ctx, client, http.MethodGet, "status", cutoff)
-		return status.State == "complete" && status.Generation > 0 && status.CoveredRows == cutoff &&
-			owner.budget.Usage().InUse[checkpoint.LiveCaptures] == 0
-	})
+	const firstCutoff = 2 + 4*batchRows
+	publish(firstCutoff, 0)
+	firstGeneration := liveSealControl(t, ctx, client, http.MethodGet, "status", firstCutoff).Generation
 	close(resume)
+	select {
+	case <-replaying:
+	case err := <-result:
+		t.Fatalf("stream ended before checkpoint replay paused: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for batch := range slices.Chunk(backlog[waveRows:], batchRows) {
+		appendRows(batch)
+	}
+	// Select another generation while the first replay delivery is held.
+	// The backed-up queue overflows again and the second gap spans both
+	// the successor checkpoint and its remaining WAL suffix.
+	publish(2+waveRows+4*batchRows, firstGeneration)
+	close(resumeReplay)
 	select {
 	case <-backlogRead:
 	case err := <-result:
@@ -261,6 +287,23 @@ func TestLiveTailReplaysOverflowAcrossCheckpoint(t *testing.T) {
 	}
 	if used := pins.Load(); used != 0 {
 		t.Fatalf("tail retained %d capture pins into delivery", used)
+	}
+	cancel()
+	select {
+	case <-disconnected:
+	case <-time.After(time.Second):
+		t.Fatal("tail handler did not release its subscription after disconnect")
+	}
+	for range 4 {
+		sub, err := owner.wal.SubscribeLiveWithReplay()
+		requireCheckpointOK(t, err)
+		t.Cleanup(sub.Close)
+	}
+	if sub, err := owner.wal.SubscribeLiveWithReplay(); !errors.Is(err, wal.ErrLiveCapacity) {
+		if sub != nil {
+			sub.Close()
+		}
+		t.Fatalf("fifth subscriber received %v, want capacity refusal", err)
 	}
 }
 
@@ -283,15 +326,39 @@ func readLiveReplayRow(reader *bufio.Reader) (row store.Row, err error) {
 
 type livePauseWriter struct {
 	http.ResponseWriter
-	ctx    context.Context
-	paused chan<- struct{}
-	resume <-chan struct{}
-	pins   *atomic.Uint64
-	budget *checkpoint.Budget
-	clears int
+	ctx          context.Context
+	paused       chan<- struct{}
+	resume       <-chan struct{}
+	replaying    chan<- struct{}
+	resumeReplay <-chan struct{}
+	pins         *atomic.Uint64
+	budget       *checkpoint.Budget
+	clears       int
 }
 
 func (w *livePauseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *livePauseWriter) Write(body []byte) (int, error) {
+	// Exactly two 3 MiB batches fit the first queue. Pause inside the
+	// first checkpoint delivery, after its storage pin was released.
+	if w.replaying != nil && bytes.Contains(body, []byte(`"line":"row=2000 `)) {
+		stream := http.NewResponseController(w.ResponseWriter)
+		if err := stream.SetWriteDeadline(time.Time{}); err != nil {
+			return 0, err
+		}
+		close(w.replaying)
+		w.replaying = nil
+		select {
+		case <-w.resumeReplay:
+		case <-w.ctx.Done():
+			return 0, w.ctx.Err()
+		}
+		if err := stream.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+			return 0, err
+		}
+	}
+	return w.ResponseWriter.Write(body)
+}
 
 func (w *livePauseWriter) SetWriteDeadline(deadline time.Time) error {
 	if err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline); err != nil {

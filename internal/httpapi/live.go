@@ -23,8 +23,9 @@ type LiveSubscription interface {
 }
 
 const (
-	liveBatchRows   = 4096
-	liveBufferBytes = 128 << 10
+	liveBatchRows = 4096
+	// A typical full drain fits in one write and flush even with SSE framing.
+	liveBufferBytes = 512 << 10
 	// A quoted JSON string can expand to six bytes per input byte. The
 	// envelope includes an RFC3339 timestamp with nanoseconds and offset.
 	liveRecordOverhead = len(`data: {"ts":"","line":""}`) + len(time.RFC3339Nano) + 2
@@ -85,6 +86,9 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		for {
 			n, err := sub.NextBatch(ctx, rows[:])
 			if err != nil {
+				if trace.IsEnabled() {
+					trace.Log(ctx, "tail.closed", err.Error())
+				}
 				return
 			}
 			for pending := rows[:n]; len(pending) != 0; {

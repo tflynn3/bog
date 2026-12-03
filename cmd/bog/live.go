@@ -20,6 +20,7 @@ func retainedLiveHandler(ctx context.Context, owner *retained) http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		return &retainedLive{owner: owner, queue: queue, next: queue.StartOrdinal()}, nil
+		start := queue.StartOrdinal()
+		return &retainedLive{owner: owner, queue: queue, next: start, through: start}, nil
 	})
 }

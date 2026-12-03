@@ -102,7 +102,9 @@ type WatchScanOptions struct {
 	// The cursor reads one line at a time, including for legacy block formats.
 	LineRead func()
 
-	allTimes bool
+	// LiveStats observes decoded row bytes and successful line reads.
+	LiveStats *LiveScanStats
+	allTimes  bool
 }
 
 // ScanWatchDeltaWithOptions visits the same pinned ranges as ScanWatchDelta,
@@ -137,14 +139,18 @@ func (r *Reader) scanWatchOrdinals(ctx context.Context, q Query, from, through u
 	}
 	defer func() { scratch.block.Work = nil }()
 	return r.withScanGeneration(func(g *generation) error {
-		for i := range g.segments {
+		segments := g.segments
+		if options.allTimes {
+			segments = g.liveOrdinalSegments(from, through)
+		}
+		for i := range segments {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if err := work.Charge(1); err != nil {
 				return err
 			}
-			s := &g.segments[i]
+			s := &segments[i]
 			if s.last < from || s.first >= through || !options.allTimes && (s.hi.Before(q.Start) || !s.lo.Before(q.End)) {
 				continue
 			}
@@ -196,6 +202,9 @@ func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, 
 			if err != nil {
 				return segmentError(s.name, err)
 			}
+			if options.LiveStats != nil {
+				options.LiveStats.DecodedBytes += uint64(row.LineBytes)
+			}
 			if !options.allTimes && !row.Time.Before(q.End) {
 				return nil
 			}
@@ -214,6 +223,9 @@ func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, 
 			raw, err := watchReadLine(&cur, row, &scratch.line, work)
 			if err != nil {
 				return err
+			}
+			if options.LiveStats != nil {
+				options.LiveStats.CopiedBytes += uint64(row.LineBytes)
 			}
 			if options.LineRead != nil {
 				options.LineRead()

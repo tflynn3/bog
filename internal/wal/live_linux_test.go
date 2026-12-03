@@ -137,38 +137,48 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	}
 }
 
-func TestLiveRearmDuringPublication(t *testing.T) {
+func TestLiveReplayGapsPreserveQueuedAndConcurrentCommits(t *testing.T) {
 	l := openLiveTestLog(t, t.TempDir())
 	s, err := l.SubscribeLiveWithReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
-	payload, rows := testBatch(t, strings.Repeat("a", 3<<20))
-	for range 3 {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	largePayload, largeRows := testBatch(t, strings.Repeat("a", 3<<20))
+	appendRows := func(payload []byte, rows []store.Row) {
+		t.Helper()
 		if err := l.Append(payload, rows); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.Rearm(t.Context(), 0); err == nil {
-		t.Fatal("rearmed before draining the queued prefix")
+	for range 3 { // Ordinals 0 and 1 are queued. Ordinal 2 overflows.
+		appendRows(largePayload, largeRows)
 	}
-	expectLiveRows(t, s, []store.Row{rows[0], rows[0]})
-	if _, err := nextLiveRow(t.Context(), s); !errors.Is(err, ErrLiveOverflow) {
-		t.Fatalf("after draining queued prefix: %v", err)
+	var dst [4]store.Row
+	check := func(from, end uint64, want ...store.Row) {
+		t.Helper()
+		clear(dst[:])
+		n, through, err := s.NextReplayBatch(ctx, from, dst[:])
+		if err != nil || through != end || !slices.Equal(dst[:n], want) {
+			t.Fatalf("from %d: got %d rows, end %d, error %v; want %d rows, end %d", from, n, through, err, len(want), end)
+		}
 	}
-	newPayload, newRows := testBatch(t, "commit before rearm")
-	if err := l.Append(newPayload, newRows); err != nil {
-		t.Fatal(err)
+	check(0, 0, largeRows...)
+	check(1, 0, largeRows...)
+
+	// There is now space for a small row even while ordinal 2 is missing.
+	p, r := testBatch(t, "queued across the gap")
+	appendRows(p, r)
+	check(2, 3)
+	check(3, 0, r...)
+	// The next undeliverable row starts a separate gap.
+	for range 3 {
+		appendRows(largePayload, largeRows)
 	}
-	if _, err := s.Rearm(t.Context(), 3); err == nil {
-		t.Fatal("rearmed after skipping a missing ordinal")
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := s.Rearm(ctx, 2); !errors.Is(err, context.Canceled) {
-		t.Fatalf("rearm with canceled context: %v", err)
-	}
+	check(4, 0, largeRows...)
+	check(5, 0, largeRows...)
 
 	entered, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
@@ -179,54 +189,41 @@ func TestLiveRearmDuringPublication(t *testing.T) {
 		<-release
 		return syncDir()
 	}
-	p, r := testBatch(t, "commit racing with rearm")
 	done := make(chan error, 1)
 	go func() { done <- l.Append(p, r) }()
 	waitCaptureTest(t, entered)
-	// The append reached its durability fence, but the subscriber still
-	// rearms at the last published ordinal and must receive this commit.
-	end, err := s.Rearm(t.Context(), 2)
-	if end != 4 || err != nil {
-		t.Fatalf("rearmed at %d, err %v, want 4", end, err)
-	}
+	// The group at the durability fence does not belong to the gap.
+	check(6, 7)
 	resume()
 	if err := waitCaptureTest(t, done); err != nil {
 		t.Fatal(err)
 	}
-	pin, err := s.CaptureReplayWAL(t.Context(), 2)
+	check(7, 0, r...)
+
+	pin, err := s.CaptureReplayWAL(ctx, 2)
 	if err != nil || pin == nil {
 		t.Fatalf("pin replay WAL: %v", err)
 	}
+	var scratch LiveReplayScratch
 	var replay []store.Row
-	err = pin.ScanAppendOrdinals(t.Context(), 2, end, func(_ uint64, row store.Row) (bool, error) {
-		replay = append(replay, row)
-		return true, nil
-	})
-	if err := errors.Join(err, pin.Release()); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(replay, []store.Row{rows[0], newRows[0]}) {
-		t.Fatal("the pinned gap did not contain both missed rows in order")
-	}
-	// The queue can overflow again while the first gap is being replayed.
-	// Its retained prefix begins exactly where the first replay stopped.
-	l.syncDir = syncDir
-	for range 3 {
-		if err := l.Append(payload, rows); err != nil {
-			t.Fatal(err)
+	for _, from := range []uint64{2, 6} {
+		if err := scratch.Scan(ctx, pin, from, from+1, func(_ uint64, row store.Row) (bool, error) {
+			replay = append(replay, row)
+			return true, nil
+		}); err != nil {
+			t.Error(err)
 		}
 	}
-	expectLiveRows(t, s, []store.Row{r[0], rows[0], rows[0]})
-	if _, err := nextLiveRow(t.Context(), s); !errors.Is(err, ErrLiveOverflow) {
-		t.Fatalf("second overflow: %v", err)
+	if err := pin.Release(); err != nil {
+		t.Fatal(err)
 	}
-	nextEnd, err := s.Rearm(t.Context(), end+3)
-	if nextEnd != end+4 || err != nil {
-		t.Fatalf("second rearm at %d, err %v, want %d", nextEnd, err, end+4)
+	if !slices.Equal(replay, []store.Row{largeRows[0], largeRows[0]}) {
+		t.Fatal("the capture did not contain both missed rows")
 	}
+
 	s.Close()
-	if _, err := s.Rearm(t.Context(), nextEnd); !errors.Is(err, io.EOF) {
-		t.Fatalf("closed subscriber rearm: %v", err)
+	if _, _, err := s.NextReplayBatch(ctx, 8, dst[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("closed subscriber: %v", err)
 	}
 }
 
@@ -416,5 +413,52 @@ func TestLiveBatchChargesBackingUntilNextDrain(t *testing.T) {
 	}
 	if n, err := draining.NextBatch(ctx, dst); err != nil || n != 1 || dst[0] != rows[0] {
 		t.Fatalf("fast subscriber lost its final row: %d, %v", n, err)
+	}
+}
+
+func TestLiveReplayRestartsWithinVerifiedFrame(t *testing.T) {
+	l := openLiveTestLog(t, t.TempDir())
+	a, ar := testBatch(t, "ignored prefix")
+	b, br := testBatch(t, "escaped \" 雪\r\n")
+	c, cr := testBatch(t, "after blank lines")
+	d, dr := testBatch(t, "next frame")
+	payload := []byte(strings.Join([]string{string(a), "", " \t", string(b), "", string(c), "", ""}, "\n"))
+	if err := l.Append(payload, []store.Row{ar[0], br[0], cr[0]}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(d, dr); err != nil {
+		t.Fatal(err)
+	}
+	var scratch LiveReplayScratch
+	read := func(from, through uint64, maxRows int) []store.Row {
+		t.Helper()
+		pin, err := l.Capture(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []store.Row
+		err = scratch.Scan(t.Context(), pin, from, through, func(ordinal uint64, row store.Row) (bool, error) {
+			if ordinal != from+uint64(len(got)) {
+				return false, errors.New("live replay skipped an ordinal")
+			}
+			if len(got) == maxRows {
+				return false, nil
+			}
+			got = append(got, row)
+			return true, nil
+		})
+		if err := errors.Join(err, pin.Release()); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := read(1, 4, 1); !slices.Equal(got, br) || scratch.next != 2 {
+		t.Fatalf("first range returned %v and advanced to %d", got, scratch.next)
+	}
+	if got := read(2, 4, 0); len(got) != 0 || scratch.next != 2 {
+		t.Fatalf("refused delivery returned %v and advanced to %d", got, scratch.next)
+	}
+	if got := read(2, 4, 2); !slices.Equal(got, []store.Row{cr[0], dr[0]}) || scratch.next != 4 {
+		t.Fatalf("resumed range returned %v and advanced to %d", got, scratch.next)
 	}
 }

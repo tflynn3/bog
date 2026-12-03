@@ -273,11 +273,18 @@ func (r *watchFrameReader) scan(ctx context.Context, f Frame, from, through uint
 }
 
 func watchFrameRows(ctx context.Context, data []byte, lo, hi uint64) ([]byte, error) {
-	start := 0
+	start, end, err := watchFrameRowBounds(ctx, data, lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	return data[start:end], nil
+}
+
+func watchFrameRowBounds(ctx context.Context, data []byte, lo, hi uint64) (start, end int, err error) {
 	var ordinal uint64
 	for off := 0; off < len(data); {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return 0, 0, err
 		}
 		line, rest, _ := bytes.Cut(data[off:], []byte{'\n'})
 		if len(bytes.TrimSpace(line)) != 0 {
@@ -286,10 +293,10 @@ func watchFrameRows(ctx context.Context, data []byte, lo, hi uint64) ([]byte, er
 			}
 			ordinal++
 			if ordinal == hi {
-				return data[start : len(data)-len(rest)], nil
+				return start, len(data) - len(rest), nil
 			}
 		}
 		off = len(data) - len(rest)
 	}
-	return nil, errors.New("WAL Watch frame ordinal mismatch")
+	return 0, 0, errors.New("WAL Watch frame ordinal mismatch")
 }

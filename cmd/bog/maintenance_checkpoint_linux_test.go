@@ -155,10 +155,10 @@ func TestUnorderedActiveCheckpointBytes(t *testing.T) {
 		elapsed time.Duration
 		want    int64
 	}{
-		{"modest backlog", 5 << 20, maintenanceActiveInterval, 5 << 20},
-		{"bounded advance", 24 << 20, maintenanceActiveInterval, checkpointBytes},
+		{"modest backlog", 5 << 20, maintenanceActiveInterval, unorderedCheckpointBytes},
+		{"bounded advance", 24 << 20, maintenanceActiveInterval, unorderedCheckpointBytes},
 		{"paced between advances", 24 << 20, maintenanceActiveInterval - time.Nanosecond, 0},
-		{"avoid rereading a large suffix", maintenanceActiveSuffixLimit + checkpointBytes + 1, time.Second, 0},
+		{"advance enough to bound reread", maintenanceUnorderedSuffixLimit + checkpointBytes + 1, time.Second, checkpointBytes + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := activeCheckpointBytes(tc.suffix, tc.suffix, 100, tc.elapsed, 0, true); got != tc.want {
@@ -182,16 +182,73 @@ func TestUnorderedTailCheckpointsDuringIngest(t *testing.T) {
 	defer preparing.Close()
 	var idle idleObservation
 	job := s.nextCompaction(ctx, false, &idle)
-	if job.cutoff != 5 {
-		t.Fatalf("checkpoint cutoff = %d, want all five committed frames", job.cutoff)
+	if job.cutoff != 3 {
+		t.Fatalf("checkpoint cutoff = %d, want the first three committed frames", job.cutoff)
 	}
 	rows := []store.Row{{TS: eventEpoch, Line: "newly committed"}}
 	requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
 	requireCheckpointOK(t, s.compact(ctx, job))
 	authority, err := s.wal.ReadAuthority()
 	requireCheckpointOK(t, err)
-	if authority.NextOrdinal != 5 || authority.CommittedOrdinal != 6 {
-		t.Fatalf("authority = %+v, want five checkpointed rows and one committed suffix row", authority)
+	if authority.NextOrdinal != job.cutoff || authority.CommittedOrdinal != 6 {
+		t.Fatalf("authority = %+v, want three checkpointed rows and all six committed rows", authority)
+	}
+}
+
+func TestAutomaticCheckpointReusesTailDuringRefill(t *testing.T) {
+	ctx := t.Context()
+	dir := privateDataDir(t)
+	s, err := openRetained(dir)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() {
+		if s != nil {
+			requireCheckpointOK(t, s.close(context.Background()))
+		}
+	})
+	appendRow := func(ts time.Time, line string) {
+		t.Helper()
+		rows := []store.Row{{TS: ts, Line: line}}
+		requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+	}
+	appendRow(eventEpoch, "seed")
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 1}))
+	requireCheckpointOK(t, s.reclaim(ctx))
+	before, err := s.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
+	line := strings.Repeat("x", (1<<20)-128)
+	for i := range 5 {
+		appendRow(eventEpoch.Add(-time.Duration(i+1)*time.Second), line)
+	}
+	preparing := s.wal.TrackIngestPreparation()
+	defer preparing.Close()
+	var idle idleObservation
+	job := s.nextCompaction(ctx, false, &idle)
+	if !job.active || job.cutoff != 5 {
+		t.Fatalf("automatic cutoff = %+v, want four batches packed and one frame left for reuse", job)
+	}
+	appendRow(eventEpoch, "committed during refill")
+	requireCheckpointOK(t, s.compact(ctx, job))
+	after, err := s.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
+	if after.Tail != before.Tail || after.TailBase != before.TailBase || after.NextOrdinal != job.cutoff || after.CommittedOrdinal != 7 {
+		t.Fatalf("active authority: %+v", after)
+	}
+	requireCheckpointOK(t, s.reclaim(ctx))
+	requireCheckpointOK(t, s.close(ctx))
+	s = nil
+	reopened, err := openRetained(dir)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, reopened.close(context.Background())) }()
+	recovered, err := reopened.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
+	if recovered != after {
+		t.Fatalf("recovery changed committed authority: before=%+v after=%+v", after, recovered)
+	}
+	requireCheckpointOK(t, reopened.compact(ctx, compactionJob{cutoff: 7}))
+	final, err := reopened.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
+	if final.Tail == after.Tail || final.NextOrdinal != 7 || final.TailBase != final.CommittedEnd {
+		t.Fatalf("final checkpoint did not retire the tail: %+v", final)
 	}
 }
 

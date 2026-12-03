@@ -227,6 +227,13 @@ func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size
 	if err != nil {
 		return nil, err
 	}
+	return e.encodePlannedVersion(ctx, rows, size, lo, hi, version, dictionary, &e.plan)
+}
+
+func (e *packedEncoder) encodePlannedVersion(ctx context.Context, rows []BlockRow, size int, lo, hi time.Time, version uint32,
+	dictionary typedTemplateSelection, plan *typedBlockPlan,
+) ([]byte, error) {
+	archive := version == archiveBlockVersion
 	dict, err := dictionary.encode(archive)
 	if err != nil {
 		return nil, err
@@ -244,7 +251,7 @@ func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size
 	binary.LittleEndian.PutUint32(dst[44:48], uint32(size))
 	binary.LittleEndian.PutUint16(dst[48:50], uint16(len(dst)-packedPrefix))
 	binary.LittleEndian.PutUint16(dst[50:52], uint16(len(dict)))
-	dst, err = e.encodeRestarts(ctx, dst, rows, size, dictionary, archive, size >= packedPipelineBytes && runtime.GOMAXPROCS(0) >= 4)
+	dst, err = e.encodeRestarts(ctx, dst, rows, size, dictionary, plan, archive, size >= packedPipelineBytes && runtime.GOMAXPROCS(0) >= 4)
 	if err != nil || dst == nil {
 		return nil, err
 	}
@@ -253,7 +260,7 @@ func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size
 }
 
 func (e *packedEncoder) encodeRestarts(ctx context.Context, dst []byte, rows []BlockRow, size int,
-	dictionary typedTemplateSelection, archive, pipeline bool,
+	dictionary typedTemplateSelection, plan *typedBlockPlan, archive, pipeline bool,
 ) ([]byte, error) {
 	var input chan []byte
 	var output chan []byte
@@ -289,14 +296,14 @@ func (e *packedEncoder) encodeRestarts(ctx context.Context, dst []byte, rows []B
 		if plain == nil {
 			plain = make([]byte, 0, packedRestartBytes)
 		}
-		chunk, count := e.writer.encode(rows[at:], at, &e.plan, dictionary, plain, target, archive)
+		chunk, count := e.writer.encode(rows[at:], at, plan, dictionary, plain, target, archive)
 		if len(chunk) > packedRestartBytes && dictionary.grouped {
 			// Scale the estimate to the observed density, then guarantee
 			// progress with the worst-case budget if the trial still fails.
 			target = max(packedRestartBytes, target*packedRestartBytes/len(chunk)*9/10)
-			chunk, count = e.writer.encode(rows[at:], at, &e.plan, dictionary, chunk[:0], target, archive)
+			chunk, count = e.writer.encode(rows[at:], at, plan, dictionary, chunk[:0], target, archive)
 			if len(chunk) > packedRestartBytes {
-				chunk, count = e.writer.encode(rows[at:], at, &e.plan, dictionary, chunk[:0], packedRestartBytes, archive)
+				chunk, count = e.writer.encode(rows[at:], at, plan, dictionary, chunk[:0], packedRestartBytes, archive)
 			}
 		}
 		e.pages[page] = chunk[:0]

@@ -46,7 +46,6 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 	if !s.EventIndexReady() {
 		return syscall.ENOSPC
 	}
-	deadline := time.Now().Add(time.Second)
 	var retry *time.Timer
 	var wait *trace.Region
 	defer func() {
@@ -55,6 +54,7 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 			wait.End()
 		}
 	}()
+	var deadline time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -81,7 +81,15 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 		// wait briefly for checkpoint selection to free tail capacity.
 		s.signalMaintenance()
 		if retry == nil {
-			retry = time.NewTimer(time.Until(deadline))
+			waitForCapacity := time.Second
+			if s.policy.archives {
+				// A large archive build can be in flight when the WAL
+				// reaches its hard cap. The admitted handler keeps its
+				// existing byte reservation while waiting for selection.
+				waitForCapacity = 4 * time.Second
+			}
+			deadline = time.Now().Add(waitForCapacity)
+			retry = time.NewTimer(waitForCapacity)
 			wait = trace.StartRegion(ctx, "checkpoint.capacity-wait")
 		}
 		select {

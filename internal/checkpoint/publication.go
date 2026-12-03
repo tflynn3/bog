@@ -68,6 +68,7 @@ type publication struct {
 	dictionary               bool
 	packed                   bool
 	archivePacking           bool
+	pipelineArchivePacking   bool
 	selectionValidatesBlocks bool
 
 	segmentDirSync  func() error

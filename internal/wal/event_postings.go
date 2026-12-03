@@ -30,6 +30,29 @@ var eventPostingBuffers = sync.Pool{
 
 type eventPostingBuffer [walEventPostingSize * maxPreparedPostings]byte
 
+// Typical frames have only a few mapped rows. Keep a smaller backing for
+// their encoded postings while a full group is waiting for durable selection.
+type smallEventPostingBuffer [32 << 10]byte
+
+var smallEventPostingBuffers = sync.Pool{
+	New: func() any { return new(smallEventPostingBuffer) },
+}
+
+func takePreparedPostings(size int) []byte {
+	if size <= len(smallEventPostingBuffer{}) {
+		return smallEventPostingBuffers.Get().(*smallEventPostingBuffer)[:size]
+	}
+	return eventPostingBuffers.Get().(*eventPostingBuffer)[:size]
+}
+
+func putPreparedPostings(data []byte) {
+	if cap(data) == len(smallEventPostingBuffer{}) {
+		smallEventPostingBuffers.Put((*smallEventPostingBuffer)(data[:cap(data)]))
+	} else {
+		eventPostingBuffers.Put((*eventPostingBuffer)(data[:cap(data)]))
+	}
+}
+
 var preparedPostingScratch = sync.Pool{
 	New: func() any { return new([maxPreparedPostings + ingest.MaxEventPostings]ingest.Posting) },
 }

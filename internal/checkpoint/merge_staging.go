@@ -53,10 +53,14 @@ func (a *publicationAttempt) writeNew(name string, b []byte) error {
 }
 
 func (a *publicationAttempt) stageBlock(rows []BlockRow) error {
+	return a.stagePlannedBlock(rows, nil)
+}
+
+func (a *publicationAttempt) stagePlannedBlock(rows []BlockRow, packing *archiveBlockPacking) error {
 	if len(a.files) >= MaxSegments {
 		return fmt.Errorf("%w: too many staged segments", ErrIntegrity)
 	}
-	file, err := a.writeBlock(rows, false)
+	file, err := a.writeBlock(rows, false, packing)
 	if err != nil {
 		return err
 	}
@@ -78,7 +82,7 @@ func (a *publicationAttempt) replaceBlock(slot int, rows []BlockRow) error {
 	// Until retirement is durable, both reservations belong to the attempt.
 	// An error aborts the build before intent; cleanup can discard either
 	// name without consulting a slot table or replaying the replacement.
-	file, err := a.writeBlock(rows, true)
+	file, err := a.writeBlock(rows, true, nil)
 	if err != nil {
 		return err
 	}
@@ -102,7 +106,7 @@ func (a *publicationAttempt) replaceBlock(slot int, rows []BlockRow) error {
 	return nil
 }
 
-func (a *publicationAttempt) writeBlock(rows []BlockRow, replacing bool) (stagedBlock, error) {
+func (a *publicationAttempt) writeBlock(rows []BlockRow, replacing bool, packing *archiveBlockPacking) (stagedBlock, error) {
 	size, lo, hi, err := blockBounds(rows)
 	if err != nil {
 		return stagedBlock{}, err
@@ -113,7 +117,11 @@ func (a *publicationAttempt) writeBlock(rows []BlockRow, replacing bool) (staged
 		if a.pub.archivePacking {
 			version = archiveBlockVersion
 		}
-		data, err = a.packed.encodeVersion(a.ctx, rows, size, lo, hi, version)
+		if packing == nil {
+			data, err = a.packed.encodeVersion(a.ctx, rows, size, lo, hi, version)
+		} else {
+			data, err = a.packed.encodePlannedVersion(a.ctx, rows, size, lo, hi, version, packing.dictionary, &packing.plan)
+		}
 		if err != nil {
 			return stagedBlock{}, err
 		}

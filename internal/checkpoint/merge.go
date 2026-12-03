@@ -27,8 +27,20 @@ type segmentBuilder struct {
 	replacedCount int
 }
 
-func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(func(uint64, []store.Row) error) error) error {
+func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(func(uint64, []store.Row) error) error) (err error) {
 	builder := segmentBuilder{attempt: a, old: m.Segments, oldOrdinal: m.NextOrdinal, archives: m.Version == 3}
+	var pipeline *archiveBlockPipeline
+	if builder.archives && a.pub.pipelineArchivePacking {
+		pipeline = &archiveBlockPipeline{builder: &builder, packing: new(archiveBlockPacking)}
+		defer func() {
+			// A scan error may leave one block in the staging worker.
+			// Join it before the publication attempt closes or rolls back.
+			_, _, stageErr := pipeline.join()
+			if stageErr != nil {
+				err = errors.Join(err, stageErr)
+			}
+		}()
+	}
 	var run []BlockRow
 	var payload int
 	target := blockPayload
@@ -39,7 +51,13 @@ func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(
 		if len(run) == 0 {
 			return nil
 		}
-		if err := builder.flush(run, payload); err != nil {
+		if pipeline != nil {
+			next, err := pipeline.submit(run)
+			if err != nil {
+				return err
+			}
+			run = next
+		} else if err := builder.flush(run, payload); err != nil {
 			return err
 		}
 		// Reuse the row slots and drop the frame strings they referenced.
@@ -80,20 +98,89 @@ func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(
 	if err := flush(); err != nil {
 		return err
 	}
+	if pipeline != nil {
+		if _, _, err := pipeline.join(); err != nil {
+			return err
+		}
+	}
 	m.Segments = builder.manifestSegments()
 	return nil
 }
 
+type archiveBlockPacking struct {
+	plan       typedBlockPlan
+	dictionary typedTemplateSelection
+}
+
+type archiveBlockResult struct {
+	rows    []BlockRow
+	packing *archiveBlockPacking
+	err     error
+}
+
+// The producer plans the next block while one worker packs and stages its
+// predecessor. Only the worker uses the publication's codec and file ledger.
+// The handoff bounds decoded input and template scratch to two blocks and
+// preserves manifest order.
+type archiveBlockPipeline struct {
+	builder *segmentBuilder
+	packing *archiveBlockPacking
+	pending chan archiveBlockResult
+}
+
+func (p *archiveBlockPipeline) submit(rows []BlockRow) ([]BlockRow, error) {
+	ctx := p.builder.attempt.ctx
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(rows, compareMergeRows)
+	packing := p.packing
+	packing.plan.reset()
+	packing.dictionary = typedTemplateSelection{}
+	if len(rows) >= 16 {
+		dictionary, err := selectTypedTemplates(ctx, rows, true, true, &packing.plan)
+		if err != nil {
+			return nil, err
+		}
+		packing.dictionary = dictionary
+	}
+	reuse, next, err := p.join()
+	if err != nil {
+		return nil, err
+	}
+	if next == nil {
+		next = new(archiveBlockPacking)
+	}
+	p.packing = next
+	done := make(chan archiveBlockResult, 1)
+	p.pending = done
+	go func() {
+		var plan *archiveBlockPacking
+		if len(rows) >= 16 {
+			plan = packing
+		}
+		err := p.builder.writeArchive(rows, plan)
+		done <- archiveBlockResult{rows: rows, packing: packing, err: err}
+	}()
+	return reuse, nil
+}
+
+func (p *archiveBlockPipeline) join() ([]BlockRow, *archiveBlockPacking, error) {
+	if p.pending == nil {
+		return nil, nil, nil
+	}
+	result := <-p.pending
+	p.pending = nil
+	return result.rows, result.packing, result.err
+}
+
 func (b *segmentBuilder) flush(run []BlockRow, payload int) error {
 	if b.archives {
-		if len(b.old)+len(b.attempt.files) >= MaxArchiveSegments {
-			return fmt.Errorf("%w: archive catalog capacity", ErrExhausted)
-		}
-		if err := b.write(run); err != nil {
+		if err := b.attempt.ctx.Err(); err != nil {
 			return err
 		}
-		b.attempt.files[len(b.attempt.files)-1].archiveRows = uint32(len(run))
-		return nil
+		slices.SortFunc(run, compareMergeRows)
+		return b.writeArchive(run, nil)
 	}
 	if len(b.old)-b.replacedCount+len(b.attempt.files) < MaxSegments {
 		return b.write(run)
@@ -137,6 +224,17 @@ func (b *segmentBuilder) flush(run []BlockRow, payload int) error {
 		return b.fillSlack(run, payload)
 	}
 	return err
+}
+
+func (b *segmentBuilder) writeArchive(rows []BlockRow, packing *archiveBlockPacking) error {
+	if len(b.old)+len(b.attempt.files) >= MaxArchiveSegments {
+		return fmt.Errorf("%w: archive catalog capacity", ErrExhausted)
+	}
+	if err := b.attempt.stagePlannedBlock(rows, packing); err != nil {
+		return err
+	}
+	b.attempt.files[len(b.attempt.files)-1].archiveRows = uint32(len(rows))
+	return nil
 }
 
 func (b *segmentBuilder) wholeInputsThatFit(window []int, room int) int {

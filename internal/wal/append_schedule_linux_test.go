@@ -251,9 +251,9 @@ func TestGroupDigestUsesSelectedSuffix(t *testing.T) {
 	}
 }
 
-func TestBulkGroupsPublishAtSeparateBoundaries(t *testing.T) {
+func TestBulkGroupByteLimitPublishesWholeFrames(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
-	payload, _ := testBatch(t, strings.Repeat("x", 64<<10))
+	payload, _ := testBatch(t, strings.Repeat("x", maxGroupBytes/(maxGroup/2)-(8<<10)))
 	batch, err := store.DecodeValidatedBatch(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -286,11 +286,36 @@ func TestBulkGroupsPublishAtSeparateBoundaries(t *testing.T) {
 			t.Fatalf("batch %d failed: %v", i, err)
 		}
 	}
-	if want := []uint64{0, maxBulkGroup}; !slices.Equal(boundaries, want) {
+	if want := []uint64{0, maxGroup / 2}; !slices.Equal(boundaries, want) {
 		t.Fatalf("committed boundaries before sync = %v, want %v", boundaries, want)
 	}
 	if current := mustCapture(t, l); current.NextOrdinal() != maxGroup || current.FrameCount() != maxGroup {
 		t.Fatal("bulk groups did not publish every frame")
+	}
+}
+
+func TestBulkGroupUsesWireAndDecodedLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wire, live int
+		want       int
+	}{
+		{"ordinary buffered writers", 148 << 10, 192 << 10, maxGroup},
+		{"large wire frames", maxGroupBytes / 4, 0, 4},
+		{"dense decoded frames", 2 << 20, maxLiveQueueBytes / 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &appendRequest{preparedBatch: preparedBatch{
+				frame: Frame{End: int64(tc.wire)}, liveBytes: tc.live,
+			}}
+			queue := make([]*appendRequest, maxGroup+1)
+			for i := range queue {
+				queue[i] = req
+			}
+			if got := appendGroupCount(queue); got != tc.want {
+				t.Fatalf("group size = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -391,6 +416,27 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestBulkGroupDispatchesWithoutWaitingForSlowPeers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+		l := &Log{queue: make([]*appendRequest, maxGroup/2), preparing: maxGroup / 2, appendPeak: maxGroup}
+		for i := range l.queue {
+			l.queue[i] = req
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		var timer *time.Timer
+		start := time.Now()
+		l.coalesce(&timer)
+		if elapsed := time.Since(start); elapsed != refillGrace {
+			t.Fatalf("dispatch took %v with %d ready batches, want %v", elapsed, len(l.queue), refillGrace)
+		}
+		if l.appendPeak != maxGroup {
+			t.Fatalf("slow peers changed the refill estimate to %d", l.appendPeak)
+		}
+	})
 }
 
 func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {

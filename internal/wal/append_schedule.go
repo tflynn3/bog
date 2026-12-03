@@ -12,8 +12,8 @@ import (
 
 const (
 	maxGroup       = 32
-	maxBulkGroup   = 16
 	bulkFrameBytes = 64 << 10
+	maxGroupBytes  = 8 << 20
 	groupWindow    = 400 * time.Microsecond
 	refillGrace    = 750 * time.Microsecond
 	refillWindow   = 6 * time.Millisecond
@@ -108,7 +108,12 @@ func (l *Log) beginPreparation(preparation *IngestPreparation, frameBytes int64)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.initCond()
-	limit := appendGroupLimit(frameBytes)
+	limit := maxGroup
+	if frameBytes > maxGroupBytes/maxGroup {
+		// Large requests can fill a byte-limited group with fewer peers.
+		// Retain the smaller preparation bound for their posting scratch.
+		limit /= 2
+	}
 	for l.preparing+len(l.queue) >= limit && l.admissionError() == nil {
 		l.cond.Wait()
 	}
@@ -190,7 +195,7 @@ func (l *Log) run() {
 		l.ioMu.Lock()
 		wait.End()
 		l.mu.Lock()
-		count := min(appendGroupLimit(l.queue[0].frame.End), len(l.queue))
+		count := appendGroupCount(l.queue)
 		group := l.queue[:count:count]
 		l.queue = l.queue[count:]
 		if len(l.queue) == 0 {
@@ -248,17 +253,23 @@ func (l *Log) run() {
 // grace period within the same absolute deadline.
 // The caller holds mu without taking ioMu.
 func (l *Log) coalesce(timer **time.Timer) (digest groupDigest) {
-	groupLimit := appendGroupLimit(l.queue[0].frame.End)
-	goal := min(l.appendPeak, groupLimit)
-	if !l.shouldCoalesce(goal, groupLimit) {
+	goal := min(l.appendPeak, maxGroup)
+	if !l.shouldCoalesce(goal) {
 		return digest
 	}
 	if l.groupWake == nil {
 		l.groupWake = make(chan struct{}, 1)
 	}
 	grace, window := groupWindow, groupWindow
-	if goal >= 4 && groupLimit == maxBulkGroup {
+	dispatchReady := maxGroup
+	if goal >= 4 && l.queue[0].frame.End >= bulkFrameBytes {
 		grace, window = refillGrace, refillWindow
+		if goal > maxGroup/2 {
+			// Let a full group form during the short grace. Once at
+			// least half the writer slots are ready, commit that work
+			// instead of waiting the longer window for stragglers.
+			dispatchReady = maxGroup / 2
+		}
 		if l.suffix != nil {
 			// The published digest is immutable. A checkpoint may replace
 			// it while the mutex is released; appendGroup checks its identity.
@@ -276,8 +287,11 @@ func (l *Log) coalesce(timer **time.Timer) (digest groupDigest) {
 	defer (*timer).Stop()
 	observed := l.admittedAppends()
 	refill := false
-	for l.shouldCoalesce(max(goal, l.appendPeak), groupLimit) {
+	for l.shouldCoalesce(max(goal, l.appendPeak)) {
 		admitted := l.admittedAppends()
+		if refill && len(l.queue) >= dispatchReady {
+			return digest
+		}
 		if refill && admitted == len(l.queue) {
 			l.observeMissedRefill(admitted)
 			return digest
@@ -296,6 +310,8 @@ func (l *Log) coalesce(timer **time.Timer) (digest groupDigest) {
 			switch {
 			case remaining <= 0:
 				l.observeMissedRefill(admitted)
+				return digest
+			case len(l.queue) >= dispatchReady:
 				return digest
 			case admitted > len(l.queue):
 				refill = true
@@ -320,13 +336,19 @@ func (r *appendRequest) prepareIndexes() error {
 	return r.buildIndexes()
 }
 
-// Limit each large write and leave the other admitted appends eligible to
-// prepare during sync. Small batches can share the wider group.
-func appendGroupLimit(frameBytes int64) int {
-	if frameBytes >= bulkFrameBytes {
-		return maxBulkGroup
+// Bound a commit by both frames and bytes. This lets ordinary 32-writer
+// traffic share one durability barrier while limiting write and rollback
+// work. The decoded charge lets a fresh live queue hold a full group.
+func appendGroupCount(queue []*appendRequest) int {
+	var bytes int64
+	limit := min(len(queue), maxGroup)
+	for i, req := range queue[:limit] {
+		bytes += max(req.frame.End, int64(req.liveBytes))
+		if bytes > maxGroupBytes && i != 0 {
+			return i
+		}
 	}
-	return maxGroup
+	return limit
 }
 
 // AppendPending reports admitted body reads, preparation, or publication.
@@ -348,8 +370,8 @@ func (l *Log) observeMissedRefill(admitted int) {
 	}
 }
 
-func (l *Log) shouldCoalesce(goal, limit int) bool {
-	return l.admissionError() == nil && len(l.queue) < min(goal, limit)
+func (l *Log) shouldCoalesce(goal int) bool {
+	return l.admissionError() == nil && len(l.queue) < min(goal, maxGroup) && appendGroupCount(l.queue) == len(l.queue)
 }
 
 // wakeGroup is called with mu held. A full channel already carries a wakeup.

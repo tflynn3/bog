@@ -26,6 +26,7 @@ type compactionJob struct {
 var errCompactionUnavailable = errors.New("compaction unavailable")
 
 const maintenanceInterval = 50 * time.Millisecond
+const maintenanceIntakeInterval = 10 * time.Millisecond
 const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
 const maintenanceActiveInterval = 100 * time.Millisecond
@@ -33,6 +34,7 @@ const maintenanceActiveInterval = 100 * time.Millisecond
 // Small advances reread the remaining suffix. Bound each reread and charge
 // its estimated cost to the cooldown before the next advance.
 const maintenanceActiveSuffixLimit = 96 << 20
+const maintenanceUnorderedSuffixLimit = 160 << 20
 const maintenanceSuffixBytesPerSecond = 256 << 20
 
 // idleObservation belongs exclusively to the maintenance worker.
@@ -109,7 +111,11 @@ func (s *retained) startMaintenance(manual bool) {
 	go func() {
 		defer close(s.done)
 		var idle idleObservation
-		ticker := time.NewTicker(maintenanceInterval)
+		interval := maintenanceInterval
+		if !manual && s.policy.archives {
+			interval = maintenanceIntakeInterval
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for ctx.Err() == nil {
 			tick := false
@@ -205,9 +211,9 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	if job.active {
 		// A discarded attempt also spent time reading or staging the tail.
 		// Pace the next attempt while capacity still allows it.
-		idle.lastActive = time.Now()
+		idle.lastActive = started
 		readCost := time.Duration(job.suffixRead) * time.Second / maintenanceSuffixBytesPerSecond
-		idle.activeCooldown = max(2*idle.lastActive.Sub(started), readCost)
+		idle.activeCooldown = readCost
 		idle.activeReadEnd, idle.activeReadSize = job.observedEnd, job.suffixRead
 	}
 	s.mu.Lock()
@@ -280,6 +286,16 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		due = size > 0
 		if due {
 			cutoff = c.CheckpointOrdinal(covered, covered+size)
+			if cutoff == endOrdinal && s.manifest != ordinaryManifest &&
+				physical < wal.TailRebaseBytes && frames < wal.MaxLiveFrames*3/4 {
+				// Keep one captured frame for an active advance. This
+				// lets the owner reuse the inode for new commits while
+				// packing, and gives the idle pass a boundary to retire
+				// the physical prefix even if intake stops now.
+				if beforeHead := c.PreviousFrameOrdinal(); beforeHead > s.current.Boundary.NextOrdinal {
+					cutoff = beforeHead
+				}
+			}
 			// Charge the surviving captured extent after rounding the
 			// cutoff to a whole frame.
 			offset, ok := c.Cutoff(cutoff)
@@ -309,19 +325,22 @@ func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldo
 		return min(suffix, max(2<<20, suffix-wal.MaxTailBytes/2))
 	}
 	size := min(suffix, max(1<<20, min(2<<20, (suffix-2*checkpointBytes)/16)))
+	readLimit := int64(maintenanceActiveSuffixLimit)
 	if unordered {
-		// A paginated query can rescan the unordered suffix for every page
-		// it certifies. Move a larger bounded prefix into seekable history
-		// on each admitted advance, reducing the suffix reread as well.
-		size = min(suffix, checkpointBytes)
+		// Select short advances while writers refill an unordered tail.
+		// Larger chunks spend longer packing and building indexes before
+		// they can free any search work. Grow the chunk when the suffix
+		// left to verify would exceed its read budget.
+		readLimit = maintenanceUnorderedSuffixLimit
+		size = min(suffix, max(unorderedCheckpointBytes, suffix-readLimit))
 	}
-	if suffix-size > maintenanceActiveSuffixLimit {
+	if suffix-size > readLimit {
 		// Defer low-yield rereads once the backlog warrants packing a
 		// substantial range at rebase or when intake is idle.
 		return 0
 	}
-	// The cooldown depends on work already attempted. A moving estimate
-	// of the next suffix can grow faster than elapsed time during intake.
+	// Time spent packing and verifying counts toward the cooldown. A
+	// moving estimate of the next suffix can outpace elapsed intake.
 	if sinceLast < max(maintenanceActiveInterval, cooldown) {
 		return 0
 	}

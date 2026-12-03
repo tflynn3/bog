@@ -64,7 +64,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 		defer trace.StartRegion(ctx, "checkpoint.prepare-suffix").End()
 		return s.wal.PrepareCapturedReplacement(ctx, boundary, predecessor, view.tail, job.active)
 	}
-	overlap := boundary.CommittedEnd-cutoff >= 8<<20 && runtime.GOMAXPROCS(0) >= 4
+	overlap := (job.active || boundary.CommittedEnd-cutoff >= 8<<20) && runtime.GOMAXPROCS(0) >= 4
 	if overlap {
 		// Both workers read the same pinned recovery view and build private
 		// outputs. The tail can be verified while checkpoint blocks are packed.

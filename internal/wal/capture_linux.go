@@ -180,6 +180,16 @@ func (c *Capture) TailBytes() int64 {
 	return c.CommittedEnd() - max(int64(len(magic)), c.lease.file.base)
 }
 
+// PreviousFrameOrdinal is the boundary before the newest frame. An empty
+// capture has no such boundary and returns its current ordinal.
+func (c *Capture) PreviousFrameOrdinal() uint64 {
+	frames := c.lease.frames
+	if len(frames) == 0 {
+		return c.NextOrdinal()
+	}
+	return frames[len(frames)-1].FirstOrdinal
+}
+
 // ScanCheckpointPrefix validates a whole-frame range against this capture's
 // committed metadata. The digest covers the exact bytes passed to the decoder.
 // A caller must discard staged rows if any frame or the visitor fails.

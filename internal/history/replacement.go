@@ -494,7 +494,7 @@ func verifyAppendSegments(ctx context.Context, segments []segment, metas []check
 		return nil
 	}
 	first := make([]byte, bitmapSize)
-	if len(segments) < 8 || builder.nextOrdinal-base < 64<<10 || runtime.GOMAXPROCS(0) < 4 {
+	if len(segments) < 2 || builder.nextOrdinal-base < 16<<10 || runtime.GOMAXPROCS(0) < 4 {
 		return prepare(ctx, segments, metas, first)
 	}
 	workCtx, cancel := context.WithCancel(ctx)

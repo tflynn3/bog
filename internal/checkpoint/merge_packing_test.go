@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -33,7 +34,7 @@ func TestPackedRestartPipeline(t *testing.T) {
 			encoder := packedEncoder{z: z}
 			dictionary, err := selectTypedTemplates(t.Context(), rows, true, tc.archive, &encoder.plan)
 			requirePublicationOK(t, err)
-			want, err := encoder.encodeRestarts(t.Context(), nil, rows, size, dictionary, tc.archive, false)
+			want, err := encoder.encodeRestarts(t.Context(), nil, rows, size, dictionary, &encoder.plan, tc.archive, false)
 			requirePublicationOK(t, err)
 			if len(want) == 0 {
 				t.Fatal("fixture did not produce packed restarts")
@@ -43,20 +44,67 @@ func TestPackedRestartPipeline(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			polling := &packingPollContext{Context: ctx, cancel: cancel, cancelAt: 2}
-			if got, err := encoder.encodeRestarts(polling, nil, rows, size, dictionary, tc.archive, true); got != nil || !errors.Is(err, context.Canceled) {
+			if got, err := encoder.encodeRestarts(polling, nil, rows, size, dictionary, &encoder.plan, tc.archive, true); got != nil || !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled encode returned %d bytes with error %v", len(got), err)
 			}
-			got, err := encoder.encodeRestarts(t.Context(), nil, rows, len(want), dictionary, tc.archive, true)
+			got, err := encoder.encodeRestarts(t.Context(), nil, rows, len(want), dictionary, &encoder.plan, tc.archive, true)
 			requirePublicationOK(t, err)
 			if got != nil {
 				t.Fatal("packed output equal to the raw size did not fall back")
 			}
-			got, err = encoder.encodeRestarts(t.Context(), nil, rows, size, dictionary, tc.archive, true)
+			got, err = encoder.encodeRestarts(t.Context(), nil, rows, size, dictionary, &encoder.plan, tc.archive, true)
 			requirePublicationOK(t, err)
 			if !bytes.Equal(got, want) {
 				t.Fatal("pipelined restart bytes differ after cancellation and fallback")
 			}
 		})
+	}
+}
+
+func TestArchiveBlockPipeline(t *testing.T) {
+	t.Parallel()
+	rows := make([]store.Row, 48_000)
+	for i, row := range packedTestRows(len(rows)) {
+		rows[i] = row.Row
+	}
+	abort := errors.New("scan interrupted")
+	build := func(pipeline bool, scanErr error) ([]Segment, int) {
+		t.Helper()
+		dir := t.TempDir()
+		root, err := os.OpenRoot(dir)
+		requirePublicationOK(t, err)
+		defer func() { requirePublicationOK(t, root.Close()) }()
+		requirePublicationOK(t, root.Mkdir(stageDir, 0700))
+		pub := &publication{root: root, packed: true, archivePacking: true, pipelineArchivePacking: pipeline}
+		attempt := &publicationAttempt{ctx: t.Context(), pub: pub}
+		defer func() {
+			requirePublicationOK(t, attempt.finishStagedFiles(false))
+			if attempt.packed.z != nil {
+				requirePublicationOK(t, attempt.packed.z.Close())
+			}
+		}()
+		m := &Manifest{Version: 3}
+		next := uint64(len(rows))
+		err = attempt.buildSegments(m, &next, func(visit func(uint64, []store.Row) error) error {
+			if err := visit(0, rows); err != nil {
+				return err
+			}
+			return scanErr
+		})
+		if !errors.Is(err, scanErr) {
+			t.Fatalf("pipeline=%t build: got %v, want %v", pipeline, err, scanErr)
+		}
+		return m.Segments, len(attempt.files)
+	}
+	want, _ := build(false, nil)
+	got, _ := build(true, nil)
+	if len(want) < 3 || !slices.EqualFunc(got, want, func(a, b Segment) bool {
+		return a.SHA256 == b.SHA256 && a.ArchiveRows == b.ArchiveRows && a.rawSize() == b.rawSize()
+	}) {
+		t.Fatalf("pipeline produced %d segments differing from %d sequential segments", len(got), len(want))
+	}
+	if segments, staged := build(true, abort); len(segments) != 0 || staged != len(want)-1 {
+		t.Fatalf("aborted scan: published %d segments, joined %d staged blocks", len(segments), staged)
 	}
 }
 

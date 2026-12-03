@@ -397,13 +397,15 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 	pub.stage = &p.stage
 	pub.selectionValidatesBlocks = prepared
 	pub.dictionary, pub.packed, pub.archivePacking = p.dictionary, p.packed, p.archivePacking
+	parallelBuild := prepared && pub.packed && cutoff-point.CoveredOffset >= 32<<20 && runtime.GOMAXPROCS(0) >= 4
+	pub.pipelineArchivePacking = parallelBuild && pub.archivePacking
 	return pub.publishGeneration(ctx, m, &ordinal, func(visit func(uint64, []store.Row) error) error {
 		var consumed, remaining [32]byte
 		var err error
 		switch {
 		case !prepared:
 			consumed, remaining, err = scanView(ctx, view, point, cutoff, ordinal, visit)
-		case pub.packed && cutoff-point.CoveredOffset >= 32<<20 && runtime.GOMAXPROCS(0) >= 4:
+		case parallelBuild:
 			consumed, err = scanPreparedPrefix(ctx, scanPrefix, visit)
 		default:
 			consumed, err = scanPrefix(ctx, visit)

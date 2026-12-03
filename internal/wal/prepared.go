@@ -203,11 +203,10 @@ func (batch *preparedBatch) buildIndexes() error {
 			region.End()
 			return err
 		case len(postings) > 0:
-			buf := eventPostingBuffers.Get().(*eventPostingBuffer)
 			f.shortEventTimes = f.MaxTime.Sub(f.MinTime) <= time.Duration(^uint32(0))
-			encoded := buf[:len(postings)*int(f.eventPostingSize())]
+			encoded := takePreparedPostings(len(postings) * int(f.eventPostingSize()))
 			if err := encodePreparedEventPostings(encoded, f, postings); err != nil {
-				eventPostingBuffers.Put(buf)
+				putPreparedPostings(encoded)
 				region.End()
 				return err
 			}
@@ -256,7 +255,7 @@ func (b *preparedBatch) release() {
 	b.frame.search.release()
 	b.frame.requests.release()
 	if b.postings != nil {
-		eventPostingBuffers.Put((*eventPostingBuffer)(b.postings[:cap(b.postings)]))
+		putPreparedPostings(b.postings)
 	}
 	*b = preparedBatch{}
 }

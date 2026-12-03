@@ -93,6 +93,7 @@ func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxR
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		defer trace.StartRegion(ctx, "query.wal-verify").End()
 		return match.readVerified(input, data)
 	})
 	if err != nil {

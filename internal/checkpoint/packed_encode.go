@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math/bits"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,12 +15,14 @@ import (
 )
 
 const packedCandidateBytes = 128 << 10
+const packedPipelineBytes = 512 << 10
 
 type packedEncoder struct {
 	z       *zstd.Encoder
 	encoded []byte
 	writer  typedRestartWriter
 	plan    typedBlockPlan
+	pages   [2][]byte
 }
 
 type packedCandidate struct {
@@ -241,19 +244,53 @@ func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size
 	binary.LittleEndian.PutUint32(dst[44:48], uint32(size))
 	binary.LittleEndian.PutUint16(dst[48:50], uint16(len(dst)-packedPrefix))
 	binary.LittleEndian.PutUint16(dst[50:52], uint16(len(dict)))
-	var plain [packedRestartBytes]byte
+	dst, err = e.encodeRestarts(ctx, dst, rows, size, dictionary, archive, size >= packedPipelineBytes && runtime.GOMAXPROCS(0) >= 4)
+	if err != nil || dst == nil {
+		return nil, err
+	}
+	sealBlock(dst, version, len(rows), lo, hi)
+	return dst, nil
+}
+
+func (e *packedEncoder) encodeRestarts(ctx context.Context, dst []byte, rows []BlockRow, size int,
+	dictionary typedTemplateSelection, archive, pipeline bool,
+) ([]byte, error) {
+	var input chan []byte
+	var output chan []byte
+	if pipeline {
+		// The producer owns the restart writer and the worker owns the codec.
+		// Keep one restart in compression and build the next in the other buffer.
+		input, output = make(chan []byte), make(chan []byte, 1)
+		go func() {
+			defer close(output)
+			for chunk := range input {
+				output <- e.compress(chunk)
+			}
+		}()
+		defer func() {
+			close(input)
+			// Join even if a later restart fails or the block is abandoned.
+			for range output {
+			}
+		}()
+	}
+	page, pendingBytes, pendingRows := 0, 0, 0
 	for at := 0; at < len(rows); {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		target := packedRestartBytes
-		if grouped {
+		if dictionary.grouped {
 			// A bounded larger trial amortizes framing. Retry at the
 			// conservative limit if the encoded columns exceed 32 KiB.
 			target *= 4
 		}
-		chunk, count := e.writer.encode(rows[at:], at, &e.plan, dictionary, plain[:0], target, archive)
-		if len(chunk) > packedRestartBytes && grouped {
+		plain := e.pages[page][:0]
+		if plain == nil {
+			plain = make([]byte, 0, packedRestartBytes)
+		}
+		chunk, count := e.writer.encode(rows[at:], at, &e.plan, dictionary, plain, target, archive)
+		if len(chunk) > packedRestartBytes && dictionary.grouped {
 			// Scale the estimate to the observed density, then guarantee
 			// progress with the worst-case budget if the trial still fails.
 			target = max(packedRestartBytes, target*packedRestartBytes/len(chunk)*9/10)
@@ -262,21 +299,44 @@ func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size
 				chunk, count = e.writer.encode(rows[at:], at, &e.plan, dictionary, chunk[:0], packedRestartBytes, archive)
 			}
 		}
+		e.pages[page] = chunk[:0]
 		if count == 0 || len(chunk) > packedRestartBytes {
 			return nil, nil
 		}
-		payload := e.compress(chunk)
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(payload)))
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(chunk)))
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(count))
-		dst = append(dst, payload...)
+		if input == nil {
+			dst = appendPackedRestart(dst, e.compress(chunk), len(chunk), count)
+		} else if pendingRows != 0 {
+			// Copy the previous result before the worker can reuse its
+			// output buffer, and before the producer can reuse that page.
+			dst = appendPackedRestart(dst, <-output, pendingBytes, pendingRows)
+		}
 		if len(dst) >= size {
 			return nil, nil
 		}
+		if input != nil {
+			input <- chunk
+			pendingBytes, pendingRows = len(chunk), count
+			page ^= 1
+		}
 		at += count
 	}
-	sealBlock(dst, version, len(rows), lo, hi)
+	if pendingRows != 0 {
+		dst = appendPackedRestart(dst, <-output, pendingBytes, pendingRows)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(dst) >= size {
+		return nil, nil
+	}
 	return dst, nil
+}
+
+func appendPackedRestart(dst, payload []byte, decoded, rows int) []byte {
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(payload)))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(decoded))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(rows))
+	return append(dst, payload...)
 }
 
 func (e *packedEncoder) compress(b []byte) []byte {

@@ -384,14 +384,10 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 
 func (v *retainedView) encodedPage(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (httpapi.PageResult, error) {
 	start, end := req.Filter.Start, req.Filter.End
-	if !start.Before(end) {
-		return httpapi.PageResult{}, nil
-	}
-	overlap, err := v.reader.OverlapsTime(start, end, work)
-	if overlap || err != nil {
-		return httpapi.PageResult{}, err
-	}
-	frame, err := v.tail.ReadWholeFrame(ctx, start, end, req.Limit, req.EncodedBytes, work)
+	frame, err := v.tail.ReadWholeFrame(ctx, start, end, req.Limit, req.EncodedBytes, work, func() (bool, error) {
+		overlap, err := v.reader.OverlapsTime(start, end, work)
+		return !overlap, err
+	})
 	wire := frame.Payload()
 	if wire == nil || err != nil {
 		return httpapi.PageResult{}, err

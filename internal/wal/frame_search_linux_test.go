@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -301,7 +302,7 @@ func TestReadWholeFrameVerifiesHeaderAndPayload(t *testing.T) {
 			query := func(l *Log) {
 				t.Helper()
 				c := mustCapture(t, l)
-				got, err := c.ReadWholeFrame(t.Context(), rows[0].TS, rows[0].TS.Add(time.Second), 1, len(payload), nil)
+				got, err := c.ReadWholeFrame(t.Context(), rows[0].TS, rows[0].TS.Add(time.Second), 1, len(payload), nil, nil)
 				defer got.Release()
 				if err != nil || got.Rows != 1 || string(got.Payload()) != string(payload) {
 					t.Fatalf("whole frame rows=%d size=%d err=%v", got.Rows, len(got.Payload()), err)
@@ -315,10 +316,114 @@ func TestReadWholeFrameVerifiesHeaderAndPayload(t *testing.T) {
 			if n, err := l.f.(*os.File).WriteAt([]byte{'!'}, c.lease.frames[0].Start+tc.corrupt); n != 1 || err != nil {
 				t.Fatalf("corrupt frame: wrote %d, %v", n, err)
 			}
-			got, err := c.ReadWholeFrame(t.Context(), rows[0].TS, rows[0].TS.Add(time.Second), 1, len(payload), nil)
+			got, err := c.ReadWholeFrame(t.Context(), rows[0].TS, rows[0].TS.Add(time.Second), 1, len(payload), nil, nil)
 			defer got.Release()
 			if err == nil || !strings.Contains(err.Error(), "differs from committed frame") || got.Payload() != nil {
 				t.Fatalf("accepted changed frame: rows=%d err=%v", got.Rows, err)
+			}
+		})
+	}
+}
+
+func TestReadWholeFrameChecksMetadataBeforeGuard(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	last := start.Add(time.Millisecond)
+	end := last.Add(time.Nanosecond)
+	line := strings.Repeat("a", 32<<10)
+	appendFrameSearchRows(t, l, store.Row{TS: start, Line: line}, store.Row{TS: last, Line: line})
+	captured := mustCapture(t, l)
+	frame := captured.lease.frames[0]
+	payloadBytes := int(frame.End - frame.Start - frameHeader)
+	appendFrameSearchRows(t, l, store.Row{TS: end, Line: "future"})
+	adjacent := mustCapture(t, l)
+	appendFrameSearchRows(t, l, store.Row{TS: last, Line: "backdated tie"})
+	overlapping := mustCapture(t, l)
+
+	for _, tc := range []struct {
+		name       string
+		capture    *Capture
+		start, end time.Time
+		rows, size int
+		guard      bool
+	}{
+		{"pinned single frame", captured, start, end, 2, payloadBytes, true},
+		{"adjacent suffix at exclusive end", adjacent, start, end, 2, payloadBytes, true},
+		{"additional backdated frame", overlapping, start, end, 2, payloadBytes, false},
+		{"before tail", captured, start.Add(-time.Second), start, 2, payloadBytes, false},
+		{"after tail", captured, end, end.Add(time.Second), 2, payloadBytes, false},
+		{"partial lower bound", captured, last, end, 2, payloadBytes, false},
+		{"partial upper bound", captured, start, last, 2, payloadBytes, false},
+		{"row limit", captured, start, end, 1, payloadBytes, false},
+		{"byte limit", captured, start, end, 2, payloadBytes - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := 0
+			result, err := tc.capture.ReadWholeFrame(t.Context(), tc.start, tc.end, tc.rows, tc.size, nil, func() (bool, error) {
+				called++
+				return true, nil
+			})
+			defer result.Release()
+			if err != nil || called > 1 || (called == 1) != tc.guard || (result.Payload() != nil) != tc.guard {
+				t.Fatalf("guard calls=%d, returned %d bytes: %v", called, len(result.Payload()), err)
+			}
+		})
+	}
+
+	// Refusing an eligible frame must avoid reading even a corrupt extent.
+	if n, err := l.f.(*os.File).WriteAt([]byte{'!'}, frame.Start+frameHeader); n != 1 || err != nil {
+		t.Fatalf("corrupt frame: wrote %d, %v", n, err)
+	}
+	result, err := captured.ReadWholeFrame(t.Context(), start, end, 2, payloadBytes, nil, func() (bool, error) {
+		return false, nil
+	})
+	defer result.Release()
+	if err != nil || result.Payload() != nil {
+		t.Fatalf("guard refusal returned %d bytes: %v", len(result.Payload()), err)
+	}
+	guardErr := errors.New("guard failed")
+	result, err = captured.ReadWholeFrame(t.Context(), start, end, 2, payloadBytes, nil, func() (bool, error) {
+		return false, guardErr
+	})
+	if !errors.Is(err, guardErr) || result.Payload() != nil {
+		t.Fatalf("guard error returned %d bytes: %v", len(result.Payload()), err)
+	}
+}
+
+func BenchmarkTimeFrameSuffix(b *testing.B) {
+	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	rows := literalFrameTestRows(base)
+	var payload bytes.Buffer
+	encoder := json.NewEncoder(&payload)
+	for i := range rows {
+		rows[i].TS = base.Add(time.Duration(i/3) * time.Millisecond)
+		if err := encoder.Encode(rows[i]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	batch, err := new(Log).prepareBatch(payload.Bytes(), rows, prepareOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer batch.release()
+	frame := batch.frame
+	data := append(batch.header[:frameHeader:frameHeader], payload.Bytes()...)
+	start := rows[len(rows)-2].TS
+	for _, tc := range []struct {
+		name string
+		scan func(*frameRowReader, *Frame, time.Time, *store.QueryWork, func(uint64, store.Row) error) error
+	}{
+		{"forward", (*frameRowReader).scanLiteral},
+		{"backward", (*frameRowReader).scanTimeFrameSuffix},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			reader := frameRowReader{input: bytes.NewReader(data)}
+			visit := func(uint64, store.Row) error { return nil }
+			for b.Loop() {
+				if err := tc.scan(&reader, &frame, start, nil, visit); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

@@ -97,7 +97,9 @@ func TestRawLiteralWarmHTTPQueriesDuringIntake(t *testing.T) {
 	query(hit, retainedRow)
 	query(miss)
 	query("", retainedRow, other)
-	outside := store.Row{TS: end, Line: hit + " " + miss}
+	// Leave a large frame at the exclusive upper bound so the time-only
+	// reads exercise whole-frame selection as well as the warm row cache.
+	outside := store.Row{TS: end, Line: hit + " " + miss + strings.Repeat(" outside", 9<<10)}
 	withPostInFlight([]store.Row{outside}, func() {
 		query(hit, retainedRow)
 		query(miss)

@@ -69,7 +69,13 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		writeLiveString(w, "event: ready\ndata: {}\n\n")
+		// An empty data field dispatches the standalone browser's ready event.
+		ready := "event: ready\ndata:\n\n"
+		if projectCursorScopeFor(r.Context()).project != "" {
+			// Project tail clients expect a JSON ready payload.
+			ready = "event: ready\ndata: {}\n\n"
+		}
+		writeLiveString(w, ready)
 		flushLive(stream)
 		clearLiveWriteDeadline(stream)
 

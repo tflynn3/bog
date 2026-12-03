@@ -44,6 +44,7 @@ func (s *testLiveSource) Close() { close(s.closed) }
 type testLiveWriter struct {
 	*httptest.ResponseRecorder
 	flushes int
+	ready   string
 	cancel  context.CancelFunc
 }
 
@@ -52,6 +53,9 @@ func (w *testLiveWriter) SetWriteDeadline(time.Time) error { return nil }
 func (w *testLiveWriter) Flush() {
 	w.ResponseRecorder.Flush()
 	w.flushes++
+	if w.flushes == 1 {
+		w.ready = w.Body.String()
+	}
 	if w.flushes == 2 {
 		w.cancel()
 	}
@@ -66,10 +70,19 @@ func TestLiveHandlerFlushesReadyAndDrainedBatch(t *testing.T) {
 		source.rows <- store.Row{TS: stamp, Line: line}
 	}
 	writer := &testLiveWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
-	handler := NewLiveHandler(ctx, func() (LiveSubscription, error) { return source, nil })
+	handler := NewLiveHandler(ctx, func() (LiveSubscription, error) {
+		if writer.flushes != 0 || writer.Body.Len() != 0 {
+			t.Fatal("stream sent bytes before subscription registration")
+		}
+		return source, nil
+	})
 	handler.ServeHTTP(writer, httptest.NewRequestWithContext(ctx, http.MethodGet, "/tail", nil))
 
-	want := "event: ready\ndata: {}\n\n" +
+	const ready = "event: ready\ndata:\n\n"
+	if writer.ready != ready {
+		t.Fatalf("first flush = %q, want %q", writer.ready, ready)
+	}
+	want := ready +
 		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"first\"}\n\n" +
 		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"second\"}\n\n" +
 		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"third\"}\n\n"
@@ -156,7 +169,7 @@ func TestLiveHandlerStream(t *testing.T) {
 		}
 		return line
 	}
-	if a, b, c := read(), read(), read(); a != "event: ready\n" || b != "data: {}\n" || c != "\n" {
+	if a, b, c := read(), read(), read(); a != "event: ready\n" || b != "data:\n" || c != "\n" {
 		t.Fatalf("ready framing: %q %q %q", a, b, c)
 	}
 	// The server's normal write deadline would expire during this idle period.

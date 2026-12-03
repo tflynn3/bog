@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"sync"
 	"time"
 
 	"bog/internal/store"
@@ -12,6 +13,48 @@ const (
 	literalSuffixBytes = 8 << 10
 	literalSuffixWork  = literalSuffixRows + literalSuffixBytes/4096
 )
+
+// Repeated narrow scans still read the entire frame from the pinned file.
+// Keep a bounded copy of recently verified bytes so those scans can compare
+// the whole read directly instead of hashing the same payload twice.
+// Four slots cap the total retained backing at 1 MiB across all owners.
+const literalFrameVerificationLimit = 256 << 10
+
+var literalFrameVerifiers [4]literalFrameVerifier
+
+type literalFrameVerifier struct {
+	mu          sync.Mutex
+	fingerprint frameFingerprint
+	data        []byte
+}
+
+func (f frameFingerprint) matchesLiteralFrame(data []byte) bool {
+	if len(data) > literalFrameVerificationLimit {
+		return f.matches(data)
+	}
+	slot := &literalFrameVerifiers[f.payload[0]%uint64(len(literalFrameVerifiers))]
+	return slot.matches(f, data)
+}
+
+func (v *literalFrameVerifier) matches(f frameFingerprint, data []byte) bool {
+	// A competing reader can verify its own frame without waiting for a slot.
+	if !v.mu.TryLock() {
+		return f.matches(data)
+	}
+	defer v.mu.Unlock()
+	if v.fingerprint == f && v.data != nil {
+		return bytes.Equal(v.data, data)
+	}
+	if !f.matches(data) {
+		return false
+	}
+	if v.data == nil {
+		v.data = make([]byte, 0, literalFrameVerificationLimit)
+	}
+	v.data = append(v.data[:0], data...)
+	v.fingerprint = f
+	return true
+}
 
 func (r *frameRowReader) scanLiteral(frame *Frame, start time.Time, work *store.QueryWork, visit func(uint64, store.Row) error) error {
 	size := int(frame.End - frame.Start)
@@ -29,7 +72,7 @@ func (r *frameRowReader) scanLiteral(frame *Frame, start time.Time, work *store.
 	// and ordinal count to omit the prefix.
 	data := store.TakeBatchBuffer(size)
 	defer store.PutBatchBuffer(data)
-	if err := frame.readVerified(r.input, data); err != nil {
+	if err := frame.readChecked(r.input, data, frame.fingerprint.matchesLiteralFrame); err != nil {
 		return err
 	}
 	payload := data[frameHeader:]

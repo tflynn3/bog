@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/bits"
 	"os"
+	"runtime/trace"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -51,6 +52,96 @@ func (c *Catalog) ProjectedScanBytes() uint64 {
 	return projectedScanBytes(c.current, c.mapping)
 }
 
+// ScanProjectedClassWindow reads a class-only window directly from projection
+// pages when a single retained segment supplies all eligible events and every
+// projection in that segment belongs to the requested class. The caller has
+// ruled out other sources for the response and owns the serial scratch.
+// A false result leaves the visitor untouched so the caller can use postings.
+func (r *Reader) ScanProjectedClassWindow(ctx context.Context, start, end time.Time, class, limit int,
+	work *store.QueryWork, scratch *EventCandidateScratch, visit func(store.Row, ingest.OCSFEvent) error,
+) (bool, error) {
+	if visit == nil {
+		return false, errors.New("nil event visitor")
+	}
+	var handled bool
+	err := r.withProjectedGeneration(func(g *generation, mapping mappingEvents) error {
+		var err error
+		handled, err = scanProjectedClassWindow(ctx, g, mapping, start, end, class, limit, work, scratch, visit)
+		return err
+	})
+	return handled, err
+}
+
+func scanProjectedClassWindow(ctx context.Context, g *generation, mapping mappingEvents, start, end time.Time, class, limit int,
+	work *store.QueryWork, scratch *EventCandidateScratch, visit func(store.Row, ingest.OCSFEvent) error,
+) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var seg *segment
+	var index projectedIndex
+	for i := range g.segments {
+		if err := work.Charge(1); err != nil {
+			return false, err
+		}
+		s := &g.segments[i]
+		if s.hi.Before(start) || !s.lo.Before(end) {
+			continue
+		}
+		events := mapping.segment(s, i)
+		if events.count == 0 {
+			continue
+		}
+		if seg != nil || !events.projection.dense {
+			return false, nil
+		}
+		seg, index = s, events.projection
+	}
+	if seg == nil {
+		return true, nil
+	}
+	p := projectedPostings{index: &index, segment: seg, scratch: scratch, work: work,
+		next: g.info.Boundary.NextOrdinal, scanRange: true}
+	classRange, err := p.exactRange((ingest.EventFilter{ClassUID: class}).IndexKey())
+	if err != nil || classRange.count != index.rows {
+		return false, err
+	}
+	id, err := p.firstRowAt(start, work)
+	if err != nil {
+		return true, err
+	}
+	source := eventSegmentSource{seg: seg, dir: g.dir}
+	for ; id < index.rows && limit > 0; id++ {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		if err := work.Charge(1); err != nil {
+			return true, err
+		}
+		row, err := p.row(id, false, false)
+		if err != nil {
+			return true, err
+		}
+		if !row.key.Time.Before(end) {
+			break
+		}
+		if row.key.Time.Before(start) || row.event.ClassUID != class {
+			continue
+		}
+		region := trace.StartRegion(ctx, "events raw line")
+		raw, err := scratch.raw.loadRange(source, row.posting(0, id), work)
+		region.End()
+		if err != nil {
+			return true, err
+		}
+		if err := visit(raw, row.event); err != nil {
+			return true, err
+		}
+		limit--
+	}
+	return true, ctx.Err()
+}
+
 func projectedScanBytes(g *generation, mapping mappingEvents) uint64 {
 	if g == nil {
 		return 0
@@ -89,9 +180,7 @@ func (r *Reader) VisitProjectedEvents(ctx context.Context, start, end time.Time,
 	})
 }
 
-func (r *Reader) scanProjectedEvents(ctx context.Context, start, end time.Time, filter ingest.OCSFFilter,
-	work *store.QueryWork, ordered bool, visit func(ProjectedEvent) error,
-) (err error) {
+func (r *Reader) withProjectedGeneration(scan func(*generation, mappingEvents) error) (err error) {
 	r.mu.Lock()
 	if r.gen == nil {
 		r.mu.Unlock()
@@ -117,6 +206,20 @@ func (r *Reader) scanProjectedEvents(ctx context.Context, start, end time.Time, 
 		}
 		err = errors.Join(err, g.release(), mapping.cache.release())
 	}()
+	return scan(g, mapping)
+}
+
+func (r *Reader) scanProjectedEvents(ctx context.Context, start, end time.Time, filter ingest.OCSFFilter,
+	work *store.QueryWork, ordered bool, visit func(ProjectedEvent) error,
+) error {
+	return r.withProjectedGeneration(func(g *generation, mapping mappingEvents) error {
+		return scanProjectedEvents(ctx, g, mapping, start, end, filter, work, ordered, visit)
+	})
+}
+
+func scanProjectedEvents(ctx context.Context, g *generation, mapping mappingEvents, start, end time.Time, filter ingest.OCSFFilter,
+	work *store.QueryWork, ordered bool, visit func(ProjectedEvent) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

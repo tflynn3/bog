@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -122,14 +123,7 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 		writeQueryError(w, err)
 		return
 	}
-	defer func() {
-		if err := capture.Close(); err != nil {
-			log.Printf("release request search capture: %v", err)
-			a.captures.mu.Lock()
-			a.captures.err = errors.Join(a.captures.err, err)
-			a.captures.mu.Unlock()
-		}
-	}()
+	defer a.releaseOneShotCapture(capture, "request search")
 	if err := scan.grow(capture.ScanBytes(req, a.maxResponseBytes)); err != nil {
 		writeQueryError(w, err)
 		return
@@ -165,11 +159,25 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 		return
 	}
 	defer trace.StartRegion(ctx, "request delivery").End()
-	if response.write(w, "") {
-		// net/http may buffer small responses until the handler returns.
-		// Keep the capture and delivery charge through the socket write.
-		if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			trace.Log(ctx, "request.delivery-error", err.Error())
-		}
+	response.writeOneShot(ctx, w)
+}
+
+func (a *API) releaseOneShotCapture(capture io.Closer, operation string) {
+	if err := capture.Close(); err != nil {
+		log.Printf("release %s capture: %v", operation, err)
+		a.captures.mu.Lock()
+		a.captures.err = errors.Join(a.captures.err, err)
+		a.captures.mu.Unlock()
+	}
+}
+
+func (b *queryResponse) writeOneShot(ctx context.Context, w http.ResponseWriter) {
+	if !b.write(w, "") {
+		return
+	}
+	// net/http may defer buffered bytes until the handler returns. Keep
+	// the capture and response reservation through the final write.
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		trace.Log(ctx, "query.delivery-error", err.Error())
 	}
 }

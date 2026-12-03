@@ -2,6 +2,7 @@ package history
 
 import (
 	"crypto/sha256"
+	"io"
 	"sync"
 
 	"bog/internal/checkpoint"
@@ -9,14 +10,18 @@ import (
 	"bog/internal/store"
 )
 
+// EventRangeReadBytes is the read-ahead bound for one dense posting run.
+const EventRangeReadBytes = 32 << 10
+
 type eventLineReader struct {
-	source   segmentSource
-	block    checkpoint.BlockReader
-	cursor   checkpoint.BlockCursor
-	scratch  *checkpoint.BlockScratch
-	line     [256]byte
-	digest   [sha256.Size]byte
-	reusable bool
+	source    segmentSource
+	block     checkpoint.BlockReader
+	cursor    checkpoint.BlockCursor
+	scratch   *checkpoint.BlockScratch
+	line      [256]byte
+	digest    [sha256.Size]byte
+	reusable  bool
+	rangeRead bool
 }
 
 func (r *eventLineReader) release() {
@@ -40,6 +45,7 @@ func (r *eventLineReader) loadRange(s eventSegmentSource, p ingest.Posting, work
 }
 
 func (r *eventLineReader) loadLine(s eventSegmentSource, p ingest.Posting, work *store.QueryWork, sequential bool) (store.Row, error) {
+	r.rangeRead = sequential
 	if r.scratch == nil {
 		scratch := checkpoint.NewIndexedBlockScratch(work)
 		r.scratch = &scratch
@@ -89,7 +95,7 @@ func (r *eventLineReader) loadLine(s eventSegmentSource, p ingest.Posting, work 
 			r.source = segmentSource{seg: s.seg, dir: s.dir, page: r.source.page[:0]}
 		}
 		r.block, r.digest = s.seg.block, s.seg.digest
-		r.cursor = r.block.Cursor(&r.source, r.block.PositionAt(p.Offset, p.Aux))
+		r.cursor = r.block.Cursor(r, r.block.PositionAt(p.Offset, p.Aux))
 	}
 	row, err := readEventLine(s.seg.name, &r.cursor, p, work, r.scratch, r.line[:])
 	r.reusable = err == nil && s.seg.block.Info.DictionaryRows != 0
@@ -97,6 +103,36 @@ func (r *eventLineReader) loadLine(s eventSegmentSource, p ingest.Posting, work 
 		r.source.page = r.source.page[:0]
 	}
 	return row, err
+}
+
+func (r *eventLineReader) ReadAt(dst []byte, offset int64) (int, error) {
+	s := &r.source
+	if !r.rangeRead || len(dst) > EventRangeReadBytes {
+		return s.ReadAt(dst, offset)
+	}
+	remaining := s.seg.stat.Size() - offset
+	if offset < 0 || int64(len(dst)) > remaining {
+		return 0, io.ErrUnexpectedEOF
+	}
+	start := offset - s.pageOffset
+	if start >= 0 && start+int64(len(dst)) <= int64(len(s.page)) {
+		return copy(dst, s.page[start:]), nil
+	}
+	size := int(min(EventRangeReadBytes, remaining))
+	if err := r.scratch.Work.Charge((uint64(size) + 15) / 16); err != nil {
+		return 0, err
+	}
+	if cap(s.page) < size {
+		s.page = make([]byte, size)
+	} else {
+		s.page = s.page[:size]
+	}
+	if err := s.readAt(s.page, offset); err != nil {
+		s.page = s.page[:0]
+		return 0, err
+	}
+	s.pageOffset = offset
+	return copy(dst, s.page), nil
 }
 
 // Keep the exact raw lines of up to 1024 short retained hits (512 KiB of

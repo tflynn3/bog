@@ -3,7 +3,6 @@ package httpapi
 import (
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 	"runtime/trace"
@@ -179,14 +178,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 		writeEventSourceError(w, err)
 		return
 	}
-	defer func() {
-		if err := capture.Close(); err != nil {
-			log.Printf("release event capture: %v", err)
-			a.captures.mu.Lock()
-			a.captures.err = errors.Join(a.captures.err, err)
-			a.captures.mu.Unlock()
-		}
-	}()
+	defer a.releaseOneShotCapture(capture, "event search")
 
 	response := a.newQueryResponse()
 	defer response.release()
@@ -219,5 +211,5 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 		return
 	}
 	defer trace.StartRegion(ctx, "events response delivery").End()
-	response.write(w, "")
+	response.writeOneShot(ctx, w)
 }

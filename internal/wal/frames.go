@@ -130,6 +130,10 @@ func (f frameFingerprint) matches(data []byte) bool {
 // Captures can read a known complete extent in one operation. Matching
 // the fingerprint also verifies the frame header checked at append or replay.
 func (f *Frame) readVerified(input io.ReaderAt, data []byte) error {
+	return f.readChecked(input, data, f.fingerprint.matches)
+}
+
+func (f *Frame) readChecked(input io.ReaderAt, data []byte, matches func([]byte) bool) error {
 	n, err := input.ReadAt(data, f.Start)
 	if err != nil {
 		return err
@@ -137,7 +141,7 @@ func (f *Frame) readVerified(input io.ReaderAt, data []byte) error {
 	if n != len(data) {
 		return io.ErrUnexpectedEOF
 	}
-	if !f.fingerprint.matches(data) {
+	if !matches(data) {
 		return fmt.Errorf("WAL frame differs from committed frame at %d", f.Start)
 	}
 	return nil

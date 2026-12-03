@@ -126,6 +126,16 @@ func TestScanLiteralSuffixVerifiesOmittedPrefix(t *testing.T) {
 	appendFrameSearchRows(t, log, literalFrameTestRows(base)...)
 	capture := mustCapture(t, log)
 	frame := capture.lease.frames[0]
+	start := base.Add(998 * time.Millisecond)
+	end := start.Add(time.Millisecond)
+	matches := 0
+	err := capture.ScanLiteral(t.Context(), start, end, "", nil, nil, func(uint64, store.Row) error {
+		matches++
+		return nil
+	})
+	if err != nil || matches != 1 {
+		t.Fatalf("warm suffix scan visited %d matches: %v", matches, err)
+	}
 	data := make([]byte, frame.End-frame.Start)
 	if _, err := io.ReadFull(io.NewSectionReader(capture, frame.Start, int64(len(data))), data); err != nil {
 		t.Fatal(err)
@@ -141,13 +151,71 @@ func TestScanLiteralSuffixVerifiesOmittedPrefix(t *testing.T) {
 	if n, err := log.f.(*os.File).WriteAt(data, frame.Start); err != nil || n != len(data) {
 		t.Fatalf("rewriting frame: wrote %d of %d bytes: %v", n, len(data), err)
 	}
-	start := base.Add(998 * time.Millisecond)
-	err := capture.ScanLiteral(t.Context(), start, start.Add(time.Millisecond), "", nil, nil, func(uint64, store.Row) error {
+	err = capture.ScanLiteral(t.Context(), start, end, "", nil, nil, func(uint64, store.Row) error {
 		t.Fatal("scan visited a row from a changed committed frame")
 		return nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "differs from committed frame") {
 		t.Fatalf("scan error = %v, want fingerprint mismatch", err)
+	}
+}
+
+func TestLiteralFrameVerifier(t *testing.T) {
+	var verifier literalFrameVerifier
+	first := []byte(strings.Repeat("first fixture row\n", 5000))
+	second := []byte(strings.Repeat("second fixture row\n", 5000))
+	fingerprint := func(data []byte) frameFingerprint {
+		return fingerprintFrame([frameHeader]byte(data), data[frameHeader:])
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"first frame", first},
+		{"second frame", second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			want := tc.data
+			probe := bytes.Clone(want)
+			key := fingerprint(want)
+			for range 32 {
+				if !verifier.matches(key, probe) {
+					t.Fatal("verification rejected the committed bytes")
+				}
+				probe[len(probe)-1] ^= 1
+				if verifier.matches(key, probe) {
+					t.Fatal("verification accepted modified bytes")
+				}
+				probe[len(probe)-1] ^= 1
+			}
+		})
+	}
+}
+
+func BenchmarkLiteralFrameVerification(b *testing.B) {
+	data := []byte(strings.Repeat("committed WAL fixture record\n", 5300))
+	frame := Frame{fingerprint: fingerprintFrame([frameHeader]byte(data), data[frameHeader:])}
+	for _, tc := range []struct {
+		name    string
+		matches func([]byte) bool
+	}{
+		{"hash", frame.fingerprint.matches},
+		{"verified bytes", frame.fingerprint.matchesLiteralFrame},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			input := bytes.NewReader(data)
+			scratch := make([]byte, len(data))
+			if err := frame.readChecked(input, scratch, tc.matches); err != nil {
+				b.Fatal(err)
+			}
+			for b.Loop() {
+				if err := frame.readChecked(input, scratch, tc.matches); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

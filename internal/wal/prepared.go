@@ -27,9 +27,13 @@ const (
 // summaries than validating rows. Keep this optional work bounded when
 // writes share the processor with other admitted requests.
 const (
-	maxContendedGramRows    = 256
-	deferredIndexFrameBytes = 64 << 10
+	maxContendedGramRows      = 256
+	interactiveGramFrameBytes = 64 << 10
 )
+
+// Defer bulk indexes to the commit path, which usually builds them during
+// WAL and selector sync. Small batches still prepare before entering the owner.
+const deferredIndexFrameBytes = 32 << 10
 
 // A short grace period covers the gap between requests on a reader's
 // connection. Ingest without recent raw queries uses its normal scheduler.
@@ -218,7 +222,7 @@ func (batch *preparedBatch) buildIndexes() error {
 		// with cooperative yields, building a gram filter can keep a query
 		// connection waiting to run. Use time pruning and exact WAL scans
 		// for these frames. Request locators and OCSF postings are independent.
-		contended := batch.options.contended || recentReader && f.End >= deferredIndexFrameBytes
+		contended := batch.options.contended || recentReader && f.End >= interactiveGramFrameBytes
 		if !contended || len(batch.rows) <= maxContendedGramRows {
 			f.search = reserveFrameSearch()
 		}

@@ -161,10 +161,41 @@ func TestWALRequestFrameCoverageAtLocatorLimit(t *testing.T) {
 	}
 }
 
+func TestWALRequestFrameUnderEntryPressure(t *testing.T) {
+	baseline := requestEntryCount.Load()
+	pressure := requestEntryLimit - baseline - 1
+	requestEntryCount.Add(pressure)
+	t.Cleanup(func() { requestEntryCount.Add(-pressure) })
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	const stamp = "2026-01-02T00:00:00Z"
+	const record = `{"ts":"` + stamp + `","line":"service=api request_id=x"}` + "\n"
+	batch, err := store.DecodeValidatedBatch([]byte(record + record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AppendValidated(batch); err != nil {
+		t.Fatal(err)
+	}
+	c := mustCapture(t, l)
+	if c.lease.frames[0].requests != nil || requestEntryCount.Load() != baseline+pressure {
+		t.Fatal("partially covered frame published request locators")
+	}
+	filter := ingest.RequestFilter{Service: "api", RequestID: "x"}
+	ts := batch.Rows()[0].TS
+	var got []uint64
+	err = c.ScanRequests(t.Context(), ts, ts.Add(time.Second), filter, filter.Key(), nil, RequestScanOptions{},
+		func(ord uint64, _ store.Row) error { got = append(got, ord); return nil })
+	if err != nil || !slices.Equal(got, []uint64{0, 1}) {
+		t.Fatalf("under locator pressure found %v, %v", got, err)
+	}
+}
+
 func TestWALRequestLocatorsValidateAndRecover(t *testing.T) {
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
-	payload := []byte(" \r\n" +
+	// This frame enters bulk index preparation, with offsets that must
+	// still address the exact NDJSON records through recovery.
+	payload := []byte(strings.Repeat(" ", 36<<10) + "\r\n" +
 		"{\"line\":\"service=other request_id=x\",\"ts\":\"2025-01-01T00:00:01Z\"}\r\n\r\n" +
 		" {\"ts\":\"2025-01-01T00:00:00Z\", \"line\":\"service=api request_id=x\\u0020café\"} \r\n" +
 		"{\"ts\":\"2025-01-01T00:00:00Z\",\"line\":\"service=api request_id=x second\"}")

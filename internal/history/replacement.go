@@ -68,12 +68,12 @@ func (r *Replacement) ReplacePinned(ctx context.Context, dir *os.File) (Generati
 func (r *Replacement) ReplaceSelected(ctx context.Context, dir *os.File, id GenerationID) (Generation, error) {
 	g, _, err := r.install(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
 		return openPinnedDirectory(dir)
-	}, &id, false, false, nil)
+	}, &id, false, nil, nil)
 	return g, err
 }
 
 func (r *Replacement) replace(ctx context.Context, name string, open directoryOpener) (Generation, error) {
-	g, _, err := r.install(ctx, name, open, nil, false, false, nil)
+	g, _, err := r.install(ctx, name, open, nil, false, nil, nil)
 	return g, err
 }
 
@@ -93,7 +93,7 @@ func (c *Catalog) InstallStartup(ctx context.Context, dir *os.File, id Generatio
 	if ordinary {
 		name = manifestName
 	}
-	return r.install(ctx, name, func() (*os.File, os.FileInfo, error) { return openPinnedDirectory(dir) }, &id, true, false, nil)
+	return r.install(ctx, name, func() (*os.File, os.FileInfo, error) { return openPinnedDirectory(dir) }, &id, true, nil, nil)
 }
 
 // WithPreparedSelected verifies the successor under the caller's checkpoint
@@ -105,22 +105,23 @@ func (r *Replacement) WithPreparedSelected(ctx context.Context, dir *os.File, id
 ) error {
 	_, _, err := r.install(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
 		return openPinnedDirectory(dir)
-	}, &id, false, false, selectAndInstall)
+	}, &id, false, nil, selectAndInstall)
 	return err
 }
 
 // WithPreparedSuccessor validates an installed candidate under the checkpoint
 // publication lock. An append-only candidate can reuse pinned, verified
 // predecessor indexes. The callback must pin before selecting the successor.
-func (r *Replacement) WithPreparedSuccessor(ctx context.Context, dir *os.File, id GenerationID,
+func (r *Replacement) WithPreparedSuccessor(ctx context.Context, dir *os.File, prepared checkpoint.PreparedGeneration,
 	selectAndInstall func(pin func() error, install func() Generation) error,
 ) error {
 	if selectAndInstall == nil {
 		return os.ErrInvalid
 	}
+	id := GenerationID(prepared.ID())
 	_, _, err := r.install(ctx, checkpoint.GenerationManifestName(id), func() (*os.File, os.FileInfo, error) {
 		return openPinnedDirectory(dir)
-	}, &id, false, true, selectAndInstall)
+	}, &id, false, &prepared, selectAndInstall)
 	return err
 }
 
@@ -167,7 +168,7 @@ func (s *segment) checkManifestEntry(meta checkpoint.Segment) error {
 	return nil
 }
 
-func (r *Replacement) install(ctx context.Context, name string, open directoryOpener, expectedID *GenerationID, startup, reuse bool,
+func (r *Replacement) install(ctx context.Context, name string, open directoryOpener, expectedID *GenerationID, startup bool, prepared *checkpoint.PreparedGeneration,
 	selectAndInstall func(func() error, func() Generation) error,
 ) (_ Generation, _ bool, err error) {
 	r.mu.Lock()
@@ -223,11 +224,22 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 	}
 	var next *generation
 	verification := trace.StartRegion(ctx, "checkpoint.verify-successor")
-	if reuse {
-		next, err = loadAppendSuccessor(ctx, dir, info, name, options, c.current)
-	}
-	if err == nil && next == nil {
+	appendOnly := false
+	if prepared == nil {
 		next, _, err = loadGeneration(ctx, dir, name, options)
+	} else {
+		var m manifest
+		m, err = prepared.VerifyInstalled(ctx, dir)
+		if errors.Is(err, checkpoint.ErrIntegrity) {
+			err = errors.Join(ErrIntegrity, err)
+		}
+		if err == nil {
+			next, err = loadAppendSuccessor(ctx, dir, info, m, *expectedID, options, c.current)
+			appendOnly = next != nil
+		}
+		if err == nil && next == nil {
+			next, err = validateGeneration(ctx, dir, m, *expectedID, options)
+		}
 	}
 	verification.End()
 	if err != nil {
@@ -295,7 +307,10 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 		install()
 	}
 	if prev != nil {
-		c.trackSuperseded(prev, next)
+		// A verified append keeps every predecessor segment reachable.
+		if !appendOnly {
+			c.trackSuperseded(prev, next)
+		}
 		err = errors.Join(err, prev.release())
 	}
 	return next.info, noSpace, err
@@ -304,16 +319,12 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 // loadAppendSuccessor checks for an unchanged prefix of segments followed by
 // new segments containing only the newly covered ordinals. The caller holds
 // the catalog replace lock. Returns nil for a layout that requires a full walk.
-func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, name string,
+func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, m manifest, id GenerationID,
 	options validationOptions, prev *generation,
 ) (_ *generation, err error) {
 	if prev == nil || !os.SameFile(info, prev.dirInfo) || options.eventCache != nil || options.eventDir != nil ||
 		options.projector.MappingIdentity() != prev.projector.MappingIdentity() {
 		return nil, nil
-	}
-	m, id, err := readManifest(dir, name)
-	if err != nil {
-		return nil, err
 	}
 	base := prev.info.Boundary
 	if m.Advance == nil || m.Advance.Generation != hex.EncodeToString(prev.info.ID[:]) ||
@@ -384,17 +395,14 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 			if index.stat == nil {
 				continue
 			}
-			f, stat, err := openRegular(index.dir, index.name)
+			same, err := sameNamedFile(index.dir, index.name, index.stat)
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil // Rebuild a missing derived index through full validation.
 			}
 			if err != nil {
 				return nil, segmentError(index.name, err)
 			}
-			if err := f.Close(); err != nil {
-				return nil, err
-			}
-			if !sameSegment(index.stat, stat) {
+			if !same {
 				return nil, nil
 			}
 		}

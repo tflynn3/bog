@@ -59,13 +59,13 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	var selected bool
 	var closeErr error
 	published, err := s.publisher.PublishPreparedRecoveryView(ctx, view, cutoff, job.cutoff,
-		func(ctx context.Context, generation [32]byte) error {
+		func(ctx context.Context, generation checkpoint.PreparedGeneration) error {
 			point := checkpoint.RecoveryPoint{
-				Generation: generation, CoveredOffset: cutoff, NextOrdinal: job.cutoff,
+				Generation: generation.ID(), CoveredOffset: cutoff, NextOrdinal: job.cutoff,
 				CommittedEnd: view.tail.CommittedEnd(), CommittedOrdinal: view.tail.NextOrdinal(),
 			}
 			var selectErr error
-			selected, selectErr = s.prepareCheckpoint(ctx, ticket, point, sequence, predecessor, selectAt, view.tail, job.active)
+			selected, selectErr = s.prepareCheckpoint(ctx, ticket, generation, point, sequence, predecessor, selectAt, view.tail, job.active)
 			if selected {
 				closeErr = selectErr
 				return nil
@@ -91,7 +91,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	return errors.Join(err, closeErr)
 }
 
-func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replacement, point checkpoint.RecoveryPoint,
+func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replacement, generation checkpoint.PreparedGeneration, point checkpoint.RecoveryPoint,
 	sequence uint64, predecessor string, selectAt time.Time, capture *wal.Capture, active bool,
 ) (selected bool, err error) {
 	a := wal.Authority{
@@ -139,7 +139,7 @@ func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replac
 		}
 	}
 
-	err = ticket.WithPreparedSuccessor(ctx, s.dir, point.Generation, func(pin func() error, install func() history.Generation) error {
+	err = ticket.WithPreparedSuccessor(ctx, s.dir, generation, func(pin func() error, install func() history.Generation) error {
 		// Explicit observation schedules small replacements in a bounded
 		// window so status and overlapping ingest can see admitted work.
 		if remaining := time.Until(selectAt); remaining > 0 {

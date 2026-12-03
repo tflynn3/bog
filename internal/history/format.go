@@ -189,9 +189,17 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 	if err != nil {
 		return nil, nil, err
 	}
+	g, err := validateGeneration(ctx, dir, m, id, options)
+	if err != nil {
+		return nil, nil, err
+	}
+	return g, &m, nil
+}
+
+func validateGeneration(ctx context.Context, dir *os.File, m manifest, id GenerationID, options validationOptions) (*generation, error) {
 	source, ok := parseDigest(m.SourceSHA256)
 	if m.Version == 1 && !ok {
-		return nil, nil, fmt.Errorf("%w: invalid WAL prefix checksum", ErrIntegrity)
+		return nil, fmt.Errorf("%w: invalid WAL prefix checksum", ErrIntegrity)
 	}
 	g := &generation{
 		dir: dir, drained: make(chan struct{}), segments: make([]segment, len(m.Segments)),
@@ -210,7 +218,7 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 	for i, s := range m.Segments {
 		sum, ok := parseDigest(s.SHA256)
 		if !ok {
-			return nil, nil, fmt.Errorf("%w: invalid segment checksum for entry %d", ErrIntegrity, i)
+			return nil, fmt.Errorf("%w: invalid segment checksum for entry %d", ErrIntegrity, i)
 		}
 		g.segments[i] = segment{name: s.Name, digest: sum, archiveFirst: base, archiveRows: s.ArchiveRows, cold: s.ArchiveRows != 0 && i-m.LegacySegments >= residentArchiveBlocks}
 		base += uint64(s.ArchiveRows)
@@ -219,7 +227,7 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 	data := make([]byte, maxSize)
 	if err := g.validate(ctx, m, data, options); err != nil {
 		g.releaseRequestIndexes()
-		return nil, nil, err
+		return nil, err
 	}
 	var packed bool
 	for i := range g.segments {
@@ -238,7 +246,7 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 	if packed {
 		g.info.RestartBytes += checkpoint.PackedScratchBytes
 	}
-	return g, &m, nil
+	return g, nil
 }
 
 const segmentNameSize = len(segmentPrefix) + 32

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math/bits"
 	"runtime/trace"
-	"sort"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -28,12 +27,14 @@ const (
 type rawPage struct {
 	lo         time.Time
 	hi         Position
+	ordinal    uint64
 	data       []byte
 	postings   *rawPagePostings
-	size       int
+	size       int // Decoded size of the original lines.
 	rows       int
 	rangeID    int
 	rangePages int // Remaining pages in the enclosing search range.
+	short      bool
 }
 
 // Each hash bucket has a bitmap of rows containing a nine-byte gram in
@@ -56,21 +57,22 @@ func (p *rawPagePostings) candidates(mask uint32, grams uint64) uint32 {
 	return mask
 }
 
-// Long packed restarts optimize storage density. Keep smaller, independently
-// decodable pages of verified rows for short seeks in warm archive blocks.
-// These pages are derived in memory and belong to the immutable search ranges.
+// Keep small independently readable pages from the verified block walk.
+// Originals stay plain while the page allowance permits. Under pressure,
+// compress originals while keeping the row directories directly seekable.
 type rawPageBuilder struct {
-	pages    []rawPage
-	records  [rawPageRows * rawPageRecordBytes]byte
-	postings rawPagePostings
-	lo       time.Time
-	hi       Position
-	n        int
-	rangeID  int
-	left     int
-	encoder  *zstd.Encoder
-	plain    []byte
-	encoded  []byte
+	pages     []rawPage
+	keys      [rawPageRows]Position
+	ends      [rawPageRows]uint16
+	postings  rawPagePostings
+	short     bool
+	n         int
+	rangeID   int
+	left      int
+	compacted int
+	encoder   *zstd.Encoder
+	plain     []byte
+	encoded   []byte
 }
 
 func (b *rawPageBuilder) add(rangeID int, key Position, line []byte) error {
@@ -87,15 +89,11 @@ func (b *rawPageBuilder) add(rangeID int, key Position, line []byte) error {
 			return err
 		}
 	}
-	if b.n == 0 {
-		b.lo = key.Time
-		if b.plain == nil {
-			b.plain = make([]byte, 0, rawPageBytes)
-		}
+	if b.plain == nil {
+		b.plain = make([]byte, 0, rawPageBytes)
 	}
-	b.hi = key
 	b.plain = append(b.plain, line...)
-	putRawPageRecord(b.records[b.n*rawPageRecordBytes:], key, len(b.plain))
+	b.addRecord(key)
 	b.postings.add(b.n, rawRowGrams(line))
 	b.n++
 	b.rangeID = rangeID
@@ -128,34 +126,81 @@ func (b *rawPageBuilder) flush() error {
 	if b.left == 0 || b.n == 0 {
 		return nil
 	}
-	raw := append(b.plain, b.records[:b.n*rawPageRecordBytes]...)
-	if b.encoder == nil {
-		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(rawPageBytes),
-			zstd.WithLowerEncoderMem(true), zstd.WithEncoderCRC(false), zstd.WithEncoderLevel(zstd.SpeedFastest))
+	width := rawPageRecordBytes
+	if b.short {
+		width = rawPageShortRecordBytes
+	}
+	lines := b.plain
+	directoryBytes := b.n * width
+	plainCost := rawPageCost(len(lines) + directoryBytes)
+	if err := b.makeRoom(plainCost + 1); err != nil {
+		return err
+	}
+	if plainCost >= b.left {
+		var err error
+		lines, err = b.compress(lines)
 		if err != nil {
 			return err
 		}
-		b.encoder = encoder
 	}
-	b.encoded = b.encoder.EncodeAll(raw, b.encoded[:0])
-	data := raw
-	if len(b.encoded) < len(raw) {
-		data = b.encoded
-	}
-	// Include page metadata with spare slice capacity, row postings,
-	// and allocation rounding in the per-segment budget.
-	cost := 256 + len(data) + len(data)/8 + 4*len(b.postings)
-	if cost >= b.left {
+	size := len(lines) + directoryBytes
+	cost := rawPageCost(size)
+	if b.left <= cost {
 		b.pages, b.left = nil, 0
 		return nil
 	}
+	data := append(make([]byte, 0, size), lines...)
+	data = b.appendRecords(data)
 	postings := b.postings
-	b.pages = append(b.pages, rawPage{lo: b.lo, hi: b.hi, rows: b.n,
-		size: len(raw), rangeID: b.rangeID, data: bytes.Clone(data), postings: &postings})
+	b.pages = append(b.pages, rawPage{lo: b.keys[0].Time, hi: b.keys[b.n-1], ordinal: b.keys[0].Ordinal, rows: b.n,
+		size: len(b.plain), rangeID: b.rangeID, data: data, postings: &postings, short: b.short})
 	b.left -= cost
 	b.plain = b.plain[:0]
 	clear(b.postings[:])
 	b.n = 0
+	return nil
+}
+
+func rawPageCost(dataBytes int) int {
+	// Include metadata and spare slice capacity, postings and rounding.
+	return 256 + dataBytes + dataBytes/8 + 4*len(rawPagePostings{})
+}
+
+func (b *rawPageBuilder) compress(lines []byte) ([]byte, error) {
+	if b.encoder == nil {
+		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(rawPageBytes),
+			zstd.WithLowerEncoderMem(true), zstd.WithEncoderCRC(false), zstd.WithEncoderLevel(zstd.SpeedFastest))
+		if err != nil {
+			return nil, err
+		}
+		b.encoder = encoder
+	}
+	b.encoded = b.encoder.EncodeAll(lines, b.encoded[:0])
+	if len(b.encoded) < len(lines) {
+		return b.encoded, nil
+	}
+	return lines, nil
+}
+
+func (b *rawPageBuilder) makeRoom(need int) error {
+	for b.left < need && b.compacted < len(b.pages) {
+		p := &b.pages[b.compacted]
+		b.compacted++
+		records := p.records()
+		lines := p.data[:len(p.data)-len(records.data)]
+		if len(lines) != p.size {
+			continue
+		}
+		encoded, err := b.compress(lines)
+		if err != nil {
+			return err
+		}
+		if len(encoded) < len(lines) {
+			size := len(encoded) + len(records.data)
+			b.left += rawPageCost(len(p.data)) - rawPageCost(size)
+			p.data = append(append(make([]byte, 0, size), encoded...), records.data...)
+		}
+	}
 	return nil
 }
 
@@ -169,6 +214,9 @@ func (b *rawPageBuilder) finish(ranges []searchRange, budget int) error {
 	allowance := 0
 	for i := range ranges {
 		allowance += rawPageBudgetFactor * ranges[i].filter.BitmapBytes()
+	}
+	if err := b.makeRoom(budget - allowance); err != nil {
+		return err
 	}
 	if budget-b.left <= allowance {
 		next := len(b.pages)
@@ -188,120 +236,52 @@ type rawPageScratch struct {
 	plain   []byte
 }
 
-var rawPageDecoders = make(chan *rawPageScratch, 1)
+var rawPageDecoders = make(chan rawPageScratch, 1)
 
-func (s *rawPageScratch) decode(p *rawPage) ([]byte, error) {
-	if p.size == len(p.data) {
-		return p.data, nil
-	}
+func (s *rawPageScratch) decode(lines []byte, size int) ([]byte, error) {
 	if s.decoder == nil {
-		decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxMemory(rawPageBytes), zstd.WithDecodeAllCapLimit(true))
-		if err != nil {
-			return nil, err
+		select {
+		case *s = <-rawPageDecoders:
+		default:
+			decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxMemory(rawPageBytes), zstd.WithDecodeAllCapLimit(true))
+			if err != nil {
+				return nil, err
+			}
+			s.decoder, s.plain = decoder, make([]byte, 0, rawPageBytes)
 		}
-		s.decoder, s.plain = decoder, make([]byte, 0, rawPageBytes)
 	}
-	data, err := s.decoder.DecodeAll(p.data, s.plain[:0])
-	if err == nil && len(data) != p.size {
+	data, err := s.decoder.DecodeAll(lines, s.plain[:0])
+	if err == nil && len(data) != size {
 		err = errors.New("invalid raw search page size")
 	}
 	return data, err
 }
 
-func rawPagesInRange(pages []rawPage, lower Position, strict bool, end time.Time, work *store.QueryWork) ([]rawPage, error) {
-	if err := work.Charge(2); err != nil {
-		return nil, err
+func (s *rawPageScratch) release() {
+	if s.decoder == nil {
+		return
 	}
-	first := pages[0].lo
-	if (first.After(lower.Time) || first.Equal(lower.Time) && lower.Ordinal == 0 && !strict) &&
-		pages[len(pages)-1].hi.Time.Before(end) {
-		return pages, nil
+	select {
+	case rawPageDecoders <- *s:
+	default:
+		s.decoder.Close()
 	}
-	if err := work.Charge(uint64(2 * bits.Len(uint(len(pages))))); err != nil {
-		return nil, err
-	}
-	lo := sort.Search(len(pages), func(i int) bool {
-		if strict {
-			return lower.less(pages[i].hi)
-		}
-		return !pages[i].hi.less(lower)
-	})
-	hi := lo + sort.Search(len(pages)-lo, func(i int) bool { return !pages[lo+i].lo.Before(end) })
-	return pages[lo:hi], nil
+	*s = rawPageScratch{}
 }
 
-// tryRawPages uses the cache when every overlapping segment has coverage and
-// the segment time ranges are strictly ordered. Ties or backfill across blocks
-// use the normal ordered merge, as do wide unfiltered and uncovered scans.
 func (g *generation) tryRawPages(ctx context.Context, lower Position, strict bool, end time.Time,
 	literal string, work *store.QueryWork, visit func(checkpoint.BlockRow) error,
 ) (bool, error) {
-	if g.info.ArchiveCount == 0 {
-		trace.Log(ctx, "query.raw-page", "no archive")
-		return false, nil
+	var sources [residentArchiveBlocks]rawPageSource
+	region := trace.StartRegion(ctx, "query.raw-page-select")
+	n, used, err := g.selectRawPages(ctx, lower, strict, end, literal, work, sources[:])
+	region.End()
+	if err != nil || !used || n == 0 {
+		return used, err
 	}
-	if literal != "" && len(literal) < rawIndexWindow {
-		trace.Log(ctx, "query.raw-page", "short literal")
-		return false, nil
-	}
-	type source struct {
-		seg   *segment
-		pages []rawPage
-	}
-	var sources [residentArchiveBlocks]source
-	n, pageCount := 0, 0
-	for i := range g.segments {
-		if err := ctx.Err(); err != nil {
-			return true, err
-		}
-		if err := work.Charge(1); err != nil {
-			return true, err
-		}
-		s := &g.segments[i]
-		if s.hi.Before(lower.Time) || !s.lo.Before(end) {
-			continue
-		}
-		if n == len(sources) || len(s.search) == 0 || len(s.search[0].pages) == 0 {
-			trace.Log(ctx, "query.raw-page", "incomplete coverage")
-			return false, nil
-		}
-		if n > 0 && !sources[n-1].seg.hi.Before(s.lo) {
-			trace.Log(ctx, "query.raw-page", "overlapping segments")
-			return false, nil
-		}
-		pages, err := rawPagesInRange(s.search[0].pages, lower, strict, end, work)
-		if err != nil {
-			return true, err
-		}
-		pageCount += len(pages)
-		if literal == "" && pageCount > rawWindowPages {
-			trace.Log(ctx, "query.raw-page", "wide window")
-			return false, nil
-		}
-		sources[n] = source{s, pages}
-		n++
-	}
-	if n == 0 {
-		trace.Log(ctx, "query.raw-page", "outside archive")
-		return true, ctx.Err()
-	}
-	trace.Log(ctx, "query.raw-page", "covered")
-	var scratch *rawPageScratch
-	select {
-	case scratch = <-rawPageDecoders:
-	default:
-		scratch = new(rawPageScratch)
-	}
-	defer func() {
-		select {
-		case rawPageDecoders <- scratch:
-		default:
-			if scratch.decoder != nil {
-				scratch.decoder.Close()
-			}
-		}
-	}()
+	var scratch rawPageScratch
+	defer scratch.release()
 	var probes searchProbes
 	var signature uint64
 	if literal != "" {
@@ -319,7 +299,7 @@ func (g *generation) tryRawPages(ctx context.Context, lower Position, strict boo
 		if err := source.seg.checkIdentity(g.dir); err != nil {
 			return true, err
 		}
-		if err := scanRawPages(ctx, source.seg, source.pages, scratch, lower, strict, end, needle, probes, signature, work, visit); err != nil {
+		if err := scanRawPages(ctx, source.seg, source.pages, &scratch, lower, strict, end, needle, probes, signature, work, visit); err != nil {
 			return true, err
 		}
 	}
@@ -365,27 +345,33 @@ func scanRawPages(ctx context.Context, seg *segment, pages []rawPage, scratch *r
 				continue
 			}
 		}
-		if err := work.Charge(uint64((len(p.data) + p.size + 15) / 16)); err != nil {
-			return err
-		}
-		data, err := scratch.decode(p)
-		if err != nil {
-			return segmentError(seg.name, err)
-		}
-		decoded++
-		records := rawPageRecords(data[len(data)-p.rows*rawPageRecordBytes:])
-		lo, hi, err := records.bounds(p, lower, strict, end, work)
+		records := p.records()
+		window, err := records.bounds(lower, strict, end, work)
 		if err != nil {
 			return err
 		}
-		mask &= rawPageRowMask(hi) &^ rawPageRowMask(lo)
+		mask &= window
+		if mask == 0 {
+			continue
+		}
+		lines := p.data[:len(p.data)-len(records.data)]
+		if len(lines) != p.size {
+			if err := work.Charge(uint64((len(lines) + p.size + 15) / 16)); err != nil {
+				return err
+			}
+			lines, err = scratch.decode(lines, p.size)
+			if err != nil {
+				return segmentError(seg.name, err)
+			}
+			decoded++
+		}
 		for mask != 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			j := bits.TrailingZeros32(mask)
 			mask &= mask - 1
-			line := records.line(data, j)
+			line := records.line(lines, j)
 			if err := work.Charge(1, uint64(len(line))); err != nil {
 				return err
 			}

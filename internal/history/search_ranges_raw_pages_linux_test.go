@@ -3,10 +3,12 @@ package history
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -97,16 +99,12 @@ func TestRawSearchPages(t *testing.T) {
 					want = append(want, row)
 				}
 			}
-			pages, err := rawPagesInRange(seg.search[0].pages, tc.lower, tc.strict, tc.end, nil)
+			pages, _, err := rawPagesInRange(seg.search[0].pages, tc.lower, tc.strict, tc.end, math.MaxInt, nil)
 			requireRawPageOK(t, err)
 			probes := searchProbes{short: store.PrepareRetainedByteGramProbes(nil, tc.literal)}
 			signature := rawPageQueryGrams(tc.literal)
 			scratch := new(rawPageScratch)
-			defer func() {
-				if scratch.decoder != nil {
-					scratch.decoder.Close()
-				}
-			}()
+			defer scratch.release()
 			scan := func(work *store.QueryWork, visit func(checkpoint.BlockRow) error) error {
 				return scanRawPages(t.Context(), seg, pages, scratch, tc.lower, tc.strict, tc.end,
 					[]byte(tc.literal), probes, signature, work, visit)
@@ -145,13 +143,9 @@ func TestRawPagePostingsSelectRowsWithoutInflation(t *testing.T) {
 	if !possible {
 		t.Fatal("range summary did not admit the literal from the neighboring page")
 	}
-	p.data = []byte{1}
+	p.data = append([]byte{1}, p.records().data...)
 	scratch := new(rawPageScratch)
-	defer func() {
-		if scratch.decoder != nil {
-			scratch.decoder.Close()
-		}
-	}()
+	defer scratch.release()
 	err = scanRawPages(t.Context(), seg, []rawPage{p}, scratch, Position{Time: epoch}, false,
 		epoch.Add(time.Second), []byte(literal), probes, rawPageQueryGrams(literal), nil,
 		func(checkpoint.BlockRow) error {
@@ -161,6 +155,80 @@ func TestRawPagePostingsSelectRowsWithoutInflation(t *testing.T) {
 	requireRawPageOK(t, err)
 	if scratch.decoder != nil {
 		t.Fatal("the raw page was inflated")
+	}
+}
+
+func TestRawPageWindowMasksBeforeInflation(t *testing.T) {
+	seg, rows := rawPageFixture(t)
+	p := seg.search[0].pages[0]
+	p.data = append([]byte{1}, p.records().data...) // Invalid compressed original lines.
+	literal := rawPageTestLiteral
+	probes := searchProbes{short: store.PrepareRetainedByteGramProbes(nil, literal)}
+	scratch := new(rawPageScratch)
+	defer scratch.release()
+	scan := func(end time.Time) error {
+		return scanRawPages(t.Context(), seg, []rawPage{p}, scratch, Position{Time: epoch}, false,
+			end, []byte(literal), probes, rawPageQueryGrams(literal), nil,
+			func(checkpoint.BlockRow) error { t.Fatal("invalid page reached visitor"); return nil })
+	}
+	tie := rows[rawPageRows-1].Row.TS
+	requireRawPageOK(t, scan(tie))
+	if scratch.decoder != nil {
+		t.Fatal("a posting at the exclusive end triggered inflation")
+	}
+	if err := scan(tie.Add(time.Nanosecond)); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("scan with a candidate in range = %v, want integrity error", err)
+	}
+}
+
+func TestRawPageAllowanceCompressesOriginalsWithoutChangingDirectory(t *testing.T) {
+	for _, budget := range []int{12 << 10, 72 << 10} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			b := rawPageBuilder{left: budget}
+			defer func() {
+				if b.encoder != nil {
+					requireRawPageOK(t, b.encoder.Close())
+				}
+			}()
+			// The second case hits the actual bitmap allowance at finish,
+			// even though the initial builder allowance could fit plain pages.
+			ranges := []searchRange{{filter: store.NewRetainedByteGramFilter(store.RetainedByteGramsThroughSix)}}
+			var want []checkpoint.BlockRow
+			for i := range 8 * rawPageRows {
+				line := strings.Repeat("shared café text ", 4) + strconv.Itoa(i)
+				key := Position{epoch.Add(time.Duration(i) * time.Millisecond), uint64(i)}
+				requireRawPageOK(t, b.add(0, key, []byte(line)))
+				want = append(want, row(key.Time, key.Ordinal, line))
+			}
+			requireRawPageOK(t, b.finish(ranges, budget))
+			pages := ranges[0].pages
+			if len(pages) != 8 {
+				t.Fatalf("got %d pages, want all eight", len(pages))
+			}
+			compressed, cost := 0, 0
+			for i := range pages {
+				p := &pages[i]
+				if len(p.data)-len(p.records().data) != p.size {
+					compressed++
+				}
+				cost += rawPageCost(len(p.data))
+			}
+			actual := rawPageBudgetFactor * ranges[0].filter.BitmapBytes()
+			if compressed == 0 || cost > min(budget, actual) || cost != budget-b.left {
+				t.Fatalf("compressed %d pages, charged %d bytes, want within %d", compressed, cost, min(budget, actual))
+			}
+			scratch := new(rawPageScratch)
+			defer scratch.release()
+			var got []checkpoint.BlockRow
+			requireRawPageOK(t, scanRawPages(t.Context(), &segment{search: ranges}, pages, scratch, Position{Time: epoch},
+				false, epoch.Add(time.Second), nil, searchProbes{}, 0, nil, func(row checkpoint.BlockRow) error {
+					got = append(got, row)
+					return nil
+				}))
+			if !slices.Equal(got, want) {
+				t.Fatalf("scan returned %d rows with matching originals=%t", len(got), slices.Equal(got, want))
+			}
+		})
 	}
 }
 
@@ -188,18 +256,21 @@ func TestRawPageSeekSkipsTiedPagesByOrdinal(t *testing.T) {
 		end    time.Time
 		first  int
 		count  int
+		limit  int
+		wide   bool
 	}{
-		{"inclusive tie", pages[0].hi, false, epoch.Add(time.Second), 0, 3},
-		{"exclusive tie", pages[0].hi, true, epoch.Add(time.Second), 1, 2},
-		{"ordinal gap", Position{epoch, pages[1].hi.Ordinal + 1}, false, epoch.Add(time.Second), 2, 1},
-		{"past the last page", pages[2].hi, true, epoch.Add(time.Second), 3, 0},
-		{"exclusive end", Position{Time: epoch.Add(-time.Second)}, false, epoch, 0, 0},
+		{"inclusive tie", pages[0].hi, false, epoch.Add(time.Second), 0, 3, 3, false},
+		{"exclusive tie", pages[0].hi, true, epoch.Add(time.Second), 1, 2, 2, false},
+		{"ordinal gap", Position{epoch, pages[1].hi.Ordinal + 1}, false, epoch.Add(time.Second), 2, 1, 1, false},
+		{"past the last page", pages[2].hi, true, epoch.Add(time.Second), 3, 0, 0, false},
+		{"exclusive end", Position{Time: epoch.Add(-time.Second)}, false, epoch, 0, 0, 0, false},
+		{"wide", pages[0].hi, true, epoch.Add(time.Second), 0, 0, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := rawPagesInRange(pages, tc.lower, tc.strict, tc.end, store.NewQueryWork(t.Context(), 8))
+			got, wide, err := rawPagesInRange(pages, tc.lower, tc.strict, tc.end, tc.limit, store.NewQueryWork(t.Context(), 8))
 			requireRawPageOK(t, err)
-			if len(got) != tc.count || len(got) != 0 && &got[0] != &pages[tc.first] {
-				t.Fatalf("seek from %+v, strict=%t, got %d pages, want %d from page %d", tc.lower, tc.strict, len(got), tc.count, tc.first)
+			if wide != tc.wide || len(got) != tc.count || len(got) != 0 && &got[0] != &pages[tc.first] {
+				t.Fatalf("seek got %d pages, wide=%t, want %d from page %d, wide=%t", len(got), wide, tc.count, tc.first, tc.wide)
 			}
 		})
 	}
@@ -310,11 +381,7 @@ func TestRawSearchPageSeekWideTimestamps(t *testing.T) {
 			}
 			requireRawPageOK(t, builder.flush())
 			scratch := new(rawPageScratch)
-			defer func() {
-				if scratch.decoder != nil {
-					scratch.decoder.Close()
-				}
-			}()
+			defer scratch.release()
 			var held []checkpoint.BlockRow
 			scan := func(lower Position, strict bool, end time.Time) []checkpoint.BlockRow {
 				t.Helper()
@@ -353,20 +420,54 @@ func TestRawSearchPageSeekWideTimestamps(t *testing.T) {
 	}
 }
 
+func TestRawPageDirectoryOffsetLimits(t *testing.T) {
+	start := time.Date(9998, time.December, 31, 23, 59, 59, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		elapsed time.Duration
+		first   uint64
+		last    uint64
+		short   bool
+	}{
+		{"largest offsets", math.MaxUint32, math.MaxUint64 - math.MaxUint16, math.MaxUint64, true},
+		{"distant time", math.MaxUint32 + 1, 0, 1, false},
+		{"distant ordinal", time.Nanosecond, 0, math.MaxUint16 + 1, false},
+		{"backfill ordinal", time.Nanosecond, 1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := []Position{{start, tc.first}, {start.Add(tc.elapsed), tc.last}}
+			builder := rawPageBuilder{left: 4 << 10}
+			for _, key := range keys {
+				requireRawPageOK(t, builder.add(0, key, []byte(" café ")))
+			}
+			requireRawPageOK(t, builder.flush())
+			if builder.encoder != nil {
+				t.Cleanup(func() { requireRawPageOK(t, builder.encoder.Close()) })
+			}
+			p := &builder.pages[0]
+			if p.short != tc.short {
+				t.Fatalf("short directory = %t, want %t", p.short, tc.short)
+			}
+			dir := p.records()
+			for i, want := range keys {
+				if got := dir.key(i); got != want {
+					t.Fatalf("key %d = %+v, want %+v", i, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestRawSearchPageSeekChargesOnlySelectedRows(t *testing.T) {
 	seg, rows := rawPageFixture(t)
 	pages := seg.search[0].pages
 	p := &pages[len(pages)-1]
 	want := rows[len(rows)-1]
-	// This budget pays for page decoding, one binary seek, and one row.
+	// This budget pays for one binary seek and one row from a plain page.
 	// It cannot walk the page's other records.
-	budget := uint64(1 + (len(p.data)+p.size+15)/16 + bits.Len(uint(p.rows)) + 1 + len(want.Row.Line))
+	budget := uint64(1 + bits.Len(uint(p.rows)) + 1 + len(want.Row.Line))
 	scratch := new(rawPageScratch)
-	defer func() {
-		if scratch.decoder != nil {
-			scratch.decoder.Close()
-		}
-	}()
+	defer scratch.release()
 	var got []checkpoint.BlockRow
 	requireRawPageOK(t, scanRawPages(t.Context(), seg, pages[len(pages)-1:], scratch,
 		Position{want.Row.TS, want.Ordinal - 1}, true, want.Row.TS.Add(time.Nanosecond), nil, searchProbes{}, 0,
@@ -395,16 +496,12 @@ func BenchmarkRawSearchPages(b *testing.B) {
 		{"café Worker RETRY", "café Worker RETRY", Position{Time: epoch}, false, epoch.Add(time.Second)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			pages, err := rawPagesInRange(seg.search[0].pages, tc.lower, tc.strict, tc.end, nil)
+			pages, _, err := rawPagesInRange(seg.search[0].pages, tc.lower, tc.strict, tc.end, math.MaxInt, nil)
 			requireRawPageOK(b, err)
 			probes := searchProbes{short: store.PrepareRetainedByteGramProbes(nil, tc.literal)}
 			signature := rawPageQueryGrams(tc.literal)
 			scratch := new(rawPageScratch)
-			defer func() {
-				if scratch.decoder != nil {
-					scratch.decoder.Close()
-				}
-			}()
+			defer scratch.release()
 			ctx := b.Context()
 			b.ReportAllocs()
 			for b.Loop() {

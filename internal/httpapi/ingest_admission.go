@@ -160,7 +160,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		ctx, task := trace.NewTask(r.Context(), "ingest")
 		defer task.End()
 		r = r.WithContext(ctx)
-		trace.Logf(ctx, "ingest.request", "content_length=%d", r.ContentLength)
+		trace.Logf(ctx, "ingest.request", "peer=%s content_length=%d", r.RemoteAddr, r.ContentLength)
 	}
 	if admission != nil {
 		if !admission.TryAcquire() {
@@ -287,6 +287,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	}
 	appendRegion.End()
 	if isUncertainAppend(err) {
+		trace.Log(r.Context(), "ingest.refused", "authority uncertain")
 		a.fatal()
 		return
 	}
@@ -299,6 +300,8 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		stage := "WAL unavailable"
 		if isAppendCapacity(err) {
 			stage = "WAL tail capacity"
+		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			stage = "request canceled"
 		}
 		trace.Log(r.Context(), "ingest.refused", stage)
 		http.Error(w, "WAL unavailable", http.StatusServiceUnavailable)

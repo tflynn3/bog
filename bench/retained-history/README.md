@@ -235,6 +235,17 @@ runner to compare revisions. For an existing mixed Loghub fixture, set
 batches. Byte hashes in the logs identify the actual files and request
 payloads used for a run.
 
+Build the public mixed workload from the four Loghub source archives using
+`python3 bench/retained-history/mixed-loghub-fixture.py ARCHIVES OUTPUT`.
+Use `--day YYYY-MM-DD` to shift both time bands for VictoriaLogs. On the Linux
+runner, pass the absolute output path as `BOG_BACKFILL_FIXTURE`.
+`TestStandaloneBackfillVisibility` uses that file with 32 writers, verifies
+exact raw and event lookups and every row on a live SSE subscription, and
+reports the acknowledged ordinal and selected checkpoint separately.
+`TestStandaloneBackfillProfile` can also use a fresh local VictoriaLogs
+listener with `BOG_BACKFILL_VL_URL=http://127.0.0.1:PORT`. The same HTTP
+driver measures all insert receipts and verifies the final row count.
+
 To attribute group formation, write barriers, checkpoint work, pinned reads,
 and SSE delivery, collect an in-process trace.
 
@@ -249,3 +260,6 @@ Trace-region sums can include concurrent work. The final-row SSE lag by batch
 is measured from the client receipt of the ingest response through the
 client receipt of the last SSE row, with arrivals before the receipt
 counted at zero.
+The trace summary joins ingest refusals and terminal WAL stages to the
+client's peer address and batch number when the visibility probe runs
+in-process. Keep the binary and fixture hashes with each result.

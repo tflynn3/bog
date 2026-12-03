@@ -24,32 +24,103 @@ type groupDigest struct {
 	count     int
 }
 
-func (l *Log) appendGroup(group []*appendRequest, digest groupDigest) (_ string, err error) {
+// groupWrite holds a speculative prefix of an admitted bulk group. The
+// writer fence stays held until selection or rollback, and captures still
+// see only the previous committed boundary.
+type groupWrite struct {
+	fenced bool
+	count  int
+	bytes  int64
+	err    error
+}
+
+func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
+	defer trace.StartRegion(context.Background(), "wal.write-during-refill").End()
+	l.reserveAppendExtent(group)
+	w.err = writeGroupFrames(l.f, group)
+	if w.err != nil {
+		return
+	}
+	for _, req := range group {
+		w.bytes += req.frame.End
+	}
+	w.count = len(group)
+	w.err = l.startGroupWriteback(l.offset, l.offset+w.bytes)
+}
+
+// planGroup checks admission against the selected WAL while ioMu excludes
+// replacement. If requested, it assigns logical offsets and ordinals.
+func (l *Log) planGroup(group []*appendRequest, frames []Frame) (captureBoundary, bool) {
+	if l.s == nil && len(group) > MaxLiveFrames-len(l.frames) {
+		return captureBoundary{}, false
+	}
+	end, ordinal := l.offset+l.authority.TailBase, l.committed.nextOrdinal
+	for i, req := range group {
+		if end > math.MaxInt64-req.frame.End || req.frame.NextOrdinal > math.MaxUint64-ordinal {
+			return captureBoundary{}, false
+		}
+		nextEnd, nextOrdinal := end+req.frame.End, ordinal+req.frame.NextOrdinal
+		if frames != nil {
+			frame := req.frame
+			frame.Start, frame.End = end, nextEnd
+			frame.FirstOrdinal, frame.NextOrdinal = ordinal, nextOrdinal
+			frames[i] = frame
+		}
+		end, ordinal = nextEnd, nextOrdinal
+	}
+	// An active checkpoint can leave a covered prefix in the same inode.
+	// It still counts toward the physical byte ceiling.
+	return captureBoundary{end, ordinal}, l.s != nil ||
+		end-max(int64(len(magic)), l.authority.TailBase) <= MaxTailBytes
+}
+
+// The scheduler holds mu. Try the writer fence without blocking checkpoint
+// activation, which takes the same locks in the opposite order.
+func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*appendRequest {
+	if write == nil || write.fenced || l.root == nil || l.s != nil || len(ready) < 4 {
+		return nil
+	}
+	group := ready[:appendGroupCount(ready)]
+	var bytes int64
+	for _, req := range group {
+		bytes += req.frame.End
+	}
+	if bytes < 512<<10 || !l.ioMu.TryLock() {
+		return nil
+	}
+	if _, ok := l.planGroup(group, nil); !ok {
+		l.ioMu.Unlock()
+		return nil
+	}
+	write.fenced = true
+	return group
+}
+
+func (l *Log) appendGroup(group []*appendRequest, digest groupDigest, write groupWrite) (_ string, err error) {
+	// Rollback also covers failures discovered after a prefix has been
+	// written during refill, before authority preparation starts.
+	dirty := write.count != 0 || write.err != nil
+	defer func() {
+		if dirty && err != nil && !errors.Is(err, ErrUncertain) {
+			err = l.rollback(err)
+		}
+	}()
+	if write.err != nil {
+		return "wal_write", write.err
+	}
 	l.mu.Lock()
 	poisoned := l.poisoned
 	l.mu.Unlock()
 	if poisoned != nil {
 		return "authority", poisoned
 	}
-	a := l.authority
-	next, ordinal := l.offset+a.TailBase, l.committed.nextOrdinal
 	var prepared [maxGroup]Frame
-	for i, req := range group {
-		f := req.frame
-		if next > math.MaxInt64-f.End || f.NextOrdinal > math.MaxUint64-ordinal {
-			return "admission", ErrCapacity
-		}
-		f.Start, f.End = next, next+f.End
-		f.FirstOrdinal, f.NextOrdinal = ordinal, ordinal+f.NextOrdinal
-		prepared[i] = f
-		next, ordinal = f.End, f.NextOrdinal
-	}
-	// A short active checkpoint can keep its covered prefix in the same
-	// inode. Count the physical prefix against the existing byte ceiling.
-	if l.s == nil && (next-max(int64(len(magic)), a.TailBase) > MaxTailBytes ||
-		len(l.frames)+len(group) > MaxLiveFrames) {
+	frames := prepared[:len(group)]
+	boundary, ok := l.planGroup(group, frames)
+	if !ok {
 		return "admission", ErrCapacity
 	}
+	a := l.authority
 	tail := l.captures
 	var events *eventTailWriter
 	if tail != nil && tail.events != nil {
@@ -72,21 +143,39 @@ func (l *Log) appendGroup(group []*appendRequest, digest groupDigest) (_ string,
 			}
 			digest = groupDigest{base: l.suffix, sum: sum}
 		}
-		a.CommittedEnd, a.CommittedOrdinal = next, ordinal
+		a.CommittedEnd, a.CommittedOrdinal = boundary.end, boundary.nextOrdinal
 	}
-	if operation, err := l.writeAndCommitGroup(&a, digest, tail, events, prepared[:len(group)], group, next); err != nil {
+	l.reserveAppendExtent(group)
+	dirty = true
+	var operation string
+	if l.root != nil && len(group) == 1 && l.serialForRawReads.Load() && group[0].options.recentRawQuery() {
+		operation, err = l.commitSerialGroup(&a, digest, tail, events, frames, group, boundary.end)
+	} else {
+		operation, err = l.commitConcurrentGroup(&a, digest, tail, events, frames, group, boundary.end, write)
+	}
+	if err != nil {
 		return operation, err
 	}
+	l.publishAppendGroup(a, digest.sum, boundary, tail, events, frames, group)
+	return "commit", nil
+}
+
+// The selector is durable. Publish the raw extent, derived indexes and live
+// notifications to the same capture boundary before releasing any request.
+func (l *Log) publishAppendGroup(a Authority, sum hash.Cloner, boundary captureBoundary, tail *captureFile, events *eventTailWriter,
+	frames []Frame, group []*appendRequest,
+) {
+	defer trace.StartRegion(context.Background(), "wal.publish").End()
 	if l.s != nil {
 		for _, req := range group {
 			l.s.Publish(req.rows)
 		}
 	}
 	l.mu.Lock()
-	l.offset, l.suffix, l.authority = next-a.TailBase, digest.sum, a
-	l.committed = captureBoundary{next, ordinal}
+	l.offset, l.suffix, l.authority = boundary.end-a.TailBase, sum, a
+	l.committed = boundary
 	if l.s == nil {
-		for i, frame := range prepared[:len(group)] {
+		for i, frame := range frames {
 			if frame.search != nil {
 				tail.search.attach(frame.search)
 				group[i].frame.search = nil
@@ -104,31 +193,14 @@ func (l *Log) appendGroup(group []*appendRequest, digest groupDigest) (_ string,
 	l.publishLive(group)
 	l.mu.Unlock()
 	if trace.IsEnabled() {
-		trace.Logf(context.Background(), "wal.committed", "ordinal=%d end=%d frames=%d", ordinal, next, len(group))
+		trace.Logf(context.Background(), "wal.committed", "ordinal=%d end=%d frames=%d", boundary.nextOrdinal, boundary.end, len(group))
 	}
-	return "commit", nil
 }
 
-// writeAndCommitGroup owns the staged marker and joins all I/O and index
-// preparation on every path. The caller publishes only on success.
-func (l *Log) writeAndCommitGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
-	frames []Frame, group []*appendRequest, next int64,
-) (string, error) {
-	var operation string
-	var err error
-	if l.root != nil && len(group) == 1 && l.serialForRawReads.Load() && group[0].options.recentRawQuery() {
-		operation, err = l.commitSerialGroup(a, digest, tail, events, frames, group, next)
-	} else {
-		operation, err = l.commitConcurrentGroup(a, digest, tail, events, frames, group, next)
-	}
-	if err != nil && !errors.Is(err, ErrUncertain) {
-		err = l.rollback(err)
-	}
-	return operation, err
-}
-
+// Join the staged marker, WAL sync, and index preparation on every path.
+// The caller publishes only on success.
 func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
-	frames []Frame, group []*appendRequest, next int64,
+	frames []Frame, group []*appendRequest, next int64, write groupWrite,
 ) (string, error) {
 	synced := make(chan walGroupIO, 1)
 	var walWritten, recordWritten chan struct{}
@@ -142,7 +214,10 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 	overlapDigest := digest.sum != nil && digest.count < len(group) && len(group) > 1 &&
 		next-frames[digest.count].Start >= 1<<20
 	go func() {
-		err := writeGroupFrames(l.f, group)
+		var err error
+		if write.count < len(group) {
+			err = writeGroupFrames(l.f, group[write.count:])
+		}
 		if walWritten != nil {
 			close(walWritten)
 		}
@@ -150,8 +225,8 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 			synced <- walGroupIO{"wal_write", err}
 			return
 		}
-		if next-frames[0].Start >= 1<<20 {
-			if err := l.startGroupWriteback(next - a.TailBase); err != nil {
+		if next-frames[0].Start-write.bytes >= 1<<20 {
+			if err := l.startGroupWriteback(l.offset+write.bytes, next-a.TailBase); err != nil {
 				synced <- walGroupIO{"wal_write", err}
 				return
 			}
@@ -167,9 +242,11 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 		// marker while admitted requests finish their indexes and while
 		// the WAL flushes. All three must succeed before selection.
 		staged = make(chan groupRecord, 1)
+		reuse := a.Version == 0 && !l.appendSelector.unsupported && l.s == nil &&
+			len(group) >= 4 && frames[0].End-frames[0].Start >= bulkFrameBytes
 		go func() {
 			hashGroup(a, digest, group)
-			staged <- l.stageGroupRecord(*a, next, recordWritten, walWritten)
+			staged <- l.stageGroupRecord(*a, next, reuse, recordWritten, walWritten)
 		}()
 	}
 	// Let both writes reach the filesystem before running CPU-heavy
@@ -196,7 +273,7 @@ func (l *Log) commitSerialGroup(a *Authority, digest groupDigest, tail *captureF
 		return "event_index", err
 	}
 	hashGroup(a, digest, group)
-	record, staged := l.prepareGroupRecord(*a, next)
+	record, staged := l.prepareGroupRecord(*a, next, false)
 	if record.err != nil {
 		return record.operation, record.err
 	}
@@ -207,16 +284,16 @@ func (l *Log) commitSerialGroup(a *Authority, digest groupDigest, tail *captureF
 	if record.err != nil {
 		return record.operation, record.err
 	}
-	return l.selectGroupRecord(record.name, record.target)
+	return l.selectGroupRecord(record)
 }
 
 // Kick large dirty extents after signaling that the data was written. The
 // staged selector can flush in parallel without waiting for writeback.
 // The later fdatasync supplies the WAL durability barrier.
-func (l *Log) startGroupWriteback(end int64) error {
+func (l *Log) startGroupWriteback(start, end int64) error {
 	if disk, ok := l.f.(*os.File); ok {
 		defer trace.StartRegion(context.Background(), "wal.writeback").End()
-		return startWALWriteback(disk, l.offset, end)
+		return startWALWriteback(disk, start, end)
 	}
 	return nil
 }
@@ -247,6 +324,7 @@ type walGroupIO struct {
 
 type groupRecord struct {
 	name, target string
+	reuse        bool
 	walGroupIO
 }
 
@@ -419,8 +497,8 @@ func (l *Log) syncGroupWAL() error {
 	return l.f.Sync()
 }
 
-func (l *Log) stageGroupRecord(a Authority, offset int64, written chan<- struct{}, walWritten <-chan struct{}) groupRecord {
-	record, f := l.prepareGroupRecord(a, offset)
+func (l *Log) stageGroupRecord(a Authority, offset int64, reuse bool, written chan<- struct{}, walWritten <-chan struct{}) groupRecord {
+	record, f := l.prepareGroupRecord(a, offset, reuse)
 	close(written)
 	if record.err != nil {
 		return record
@@ -432,7 +510,7 @@ func (l *Log) stageGroupRecord(a Authority, offset int64, written chan<- struct{
 	return l.syncGroupRecord(record, f)
 }
 
-func (l *Log) prepareGroupRecord(a Authority, offset int64) (groupRecord, *os.File) {
+func (l *Log) prepareGroupRecord(a Authority, offset int64, reuse bool) (groupRecord, *os.File) {
 	target := markerName
 	marker := commitMarker(offset)
 	data := marker[:]
@@ -445,8 +523,8 @@ func (l *Log) prepareGroupRecord(a Authority, offset int64) (groupRecord, *os.Fi
 		target = AuthorityName
 	}
 	defer trace.StartRegion(context.Background(), "wal.authority-stage").End()
-	name, f, err := l.prepareStaged(markerStagePrefix, data)
-	return groupRecord{name, target, walGroupIO{"marker_preparation", err}}, f
+	name, f, err := l.prepareAppendSelector(data, reuse)
+	return groupRecord{name, target, reuse, walGroupIO{"marker_preparation", err}}, f
 }
 
 func (l *Log) syncGroupRecord(record groupRecord, f *os.File) groupRecord {
@@ -481,12 +559,33 @@ func (l *Log) commitGroup(staged <-chan groupRecord, synced <-chan walGroupIO, i
 	if record.err != nil {
 		return record.operation, record.err
 	}
-	return l.selectGroupRecord(record.name, record.target)
+	return l.selectGroupRecord(record)
 }
 
-func (l *Log) selectGroupRecord(name, target string) (string, error) {
+func (l *Log) selectGroupRecord(record groupRecord) (string, error) {
 	defer trace.StartRegion(context.Background(), "wal.authority-select").End()
-	return l.installCommitRecord(name, target)
+	if !record.reuse {
+		return l.installCommitRecord(record.name, record.target)
+	}
+	region := trace.StartRegion(context.Background(), "wal.authority-rename")
+	err := exchangeAppendSelector(l.dir, record.name, record.target)
+	region.End()
+	if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EPERM) {
+		l.appendSelector.unsupported = true
+		return l.installCommitRecord(record.name, record.target)
+	}
+	if err != nil {
+		return "marker_rename", errors.Join(ErrUncertain, err)
+	}
+	region = trace.StartRegion(context.Background(), "wal.directory-sync")
+	err = l.syncDir()
+	region.End()
+	if err != nil {
+		return "marker_sync", errors.Join(ErrUncertain, err)
+	}
+	l.appendSelector.spare = record.name
+	return "", nil
 }
 
 func (l *Log) rollback(cause error) error {

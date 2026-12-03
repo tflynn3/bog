@@ -7,7 +7,7 @@ import re
 import sys
 
 REGION = re.compile(r'G=(\d+) Region(Begin|End) Time=(\d+) Task=\d+ Type="([^"]+)"')
-LOG = re.compile(r'Time=(\d+) Task=\d+ Category="([^"]+)" Message="([^"]*)"')
+LOG = re.compile(r'Time=(\d+) Task=(\d+) Category="([^"]+)" Message="([^"]*)"')
 PREFIXES = ("ingest.", "wal.", "checkpoint.", "query.", "events ", "tail.", "search.")
 
 
@@ -25,6 +25,8 @@ def main():
     starts, phases = defaultdict(list), defaultdict(list)
     groups, refusals = defaultdict(int), defaultdict(int)
     acks, arrivals = {}, {}
+    clients, requests = {}, {}
+    problems = []
     for line in sys.stdin:
         if match := REGION.search(line):
             goroutine, state, stamp, name = match.groups()
@@ -36,11 +38,25 @@ def main():
             elif starts[key]:
                 phases[name].append(int(stamp) - starts[key].pop())
         elif match := LOG.search(line):
-            stamp, category, message = match.groups()
+            stamp, task, category, message = match.groups()
             if category == "wal.group":
                 groups[int(message)] += 1
             elif category in ("ingest.admission", "ingest.refused"):
                 refusals[message] += 1
+                problems.append({"stage": message, **requests.get(task, {})})
+            elif category == "ingest.commit-error":
+                problems.append({"commit_stage": message, **requests.get(task, {})})
+            elif category == "backfill.client-ingest":
+                fields = dict(item.split("=", 1) for item in message.split())
+                clients[fields["peer"]] = {"batch": int(fields["batch"]), "bytes": int(fields["bytes"])}
+            elif category == "ingest.request":
+                fields = dict(item.split("=", 1) for item in message.split())
+                peer = fields.get("peer")
+                requests[task] = {
+                    "peer": peer,
+                    "content_length": int(fields["content_length"]),
+                    **clients.get(peer, {}),
+                }
             elif category == "backfill.client-ack":
                 acks[message] = int(stamp)
             elif category == "backfill.client-tail":
@@ -51,6 +67,7 @@ def main():
         "regions": {name: timing(samples) for name, samples in sorted(phases.items())},
         "group_frames": groups,
         "refusals": refusals,
+        "ingest_problems": problems,
         "last_tail_row_lag_by_batch": timing(tail_lag) if tail_lag else None,
     }, indent=2))
 

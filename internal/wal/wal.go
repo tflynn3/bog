@@ -36,6 +36,8 @@ type Log struct {
 	frames    []Frame // immutable through each capture
 	bounds    frameBounds
 
+	appendSelector appendSelector // protected by ioMu
+
 	mu         sync.Mutex
 	cond       *sync.Cond
 	queue      []*appendRequest
@@ -133,9 +135,12 @@ func (l *Log) Close() error {
 // closeFiles releases the WAL descriptors before the directory owner lock.
 func (l *Log) closeFiles() error {
 	var err error
+	if l.appendSelector.spare != "" {
+		err = l.removeStage(l.appendSelector.spare)
+	}
 	if l.f != nil {
 		if f, ok := l.f.(*os.File); ok {
-			err = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			err = errors.Join(err, syscall.Flock(int(f.Fd()), syscall.LOCK_UN))
 		}
 		err = errors.Join(err, l.f.Close())
 	}

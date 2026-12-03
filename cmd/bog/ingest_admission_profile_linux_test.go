@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -37,36 +39,27 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 			t.Fatalf("invalid writer count %d", writers)
 		}
 	}
-	f, err := os.Open(fixture)
-	requireCheckpointOK(t, err)
-	defer func() { requireCheckpointOK(t, f.Close()) }()
-	var batches [][]byte
-	input := bufio.NewScanner(f)
-	input.Buffer(make([]byte, 64<<10), 4<<20)
-	var batch []byte
-	var rows int
-	for input.Scan() {
-		batch = append(batch, input.Bytes()...)
-		batch = append(batch, '\n')
-		rows++
-		if rows%1000 == 0 {
-			batches = append(batches, batch)
-			batch = nil
-		}
-	}
-	requireCheckpointOK(t, input.Err())
-	if rows == 0 || len(batch) != 0 {
-		t.Fatal("fixture must contain whole 1,000-row batches")
-	}
+	batches := readBackfillBatches(t, fixture, 1000)
+	rows := len(batches) * 1000
 	var base string
 	var process *child
-	dir := privateDataDir(t)
+	ingestPath, receipt := "/ingest", http.StatusNoContent
+	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: writers}}
+	defer client.CloseIdleConnections()
 	digest := sha256.New()
 	for _, batch := range batches {
 		digest.Write(batch)
 	}
-	t.Logf("fixture SHA-256 %x, writers %d, durable, fresh store", digest.Sum(nil), writers)
-	if os.Getenv("BOG_BACKFILL_TRACE") == "1" {
+	t.Logf("fixture SHA-256 %x, writers %d", digest.Sum(nil), writers)
+	if external := os.Getenv("BOG_BACKFILL_VL_URL"); external != "" {
+		u, err := url.Parse(external)
+		requireCheckpointOK(t, err)
+		if u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			t.Fatal("VictoriaLogs URL must name a local IPv4 loopback listener")
+		}
+		base, ingestPath, receipt = external, "/insert/jsonline?_time_field=ts&_msg_field=line", http.StatusOK
+		waitBackfillVictoriaRows(t, client, base, 0, 5*time.Second)
+	} else if os.Getenv("BOG_BACKFILL_TRACE") == "1" {
 		base = traceBackfillListener(t)
 	} else {
 		binary := os.Getenv("BOG_BACKFILL_BINARY")
@@ -76,11 +69,9 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		wire, err := exec.CommandContext(t.Context(), "sha256sum", binary).Output()
 		requireCheckpointOK(t, err)
 		t.Logf("binary %s", strings.TrimSpace(string(wire)))
-		service, child := startMetricsServer(t, binary, dir, "-ocsf=true")
+		service, child := startMetricsServer(t, binary, privateDataDir(t), "-ocsf=true")
 		base, process = service.base, child
 	}
-	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: writers}}
-	defer client.CloseIdleConnections()
 	var group, ready sync.WaitGroup
 	ready.Add(writers)
 	barrier := make(chan struct{})
@@ -89,7 +80,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 			ready.Done()
 			<-barrier
 			for i := writer; i < len(batches); i += writers {
-				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+"/ingest", bytes.NewReader(batches[i]))
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+ingestPath, bytes.NewReader(batches[i]))
 				if err != nil {
 					t.Errorf("batch %d: %v", i, err)
 					return
@@ -100,7 +91,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 					return
 				}
 				body, err := io.ReadAll(response.Body)
-				if err := errors.Join(err, response.Body.Close()); err != nil || response.StatusCode != http.StatusNoContent || len(body) != 0 {
+				if err := errors.Join(err, response.Body.Close()); err != nil || response.StatusCode != receipt || receipt == http.StatusNoContent && len(body) != 0 {
 					t.Errorf("batch %d: %s %q (%v)", i, response.Status, body, err)
 					return
 				}
@@ -116,6 +107,10 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		return
 	}
 	t.Logf("%d rows in %s (%.0f rows/s)", rows, elapsed, float64(rows)/elapsed.Seconds())
+	if receipt == http.StatusOK {
+		waitBackfillVictoriaRows(t, client, base, rows, 12*time.Second)
+		return
+	}
 	deadline := time.Now().Add(12 * time.Second)
 	for {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/checkpointz", nil)
@@ -140,6 +135,64 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func waitBackfillVictoriaRows(t *testing.T, client *http.Client, base string, want int, timeout time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	retry := time.NewTicker(20 * time.Millisecond)
+	defer retry.Stop()
+	path := base + "/select/logsql/query?query=" + url.QueryEscape("* | stats count() as rows")
+	var previous error
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+		requireCheckpointOK(t, err)
+		res, err := client.Do(req)
+		if err == nil {
+			var row struct {
+				Rows json.Number `json:"rows"`
+			}
+			err = json.NewDecoder(res.Body).Decode(&row)
+			err = errors.Join(err, res.Body.Close())
+			if res.StatusCode == http.StatusOK && err == nil && string(row.Rows) == strconv.Itoa(want) {
+				return
+			}
+			err = errors.Join(fmt.Errorf("%s, rows=%q", res.Status, row.Rows), err)
+		}
+		previous = err
+		select {
+		case <-ctx.Done():
+			t.Fatalf("VictoriaLogs did not reach %d rows: %v", want, previous)
+		case <-retry.C:
+		}
+	}
+}
+
+func readBackfillBatches(t *testing.T, path string, batchRows int) [][]byte {
+	t.Helper()
+	f, err := os.Open(path)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, f.Close()) }()
+	input := bufio.NewScanner(f)
+	input.Buffer(make([]byte, 64<<10), 4<<20)
+	var batches [][]byte
+	var batch []byte
+	var rows int
+	for input.Scan() {
+		batch = append(batch, input.Bytes()...)
+		batch = append(batch, '\n')
+		rows++
+		if rows%batchRows == 0 {
+			batches = append(batches, batch)
+			batch = nil
+		}
+	}
+	requireCheckpointOK(t, input.Err())
+	if len(batches) == 0 || len(batch) != 0 {
+		t.Fatalf("fixture must contain whole %d-row batches", batchRows)
+	}
+	return batches
 }
 
 func traceBackfillListener(t *testing.T) string {

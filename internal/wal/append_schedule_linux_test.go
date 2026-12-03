@@ -233,7 +233,7 @@ func TestGroupDigestUsesSelectedSuffix(t *testing.T) {
 			if replace {
 				selectAtHead(2, first, strings.Repeat("b", 64))
 			}
-			if op, err := l.appendGroup(group, digest); err != nil {
+			if op, err := l.appendGroup(group, digest, groupWrite{}); err != nil {
 				t.Fatalf("%s: %v", op, err)
 			}
 			a, err := l.ReadAuthority()
@@ -396,7 +396,7 @@ func TestCoalescingCollectsPeersWithoutIOFence(t *testing.T) {
 					var timer *time.Timer
 					start := time.Now()
 					l.mu.Lock()
-					l.coalesce(&timer)
+					l.coalesce(&timer, nil)
 					l.mu.Unlock()
 					elapsed <- time.Since(start)
 				}()
@@ -436,7 +436,7 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 				l.mu.Lock()
 				var timer *time.Timer
 				start := time.Now()
-				l.coalesce(&timer)
+				l.coalesce(&timer, nil)
 				l.mu.Unlock()
 				if got := time.Since(start); got != tc.wait {
 					t.Fatalf("waited %v, want %v", got, tc.wait)
@@ -460,7 +460,7 @@ func TestBulkGroupDispatchesWithoutWaitingForSlowPeers(t *testing.T) {
 		defer l.mu.Unlock()
 		var timer *time.Timer
 		start := time.Now()
-		l.coalesce(&timer)
+		l.coalesce(&timer, nil)
 		if elapsed := time.Since(start); elapsed != refillGrace {
 			t.Fatalf("dispatch took %v with %d ready batches, want %v", elapsed, len(l.queue), refillGrace)
 		}
@@ -479,7 +479,7 @@ func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 			var timer *time.Timer
 			l.mu.Lock()
 			start := time.Now()
-			l.coalesce(&timer)
+			l.coalesce(&timer, nil)
 			l.mu.Unlock()
 			elapsed <- time.Since(start)
 		}()
@@ -509,7 +509,7 @@ func TestUnderfilledGroupWaitsForAdmittedHTTPPeers(t *testing.T) {
 			var timer *time.Timer
 			l.mu.Lock()
 			start := time.Now()
-			l.coalesce(&timer)
+			l.coalesce(&timer, nil)
 			l.mu.Unlock()
 			elapsed <- time.Since(start)
 		}()
@@ -544,7 +544,7 @@ func TestPartialRefillCanCollectLateReadyPeer(t *testing.T) {
 			var timer *time.Timer
 			l.mu.Lock()
 			start := time.Now()
-			l.coalesce(&timer)
+			l.coalesce(&timer, nil)
 			l.mu.Unlock()
 			elapsed <- time.Since(start)
 		}()
@@ -571,13 +571,13 @@ func TestCoalescingReturnsToSingleWriter(t *testing.T) {
 		defer l.mu.Unlock()
 		var timer *time.Timer
 		for peak := 7; peak >= 1; peak-- {
-			l.coalesce(&timer)
+			l.coalesce(&timer, nil)
 			if l.appendPeak != peak {
 				t.Fatalf("concurrency estimate = %d, want %d", l.appendPeak, peak)
 			}
 		}
 		start := time.Now()
-		l.coalesce(&timer)
+		l.coalesce(&timer, nil)
 		if time.Since(start) != 0 {
 			t.Fatal("lone writer waited for departed peers")
 		}
@@ -682,7 +682,7 @@ func TestLargeBatchRefillStopsAtAbsoluteDeadline(t *testing.T) {
 			var timer *time.Timer
 			l.mu.Lock()
 			start := time.Now()
-			l.coalesce(&timer)
+			l.coalesce(&timer, nil)
 			l.mu.Unlock()
 			elapsed <- time.Since(start)
 		}()

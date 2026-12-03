@@ -27,6 +27,7 @@ type appendRequest struct {
 	preparedBatch
 	needsIndexes bool
 	done         chan error
+	traceContext context.Context
 }
 
 // IngestPreparation tracks an admitted handler until it enters WAL preparation
@@ -186,6 +187,9 @@ func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBa
 		return err
 	}
 	req := &appendRequest{preparedBatch: batch, needsIndexes: deferIndexes, done: make(chan error, 1)}
+	if trace.IsEnabled() {
+		req.traceContext = ctx
+	}
 	l.queue = append(l.queue, req)
 	l.wakeGroup()
 	if !l.running {
@@ -219,7 +223,8 @@ func (l *Log) run() {
 			return
 		}
 		region := trace.StartRegion(context.Background(), "wal.coalesce")
-		digest := l.coalesce(&timer)
+		var write groupWrite
+		digest := l.coalesce(&timer, &write)
 		region.End()
 		l.mu.Unlock()
 
@@ -227,7 +232,9 @@ func (l *Log) run() {
 		// or mapping publication holds the I/O fence. The durable append
 		// rechecks the fence and capacity against the authority it acquires.
 		wait := trace.StartRegion(context.Background(), "wal.writer-lock-wait")
-		l.ioMu.Lock()
+		if !write.fenced {
+			l.ioMu.Lock()
+		}
 		wait.End()
 		l.mu.Lock()
 		count := l.commitGroupCount(l.queue)
@@ -253,8 +260,7 @@ func (l *Log) run() {
 			trace.Logf(context.Background(), "wal.group", "%d", len(group))
 		}
 		fence := trace.StartRegion(context.Background(), "wal.writer-fence")
-		l.reserveAppendExtent(group)
-		operation, err := l.appendGroup(group, digest)
+		operation, err := l.appendGroup(group, digest, write)
 		if err != nil {
 			l.extent = appendExtent{}
 		}
@@ -283,18 +289,24 @@ func (l *Log) run() {
 			l.lastBulk = outcome.At
 		}
 		l.mu.Unlock()
-		// Published artifacts now belong to the captured file. Returning
-		// private buffers must not block fresh captures on pool locks.
+		fence.End()
+		l.ioMu.Unlock()
+		// Published artifacts now belong to the captured file. Drop
+		// private buffers and hand off receipts outside the writer fence.
 		for _, req := range group {
+			if err != nil && req.traceContext != nil {
+				trace.Log(req.traceContext, "ingest.commit-error", operation)
+			}
 			req.release()
 			req.done <- err
 		}
 		for _, req := range discarded {
+			if req.traceContext != nil {
+				trace.Log(req.traceContext, "ingest.commit-error", "authority fenced")
+			}
 			req.release()
 			req.done <- err
 		}
-		fence.End()
-		l.ioMu.Unlock()
 	}
 }
 
@@ -302,9 +314,9 @@ func (l *Log) run() {
 // refill after acknowledgment. Spend the longer window on admitted work
 // that is still reading or preparing. Partial refills get another short
 // grace period within the same absolute deadline.
-// The caller holds mu without taking ioMu.
-func (l *Log) coalesce(timer **time.Timer) (digest groupDigest) {
-	goal := min(l.appendPeak, maxGroup)
+// The caller holds mu. A speculative prefix returns with ioMu held.
+func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDigest) {
+	goal := min(max(l.appendPeak, l.admittedAppends()), maxGroup)
 	if !l.shouldCoalesce(goal) {
 		return digest
 	}
@@ -360,11 +372,22 @@ func (l *Log) coalesce(timer **time.Timer) (digest groupDigest) {
 			l.observeMissedRefill(admitted)
 			return digest
 		}
-		ready := l.queue[digest.count:len(l.queue):len(l.queue)]
+		ready := l.queue[:len(l.queue):len(l.queue)]
+		var writable []*appendRequest
+		if bulk {
+			writable = l.prepareRefillWrite(write, ready)
+		}
 		l.mu.Unlock()
-		if digest.sum != nil && len(ready) != 0 {
+		if len(writable) != 0 {
+			write.prepare(l, writable)
+			if write.err != nil {
+				l.mu.Lock()
+				return digest
+			}
+		}
+		if digest.sum != nil && digest.count < len(ready) {
 			region := trace.StartRegion(context.Background(), "wal.authority-digest-preparation")
-			digest.write(ready)
+			digest.write(ready[digest.count:])
 			region.End()
 		}
 		select {

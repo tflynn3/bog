@@ -542,8 +542,9 @@ func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, w
 	return r.eventCandidateRuns(ctx, start, end, 0, false, nil, work, scratch, visit)
 }
 
-// EventQueryRuns supplies candidates for one fixed text filter, its posting
-// key, and a time range. Short windows can compare projected keys directly.
+// EventQueryRuns supplies candidates for a posting key and a time range.
+// Dense class scans can use a verified key range, and short HTTP path
+// windows can compare projected keys directly.
 func (r *Reader) EventQueryRuns(ctx context.Context, start, end time.Time, key uint64, filter ingest.EventFilter, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
@@ -616,9 +617,24 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 				run.ReadCandidate = postings.readCandidate
 				run.Project = postings.project
 				run.ReadPosting = postings.readPosting
+				// The dense range directory also groups authentication
+				// and process class postings. Its verified boundaries
+				// let a class scan avoid recovering keys from mixed pages.
+				if filter != nil && events.projection.dense &&
+					(filter.ClassUID == ingest.Authentication || filter.ClassUID == ingest.ProcessActivity) {
+					r, err := postings.exactRange(key)
+					if err != nil {
+						return fmt.Errorf("search segment %s: %w", s.name, err)
+					}
+					if r.count != 0 {
+						postings.scanRange = true
+						postings.restrictToRange(&run, r)
+					}
+				}
 				// Dense indexes always have inline posting keys. Explicit-key
 				// indexes can also use the time path when they have no text table.
-				if filter != nil && (events.projection.dense || events.projection.textCount() == 0) {
+				if filter != nil && filter.ClassUID == ingest.HTTPActivity &&
+					(events.projection.dense || events.projection.textCount() == 0) {
 					if err := postings.pruneByTime(ctx, &run, key, *filter, start, end); err != nil {
 						return fmt.Errorf("search segment %s: %w", s.name, err)
 					}

@@ -368,6 +368,22 @@ func TestLimitedEventMatchesReuseValidatedValues(t *testing.T) {
 }
 
 func TestBulkEventCandidatesMergePackedAndWAL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		repeats int
+	}{
+		{"inline projections", 160},
+		{"shared projection text", 1200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			checkBulkEventCandidatesMergePackedAndWAL(t, strings.Repeat("é", tc.repeats))
+		})
+	}
+}
+
+func checkBulkEventCandidatesMergePackedAndWAL(t *testing.T, longCommand string) {
+	t.Helper()
 	s, h := eventServer(t, t.TempDir(), 8<<20)
 	row := func(ms, id int, command string) store.Row {
 		return store.Row{
@@ -382,7 +398,6 @@ func TestBulkEventCandidatesMergePackedAndWAL(t *testing.T) {
 			t.Fatalf("ingest = %d %q", w.Code, w.Body)
 		}
 	}
-	longCommand := strings.Repeat("é", 160)
 	seed := make([]store.Row, 1400)
 	for i := range seed {
 		ms := i
@@ -391,6 +406,7 @@ func TestBulkEventCandidatesMergePackedAndWAL(t *testing.T) {
 		}
 		seed[i] = row(ms, i, "id")
 	}
+	seed[101].Line = strings.Replace(seed[101].Line, "auid=42", "auid=57", 1)
 	seed[400] = row(400, 400, longCommand)
 	post(seed)
 	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(seed))}))
@@ -399,7 +415,9 @@ func TestBulkEventCandidatesMergePackedAndWAL(t *testing.T) {
 	}
 
 	duplicate := row(100, 1400, "stat /café")
-	live := []store.Row{duplicate, duplicate, row(100, 1402, longCommand)}
+	otherActor := row(100, 1401, "stat /café")
+	otherActor.Line = strings.Replace(otherActor.Line, "auid=42", "auid=57", 1)
+	live := []store.Row{otherActor, duplicate, duplicate, row(100, 1402, longCommand)}
 	for i := range 520 {
 		live = append(live, row(700, 1403+i, "id"))
 	}
@@ -407,7 +425,8 @@ func TestBulkEventCandidatesMergePackedAndWAL(t *testing.T) {
 
 	// The WAL fills the heap first. Earlier retained rows replace its
 	// latest entries, including around equal timestamps and oversized values.
-	want := append(slices.Clone(seed[1:492]), live...)
+	want := append(slices.Clone(seed[1:101]), seed[102:492]...)
+	want = append(want, live[1:]...)
 	slices.SortStableFunc(want, func(a, b store.Row) int { return a.TS.Compare(b.TS) })
 	const query = "/events?start=2026-01-02T00:00:00.001Z&end=2026-01-02T00:00:01Z" +
 		"&class_uid=1007&actor.user.uid=42&status_id=1&limit=500"

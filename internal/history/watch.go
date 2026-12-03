@@ -101,15 +101,28 @@ type WatchScanOptions struct {
 	// LineRead runs once per successful ReadLine, before visiting the row.
 	// The cursor reads one line at a time, including for legacy block formats.
 	LineRead func()
+
+	allTimes bool
 }
 
 // ScanWatchDeltaWithOptions visits the same pinned ranges as ScanWatchDelta,
 // with optional selection on the current record and observation of line reads.
 func (r *Reader) ScanWatchDeltaWithOptions(ctx context.Context, q Query, from, through uint64, work *store.QueryWork, options WatchScanOptions, visit func(checkpoint.BlockRow) error) error {
+	return r.scanWatchOrdinals(ctx, q, from, through, work, options, visit)
+}
+
+// ScanWatchOrdinals visits the checkpoint rows in [from, through) at all
+// timestamps. Visits follow segment order, which can differ from append order.
+func (r *Reader) ScanWatchOrdinals(ctx context.Context, from, through uint64, options WatchScanOptions, visit func(checkpoint.BlockRow) error) error {
+	options.allTimes = true
+	return r.scanWatchOrdinals(ctx, Query{}, from, through, nil, options, visit)
+}
+
+func (r *Reader) scanWatchOrdinals(ctx context.Context, q Query, from, through uint64, work *store.QueryWork, options WatchScanOptions, visit func(checkpoint.BlockRow) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if from >= through || !q.Start.Before(q.End) {
+	if from >= through || !options.allTimes && !q.Start.Before(q.End) {
 		return work.Charge()
 	}
 	if options.Scratch == nil {
@@ -132,7 +145,7 @@ func (r *Reader) ScanWatchDeltaWithOptions(ctx context.Context, q Query, from, t
 				return err
 			}
 			s := &g.segments[i]
-			if s.last < from || s.first >= through || s.hi.Before(q.Start) || !s.lo.Before(q.End) {
+			if s.last < from || s.first >= through || !options.allTimes && (s.hi.Before(q.Start) || !s.lo.Before(q.End)) {
 				continue
 			}
 			if err := s.scanWatchOrdinals(ctx, g.dir, q, from, through, work, options, visit); err != nil {
@@ -183,10 +196,10 @@ func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, 
 			if err != nil {
 				return segmentError(s.name, err)
 			}
-			if !row.Time.Before(q.End) {
+			if !options.allTimes && !row.Time.Before(q.End) {
 				return nil
 			}
-			if row.Ordinal < from || row.Ordinal >= through || row.Time.Before(q.Start) {
+			if row.Ordinal < from || row.Ordinal >= through || !options.allTimes && row.Time.Before(q.Start) {
 				continue
 			}
 			if options.Select != nil {

@@ -28,7 +28,8 @@ var (
 // append ordinal order. It has one consumer, and Close may run concurrently.
 // Overflow discards queued rows. Call Close to release the subscriber slot.
 type LiveSubscription struct {
-	log *Log
+	log   *Log
+	start uint64 // First ordinal after registration, immutable.
 
 	// All fields below are protected by log.mu.
 	wake       chan struct{}
@@ -36,6 +37,7 @@ type LiveSubscription struct {
 	row        int
 	queued     int
 	inFlight   int
+	overflow   bool
 	err        error
 }
 
@@ -59,9 +61,38 @@ func (l *Log) SubscribeLive() (*LiveSubscription, error) {
 	if l.live == nil {
 		l.live = make(map[*LiveSubscription]struct{})
 	}
-	s := &LiveSubscription{log: l, wake: make(chan struct{}, 1)}
+	s := &LiveSubscription{log: l, start: l.committed.nextOrdinal, wake: make(chan struct{}, 1)}
 	l.live[s] = struct{}{}
 	return s, nil
+}
+
+// StartOrdinal is the first ordinal this subscription can deliver.
+func (s *LiveSubscription) StartOrdinal() uint64 { return s.start }
+
+// Resume rearms an overflowed queue once the consumer has replayed through
+// the latest publication. next is the first ordinal still owed to the client.
+// A false result means more committed rows need replay.
+// Holding the publication lock across the check and rearm ensures that any
+// commit is either in the replay range or in the rearmed queue.
+func (s *LiveSubscription) Resume(next uint64) (bool, error) {
+	l := s.log
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if s.err != nil {
+		return false, s.err
+	}
+	if err := l.admissionError(); err != nil {
+		return false, err
+	}
+	if !s.overflow || next < s.start || next > l.committed.nextOrdinal {
+		return false, errors.New("invalid WAL live resume")
+	}
+	if next < l.committed.nextOrdinal {
+		return false, nil
+	}
+	s.overflow = false
+	s.inFlight = 0
+	return true, nil
 }
 
 // NextBatch waits for at least one row, then drains into dst without waiting
@@ -83,6 +114,10 @@ func (s *LiveSubscription) NextBatch(ctx context.Context, dst []store.Row) (int,
 		if s.err != nil {
 			s.log.mu.Unlock()
 			return 0, s.err
+		}
+		if s.overflow {
+			s.log.mu.Unlock()
+			return 0, ErrLiveOverflow
 		}
 		if s.head != nil {
 			n, bytes := 0, 0
@@ -140,6 +175,13 @@ func (s *LiveSubscription) end(err error) {
 	close(s.wake)
 }
 
+func (s *LiveSubscription) notify() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
 // publishLive runs under mu, after durable commit and ordinal publication.
 // Preparation already owns the canonical rows and computes their charges.
 // Publication only links batches and signals waiters.
@@ -150,14 +192,17 @@ func (l *Log) publishLive(group []*appendRequest) {
 	for _, req := range group {
 		size := req.liveBytes
 		for s := range l.live {
-			if s.err != nil {
+			if s.err != nil || s.overflow {
 				continue
 			}
 			if size > maxLiveQueueBytes-s.queued-s.inFlight {
 				if trace.IsEnabled() {
 					trace.Logf(context.Background(), "wal.live-overflow", "queued=%d in-flight=%d incoming=%d", s.queued, s.inFlight, size)
 				}
-				s.end(ErrLiveOverflow)
+				s.overflow = true
+				s.head, s.tail = nil, nil
+				s.row, s.queued = 0, 0
+				s.notify()
 				continue
 			}
 			node := &liveBatch{rows: req.rows, bytes: size}
@@ -169,16 +214,13 @@ func (l *Log) publishLive(group []*appendRequest) {
 			s.tail = node
 			s.queued += size
 			if s.head == node {
-				select {
-				case s.wake <- struct{}{}:
-				default:
-				}
+				s.notify()
 			}
 		}
 	}
 	if trace.IsEnabled() {
 		for s := range l.live {
-			if s.err == nil {
+			if s.err == nil && !s.overflow {
 				trace.Logf(context.Background(), "wal.live-queue", "queued=%d in-flight=%d", s.queued, s.inFlight)
 			}
 		}

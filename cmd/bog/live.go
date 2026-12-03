@@ -13,3 +13,13 @@ func liveHandler(ctx context.Context, owner *wal.Log) http.Handler {
 		return owner.SubscribeLive()
 	})
 }
+
+func retainedLiveHandler(ctx context.Context, owner *retained) http.Handler {
+	return httpapi.NewLiveHandler(ctx, func() (httpapi.LiveSubscription, error) {
+		queue, err := owner.wal.SubscribeLive()
+		if err != nil {
+			return nil, err
+		}
+		return &retainedLive{owner: owner, queue: queue, next: queue.StartOrdinal()}, nil
+	})
+}

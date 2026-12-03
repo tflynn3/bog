@@ -25,7 +25,38 @@ func (c *Capture) watchFrameRange(from, through uint64, work *store.QueryWork) (
 // ScanWatchDelta binary-seeks to the first unconsumed frame. At a partial
 // frame boundary it skips consumed physical lines before JSON decoding.
 func (c *Capture) ScanWatchDelta(ctx context.Context, start, end time.Time, from, through uint64, work *store.QueryWork, visit func(uint64, store.Row) error) error {
-	if from >= through || !start.Before(end) {
+	if !start.Before(end) {
+		return work.Charge()
+	}
+	return c.scanWatchFrames(ctx, from, through, work, func(f Frame) bool {
+		return !f.MaxTime.Before(start) && f.MinTime.Before(end)
+	}, func(ordinal uint64, row store.Row) error {
+		if row.TS.Before(start) || !row.TS.Before(end) {
+			return nil
+		}
+		return visit(ordinal, row)
+	})
+}
+
+var errStopOrdinalScan = errors.New("WAL ordinal scan stopped")
+
+// ScanAppendOrdinals visits the captured WAL rows in append order. The
+// visitor can finish early after filling its bounded output.
+func (c *Capture) ScanAppendOrdinals(ctx context.Context, from, through uint64, visit func(uint64, store.Row) (bool, error)) error {
+	return c.scanWatchFrames(ctx, from, through, nil, nil, func(ordinal uint64, row store.Row) error {
+		more, err := visit(ordinal, row)
+		if err == nil && !more {
+			return errStopOrdinalScan
+		}
+		return err
+	})
+}
+
+func (c *Capture) scanWatchFrames(ctx context.Context, from, through uint64, work *store.QueryWork, needed func(Frame) bool, visit func(uint64, store.Row) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if from >= through {
 		return work.Charge()
 	}
 	frames, err := c.watchFrameRange(from, through, work)
@@ -38,17 +69,67 @@ func (c *Capture) ScanWatchDelta(ctx context.Context, start, end time.Time, from
 			if err := work.Charge(1); err != nil {
 				return err
 			}
-			if f.MaxTime.Before(start) || !f.MinTime.Before(end) {
+			if needed != nil && !needed(f) {
 				continue
 			}
-			if err := reader.scan(ctx, f, from, through, func(ordinal uint64, row store.Row) error {
-				if row.TS.Before(start) || !row.TS.Before(end) {
+			if err := reader.scan(ctx, f, from, through, visit); err == errStopOrdinalScan {
+				return ctx.Err()
+			} else if err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	})
+}
+
+// ScanUnfilteredPrefix visits a time window in an unordered capture. Once
+// the caller has a page and a lookahead, excluded returns the earliest row
+// known to fall beyond the page. Frames at or after that key cannot change it.
+func (c *Capture) ScanUnfilteredPrefix(ctx context.Context, start, end time.Time, after *store.TailPosition,
+	work *store.QueryWork, excluded func() (store.TailPosition, bool), visit func(uint64, store.Row) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if after != nil && after.Time.After(start) {
+		start = after.Time
+	}
+	if !start.Before(end) {
+		return work.Charge()
+	}
+	return c.withCaptureFile(func(input io.ReaderAt) error {
+		reader := frameRowReader{input: input}
+		err := c.visitLiteralFrames(start, end, work, func(f *Frame) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := work.Charge(1); err != nil {
+				return err
+			}
+			if f.MaxTime.Before(start) || !f.MinTime.Before(end) ||
+				after != nil && f.MaxTime.Equal(after.Time) && f.NextOrdinal-1 <= after.Ordinal {
+				return nil
+			}
+			if cut, ok := excluded(); ok && (f.MinTime.After(cut.Time) ||
+				f.MinTime.Equal(cut.Time) && f.FirstOrdinal >= cut.Ordinal) {
+				return nil
+			}
+			if err := work.Charge(uint64(f.End-f.Start+4095)/4096, f.NextOrdinal-f.FirstOrdinal); err != nil {
+				return err
+			}
+			return reader.scanLiteral(ctx, f, start, work, func(ordinal uint64, row store.Row) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if row.TS.Before(start) || !row.TS.Before(end) ||
+					after != nil && row.TS.Equal(after.Time) && ordinal <= after.Ordinal {
 					return nil
 				}
 				return visit(ordinal, row)
-			}); err != nil {
-				return err
-			}
+			})
+		})
+		if err != nil {
+			return err
 		}
 		return ctx.Err()
 	})

@@ -70,6 +70,9 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	}
 	l := openLiveTestLog(t, dir)
 	early := subscribeLive(t, l)
+	if got := early.StartOrdinal(); got != 1 {
+		t.Fatalf("start ordinal after recovery = %d, want 1", got)
+	}
 	if err := l.Append([]byte(`{"ts":"bad","line":"reject"}`), rows); err == nil {
 		t.Fatal("accepted invalid batch")
 	}
@@ -101,6 +104,9 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	go l.run()
 	waitCaptureTest(t, entered)
 	during := subscribeLive(t, l)
+	if got := during.StartOrdinal(); got != early.StartOrdinal() {
+		t.Fatalf("unpublished commit changed start ordinal to %d", got)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	if _, err := nextLiveRow(ctx, during); !errors.Is(err, context.DeadlineExceeded) {
 		cancel()
@@ -118,6 +124,9 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	expectLiveRows(t, during, want)
 
 	late := subscribeLive(t, l)
+	if got, want := late.StartOrdinal(), uint64(1+len(want)); got != want {
+		t.Fatalf("start ordinal after commit = %d, want %d", got, want)
+	}
 	l.syncDir = syncDir
 	p, rows = testBatch(t, "after registration")
 	if err := l.Append(p, rows); err != nil {
@@ -125,6 +134,86 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	}
 	for _, sub := range []*LiveSubscription{early, during, late} {
 		expectLiveRows(t, sub, rows)
+	}
+}
+
+func TestLiveResumeDuringPublication(t *testing.T) {
+	l := openLiveTestLog(t, t.TempDir())
+	s := subscribeLive(t, l)
+	payload, rows := testBatch(t, strings.Repeat("a", 3<<20))
+	for range 3 {
+		if err := l.Append(payload, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := nextLiveRow(t.Context(), s); !errors.Is(err, ErrLiveOverflow) {
+		t.Fatalf("overflow = %v", err)
+	}
+	if resumed, err := s.Resume(2); resumed || err != nil {
+		t.Fatalf("resuming before replay completed = %v, %v", resumed, err)
+	}
+	newPayload, newRows := testBatch(t, "commit before rearm")
+	if err := l.Append(newPayload, newRows); err != nil {
+		t.Fatal(err)
+	}
+	if resumed, err := s.Resume(3); resumed || err != nil {
+		t.Fatalf("commit before rearm did not extend replay: %v, %v", resumed, err)
+	}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	syncDir := l.syncDir
+	l.syncDir = func() error {
+		close(entered)
+		<-release
+		return syncDir()
+	}
+	p, r := testBatch(t, "commit racing with rearm")
+	done := make(chan error, 1)
+	go func() { done <- l.Append(p, r) }()
+	waitCaptureTest(t, entered)
+	// The append reached its durability fence, but the subscriber still
+	// rearms at the last published ordinal and must receive this commit.
+	if resumed, err := s.Resume(4); !resumed || err != nil {
+		t.Fatalf("resuming at committed end = %v, %v", resumed, err)
+	}
+	resume()
+	if err := waitCaptureTest(t, done); err != nil {
+		t.Fatal(err)
+	}
+	expectLiveRows(t, s, r)
+	s.Close()
+	if resumed, err := s.Resume(5); resumed || !errors.Is(err, io.EOF) {
+		t.Fatalf("closed subscriber resumed: %v, %v", resumed, err)
+	}
+}
+
+func TestUnfilteredPrefixPrunesFramesBeyondLookahead(t *testing.T) {
+	l := openLiveTestLog(t, t.TempDir())
+	start := time.Date(2025, 3, 14, 12, 0, 0, 0, time.UTC)
+	tie := start.Add(time.Second)
+	appendFrameSearchRows(t, l,
+		store.Row{TS: tie, Line: "earlier tie"},
+		store.Row{TS: start, Line: "resume anchor"},
+		store.Row{TS: tie, Line: "lookahead"})
+	appendFrameSearchRows(t, l, store.Row{TS: tie, Line: strings.Repeat("x", 1<<20)})
+	appendFrameSearchRows(t, l, store.Row{TS: start, Line: "backdated after anchor"})
+	c := mustCapture(t, l)
+
+	// The large frame alone would exceed this budget. Its timestamp ties
+	// with the known lookahead, but every ordinal in the frame is later.
+	work := store.NewQueryWork(t.Context(), 64)
+	var ordinals []uint64
+	err := c.ScanUnfilteredPrefix(t.Context(), start, tie.Add(time.Second), &store.TailPosition{Time: start, Ordinal: 1}, work,
+		func() (store.TailPosition, bool) { return store.TailPosition{Time: tie, Ordinal: 2}, true },
+		func(ordinal uint64, _ store.Row) error {
+			ordinals = append(ordinals, ordinal)
+			return nil
+		})
+	slices.Sort(ordinals)
+	if err != nil || !slices.Equal(ordinals, []uint64{0, 2, 4}) {
+		t.Fatalf("prefix scan visited ordinals %v: %v", ordinals, err)
 	}
 }
 

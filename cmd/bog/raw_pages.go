@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime/trace"
+	"slices"
 	"strconv"
 
 	"bog/internal/checkpoint"
@@ -144,7 +145,11 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 	// inspect the immutable capture, so a racing append cannot change the
 	// result of this check or the query's snapshot.
 	if v.tail.FrameCount() != 0 {
-		tail, err = v.scanPageTail(ctx, req, after, work)
+		if req.Snapshot && q.Contains == "" && !v.tail.Ordered() {
+			tail, err = v.scanUnfilteredSnapshotTail(ctx, req, after, work)
+		} else {
+			tail, err = v.scanPageTail(ctx, req, after, work)
+		}
 	}
 	region.End()
 	if err != nil {
@@ -155,4 +160,21 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 		defer trace.StartRegion(ctx, "query.history-scan").End()
 		return v.scanPageHistory(ctx, query, visit, work, cache)
 	})
+}
+
+func (v *retainedView) scanUnfilteredSnapshotTail(ctx context.Context, req httpapi.PageRequest, after *history.Position, work *store.QueryWork) (tailPrefix, error) {
+	var tail tailPrefix
+	err := v.tail.ScanUnfilteredPrefix(ctx, req.Filter.Start, req.Filter.End, (*store.TailPosition)(after), work,
+		func() (store.TailPosition, bool) {
+			return store.TailPosition(tail.excluded), tail.more
+		},
+		func(ordinal uint64, row store.Row) error {
+			tail.add(checkpoint.BlockRow{Row: row, Ordinal: ordinal}, req.Limit)
+			return nil
+		})
+	if err != nil {
+		return tailPrefix{}, err
+	}
+	slices.SortFunc(tail.rows, compareRows)
+	return tail, nil
 }

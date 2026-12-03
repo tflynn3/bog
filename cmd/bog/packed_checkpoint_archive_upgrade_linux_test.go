@@ -61,7 +61,7 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 		hash := sha256.Sum256(strconv.AppendInt(nil, int64(i), 10))
 		want[i] = store.Row{
 			TS:   packedJourneyStart.Add(time.Duration(i) * time.Millisecond),
-			Line: fmt.Sprintf("worker batch=%d req=%x payload= café\t0X000a ", i, hash),
+			Line: fmt.Sprintf("worker batch=%d req=%x payload=  café\t0X000a  ", i, hash),
 		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 110*time.Second)
@@ -97,7 +97,7 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 	verifyPackedSegmentVersions(t, dir, []uint32{5, 6})
 
 	stamp := packedJourneyStart.Add(time.Millisecond)
-	late := []store.Row{{TS: stamp, Line: " 雪\t0007 "}, {TS: stamp, Line: " 雪\t0007 "}, {TS: stamp, Line: "雪 \"07\""}}
+	late := []store.Row{{TS: stamp, Line: "  雪\t0007 "}, {TS: stamp, Line: "  雪\t0007 "}, {TS: stamp, Line: "雪 \"07\""}}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.base+"/ingest", bytes.NewReader(encodePackedJourneyBatch(late)))
 	requireCheckpointOK(t, err)
 	response, err := client.http.Do(request)

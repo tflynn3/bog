@@ -31,6 +31,7 @@ type config struct {
 	followJournal                      bool
 	journalFile                        string
 	eventProjector                     *ingest.EventProjector
+	ocsfDisabled                       bool
 }
 
 const defaultRetainedQueryWork = 1 << 30
@@ -51,6 +52,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	registerFollowFlags(fs, &c.follow)
 	fs.BoolVar(&c.followJournal, "follow-journal", false, "follow the local journal")
 	fs.StringVar(&c.journalFile, "journal-file", "", "follow an explicit journal file")
+	ocsf := fs.Bool("ocsf", true, "project OCSF events in standalone mode")
 	mappings := fs.String("ocsf-mappings", "", "load local OCSF projection rules from this JSON file")
 	storageCheckFormat := fs.String("storage-check-format", "text", "storage check output format (text or json)")
 	startupErrorFormat := fs.String("startup-error-format", "text", "startup storage error format (text or json)")
@@ -107,6 +109,10 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	}
 	if c.queryWorkBudget == 0 {
 		return c, errors.New("query-work-budget must be positive")
+	}
+	c.ocsfDisabled = !*ocsf
+	if c.ocsfDisabled && (c.projectConfig != "" || *mappings != "") {
+		return c, errors.New("-ocsf=false requires standalone mode without -ocsf-mappings")
 	}
 	if *mappings != "" {
 		var err error

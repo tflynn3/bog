@@ -146,10 +146,10 @@ func (r *BlockReader) RestartBytes() uint64 {
 	if r.version >= typedBlockVersion {
 		return packedRestartBytes + packedLaneLimit*48 + 3072
 	}
-	if r.templates != nil {
+	if r.version == packedBlockVersion {
 		return packedRestartBytes + (packedLaneLimit+128)*32 + 2048
 	}
-	if r.dictionary != nil {
+	if r.version == dictionaryBlockVersion {
 		return RestartBufferBytes
 	}
 	return 0
@@ -157,6 +157,44 @@ func (r *BlockReader) RestartBytes() uint64 {
 
 // PackedScratchBytes covers one shared decoder and encoded restart.
 const PackedScratchBytes = 512 << 10
+
+// WithoutDictionary keeps verified block bounds and locators but discards
+// reconstructible dictionary metadata. Cursors reload only the prefix from
+// their verified source when they first read a row.
+func (r BlockReader) WithoutDictionary() BlockReader {
+	r.dictionary, r.templates, r.numbers = nil, nil, nil
+	return r
+}
+
+func (c *BlockCursor) loadDictionary(scratch *BlockScratch) error {
+	r := *c.reader
+	size := r.start.offset
+	if err := scratch.Work.Charge(uint64((size + 15) / 16)); err != nil {
+		return err
+	}
+	if int64(cap(scratch.metadata)) < size {
+		scratch.metadata = make([]byte, size)
+	}
+	prefix := scratch.metadata[:size]
+	if err := readBlockAt(c.source, prefix, 0); err != nil {
+		return err
+	}
+	switch r.version {
+	case dictionaryBlockVersion:
+		r.dictionary = bytes.Clone(prefix[dictionaryStart:])
+	default:
+		templates, numbers, start, err := openPacked(prefix, r.version, scratch)
+		if err != nil {
+			return err
+		}
+		if start != size {
+			return errBlock
+		}
+		r.templates, r.numbers = templates, numbers
+	}
+	c.reader = &r
+	return nil
+}
 
 func (r *BlockReader) Start() BlockPosition { return r.start }
 
@@ -184,6 +222,11 @@ func (c *BlockCursor) Next(scratch *BlockScratch) (BlockRecord, error) {
 	}
 	if scratch == nil {
 		return BlockRecord{}, errBlock
+	}
+	if c.reader.templates == nil && c.reader.dictionary == nil {
+		if err := c.loadDictionary(scratch); err != nil {
+			return BlockRecord{}, err
+		}
 	}
 	var row BlockRecord
 	var err error

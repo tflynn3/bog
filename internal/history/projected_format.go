@@ -59,6 +59,7 @@ type projectedIndex struct {
 	pages, postPage []projectedPage
 	texts           []projectedText
 	maxRecordBytes  int
+	directory       *projectionDirectory
 }
 
 type projectedRow struct {
@@ -170,6 +171,7 @@ type projectInput struct {
 	work      *store.QueryWork
 	err       error
 	texts     []projectedText
+	index     *projectedIndex
 	read      func([]byte, int64) error // nil when validating only record structure
 	textBytes int
 	skipText  bool
@@ -255,11 +257,24 @@ func (p *projectInput) textCode(code uint64) string {
 	}
 	n := code >> 1
 	if code&1 != 0 {
-		if n == 0 || n > uint64(len(p.texts)) {
+		count := len(p.texts)
+		if p.index != nil {
+			count = p.index.textCount()
+		}
+		if n == 0 || n > uint64(count) {
 			p.bad = true
 			return ""
 		}
-		text := p.texts[n-1]
+		var text projectedText
+		if p.index != nil {
+			text, p.err = p.index.textAt(int(n-1), p.work)
+			if p.err != nil {
+				p.bad = true
+				return ""
+			}
+		} else {
+			text = p.texts[n-1]
+		}
 		if !p.chargeText(text.size) {
 			return ""
 		}
@@ -324,7 +339,7 @@ func (p *projectionState) decode(in *projectInput, s *segment, next uint64) (pro
 	case 0:
 		event.ClassUID = ingest.ProcessActivity
 		event.ActivityID, event.Status = int(in.unsigned()), int(in.unsigned())
-		event.ActorUID, event.CommandLine = in.text(), in.text()
+		event.ActorUID, event.CommandLine = in.text(), in.postingText()
 		in.bad = in.bad || event.ActivityID != ingest.LaunchProcess || event.CommandLine == "" || event.Status < 0 || event.Status > 2
 	case 1:
 		event.ClassUID = ingest.AccountChange
@@ -489,7 +504,7 @@ func (b *segmentIndexBuilder) writeProjected(ctx context.Context, s *segment, di
 		version = denseProjectedVersion
 	}
 	header := s.projectedHeader(version, identity, len(b.projections), len(postingRows), textBytes)
-	err = publishEvents(ctx, dir, name, staging, b.budget, func(writer io.Writer) error {
+	err = publishIndex(ctx, dir, name, staging, b.budget, func(writer io.Writer) error {
 		if err := writeProjectionBytes(writer, header[:]); err != nil {
 			return err
 		}

@@ -402,7 +402,10 @@ func (s *retained) reclaim(ctx context.Context) error {
 }
 
 func (s *retained) pruneEventIndexes(ctx context.Context) error {
-	return errors.Join(history.PruneEventIndexes(ctx, s.dir), s.catalog.PruneMappingEvents(ctx, s.dir))
+	if s.policy.ocsfDisabled {
+		return history.PruneArchiveIndexes(ctx, s.dir, false)
+	}
+	return errors.Join(history.PruneArchiveIndexes(ctx, s.dir, true), s.catalog.PruneMappingEvents(ctx, s.dir))
 }
 
 func (s *retained) reclaimStartup(ctx context.Context) error {

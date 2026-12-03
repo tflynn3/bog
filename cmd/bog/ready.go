@@ -49,6 +49,14 @@ func newStorageHandlerForSource(ctx context.Context, c config, storage *servingS
 	status := browserStatusProvider(ctx, snapshot, func(ctx context.Context) (uint64, error) {
 		return storage.allocatedBytes(ctx, probe)
 	}, processRSS, s.checkpointStatus, storage.activePath)
+	if s.policy.ocsfDisabled {
+		provide := status
+		status = func(ctx context.Context) (httpapi.BrowserStatus, error) {
+			snapshot, err := provide(ctx)
+			snapshot.Database.EventSearchStatus = httpapi.EventSearchDisabled
+			return snapshot, err
+		}
+	}
 	mux.Handle("/{$}", api.BrowserHandler(status))
 	mux.Handle("/statusz", httpapi.NewDatabaseStatusHandler(status, fileFollowErrors))
 	mux.HandleFunc("/metrics", api.MetricsHandler(metricsGaugeProvider(handler.Snapshot, processRSS)))

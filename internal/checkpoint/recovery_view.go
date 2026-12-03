@@ -17,8 +17,8 @@ import (
 
 const generationPrefix = "bog-checkpoint-"
 
-// GenerationManifestName is the immutable data-directory name for a new v2
-// manifest. Backup images retain the canonical bog.checkpoint name.
+// GenerationManifestName is the immutable data-directory name for a
+// retained manifest. Backup images retain the canonical bog.checkpoint name.
 func GenerationManifestName(id [32]byte) string {
 	return generationPrefix + hex.EncodeToString(id[:])
 }
@@ -44,7 +44,7 @@ func (a *publicationAttempt) stageGeneration(id [32]byte, b []byte) error {
 
 func (p *publication) validateInstalledGeneration(ctx context.Context, id [32]byte) error {
 	name := GenerationManifestName(id)
-	b, err := readPublicationFile(p.dir, name, maxManifestSize)
+	b, err := readPublicationFile(p.dir, name, MaxManifestBytes)
 	if err != nil {
 		return err
 	}
@@ -69,7 +69,7 @@ func readViewManifest(ctx context.Context, view RecoveryView, point RecoveryPoin
 		return nil, fmt.Errorf("open captured checkpoint manifest: %w", err)
 	}
 	defer func() { err = errors.Join(err, r.Close()) }()
-	b, err := io.ReadAll(io.LimitReader(recoveryReader{ctx, r}, maxManifestSize+1))
+	b, err := io.ReadAll(io.LimitReader(recoveryReader{ctx, r}, MaxManifestBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +221,7 @@ func scanPreparedPrefix(ctx context.Context, scan scanCheckpointPrefix,
 var ErrSelectionUnchanged = errors.New("checkpoint selector left authority unchanged")
 
 // PublishRecoveryView advances to a strict whole-frame cutoff and stages a
-// v2 generation. The caller holds the WAL directory lock and view pin. The
+// retained generation. The caller holds the WAL directory lock and view pin. The
 // selector runs with the publication lock held after the files are durable.
 // It checks that the predecessor remains selected, reconciles any later
 // commits, and durably selects a manifest and tail together. The point it
@@ -317,6 +317,14 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 	}
 	m := &Manifest{Version: 2, CoveredOffset: cutoff, NextOrdinal: old.NextOrdinal, Segments: old.Segments,
 		Advance: &Advance{Generation: hex.EncodeToString(point.Generation[:]), CoveredOffset: point.CoveredOffset, NextOrdinal: point.NextOrdinal}}
+	if p.archives || old.Version == 3 {
+		m.Version = 3
+		if old.Version == 3 {
+			m.LegacySegments, m.LegacyRows = old.LegacySegments, old.LegacyRows
+		} else {
+			m.LegacySegments, m.LegacyRows = len(old.Segments), old.NextOrdinal
+		}
+	}
 	successor := RecoveryPoint{CoveredOffset: cutoff, NextOrdinal: ordinal, CommittedEnd: point.CommittedEnd,
 		CommittedOrdinal: point.CommittedOrdinal}
 	pub.stage = &p.stage

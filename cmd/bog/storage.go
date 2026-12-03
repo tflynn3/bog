@@ -22,7 +22,7 @@ import (
 
 const (
 	ordinaryManifest         = "bog.checkpoint"
-	manifestLimit            = 256 << 10
+	manifestLimit            = checkpoint.MaxManifestBytes
 	checkpointBytes          = 16 << 20
 	unorderedCheckpointBytes = 4 << 20
 	checkpointFrames         = 4096
@@ -39,6 +39,7 @@ type retained struct {
 	projector            *ingest.EventProjector
 	rawLiterals          rawLiteralCache
 	historical           bool
+	policy               storagePolicy
 	eventSpoolRoot       *os.Root
 	eventSpoolDir        *os.File
 	historicalEventCache *os.File
@@ -100,7 +101,11 @@ func openRetainedChecked(ctx context.Context, path string, verify func(*retained
 	return openRetainedWithProjector(ctx, path, verify, nil)
 }
 
-func openRetainedWithProjector(ctx context.Context, path string, verify func(*retained) error, projector *ingest.EventProjector) (_ *retained, err error) {
+func openRetainedWithProjector(ctx context.Context, path string, verify func(*retained) error, projector *ingest.EventProjector) (*retained, error) {
+	return openStandaloneRetained(ctx, path, verify, projector, storagePolicy{archives: true})
+}
+
+func openStandaloneRetained(ctx context.Context, path string, verify func(*retained) error, projector *ingest.EventProjector, policy storagePolicy) (_ *retained, err error) {
 	owner, err := wal.LockDirectory(path)
 	if err != nil {
 		return nil, err
@@ -112,13 +117,19 @@ func openRetainedWithProjector(ctx context.Context, path string, verify func(*re
 			return fenceVolumeOperation(root, path, "", "upgrade verification")
 		}
 	}
-	return recoverRetainedOwner(ctx, owner, retainedBudget(false), check, verify, projector)
+	return recoverRetainedWithOwner(ctx, owner, retainedBudget(false), check, verify, projector, policy)
 }
 
 func recoverRetainedOwner(ctx context.Context, owner *wal.DirectoryOwner, budget *checkpoint.Budget,
 	check func(*os.Root) error, verify func(*retained) error, projector *ingest.EventProjector,
 ) (*retained, error) {
-	return recoverRetained(ctx, budget, verify, projector, false, nil, nil, func(recover func(*wal.Log) error) error {
+	return recoverRetainedWithOwner(ctx, owner, budget, check, verify, projector, storagePolicy{})
+}
+
+func recoverRetainedWithOwner(ctx context.Context, owner *wal.DirectoryOwner, budget *checkpoint.Budget,
+	check func(*os.Root) error, verify func(*retained) error, projector *ingest.EventProjector, policy storagePolicy,
+) (*retained, error) {
+	return recoverRetained(ctx, budget, verify, projector, policy, false, nil, nil, func(recover func(*wal.Log) error) error {
 		_, err := owner.Recover(projector, func(w *wal.Log) error {
 			root, _ := w.Directory()
 			if check != nil {
@@ -150,16 +161,18 @@ func retainedBudget(expanded bool) *checkpoint.Budget {
 }
 
 func recoverRetained(ctx context.Context, budget *checkpoint.Budget, verify func(*retained) error, projector *ingest.EventProjector,
-	historical bool, historicalSpoolRoot *os.Root, historicalSpoolDir *os.File, open func(func(*wal.Log) error) error,
+	policy storagePolicy, historical bool, historicalSpoolRoot *os.Root, historicalSpoolDir *os.File, open func(func(*wal.Log) error) error,
 ) (_ *retained, err error) {
 	s := &retained{
-		catalog: history.NewEventCatalogWithProjector(budget, projector), budget: budget, projector: projector,
+		catalog: history.NewEventCatalogWithProjector(budget, projector), budget: budget, projector: projector, policy: policy,
 		historical: historical, eventSpoolRoot: historicalSpoolRoot, eventSpoolDir: historicalSpoolDir,
 		views: make(map[string]*retainedView),
 		wake:  make(chan struct{}, 1), done: make(chan struct{}), fatal: make(chan error, 1),
 		progress: make(chan struct{}),
 	}
-	if historicalSpoolRoot != nil {
+	if policy.ocsfDisabled {
+		s.catalog = history.NewCatalog(budget)
+	} else if historicalSpoolRoot != nil {
 		s.catalog = history.NewHistoricalEventCatalog(budget, projector, s.openHistoricalEventCache)
 	} else if historical {
 		// First expansion validates A's raw authority before registering B.
@@ -174,7 +187,7 @@ func recoverRetained(ctx context.Context, budget *checkpoint.Budget, verify func
 	err = open(func(w *wal.Log) error {
 		s.wal = w
 		s.root, s.dir = w.Directory()
-		s.publisher = checkpoint.NewPackedPublisher(s.root, s.dir, budget)
+		s.publisher = policy.publisher(s.root, s.dir, budget)
 		if err := s.recover(ctx, verify != nil); err != nil {
 			return errors.Join(err, s.catalog.Close())
 		}
@@ -183,10 +196,10 @@ func recoverRetained(ctx context.Context, budget *checkpoint.Budget, verify func
 				return errors.Join(err, s.catalog.Close())
 			}
 		}
-		if err := history.PruneEventIndexes(ctx, s.dir); err != nil {
+		if err := s.pruneEventIndexes(ctx); err != nil {
 			return errors.Join(err, s.catalog.Close())
 		}
-		if !historical || historicalSpoolRoot != nil {
+		if !policy.ocsfDisabled && (!historical || historicalSpoolRoot != nil) {
 			if err := s.recoverEventIndex(ctx); err != nil {
 				return errors.Join(err, s.catalog.Close())
 			}

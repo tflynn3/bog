@@ -16,10 +16,11 @@ type stagedBlock struct {
 	chargeIndex int // Index in the attempt's ledger, or -1 without a budget.
 	rewritten   bool
 	decodedSize int64
+	archiveRows uint32
 }
 
 func (s stagedBlock) segment() Segment {
-	return Segment{Name: s.Name, Size: s.Size, SHA256: s.SHA256, DecodedSize: s.decodedSize}
+	return Segment{Name: s.Name, Size: s.Size, SHA256: s.SHA256, DecodedSize: s.decodedSize, ArchiveRows: s.archiveRows}
 }
 
 func (s stagedBlock) reusableRoom() int {

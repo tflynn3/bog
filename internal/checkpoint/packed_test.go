@@ -164,10 +164,11 @@ func TestPackedBlockRoundTripAndSeek(t *testing.T) {
 		t.Fatal("test did not cross a restart")
 	}
 	in := bytes.NewReader(data)
+	cold := r.WithoutDictionary()
 	for i := 0; i < len(rows); i += 97 {
 		j := len(rows) - 1 - i
 		a := r.Cursor(in, positions[i])
-		b := r.Cursor(in, positions[j])
+		b := cold.Cursor(in, positions[j])
 		x, err := a.Next(&scratch)
 		if err != nil {
 			t.Fatal(err)

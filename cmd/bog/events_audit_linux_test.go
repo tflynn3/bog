@@ -121,7 +121,7 @@ func writePreAccountFixSidecar(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	const previousVersion = "BOGEVT02AUDIT001"
-	if len(current) != retainedEventHeaderSize+4*ingest.PostingSize+sha256.Size || !bytes.HasPrefix(current, []byte(retainedEventVersion)) {
+	if len(current) != retainedEventHeaderSize+5*ingest.PostingSize+sha256.Size || !bytes.HasPrefix(current, []byte(retainedEventVersion)) {
 		t.Fatalf("unexpected current sidecar in %s", path)
 	}
 	// Keep the segment digest and the USER_CMD posting. The old mapper
@@ -241,6 +241,7 @@ func writeLegacyEventSidecar(t *testing.T, path string) {
 	}
 	processKey := (ingest.EventFilter{ClassUID: ingest.ProcessActivity}).IndexKey()
 	accountKey := (ingest.EventFilter{ClassUID: ingest.AccountChange}).IndexKey()
+	commandKey := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity}, CommandLine: "sudo id"}).IndexKey()
 	var kept, removed int
 	for len(postings) != 0 {
 		record := postings[:ingest.PostingSize]
@@ -249,14 +250,14 @@ func writeLegacyEventSidecar(t *testing.T, path string) {
 		if key&ingest.SourceIPKeyBit != 0 {
 			continue
 		}
-		if key == processKey || key == accountKey {
+		if key == processKey || key == commandKey || key == accountKey {
 			removed++
 		} else {
 			kept++
 			body = append(body, record...)
 		}
 	}
-	if kept != 4 || removed != 3 {
+	if kept != 4 || removed != 5 {
 		t.Fatalf("legacy sidecar retained %d postings and removed %d audit postings", kept, removed)
 	}
 	digest := sha256.Sum256(body)

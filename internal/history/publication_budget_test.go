@@ -518,7 +518,7 @@ func TestEventSidecarStagingAdmitsEncodedBytes(t *testing.T) {
 	reserved, err := budget.Reserve(ctx, checkpoint.StagingBytes, 1)
 	requireOK(t, err)
 	defer reserved.Release()
-	if err := publishEvents(ctx, dir, final, stage, budget, write); !errors.Is(err, checkpoint.ErrExhausted) {
+	if err := publishIndex(ctx, dir, final, stage, budget, write); !errors.Is(err, checkpoint.ErrExhausted) {
 		t.Fatalf("publication with one byte reserved = %v", err)
 	}
 	for _, name := range []string{final, stage} {
@@ -530,7 +530,7 @@ func TestEventSidecarStagingAdmitsEncodedBytes(t *testing.T) {
 		t.Fatalf("failed publication left %d staging bytes, want 1", used)
 	}
 	reserved.Release()
-	requireOK(t, publishEvents(ctx, dir, final, stage, budget, write))
+	requireOK(t, publishIndex(ctx, dir, final, stage, budget, write))
 	body, err := os.ReadFile(filepath.Join(path, final))
 	requireOK(t, err)
 	sum := sha256.Sum256(payload)

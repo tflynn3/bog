@@ -192,7 +192,7 @@ func (p *publication) recoverStaging(info os.FileInfo, m *Manifest, generationNa
 		return fmt.Errorf("%w: recovery view required for pending generation", ErrPublicationUncertain)
 	}
 	if intent.Generation != nil && intent.Generation.Name == generationName {
-		b, err := readPublicationFile(p.dir, generationName, maxManifestSize)
+		b, err := readPublicationFile(p.dir, generationName, MaxManifestBytes)
 		if err != nil {
 			return err
 		}
@@ -278,7 +278,7 @@ func readIntent(stage *os.File) (publicationIntent, error) {
 	}
 	if file := intent.Generation; file != nil &&
 		(!validGenerationName(file.Name) || file.Inode == 0 || file.Size <= 0 ||
-			file.Size > maxManifestSize || !lowercaseDigest(file.SHA256)) {
+			file.Size > MaxManifestBytes || !lowercaseDigest(file.SHA256)) {
 		return publicationIntent{}, fmt.Errorf("%w: invalid publication generation entry", ErrIntegrity)
 	}
 	return intent, nil

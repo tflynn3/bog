@@ -161,7 +161,7 @@ func (r *Reader) VerifyCheckpointPredecessor(ctx context.Context, dir *os.File, 
 
 func (s *segment) checkManifestEntry(meta checkpoint.Segment) error {
 	sum, ok := parseDigest(meta.SHA256)
-	if !ok || s.name != meta.Name || s.digest != sum || s.stat.Size() != meta.Size || meta.CheckBlock(s.block.Info) != nil {
+	if !ok || s.name != meta.Name || s.digest != sum || s.stat.Size() != meta.Size || (s.archiveRows != meta.ArchiveRows) || meta.CheckBlock(s.block.Info) != nil {
 		return corrupt(meta.Name, "manifest changed shared segment metadata")
 	}
 	return nil
@@ -216,7 +216,7 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 		}
 	}
 	options := validationOptions{
-		budget: c.budget, search: true, events: c.events, projector: c.projector, eventCache: c.eventCache,
+		budget: c.budget, search: true, archiveIndexes: startup || selectAndInstall != nil, indexFallback: startup, events: c.events, projector: c.projector, eventCache: c.eventCache,
 	}
 	if cache := c.mapping.cache; cache != nil {
 		options.eventDir, options.eventCache = cache.dir, nil
@@ -331,6 +331,10 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 		projector: options.projector, stagingBudget: options.budget, info: prev.info,
 	}
 	g.info.ID, g.info.Drained = id, g.drained
+	if m.Version == 3 {
+		g.info.ArchiveCount = uint64(len(m.Segments) - m.LegacySegments)
+		g.info.OldestArchiveID = m.Segments[m.LegacySegments].Name
+	}
 	g.info.Boundary = Boundary{CoveredOffset: m.CoveredOffset, NextOrdinal: m.NextOrdinal}
 	keep := false
 	defer func() {
@@ -339,6 +343,7 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 		}
 	}()
 	var maxSize, reusedSearchBudget int
+	archiveFirst := base.NextOrdinal
 	for i, meta := range m.Segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -349,7 +354,8 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 			if !ok {
 				return nil, corrupt(meta.Name, "invalid segment checksum")
 			}
-			*s = segment{name: meta.Name, digest: sum}
+			*s = segment{name: meta.Name, digest: sum, archiveFirst: archiveFirst, archiveRows: meta.ArchiveRows, cold: meta.ArchiveRows != 0 && i-m.LegacySegments >= residentArchiveBlocks}
+			archiveFirst += uint64(meta.ArchiveRows)
 			maxSize = max(maxSize, int(meta.Size))
 			continue
 		}
@@ -360,11 +366,18 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 		if err := old.checkIdentity(dir); err != nil {
 			return nil, err
 		}
+		var eventDirectoryName string
+		var eventDirectoryStat os.FileInfo
+		if d := old.events.projection.directory; d != nil {
+			eventDirectoryName, eventDirectoryStat = d.name, d.stat
+		}
 		for _, index := range []struct {
 			dir  *os.File
 			name string
 			stat os.FileInfo
 		}{
+			{dir, old.name + rawIndexSuffix, old.rawIndex},
+			{old.events.projection.dir, eventDirectoryName, eventDirectoryStat},
 			{old.events.dir, old.name + eventIndexSuffix, old.events.stat},
 			{old.events.projection.dir, old.events.projection.name, old.events.projection.stat},
 		} {
@@ -407,7 +420,7 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, na
 		max(0, generationSearchBitmapLimit-reusedSearchBudget)/(len(m.Segments)-first))
 	builder := segmentIndexBuilder{
 		dir: dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: options.projector,
-		budget: options.budget, eventDir: options.eventDir, requests: options.search,
+		budget: options.budget, eventDir: options.eventDir, requests: options.search, archiveIndexes: options.archiveIndexes,
 	}
 	if err := verifyAppendSegments(ctx, g.segments[first:], m.Segments[first:], builder, maxSize, searchBudget, base.NextOrdinal); err != nil {
 		return nil, err
@@ -464,6 +477,9 @@ func verifyAppendSegments(ctx context.Context, segments []segment, metas []check
 				if err := s.checkIdentity(builder.dir); err != nil {
 					return err
 				}
+			}
+			if s.cold {
+				s.block = s.block.WithoutDictionary()
 			}
 		}
 		return nil

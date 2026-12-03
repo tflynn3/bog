@@ -42,6 +42,9 @@ func (s *retained) eventScanBytesLocked() uint64 {
 }
 
 func (s *retained) EventAvailability() error {
+	if s.policy.ocsfDisabled {
+		return httpapi.ErrOCSFDisabled
+	}
 	if !s.EventIndexReady() {
 		return httpapi.ErrEventIndexUnavailable
 	}

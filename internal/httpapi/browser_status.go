@@ -21,6 +21,7 @@ type EventSearchStatus string
 const (
 	EventSearchReady      EventSearchStatus = "ready"
 	EventSearchRecovering EventSearchStatus = "recovering"
+	EventSearchDisabled   EventSearchStatus = "disabled"
 )
 
 // DatabaseStatus contains the observations shared by the browser page and
@@ -114,6 +115,8 @@ func renderBrowserStatus(snapshot *BrowserStatus) browserStatusView {
 		view.EventSearch = "Ready"
 	case EventSearchRecovering:
 		view.EventSearch = "Event index recovering. Raw search is available."
+	case EventSearchDisabled:
+		view.EventSearch = "OCSF disabled"
 	}
 	view.RSS = browserByteCount(db.ResidentMemoryBytes)
 	view.Budget = strconv.FormatUint(db.ResidentMemoryBudgetBytes, 10)

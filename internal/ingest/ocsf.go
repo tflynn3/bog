@@ -3,6 +3,7 @@ package ingest
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"hash/maphash"
 	"net/netip"
 	"strings"
 	"time"
@@ -17,7 +18,7 @@ const (
 	DeleteAccount = 6
 
 	// AuditProjectionVersion versions the audit mapping and its posting keys.
-	AuditProjectionVersion = "AUDIT002"
+	AuditProjectionVersion = "AUDIT003"
 )
 
 // OCSFEvent combines the existing SSH and HTTP fields with the audit fields.
@@ -91,6 +92,9 @@ func (f OCSFFilter) IndexKey() uint64 {
 	if f.SourceIP != "" {
 		return sourceIPKey(f.ClassUID, f.SourceIP)
 	}
+	if f.ClassUID == ProcessActivity && f.CommandLine != "" {
+		return eventKey(ProcessActivity, 0, sha256.Sum256([]byte(f.CommandLine)))
+	}
 	switch f.ClassUID {
 	case ProcessActivity, AccountChange:
 		return (EventFilter{ClassUID: f.ClassUID}).IndexKey()
@@ -103,6 +107,9 @@ func (f OCSFFilter) IndexKey() uint64 {
 func (f OCSFFilter) TailIndexKey() uint64 {
 	if f.SourceIP != "" {
 		return sourceIPKey(f.ClassUID, f.SourceIP)
+	}
+	if f.ClassUID == ProcessActivity && f.CommandLine != "" {
+		return tailEventTextKey(processClassKey, maphash.String(tailEventTextSeed, f.CommandLine))
 	}
 	switch f.ClassUID {
 	case ProcessActivity, AccountChange:
@@ -136,6 +143,13 @@ func (e OCSFEvent) AppendPostings(dst []Posting, ts time.Time, ordinal uint64, o
 	}
 	start := len(dst)
 	dst = AppendPostings(dst, event, ts, ordinal, offset, aux, check)
+	if e.ClassUID == ProcessActivity && e.CommandLine != "" {
+		p := dst[start]
+		if key := eventKey(ProcessActivity, 0, sha256.Sum256([]byte(e.CommandLine))); key != p.Key {
+			p.Key = key
+			dst = append(dst, p)
+		}
+	}
 	if e.SourceIP != "" {
 		p := dst[start]
 		p.Key = sourceIPKey(e.ClassUID, e.SourceIP)
@@ -157,5 +171,12 @@ func (e OCSFEvent) AppendTailPostings(dst []Posting, ts time.Time, ordinal uint6
 		addressKey = sourceIPKey(e.ClassUID, e.SourceIP)
 	}
 	p := Posting{Ordinal: ordinal, Seconds: ts.Unix(), Nanos: uint32(ts.Nanosecond()), Offset: offset, Aux: aux, Check: check}
-	return appendPostingKeys(dst, p, event.tailIndexKeys(), addressKey)
+	dst = appendPostingKeys(dst, p, event.tailIndexKeys(), addressKey)
+	if e.ClassUID == ProcessActivity && e.CommandLine != "" {
+		if key := tailEventTextKey(processClassKey, maphash.String(tailEventTextSeed, e.CommandLine)); key != processClassKey {
+			p.Key = key
+			dst = append(dst, p)
+		}
+	}
+	return dst
 }

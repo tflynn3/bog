@@ -121,17 +121,19 @@ const eventTimeCandidates = 8
 // Try at most one locator page and keep only a few value locators per run.
 // Address keys already have a seek path that does not reconstruct other keys.
 func (p projectedPostings) pruneByTime(ctx context.Context, run *ingest.EventRun, key uint64, filter ingest.EventFilter, start, end time.Time) error {
-	pages := p.index.pages
-	if err := p.work.Charge(uint64(bits.Len(uint(len(pages))))); err != nil {
+	pageID, err := p.index.findPage(false, p.work, func(page projectedPage) bool { return page.lastTime.Before(start) })
+	if err != nil {
 		return err
 	}
-	pageID := sort.Search(len(pages), func(i int) bool { return !pages[i].lastTime.Before(start) })
-	if pageID == len(pages) {
+	if pageID == p.index.pageCount(false) {
 		run.Count = 0
 		return nil
 	}
-	page := pages[pageID]
-	if pageID+1 < len(pages) && page.lastTime.Before(end) {
+	page, err := p.index.pageAt(pageID, false, p.work)
+	if err != nil {
+		return err
+	}
+	if pageID+1 < p.index.pageCount(false) && page.lastTime.Before(end) {
 		return nil
 	}
 	if err := p.loadLocatorPage(page); err != nil {
@@ -202,26 +204,35 @@ func (p projectedPostings) readPosting(at int) (ingest.Posting, error) {
 }
 
 func (p projectedPostings) seek(key uint64, start time.Time, work *store.QueryWork) (int, error) {
-	pages := p.index.pages
-	postPages := p.index.postPage
-	if err := work.Charge(uint64(bits.Len(uint(len(pages)))), uint64(bits.Len(uint(len(postPages))))); err != nil {
+	i, err := p.index.findPage(false, work, func(page projectedPage) bool { return page.lastTime.Before(start) })
+	if err != nil {
 		return 0, err
 	}
-	page := sort.Search(len(pages), func(i int) bool { return !pages[i].lastTime.Before(start) })
-	if page == len(pages) {
+	if i == p.index.pageCount(false) {
 		return p.index.postings, nil
+	}
+	page, err := p.index.pageAt(i, false, work)
+	if err != nil {
+		return 0, err
 	}
 	// Rows are ordered by time and ordinal. Starting at the containing
 	// page's first row avoids decoding any projection on an address miss.
-	lower := projectedPosting{key, pages[page].first}
-	i := sort.Search(len(postPages), func(i int) bool { return !postPages[i].lastPosting.less(lower) })
-	if i == len(postPages) {
+	lower := projectedPosting{key, page.first}
+	i, err = p.index.findPage(true, work, func(page projectedPage) bool { return page.lastPosting.less(lower) })
+	if err != nil {
+		return 0, err
+	}
+	if i == p.index.pageCount(true) {
 		return p.index.postings, nil
 	}
-	if postPages[i].firstKey > key {
+	page, err = p.index.pageAt(i, true, work)
+	if err != nil {
+		return 0, err
+	}
+	if page.firstKey > key {
 		return p.index.postings, nil
 	}
-	lo, hi := postPages[i].first, postPages[i].first+postPages[i].count
+	lo, hi := page.first, page.first+page.count
 	for lo < hi {
 		if err := work.Charge(1); err != nil {
 			return 0, err
@@ -241,7 +252,10 @@ func (p projectedPostings) seek(key uint64, start time.Time, work *store.QueryWo
 }
 
 func (p projectedPostings) reference(at int, target uint64, keyed bool) (projectedPosting, error) {
-	page := p.index.postPage[at/postingPageRows]
+	page, err := p.index.pageAt(at/postingPageRows, true, p.work)
+	if err != nil {
+		return projectedPosting{}, err
+	}
 	if keyed && target < page.firstKey {
 		return projectedPosting{key: page.firstKey}, nil
 	}
@@ -351,7 +365,7 @@ func (p projectedPostings) row(row int, skipText, keyText bool) (projectedRow, e
 		}
 	}
 	state := s.states[i]
-	in := projectInput{data: s.data[s.offsets[i]:], texts: p.index.texts, work: p.work, skipText: skipText, keyText: keyText}
+	in := projectInput{data: s.data[s.offsets[i]:], index: p.index, work: p.work, skipText: skipText, keyText: keyText}
 	if !skipText {
 		in.read = p.index.readAt
 	}
@@ -368,15 +382,18 @@ func (p projectedPostings) row(row int, skipText, keyText bool) (projectedRow, e
 }
 
 func (p projectedPostings) loadLocators(row int) error {
-	pages := p.index.pages
-	if err := p.work.Charge(uint64(bits.Len(uint(len(pages))))); err != nil {
+	i, err := p.index.findPage(false, p.work, func(page projectedPage) bool { return page.first+page.count <= row })
+	if err != nil {
 		return err
 	}
-	i := sort.Search(len(pages), func(i int) bool { return row < pages[i].first+pages[i].count })
-	if i == len(pages) {
+	if i == p.index.pageCount(false) {
 		return corrupt(p.index.name, "invalid projection reference")
 	}
-	return p.loadLocatorPage(pages[i])
+	page, err := p.index.pageAt(i, false, p.work)
+	if err != nil {
+		return err
+	}
+	return p.loadLocatorPage(page)
 }
 
 func (p projectedPostings) loadLocatorPage(page projectedPage) error {
@@ -414,7 +431,7 @@ func (p projectedPostings) loadLocatorPage(page projectedPage) error {
 func (p projectedPostings) advanceLocators(to int) error {
 	s := p.scratch
 	state := s.states[s.located]
-	in := projectInput{data: s.data[s.offsets[s.located]:], texts: p.index.texts, skipText: true}
+	in := projectInput{data: s.data[s.offsets[s.located]:], index: p.index, skipText: true}
 	for s.located < to {
 		if _, err := state.decode(&in, p.segment, p.next); err != nil {
 			return err

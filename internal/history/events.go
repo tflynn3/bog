@@ -38,22 +38,25 @@ type segmentEvents struct {
 
 // segmentIndexBuilder reuses decode scratch and postings across segments.
 type segmentIndexBuilder struct {
-	dir            *os.File
-	budget         *checkpoint.Budget
-	nextOrdinal    uint64
-	events         bool
-	requests       bool
-	projector      *ingest.EventProjector
-	project        ingest.ProjectionBatch
-	cache          func() (*os.File, error)
-	eventDir       *os.File
-	scratch        checkpoint.BlockScratch
-	postings       []ingest.Posting
-	projections    []projectedRow
-	largeKey       bool
-	codec          projectionCodec
-	appendBase     uint64
-	appendOrdinals []byte // Optional ordinal bitmap for this successor worker.
+	dir             *os.File
+	budget          *checkpoint.Budget
+	nextOrdinal     uint64
+	events          bool
+	requests        bool
+	projector       *ingest.EventProjector
+	project         ingest.ProjectionBatch
+	cache           func() (*os.File, error)
+	eventDir        *os.File
+	scratch         checkpoint.BlockScratch
+	postings        []ingest.Posting
+	projections     []projectedRow
+	largeKey        bool
+	archiveIndexes  bool
+	indexFallback   bool
+	rawIndexScratch [rawIndexHeader + rawIndexMaxBytes + sha256.Size]byte
+	codec           projectionCodec
+	appendBase      uint64
+	appendOrdinals  []byte // Optional ordinal bitmap for this successor worker.
 }
 
 // prepare validates the source before considering its derived sidecar. A
@@ -62,6 +65,10 @@ type segmentIndexBuilder struct {
 func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta checkpoint.Segment, data []byte, walkRows bool, searchBudget int) error {
 	if err := s.openVerifiedBlock(b.dir, meta, data); err != nil {
 		return err
+	}
+	rawIndex, err := b.prepareRawIndex(s)
+	if err != nil {
+		return segmentError(s.name, err)
 	}
 	var rebuildEvents bool
 	eventDir := b.dir
@@ -86,7 +93,7 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 		rebuildEvents = !valid
 	}
 	if walkRows || rebuildEvents {
-		if err := b.index(ctx, s, data, rebuildEvents, searchBudget); err != nil {
+		if err := b.index(ctx, s, data, rebuildEvents, searchBudget, rawIndex); err != nil {
 			return err
 		}
 	}
@@ -98,7 +105,12 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 			return segmentError(s.name, err)
 		}
 	}
-	return nil
+	if b.archiveIndexes && s.cold && s.events.projection.stat != nil {
+		if err := s.events.projection.persistDirectory(ctx, s, b.budget); err != nil && !b.maySkipIndex(err) {
+			return segmentError(s.name, err)
+		}
+	}
+	return b.finishRawIndex(ctx, s, rawIndex)
 }
 
 func (b *segmentIndexBuilder) loadDerived(ctx context.Context, s *segment, dir *os.File) (bool, error) {
@@ -154,7 +166,8 @@ func (b *segmentIndexBuilder) reset() {
 func (b *segmentIndexBuilder) addEvent(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) {
 	if event, ok := b.project.Project(b.projector, string(line)); ok {
 		if event.ClassUID == ingest.Authentication && len(event.User) > projectedInlineText ||
-			event.ClassUID == ingest.HTTPActivity && len(event.Path) > projectedInlineText {
+			event.ClassUID == ingest.HTTPActivity && len(event.Path) > projectedInlineText ||
+			event.ClassUID == ingest.ProcessActivity && len(event.CommandLine) > projectedInlineText {
 			b.largeKey = true
 		}
 		id := uint32(len(b.projections))
@@ -252,7 +265,7 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, budget *checkpo
 		}
 		return err
 	}
-	err = publishEvents(ctx, dir, final, stage, budget, func(writer io.Writer) error {
+	err = publishIndex(ctx, dir, final, stage, budget, func(writer io.Writer) error {
 		if err := writeProjectionBytes(writer, header[:]); err != nil {
 			return err
 		}
@@ -273,7 +286,7 @@ func (s *segment) writeEvents(ctx context.Context, dir *os.File, budget *checkpo
 	return f.Close()
 }
 
-func publishEvents(ctx context.Context, dir *os.File, final, stage string, budget *checkpoint.Budget, write func(io.Writer) error) (err error) {
+func publishIndex(ctx context.Context, dir *os.File, final, stage string, budget *checkpoint.Budget, write func(io.Writer) error) (err error) {
 	if _, err := removeEventArtifact(dir, stage); err != nil {
 		return err
 	}
@@ -360,10 +373,20 @@ func removeEventArtifact(dir *os.File, name string) (bool, error) {
 // PruneEventIndexes reclaims stage files and sidecars whose segments have
 // drained and been reclaimed. Call under the runtime directory owner's lock.
 func PruneEventIndexes(ctx context.Context, dir *os.File) error {
-	return pruneEventIndexes(ctx, dir, dir)
+	return pruneIndexes(ctx, dir, dir, true, false)
 }
 
-func pruneEventIndexes(ctx context.Context, dir, source *os.File) (err error) {
+func pruneEventIndexes(ctx context.Context, dir, source *os.File) error {
+	return pruneIndexes(ctx, dir, source, true, false)
+}
+
+// PruneArchiveIndexes reclaims indexes left by interrupted sealing and
+// optionally reclaims retired event sidecars in the same directory pass.
+func PruneArchiveIndexes(ctx context.Context, dir *os.File, events bool) error {
+	return pruneIndexes(ctx, dir, dir, events, true)
+}
+
+func pruneIndexes(ctx context.Context, dir, source *os.File, events, archives bool) (err error) {
 	scan, _, err := openPinnedDirectory(dir)
 	if err != nil {
 		return err
@@ -382,20 +405,7 @@ func pruneEventIndexes(ctx context.Context, dir, source *os.File) (err error) {
 				return err
 			}
 			name := entry.Name()
-			base, stage := strings.CutSuffix(name, eventStageSuffix)
-			if !stage {
-				base, stage = strings.CutSuffix(name, projectedStageSuffix)
-			}
-			if !stage {
-				var indexed bool
-				base, indexed = strings.CutSuffix(name, eventIndexSuffix)
-				if !indexed {
-					base, indexed = strings.CutSuffix(name, projectedSuffix)
-					if !indexed {
-						continue
-					}
-				}
-			}
+			base, stage := indexArtifact(name, events, archives)
 			if !validSegmentName(base) {
 				continue
 			}
@@ -532,7 +542,7 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 			run.ReadPosting = postings.readPosting
 			// Dense indexes always have inline posting keys. Explicit-key
 			// indexes can also use the time path when they have no text table.
-			if filter != nil && (events.projection.dense || len(events.projection.texts) == 0) {
+			if filter != nil && (events.projection.dense || events.projection.textCount() == 0) {
 				if err := postings.pruneByTime(ctx, &run, key, *filter, start, end); err != nil {
 					return fmt.Errorf("search segment %s: %w", s.name, err)
 				}
@@ -546,4 +556,28 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		}
 	}
 	return nil
+}
+
+func indexArtifact(name string, events, archives bool) (base string, staged bool) {
+	if archives {
+		if base, ok := strings.CutSuffix(name, rawIndexStageSuffix); ok {
+			return base, true
+		}
+		if base, ok := strings.CutSuffix(name, rawIndexSuffix); ok {
+			return base, false
+		}
+	}
+	if events {
+		for _, suffix := range [...]string{eventStageSuffix, projectedStageSuffix, projectionDirectoryStage} {
+			if base, ok := strings.CutSuffix(name, suffix); ok {
+				return base, true
+			}
+		}
+		for _, suffix := range [...]string{eventIndexSuffix, projectedSuffix, projectionDirectorySuffix} {
+			if base, ok := strings.CutSuffix(name, suffix); ok {
+				return base, false
+			}
+		}
+	}
+	return "", false
 }

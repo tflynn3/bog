@@ -340,7 +340,12 @@ func validateSegments(ctx context.Context, root *os.Root, m manifest) ([]bounds,
 		capacity = max(capacity, s.Size)
 	}
 	buf := make([]byte, capacity)
-	ordinals := make([]byte, (m.NextOrdinal+7)/8)
+	legacyRows := m.NextOrdinal
+	if m.Version == 3 {
+		legacyRows = m.legacyRows
+	}
+	ordinals := make([]byte, (legacyRows+7)/8)
+	var archiveOrdinals [((blockLimit-blockHeader)/rowHeader + 7) / 8]byte
 	result := make([]bounds, 0, len(m.Segments))
 	var total uint64
 	var scratch dictionaryScratch
@@ -360,7 +365,12 @@ func validateSegments(ctx context.Context, root *os.Root, m manifest) ([]bounds,
 		if err := errors.Join(err, f.Close()); err != nil {
 			return nil, fmt.Errorf("read %s: %w", s.Name, err)
 		}
-		bounds, n, err := validateBlock(ctx, b, s, ordinals, m.NextOrdinal, &scratch)
+		bits := ordinals
+		if s.archiveRows != 0 {
+			bits = archiveOrdinals[:(s.archiveRows+7)/8]
+			clear(bits)
+		}
+		bounds, n, err := validateBlock(ctx, b, s, bits, legacyRows, &scratch)
 		if err != nil {
 			return nil, err
 		}

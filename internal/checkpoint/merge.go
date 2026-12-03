@@ -21,17 +21,18 @@ type segmentBuilder struct {
 	attempt       *publicationAttempt
 	old           []Segment
 	oldOrdinal    uint64
+	archives      bool
 	candidates    []int // Unused old segments, smallest payload first.
 	replaced      []bool
 	replacedCount int
 }
 
 func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(func(uint64, []store.Row) error) error) error {
-	builder := segmentBuilder{attempt: a, old: m.Segments, oldOrdinal: m.NextOrdinal}
+	builder := segmentBuilder{attempt: a, old: m.Segments, oldOrdinal: m.NextOrdinal, archives: m.Version == 3}
 	var run []BlockRow
 	var payload int
 	target := blockPayload
-	if a.pub.packed && len(m.Segments) < MaxSegments/2 {
+	if a.pub.packed && (builder.archives || len(m.Segments) < MaxSegments/2) {
 		target = packedBlockTarget
 	}
 	flush := func() error {
@@ -84,6 +85,16 @@ func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(
 }
 
 func (b *segmentBuilder) flush(run []BlockRow, payload int) error {
+	if b.archives {
+		if len(b.old)+len(b.attempt.files) >= MaxArchiveSegments {
+			return fmt.Errorf("%w: archive catalog capacity", ErrExhausted)
+		}
+		if err := b.write(run); err != nil {
+			return err
+		}
+		b.attempt.files[len(b.attempt.files)-1].archiveRows = uint32(len(run))
+		return nil
+	}
 	if len(b.old)-b.replacedCount+len(b.attempt.files) < MaxSegments {
 		return b.write(run)
 	}

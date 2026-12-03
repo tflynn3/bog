@@ -34,6 +34,7 @@ type segment struct {
 	name     string
 	digest   [sha256.Size]byte
 	stat     os.FileInfo
+	rawIndex os.FileInfo
 	lo, hi   time.Time // Inclusive verified timestamp bounds.
 	points   []seekPoint
 	search   []searchRange
@@ -46,6 +47,9 @@ type segment struct {
 	watch        []watchOrdinalRange
 	maxLineBytes int
 	dense        bool
+	archiveFirst uint64
+	archiveRows  uint32
+	cold         bool
 }
 
 func parseDigest(s string) ([sha256.Size]byte, bool) {
@@ -66,10 +70,10 @@ func readManifest(dir *os.File, name string) (_ manifest, _ GenerationID, err er
 		return manifest{}, GenerationID{}, fmt.Errorf("%w: manifest open: %w", ErrIntegrity, err)
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	if info.Size() <= 0 || info.Size() > manifestMax {
+	if info.Size() <= 0 || info.Size() > checkpoint.MaxManifestBytes {
 		return manifest{}, GenerationID{}, fmt.Errorf("%w: invalid manifest size", ErrIntegrity)
 	}
-	b, err := io.ReadAll(io.LimitReader(f, manifestMax+1))
+	b, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
 	if err != nil {
 		return manifest{}, GenerationID{}, err
 	}
@@ -167,12 +171,14 @@ func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation,
 }
 
 type validationOptions struct {
-	budget     *checkpoint.Budget
-	eventDir   *os.File
-	eventCache func() (*os.File, error)
-	search     bool
-	events     bool
-	projector  *ingest.EventProjector
+	budget         *checkpoint.Budget
+	eventDir       *os.File
+	eventCache     func() (*os.File, error)
+	search         bool
+	events         bool
+	archiveIndexes bool
+	indexFallback  bool
+	projector      *ingest.EventProjector
 }
 
 func loadGeneration(ctx context.Context, dir *os.File, name string, options validationOptions) (*generation, *checkpoint.Manifest, error) {
@@ -195,13 +201,19 @@ func loadGeneration(ctx context.Context, dir *os.File, name string, options vali
 		ID: id, Boundary: Boundary{SourceSHA256: source, CoveredOffset: m.CoveredOffset, NextOrdinal: m.NextOrdinal},
 		Drained: g.drained,
 	}
+	if m.Version == 3 {
+		g.info.ArchiveCount = uint64(len(m.Segments) - m.LegacySegments)
+		g.info.OldestArchiveID = m.Segments[m.LegacySegments].Name
+	}
 	var maxSize int
+	base := m.LegacyRows
 	for i, s := range m.Segments {
 		sum, ok := parseDigest(s.SHA256)
 		if !ok {
 			return nil, nil, fmt.Errorf("%w: invalid segment checksum for entry %d", ErrIntegrity, i)
 		}
-		g.segments[i] = segment{name: s.Name, digest: sum}
+		g.segments[i] = segment{name: s.Name, digest: sum, archiveFirst: base, archiveRows: s.ArchiveRows, cold: s.ArchiveRows != 0 && i-m.LegacySegments >= residentArchiveBlocks}
+		base += uint64(s.ArchiveRows)
 		maxSize = max(maxSize, int(s.Size))
 	}
 	data := make([]byte, maxSize)

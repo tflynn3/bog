@@ -49,7 +49,7 @@ func TestCheckpointStatusWaitsForOrdinaryCapture(t *testing.T) {
 	requireCheckpointOK(t, s.reclaim(ctx))
 	m := selectedCheckpointManifest(t, s)
 	want := checkpointStatus{
-		Rows: 400, ArchivedRows: 400, DictionaryRows: 400, PackedRows: 400,
+		Rows: 400, ArchivedRows: 400, ArchiveCount: 1, OldestArchiveID: m.Segments[0].Name, DictionaryRows: 400, PackedRows: 400,
 		DecodedBytes: rawCheckpointBytes(t, rows, 0),
 		StoredBytes:  checkpointFileBytes(t, s, m),
 	}

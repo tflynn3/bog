@@ -1,6 +1,7 @@
 package history
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -22,7 +23,7 @@ const (
 	pinTokenSize   = pinTokenBytes * 2
 	pinMagic       = "BOGPIN01"
 	pinOverhead    = len(pinMagic) + sha256.Size
-	maxPinSize     = pinOverhead + checkpoint.MaxSegments*segmentNameSize
+	maxPinSize     = pinOverhead + checkpoint.MaxArchiveSegments*segmentNameSize
 )
 
 // registerPin runs under the publication lock. The staging name reserves the
@@ -69,13 +70,24 @@ func (g *generation) registerPin(ctx context.Context) (noSpace bool, err error) 
 	if err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
 		return false, &os.PathError{Op: "lock generation pin", Path: staged, Err: err}
 	}
-	b := make([]byte, 0, pinOverhead+len(g.segments)*segmentNameSize)
-	b = append(b, pinMagic...)
-	for _, s := range g.segments {
-		b = append(b, s.name...)
+	out := bufio.NewWriter(f)
+	h := sha256.New()
+	dst := io.MultiWriter(out, h)
+	if _, err := io.WriteString(dst, pinMagic); err != nil {
+		return errors.Is(err, syscall.ENOSPC), err
 	}
-	sum := sha256.Sum256(b)
-	if _, err := f.Write(append(b, sum[:]...)); err != nil {
+	for _, s := range g.segments {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if _, err := io.WriteString(dst, s.name); err != nil {
+			return errors.Is(err, syscall.ENOSPC), err
+		}
+	}
+	if _, err := out.Write(h.Sum(nil)); err != nil {
+		return errors.Is(err, syscall.ENOSPC), err
+	}
+	if err := out.Flush(); err != nil {
 		return errors.Is(err, syscall.ENOSPC), err
 	}
 	if err := ctx.Err(); err != nil {
@@ -166,7 +178,6 @@ func RecoverPins(ctx context.Context, pinned *os.File) (err error) {
 // unlinks cannot race the directory walk. A pin that drains during the walk
 // can only cause a segment to be conservatively retained until the next call.
 func protectPinned(ctx context.Context, dir *os.File, candidates map[string]os.FileInfo, protected map[string]bool) error {
-	buf := make([]byte, maxPinSize)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -182,7 +193,7 @@ func protectPinned(ctx context.Context, dir *os.File, candidates map[string]os.F
 					return err
 				}
 			case isPinName(name, pinPrefix):
-				if err := protectPin(dir, name, buf, candidates, protected); err != nil {
+				if err := protectPin(ctx, dir, name, candidates, protected); err != nil {
 					return err
 				}
 			}
@@ -196,7 +207,7 @@ func protectPinned(ctx context.Context, dir *os.File, candidates map[string]os.F
 	}
 }
 
-func protectPin(dir *os.File, name string, buf []byte, candidates map[string]os.FileInfo, protected map[string]bool) (err error) {
+func protectPin(ctx context.Context, dir *os.File, name string, candidates map[string]os.FileInfo, protected map[string]bool) (err error) {
 	f, info, err := openRegular(dir, name)
 	if err != nil {
 		return fmt.Errorf("%w: open generation pin: %w", ErrIntegrity, err)
@@ -214,22 +225,43 @@ func protectPin(dir *os.File, name string, buf []byte, candidates map[string]os.
 	if size < int64(pinOverhead) || size > int64(maxPinSize) || (size-int64(pinOverhead))%int64(segmentNameSize) != 0 {
 		return corrupt(name, "invalid generation pin size")
 	}
-	data := buf[:int(size)]
-	if err := readExactAt(f, data, 0); err != nil {
-		return fmt.Errorf("%w: read generation pin %s: %w", ErrIntegrity, name, err)
+	var magic [len(pinMagic)]byte
+	if err := readExactAt(f, magic[:], 0); err != nil {
+		return segmentError(name, err)
 	}
-	payload := data[:len(data)-sha256.Size]
-	if sha256.Sum256(payload) != [sha256.Size]byte(data[len(payload):]) || string(payload[:len(pinMagic)]) != pinMagic {
-		return corrupt(name, "invalid generation pin version or checksum")
+	if string(magic[:]) != pinMagic {
+		return corrupt(name, "invalid generation pin version")
 	}
-	for names := payload[len(pinMagic):]; len(names) != 0; names = names[segmentNameSize:] {
-		segmentName := string(names[:segmentNameSize])
-		if !validSegmentName(segmentName) {
-			return corrupt(name, "invalid generation pin segment")
+	sum := sha256.New()
+	_, _ = sum.Write(magic[:])
+	var batch [64 * segmentNameSize]byte
+	end := size - sha256.Size
+	for at := int64(len(magic)); at < end; {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if _, retired := candidates[segmentName]; retired {
-			protected[segmentName] = true
+		data := batch[:min(int64(len(batch)), end-at)]
+		if err := readExactAt(f, data, at); err != nil {
+			return segmentError(name, err)
 		}
+		_, _ = sum.Write(data)
+		for names := data; len(names) != 0; names = names[segmentNameSize:] {
+			segmentName := string(names[:segmentNameSize])
+			if !validSegmentName(segmentName) {
+				return corrupt(name, "invalid generation pin segment")
+			}
+			if _, retired := candidates[segmentName]; retired {
+				protected[segmentName] = true
+			}
+		}
+		at += int64(len(data))
+	}
+	var expected [sha256.Size]byte
+	if err := readExactAt(f, expected[:], end); err != nil {
+		return segmentError(name, err)
+	}
+	if [sha256.Size]byte(sum.Sum(nil)) != expected {
+		return corrupt(name, "invalid generation pin checksum")
 	}
 	return nil
 }

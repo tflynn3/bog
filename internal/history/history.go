@@ -45,16 +45,18 @@ type Boundary struct {
 // and release of every reader and active scan. A reclaimer must also check
 // the authoritative manifest and any other generations that share its files.
 type Generation struct {
-	ID             GenerationID
-	MaxLineBytes   int
-	DictionaryRows uint64 // Rows represented by compressed block formats.
-	PackedRows     uint64
-	DecodedBytes   uint64 // Segment bytes when represented as raw blocks.
-	StoredBytes    uint64 // Encoded segment bytes, excluding indexes and WAL.
-	EventSegments  int
-	RestartBytes   uint64 // Per-scan restart storage and shared codec scratch for this generation.
-	Boundary       Boundary
-	Drained        <-chan struct{}
+	ID              GenerationID
+	MaxLineBytes    int
+	DictionaryRows  uint64 // Rows represented by compressed block formats.
+	PackedRows      uint64
+	DecodedBytes    uint64 // Segment bytes when represented as raw blocks.
+	StoredBytes     uint64 // Encoded segment bytes, excluding indexes and WAL.
+	ArchiveCount    uint64
+	OldestArchiveID string
+	EventSegments   int
+	RestartBytes    uint64 // Per-scan restart storage and shared codec scratch for this generation.
+	Boundary        Boundary
+	Drained         <-chan struct{}
 }
 
 // Catalog owns the current generation. Its zero value is ready for use. It

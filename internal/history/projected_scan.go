@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math/bits"
 	"os"
-	"sort"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -143,14 +142,15 @@ func (r *Reader) scanProjectedEvents(ctx context.Context, start, end time.Time, 
 			continue
 		}
 		p := mapping.segment(s, i).projection
-		if len(p.pages) == 0 {
+		if p.pageCount(false) == 0 {
 			continue
 		}
-		if err := work.Charge(uint64(bits.Len(uint(len(p.pages))))); err != nil {
+		first, err := p.findPage(false, work, func(page projectedPage) bool { return page.lastTime.Before(start) })
+		if err != nil {
 			return err
 		}
 		run := &projectionRun{index: p, segment: s, segmentID: i}
-		run.next.page = sort.Search(len(p.pages), func(i int) bool { return !p.pages[i].lastTime.Before(start) })
+		run.next.page = first
 		if !ordered {
 			if err := scan.visitRun(ctx, run, g.info.ID, visit); err != nil {
 				return err
@@ -262,11 +262,15 @@ type projectionScan struct {
 	run        *projectionRun
 	page       int
 	plain      []byte
+	pageInfo   projectedPage
 }
 
 func (s *projectionScan) decode(r *projectionRun, at projectionLocation) (projectedRow, projectionLocation, error) {
-	page := r.index.pages[at.page]
 	if s.run != r || s.page != at.page {
+		page, err := r.index.pageAt(at.page, false, s.work)
+		if err != nil {
+			return projectedRow{}, at, err
+		}
 		if err := chargeProjectionPage(s.work, page); err != nil {
 			return projectedRow{}, at, err
 		}
@@ -274,7 +278,7 @@ func (s *projectionScan) decode(r *projectionRun, at projectionLocation) (projec
 		if err != nil {
 			return projectedRow{}, at, err
 		}
-		s.run, s.page, s.plain = r, at.page, data
+		s.run, s.page, s.plain, s.pageInfo = r, at.page, data, page
 	}
 	// Reserve the record work before allocating projected strings. A fully
 	// decoded page already paid for its bytes, and this charge covers each
@@ -282,7 +286,7 @@ func (s *projectionScan) decode(r *projectionRun, at projectionLocation) (projec
 	if err := s.work.Charge(1); err != nil {
 		return projectedRow{}, at, err
 	}
-	in := projectInput{data: s.plain[at.offset:], work: s.work, texts: r.index.texts, read: r.index.readAt}
+	in := projectInput{data: s.plain[at.offset:], work: s.work, index: &r.index, read: r.index.readAt}
 	row, err := at.state.decode(&in, r.segment, s.next)
 	if in.err != nil {
 		return projectedRow{}, at, in.err
@@ -292,14 +296,14 @@ func (s *projectionScan) decode(r *projectionRun, at projectionLocation) (projec
 	}
 	at.row++
 	at.offset = len(s.plain) - len(in.data)
-	if at.row == page.count {
+	if at.row == s.pageInfo.count {
 		at = projectionLocation{page: at.page + 1}
 	}
 	return row, at, nil
 }
 
 func (s *projectionScan) advance(ctx context.Context, r *projectionRun) (projectedRow, bool, error) {
-	for r.next.page < len(r.index.pages) {
+	for r.next.page < r.index.pageCount(false) {
 		if err := ctx.Err(); err != nil {
 			return projectedRow{}, false, err
 		}

@@ -74,8 +74,8 @@ func (s *retained) closeHistoricalEventCache() error {
 	return err
 }
 
-// EventIndexReady reports whether the complete index has been installed.
-func (s *retained) EventIndexReady() bool { return s.eventIndexReady.Load() }
+// EventIndexReady reports whether storage can proceed without index recovery.
+func (s *retained) EventIndexReady() bool { return s.policy.ocsfDisabled || s.eventIndexReady.Load() }
 
 // rebuildEventIndex runs during startup or on the single maintenance worker.
 // Keep admission closed until the WAL has installed the complete index.

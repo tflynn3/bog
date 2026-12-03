@@ -105,6 +105,11 @@ func TestRecoveryViewRejectsInvalidCapture(t *testing.T) {
 }
 
 func TestRecoveryViewInterruptedCleanup(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { testRecoveryViewInterruptedCleanup(t, false) })
+	t.Run("archives", func(t *testing.T) { testRecoveryViewInterruptedCleanup(t, true) })
+}
+
+func testRecoveryViewInterruptedCleanup(t *testing.T, archives bool) {
 	for _, successorWon := range []bool{false, true} {
 		name := "predecessor selected"
 		if successorWon {
@@ -112,6 +117,9 @@ func TestRecoveryViewInterruptedCleanup(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			dir, l, pub, initial := newRecoveryFixture(t, Limits{StagingBytes: 1 << 20, ReplayTailBytes: 1 << 20})
+			if archives {
+				pub = NewArchivePublisher(l.root, l.dir, pub.stage.budget)
+			}
 			originalName := initial.manifest
 			original := readFixture(t, dir, originalName)
 			before := checkpointNames(t, dir)

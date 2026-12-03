@@ -163,3 +163,10 @@ and registers paired roots with the replacement directory identities.
 Startup stays fenced until the primary restore marker is removed after
 both roots are synced. A retry with the same bundle and destinations
 can finish a marked restore. A completed restore occupies its destinations.
+
+A v2 bundle can carry a [version 3 standalone archive selector](../checkpoint/FORMAT.md)
+as `bog.checkpoint`. The bundle copies the exact selector and every block
+it references, including any legacy prefix. Verification checks each
+archive's contiguous ordinal range in addition to the whole checkpoint
+boundary. Derived search indexes are rebuilt or loaded by the serving
+catalog after restore.

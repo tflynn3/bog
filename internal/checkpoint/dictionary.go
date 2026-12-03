@@ -163,6 +163,7 @@ func compactRestart(rows []BlockRow, chunk []byte) ([]byte, int) {
 type BlockScratch struct {
 	Work     *store.QueryWork
 	line     []byte
+	metadata []byte
 	inflater io.ReadCloser
 	input    bytes.Reader
 	encoded  []byte

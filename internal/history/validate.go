@@ -3,6 +3,7 @@ package history
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -18,7 +19,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	var total uint64
 	builder := segmentIndexBuilder{
 		dir: g.dir, nextOrdinal: m.NextOrdinal, events: options.events, projector: g.projector, cache: options.eventCache, budget: options.budget,
-		eventDir: options.eventDir, requests: options.search,
+		eventDir: options.eventDir, requests: options.search, archiveIndexes: options.archiveIndexes, indexFallback: options.indexFallback,
 	}
 	// Divide the summary allowance across the segments. Each admitted
 	// generation owns up to 4 MiB of short and 8 MiB of 22-byte bitmaps.
@@ -53,10 +54,16 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 			}
 			s.dense = true
 		}
-		if options.search && count > 1 {
+		if s.archiveRows != 0 && !s.dense {
+			return corrupt(s.name, "incomplete archive ordinal coverage")
+		}
+		if options.search && !s.cold && count > 1 {
 			if err := s.indexWatchOrdinals(ctx, g.dir, b, &builder.scratch); err != nil {
 				return err
 			}
+		}
+		if s.cold {
+			s.block = s.block.WithoutDictionary()
 		}
 	}
 	if total != m.NextOrdinal {
@@ -66,7 +73,11 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 	builder.postings = nil
 	builder.projections = nil
 	builder.codec = projectionCodec{}
-	return g.validateOrdinals(ctx, buf, total, &builder.scratch)
+	segments := g.segments
+	if m.Version == 3 {
+		segments, total = segments[:m.LegacySegments], m.LegacyRows
+	}
+	return g.validateOrdinals(ctx, segments, buf, total, &builder.scratch)
 }
 
 func (s *segment) openVerifiedBlock(dir *os.File, meta checkpoint.Segment, b []byte) error {
@@ -84,10 +95,15 @@ func (s *segment) openVerifiedBlock(dir *os.File, meta checkpoint.Segment, b []b
 	return nil
 }
 
-func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte, buildEvents bool, searchBudget int) error {
+func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte, buildEvents bool, searchBudget int, rawIndex []byte) error {
 	block := &s.block
 	count := block.Info.Rows
-	step := (count + maxSeekPoints - 1) / maxSeekPoints
+	points := maxSeekPoints
+	if s.cold {
+		points = 8
+		searchBudget = 0
+	}
+	step := (count + points - 1) / points
 	s.points = make([]seekPoint, 0, (count+step-1)/step)
 	s.first = b.nextOrdinal
 	search := newSearchRangeBuilder(block.Info, searchBudget)
@@ -96,13 +112,14 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	var prev Position
 	orderedOrdinals := true
 	var watch watchRangeBuilder
-	if b.appendOrdinals != nil && b.requests && count > 1 {
+	if b.appendOrdinals != nil && b.requests && !s.cold && count > 1 {
 		watch = newWatchRangeBuilder(block.Info)
 	}
 	i := 0
 	err := block.Walk(ctx, data, &b.scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
 		key := Position{row.Time, row.Ordinal}
-		if key.Ordinal >= b.nextOrdinal || (i != 0 && !prev.less(key)) {
+		if key.Ordinal >= b.nextOrdinal || (i != 0 && !prev.less(key)) ||
+			s.archiveRows != 0 && (key.Ordinal < s.archiveFirst || key.Ordinal-s.archiveFirst >= uint64(s.archiveRows)) {
 			return corrupt(s.name, "invalid row order or ordinal")
 		}
 		if b.appendOrdinals != nil {
@@ -122,6 +139,9 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 			s.points = append(s.points, seekPoint{key: key, position: pos})
 		}
 		search.add(key, pos, line)
+		if rawIndex != nil {
+			addArchiveGrams(rawIndex[rawIndexHeader:len(rawIndex)-sha256.Size], line)
+		}
 		s.requests.add(pos, row, line)
 		if buildEvents {
 			if err := ctx.Err(); err != nil {
@@ -205,10 +225,10 @@ func markOrdinal(bits []byte, ordinal uint64) bool {
 
 const ordinalsPerPage = 1 << 24 // 2 MiB bitmap, independent of history length.
 
-func (g *generation) validateOrdinals(ctx context.Context, buf []byte, total uint64, scratch *checkpoint.BlockScratch) error {
-	byOrdinal := make([]*segment, len(g.segments))
-	for i := range g.segments {
-		byOrdinal[i] = &g.segments[i]
+func (g *generation) validateOrdinals(ctx context.Context, segments []segment, buf []byte, total uint64, scratch *checkpoint.BlockScratch) error {
+	byOrdinal := make([]*segment, len(segments))
+	for i := range segments {
+		byOrdinal[i] = &segments[i]
 	}
 	sort.Slice(byOrdinal, func(i, j int) bool { return byOrdinal[i].first < byOrdinal[j].first })
 	var next uint64

@@ -82,12 +82,18 @@ func (g *generation) scanRestartBytes(start, end time.Time) uint64 {
 		return 0
 	}
 	var total uint64
+	archiveHeads := 0
 	for i := range g.segments {
 		s := &g.segments[i]
 		if !s.hi.Before(start) && s.lo.Before(end) {
-			total += s.block.RestartBytes()
+			if g.boundedArchiveScan() && s.archiveRows != 0 {
+				archiveHeads++
+			} else {
+				total += s.block.RestartBytes()
+			}
 		}
 	}
+	total += archiveScanBytes(archiveHeads)
 	if total != 0 && g.info.PackedRows != 0 {
 		total += checkpoint.PackedScratchBytes
 	}
@@ -168,6 +174,9 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	}
 
 	var h scanHeap
+	var archived archiveScanCursor
+	bounded := g.boundedArchiveScan()
+	grams, gramCount := archiveGrams(q.Contains)
 	// All cursors share probes, allocated when the first index needs them.
 	var probes searchProbes
 	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
@@ -204,10 +213,27 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		if s.hi.Before(lower.Time) || !s.lo.Before(end) {
 			continue
 		}
-		if err := work.Charge(uint64(bits.Len(uint(len(s.points))))); err != nil {
-			return err
+		if len(s.search) == 0 {
+			mayContain, err := s.rawIndexMayContain(g.dir, grams[:gramCount], work)
+			if err != nil {
+				return err
+			}
+			if !mayContain {
+				continue
+			}
+		}
+		if bounded && s.archiveRows != 0 {
+			key := lower
+			if s.lo.After(key.Time) {
+				key = Position{Time: s.lo}
+			}
+			h = append(h, scanHead{archive: s, archiveKey: key})
+			continue
 		}
 		if q.Contains == "" && s.lo.After(lower.Time) {
+			if err := work.Charge(uint64(bits.Len(uint(len(s.points))))); err != nil {
+				return err
+			}
 			if err := s.checkIdentity(g.dir); err != nil {
 				return err
 			}
@@ -216,40 +242,8 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			h = append(h, scanHead{pending: s})
 			continue
 		}
-		j := sort.Search(len(s.points), func(i int) bool {
-			return !s.points[i].key.less(lower)
-		})
-		point := s.points[max(j-1, 0)]
-		c := &cursor{source: segmentSource{seg: s, dir: g.dir}}
-		c.decoder = s.block.Cursor(&c.source, point.position)
-		if probeCount != 0 && len(s.search) != 0 {
-			if probes.short.Count() == 0 {
-				if err := work.Charge(probeCount); err != nil {
-					return err
-				}
-				probes.short = store.PrepareRetainedByteGramProbes(make([]uint64, probeCount), q.Contains)
-			}
-			if len(probes.long) == 0 && longWork != 0 && s.search[0].long != nil {
-				if err := work.Charge(longWork); err != nil {
-					return err
-				}
-				probes.long = store.AppendLongByteGramProbes(make([]uint64, 0, store.LongByteGramProbeCount(q.Contains)), q.Contains)
-			}
-			if err := work.Charge(uint64(bits.Len(uint(len(s.search))))); err != nil {
-				return err
-			}
-			c.nextRange = sort.Search(len(s.search), func(i int) bool {
-				return point.key.less(s.search[i].key)
-			}) - 1 // The first range always begins at the first seek point.
-			selected, err := c.selectRange(ctx, end, probes, work)
-			if err != nil {
-				return err
-			}
-			if !selected {
-				continue
-			}
-		}
-		if err := c.seek(ctx, lower, strict, end, probes, work, decodeScratch(s)); err != nil {
+		c := new(cursor)
+		if err := c.start(ctx, s, g.dir, lower, strict, end, q.Contains, &probes, probeCount, longWork, work, decodeScratch(s)); err != nil {
 			return err
 		}
 		if c.ready {
@@ -263,8 +257,32 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		c := h[0].active
-		if s := h[0].pending; s != nil {
+		head := &h[0]
+		c := head.active
+		if s := head.archive; s != nil {
+			if err := work.Charge(1 + uint64(bits.Len(uint(len(h))))); err != nil {
+				return err
+			}
+			if !head.archiveReady {
+				c = &archived.cursor
+				if err := c.start(ctx, s, g.dir, lower, strict, end, q.Contains, &probes, probeCount, longWork, work, decodeScratch(s)); err != nil {
+					return err
+				}
+				if c.ready {
+					head.park(c)
+					heap.Fix(&h, 0)
+				} else {
+					heap.Pop(&h)
+				}
+				continue
+			}
+			var err error
+			c, err = archived.resume(head, g.dir, work, decodeScratch(s))
+			if err != nil {
+				return err
+			}
+		}
+		if s := head.pending; s != nil {
 			c = &cursor{source: segmentSource{seg: s, dir: g.dir}}
 			c.decoder = s.block.Cursor(&c.source, s.block.Start())
 			h[0] = scanHead{active: c}
@@ -295,6 +313,9 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			}
 		}
 		if c.ready {
+			if head.archive != nil {
+				head.park(c)
+			}
 			heap.Fix(&h, 0)
 		} else {
 			heap.Pop(&h)
@@ -312,7 +333,45 @@ type cursor struct {
 	key       Position
 	lineLen   int
 	nextRange int
+	position  checkpoint.BlockPosition
 	ready     bool
+}
+
+func (c *cursor) start(ctx context.Context, s *segment, dir *os.File, lower Position, strict bool, end time.Time,
+	literal string, probes *searchProbes, probeCount, longWork uint64, work *store.QueryWork, scratch *checkpoint.BlockScratch,
+) error {
+	*c = cursor{source: segmentSource{seg: s, dir: dir, page: c.source.page[:0]}}
+	if err := work.Charge(uint64(bits.Len(uint(len(s.points))))); err != nil {
+		return err
+	}
+	j := sort.Search(len(s.points), func(i int) bool { return !s.points[i].key.less(lower) })
+	point := s.points[max(j-1, 0)]
+	c.decoder = s.block.Cursor(&c.source, point.position)
+	if probeCount != 0 && len(s.search) != 0 {
+		if probes.short.Count() == 0 {
+			if err := work.Charge(probeCount); err != nil {
+				return err
+			}
+			probes.short = store.PrepareRetainedByteGramProbes(make([]uint64, probeCount), literal)
+		}
+		if len(probes.long) == 0 && longWork != 0 && s.search[0].long != nil {
+			if err := work.Charge(longWork); err != nil {
+				return err
+			}
+			probes.long = store.AppendLongByteGramProbes(make([]uint64, 0, store.LongByteGramProbeCount(literal)), literal)
+		}
+		if err := work.Charge(uint64(bits.Len(uint(len(s.search))))); err != nil {
+			return err
+		}
+		c.nextRange = sort.Search(len(s.search), func(i int) bool {
+			return point.key.less(s.search[i].key)
+		}) - 1 // The first range always begins at the first seek point.
+		selected, err := c.selectRange(ctx, end, *probes, work)
+		if err != nil || !selected {
+			return err
+		}
+	}
+	return c.seek(ctx, lower, strict, end, *probes, work, scratch)
 }
 
 func (c *cursor) seek(ctx context.Context, lower Position, strict bool, end time.Time, probes searchProbes, work *store.QueryWork, scratch *checkpoint.BlockScratch) error {
@@ -344,6 +403,7 @@ func (c *cursor) advance(ctx context.Context, end time.Time, probes searchProbes
 	if err := work.Charge(1); err != nil {
 		return err
 	}
+	c.position = c.decoder.Position()
 	row, err := c.decoder.Next(scratch)
 	if err != nil {
 		if errors.Is(err, store.ErrQueryWorkExhausted) {
@@ -432,9 +492,18 @@ func (s *segment) openCaptured(dir *os.File) (*os.File, error) {
 type scanHead struct {
 	pending *segment
 	active  *cursor
+
+	archive      *segment
+	archiveKey   Position
+	archiveAt    checkpoint.BlockPosition
+	archiveRange int
+	archiveReady bool
 }
 
 func (h scanHead) key() Position {
+	if h.archive != nil {
+		return h.archiveKey
+	}
 	if h.pending != nil {
 		return Position{Time: h.pending.lo}
 	}

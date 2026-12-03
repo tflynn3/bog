@@ -34,6 +34,7 @@ type Segment struct {
 	Size        int64  `json:"size"`
 	SHA256      string `json:"sha256"`
 	DecodedSize int64  `json:"decoded_size,omitempty"`
+	ArchiveRows uint32 `json:"-"`
 }
 
 // validateSizes checks disk and reconstructed sizes before either is used for
@@ -53,7 +54,7 @@ func (s Segment) rawSize() int64 {
 
 // CheckBlock binds the manifest's packing bounds to the validated envelope.
 func (s Segment) CheckBlock(info BlockInfo) error {
-	if int64(info.DecodedSize) != s.rawSize() || (info.DictionaryRows > 0) != (s.DecodedSize != 0) {
+	if (s.ArchiveRows != 0 && uint32(info.Rows) != s.ArchiveRows) || int64(info.DecodedSize) != s.rawSize() || (info.DictionaryRows > 0) != (s.DecodedSize != 0) {
 		return errBlock
 	}
 	return nil
@@ -69,6 +70,11 @@ type Manifest struct {
 	NextOrdinal   uint64    `json:"next_ordinal"`
 	Segments      []Segment `json:"segments"`
 	Advance       *Advance  `json:"advance,omitempty"`
+
+	// Version 3 keeps legacy runs as a prefix and appends immutable,
+	// individually contiguous archives after it.
+	LegacySegments int    `json:"-"`
+	LegacyRows     uint64 `json:"-"`
 }
 type segmentMeta = Segment
 

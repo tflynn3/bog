@@ -175,9 +175,21 @@ func TestAutomaticCompactionDiskFull(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	wait("the staged checkpoint", func() bool {
-		names, err := filepath.Glob(filepath.Join(dir, "bog-checkpoint-*"))
-		return err == nil && len(names) == 1
+	wait("the staged checkpoint and first selection guard", func() bool {
+		manifests, manifestErr := filepath.Glob(filepath.Join(dir, "bog-checkpoint-*"))
+		indexes, indexErr := filepath.Glob(filepath.Join(dir, "bog-segment-*.raw-index"))
+		guards, guardErr := filepath.Glob(filepath.Join(dir, ".bog-wal-init-*"))
+		if err := errors.Join(manifestErr, indexErr, guardErr); err != nil {
+			t.Fatal(err)
+		}
+		if len(manifests) != 1 || len(indexes) != 1 || len(guards) != 1 {
+			return false
+		}
+		info, err := os.Stat(guards[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size() > 0
 	})
 	if err := syscall.Statfs(dir, &fs); err != nil {
 		t.Fatal(err)
@@ -190,8 +202,9 @@ func TestAutomaticCompactionDiskFull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Leave one block. The first selection needs both a guard and a selector.
-	err = syscall.Fallocate(int(f.Fd()), 0, 0, int64(fs.Bavail-1)*int64(fs.Bsize))
+	// The guard already has its block. Exhaust space for the selector
+	// before releasing the writer fence.
+	err = syscall.Fallocate(int(f.Fd()), 0, 0, int64(fs.Bavail)*int64(fs.Bsize))
 	if err := errors.Join(err, f.Close()); err != nil {
 		t.Fatal(err)
 	}

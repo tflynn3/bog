@@ -108,3 +108,42 @@ exercise both selection outcomes and interrupted cleanup with
 The fixtures supply the owner-side selector and synced appends. See
 [ADR 0035](../../docs/adr/0035-tail-only-retained-recovery-contract.md)
 for the composed runtime acceptance criteria.
+
+# Standalone archive selector version 3
+
+An archive seals one contiguous append-ordinal interval in an immutable
+packed block. The block is ordered by timestamp and append ordinal, so
+timestamps can overlap across archives. An archive's segment basename is
+its stable ID. Live advances keep the selected prefix and append new
+archives. A database upgraded from v1 or v2 keeps its legacy segment list
+as the selector's initial prefix, with its original ordinal coverage.
+
+The selector starts with the 120-byte header below. All integers are
+little-endian. Covered offsets include the eight-byte WAL magic.
+
+| Byte range | Field |
+| --- | --- |
+| `[0,8)` | ASCII `BOGARC03` |
+| `[8,40)` | Predecessor generation digest |
+| `[40,56)` | Predecessor covered offset and next ordinal, each 64 bits |
+| `[56,72)` | Selected covered offset and next ordinal, each 64 bits |
+| `[72,104)` | Digest of consumed WAL frames |
+| `[104,112)` | Total and legacy entry counts, each 32 bits |
+| `[112,120)` | Row count covered by the legacy prefix |
+
+Each page stores up to 64 consecutive 64-byte entries, then the SHA-256
+of those entries. Each entry stores the segment name's 16-byte binary
+suffix, the 32-byte segment digest, and four 32-bit values for stored
+size, decoded size, archive row count, and reserved zero. Legacy entries
+have archive row count zero. An archive starts at the previous archive's
+end ordinal or at the legacy row count. The selector ends with the
+SHA-256 of the header and all pages, including page digests. That last
+digest serves as the generation ID. The selector allows at most 65,536
+entries. Each attempt still stages at most 1,024 new blocks.
+
+Selection follows the retained checkpoint publication protocol. The owner
+syncs each new block and the selector before durably selecting the pair
+of selector and committed suffix. Raw gram summaries and typed event
+sidecars bind to the verified segment and can be rebuilt from its original
+data. The raw summary can only rule out a possible match. Readers verify
+positive candidates against exact raw bytes or exact typed fields.

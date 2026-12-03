@@ -19,9 +19,9 @@ func (r *BlockReader) CanLocate(offset, skip uint32) bool {
 		return false
 	}
 	switch {
-	case r.templates != nil:
+	case r.version >= packedBlockVersion:
 		return skip < packedRestartRows
-	case r.dictionary != nil:
+	case r.version == dictionaryBlockVersion:
 		return skip < restartRows
 	default:
 		return skip == 0

@@ -36,26 +36,31 @@ type servingSearchSource interface {
 }
 
 func openServingStorage(ctx context.Context, c config, verify func(*retained) error) (*servingStorage, error) {
+	policy := storagePolicy{archives: true, ocsfDisabled: c.ocsfDisabled}
 	if c.additionalDir != "" {
 		if verify != nil {
 			return nil, wal.WithStoppedDirectory(c.dir, func(d wal.StoppedDirectory) error {
 				return fenceVolumeOperation(d.Root(), c.dir, c.additionalDir, "upgrade verification")
 			})
 		}
-		return openExpandedStorage(ctx, c.dir, c.additionalDir, c.eventProjector)
+		return openExpandedWithPolicy(ctx, c.dir, c.additionalDir, c.eventProjector, policy)
 	}
 	path, err := filepath.Abs(c.dir)
 	if err != nil {
 		return nil, err
 	}
-	s, err := openRetainedWithProjector(ctx, c.dir, verify, c.eventProjector)
+	s, err := openStandaloneRetained(ctx, c.dir, verify, c.eventProjector, policy)
 	if err != nil {
 		return nil, err
 	}
 	return &servingStorage{active: s, activePath: path, source: s}, nil
 }
 
-func openExpandedStorage(ctx context.Context, primary, extra string, projector *ingest.EventProjector) (_ *servingStorage, err error) {
+func openExpandedStorage(ctx context.Context, primary, extra string, projector *ingest.EventProjector) (*servingStorage, error) {
+	return openExpandedWithPolicy(ctx, primary, extra, projector, storagePolicy{archives: true})
+}
+
+func openExpandedWithPolicy(ctx context.Context, primary, extra string, projector *ingest.EventProjector, policy storagePolicy) (_ *servingStorage, err error) {
 	aPath, err := canonicalVolumePath(primary)
 	if err != nil {
 		return nil, fmt.Errorf("resolve original data directory %q: %w", primary, err)
@@ -87,10 +92,10 @@ func openExpandedStorage(ctx context.Context, primary, extra string, projector *
 	// recovery. A never admits another append after this boundary is frozen.
 	budget := retainedBudget(true)
 	var spool *lockedVolume
-	if pair != nil {
+	if pair != nil && !policy.ocsfDisabled {
 		spool = b
 	}
-	historical, err := recoverVolume(ctx, a, budget, projector, true, spool)
+	historical, err := recoverVolumeWithPolicy(ctx, a, budget, projector, true, spool, policy)
 	if err != nil {
 		return nil, err
 	}
@@ -121,13 +126,13 @@ func openExpandedStorage(ctx context.Context, primary, extra string, projector *
 			return nil, fmt.Errorf("complete registration at %q: %w", aPath, err)
 		}
 	}
-	if spool == nil {
+	if spool == nil && !policy.ocsfDisabled {
 		if err := historical.installHistoricalEvents(ctx, b.root, b.dir); err != nil {
 			return nil, fmt.Errorf("recover event index for %q: %w", aPath, err)
 		}
 	}
 
-	active, err := recoverVolume(ctx, b, budget, projector, false, nil)
+	active, err := recoverVolumeWithPolicy(ctx, b, budget, projector, false, nil, policy)
 	if err != nil {
 		return nil, err
 	}
@@ -212,12 +217,16 @@ func prepareVolumePair(a, b *lockedVolume, projects string) (*volumeMembership, 
 }
 
 func recoverVolume(ctx context.Context, v *lockedVolume, budget *checkpoint.Budget, projector *ingest.EventProjector, historical bool, spool *lockedVolume) (*retained, error) {
+	return recoverVolumeWithPolicy(ctx, v, budget, projector, historical, spool, storagePolicy{})
+}
+
+func recoverVolumeWithPolicy(ctx context.Context, v *lockedVolume, budget *checkpoint.Budget, projector *ingest.EventProjector, historical bool, spool *lockedVolume, policy storagePolicy) (*retained, error) {
 	var root *os.Root
 	var dir *os.File
 	if spool != nil {
 		root, dir = spool.root, spool.dir
 	}
-	s, err := recoverRetained(ctx, budget, nil, projector, historical, root, dir, func(recover func(*wal.Log) error) error {
+	s, err := recoverRetained(ctx, budget, nil, projector, policy, historical, root, dir, func(recover func(*wal.Log) error) error {
 		_, err := v.owner.Recover(projector, recover)
 		return err
 	})

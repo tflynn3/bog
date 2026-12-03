@@ -20,20 +20,21 @@ import (
 )
 
 const (
-	metadataName   = "bog.backup"
-	manifestName   = "bog.checkpoint"
-	tailName       = "bog.wal.tail"
-	bundleMagic    = "BOGBAK01"
-	bundleMagicV2  = "BOGBAK02"
-	walMagic       = "BOGWAL01"
-	metadataSize   = 128
-	metadataSizeV2 = 136
-	manifestLimit  = 256 << 10
-	segmentLimit   = 1024
-	blockHeader    = 44
-	rowHeader      = 24
-	blockLimit     = store.MaxBatch + blockHeader + rowHeader
-	segmentPrefix  = "bog-segment-"
+	metadataName        = "bog.backup"
+	manifestName        = "bog.checkpoint"
+	tailName            = "bog.wal.tail"
+	bundleMagic         = "BOGBAK01"
+	bundleMagicV2       = "BOGBAK02"
+	walMagic            = "BOGWAL01"
+	metadataSize        = 128
+	metadataSizeV2      = 136
+	legacyManifestLimit = 256 << 10
+	manifestLimit       = maxArchiveManifest
+	segmentLimit        = 1024
+	blockHeader         = 44
+	rowHeader           = 24
+	blockLimit          = store.MaxBatch + blockHeader + rowHeader
+	segmentPrefix       = "bog-segment-"
 )
 
 var (
@@ -118,10 +119,11 @@ func validSuffixBounds(p Point, committedOrdinal uint64) bool {
 }
 
 type segment struct {
-	Name        string `json:"name"`
-	Size        int64  `json:"size"`
-	SHA256      string `json:"sha256"`
-	DecodedSize int64  `json:"decoded_size,omitempty"`
+	Name                      string `json:"name"`
+	Size                      int64  `json:"size"`
+	SHA256                    string `json:"sha256"`
+	DecodedSize               int64  `json:"decoded_size,omitempty"`
+	archiveFirst, archiveRows uint64
 }
 
 func (s segment) rawSize() int64 {
@@ -138,6 +140,7 @@ type manifest struct {
 	NextOrdinal   uint64           `json:"next_ordinal"`
 	Segments      []segment        `json:"segments"`
 	Advance       *manifestAdvance `json:"advance,omitempty"`
+	legacyRows    uint64
 }
 
 type manifestAdvance struct {
@@ -148,6 +151,12 @@ type manifestAdvance struct {
 }
 
 func readManifest(b []byte, p Point, allowV2 bool) (manifest, error) {
+	if allowV2 && bytes.HasPrefix(b, []byte(archiveMagic)) {
+		return readArchiveManifest(b, p)
+	}
+	if len(b) > legacyManifestLimit {
+		return manifest{}, corrupt("legacy manifest exceeds size limit")
+	}
 	var env struct {
 		Payload json.RawMessage `json:"payload"`
 		SHA256  string          `json:"sha256"`
@@ -315,6 +324,13 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 		return bounds{}, 0, corrupt("segment checksum for %s", s.Name)
 	}
 	count := uint64(little.Uint32(b[4:8]))
+	var base uint64
+	if s.archiveRows != 0 {
+		if s.archiveRows != count {
+			return bounds{}, 0, corrupt("archive row count for %s", s.Name)
+		}
+		base, next = s.archiveFirst, s.archiveFirst+s.archiveRows
+	}
 	lo, loOK := blockTime(b[12:24])
 	hi, hiOK := blockTime(b[24:36])
 	version := little.Uint32(b[:4])
@@ -414,15 +430,16 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 			}
 			key, line, payload = pos, payload[:n], payload[n:]
 		}
-		if int64(len(line)) > s.rawSize()-decoded-rowHeader || !utf8.Valid(line) || key.Ordinal >= next || (i != 0 && !prev.less(key)) ||
+		if int64(len(line)) > s.rawSize()-decoded-rowHeader || !utf8.Valid(line) || key.Ordinal < base || key.Ordinal >= next || (i != 0 && !prev.less(key)) ||
 			(i == 0 && !key.Time.Equal(lo)) {
 			return bounds{}, 0, corrupt("invalid row or order in %s", s.Name)
 		}
-		mask := byte(1 << (key.Ordinal % 8))
-		if ordinals[key.Ordinal/8]&mask != 0 {
+		ordinal := key.Ordinal - base
+		mask := byte(1 << (ordinal % 8))
+		if ordinals[ordinal/8]&mask != 0 {
 			return bounds{}, 0, corrupt("duplicate ordinal %d", key.Ordinal)
 		}
-		ordinals[key.Ordinal/8] |= mask
+		ordinals[ordinal/8] |= mask
 		prev = key
 		decoded += rowHeader + int64(len(line))
 	}

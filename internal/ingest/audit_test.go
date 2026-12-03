@@ -80,7 +80,7 @@ func TestOCSFPostingKeysAndPredicates(t *testing.T) {
 			OCSFFilter{EventFilter: EventFilter{ClassUID: AccountChange}, ActivityID: DeleteAccount, SourceIP: "2001:db8::1"}, 2},
 		{"process", "type=USER_CMD cmd=\"ls -a\" auid=42 res=failed",
 			OCSFFilter{EventFilter: EventFilter{ClassUID: ProcessActivity, Status: Failure}, CommandLine: "ls -a", ActorUID: "42"},
-			OCSFFilter{EventFilter: EventFilter{ClassUID: ProcessActivity}, SourceIP: "192.0.2.10"}, 1},
+			OCSFFilter{EventFilter: EventFilter{ClassUID: ProcessActivity}, CommandLine: "ls -l"}, 2},
 		{"authentication", "Jan 2 00:00:01 host sshd[42]: Accepted password for ana from 192.0.2.10 port 4242 ssh2",
 			OCSFFilter{EventFilter: EventFilter{ClassUID: Authentication, User: "ana", Status: Success}, SourceIP: "192.0.2.10"},
 			OCSFFilter{EventFilter: EventFilter{ClassUID: Authentication, User: "ana", Status: Success}, SourceIP: "192.0.2.11"}, 5},
@@ -100,8 +100,8 @@ func TestOCSFPostingKeysAndPredicates(t *testing.T) {
 				t.Fatalf("got %d postings, want %d", len(postings), tt.count)
 			}
 			key := tt.matching.IndexKey()
-			if (tt.miss.IndexKey() == key) != (tt.matching.SourceIP == tt.miss.SourceIP) {
-				t.Fatal("address key depends on an unrelated predicate")
+			if same := tt.miss.IndexKey() == key; same != (tt.matching.SourceIP == tt.miss.SourceIP && tt.matching.CommandLine == tt.miss.CommandLine) {
+				t.Fatal("unexpected candidate key for miss")
 			}
 			legacy := tt.matching
 			legacy.SourceIP = ""

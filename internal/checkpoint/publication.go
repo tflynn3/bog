@@ -334,18 +334,10 @@ func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	payload, err := json.Marshal(m)
+	b, id, err := encodeManifest(m)
 	if err != nil {
 		return nil, err
 	}
-	b, err := json.Marshal(manifestEnvelope{Payload: payload, SHA256: digest(payload)})
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxManifestSize {
-		return nil, errors.New("manifest too large")
-	}
-	id := sha256.Sum256(payload)
 	if selectGeneration == nil {
 		if err := a.writeNew(stagedManifest, b); err != nil {
 			return nil, err
@@ -396,4 +388,22 @@ func (p *publication) publishGeneration(ctx context.Context, m *Manifest, next *
 	}
 	manifestPending = false
 	return m, nil
+}
+
+func encodeManifest(m *Manifest) ([]byte, [32]byte, error) {
+	if m.Version == 3 {
+		return encodeArchiveManifest(m)
+	}
+	payload, err := json.Marshal(m)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	b, err := json.Marshal(manifestEnvelope{Payload: payload, SHA256: digest(payload)})
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	if len(b) > maxManifestSize {
+		return nil, [32]byte{}, errors.New("manifest too large")
+	}
+	return b, sha256.Sum256(payload), nil
 }

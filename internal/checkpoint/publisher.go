@@ -19,6 +19,7 @@ type Publisher struct {
 	stage      stagingAccount
 	dictionary bool
 	packed     bool
+	archives   bool
 }
 
 func NewPublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
@@ -36,6 +37,14 @@ func NewDictionaryPublisher(root *os.Root, dir *os.File, budget *Budget) *Publis
 func NewPackedPublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
 	p := NewPublisher(root, dir, budget)
 	p.packed = true
+	return p
+}
+
+// NewArchivePublisher keeps new live blocks immutable across advances and
+// publishes their paged selector. Ordinary WAL bootstrap still uses v1.
+func NewArchivePublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
+	p := NewPackedPublisher(root, dir, budget)
+	p.archives = true
 	return p
 }
 

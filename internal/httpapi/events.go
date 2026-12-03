@@ -129,7 +129,14 @@ func parseEventFilter(q url.Values, class int) (ingest.OCSFFilter, error) {
 
 var errEventResponseFull = errors.New("event response full")
 
+// ErrOCSFDisabled is returned by sources with an explicit raw-only policy.
+var ErrOCSFDisabled = errors.New("OCSF disabled")
+
 func writeEventSourceError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrOCSFDisabled) {
+		http.Error(w, ErrOCSFDisabled.Error(), http.StatusForbidden)
+		return
+	}
 	if errors.Is(err, ErrEventIndexUnavailable) {
 		http.Error(w, ErrEventIndexUnavailable.Error(), http.StatusServiceUnavailable)
 		return

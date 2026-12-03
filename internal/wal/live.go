@@ -289,7 +289,7 @@ func (l *Log) publishLive(group []*appendRequest) {
 	if trace.IsEnabled() {
 		for s := range l.live {
 			if s.err == nil && !s.overflow {
-				trace.Logf(context.Background(), "wal.live-queue", "queued=%d in-flight=%d", s.queued, s.inFlight)
+				trace.Logf(context.Background(), "wal.live-queue", "committed=%d queued=%d in-flight=%d", l.committed.nextOrdinal, s.queued, s.inFlight)
 			}
 		}
 	}

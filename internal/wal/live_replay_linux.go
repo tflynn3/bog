@@ -36,7 +36,7 @@ func (s *LiveReplayScratch) Scan(ctx context.Context, c *Capture, from, through 
 	var readBytes, decodedBytes, emitted uint64
 	defer func() {
 		if trace.IsEnabled() {
-			trace.Logf(ctx, "tail.replay-wal-bytes", "read=%d decoded=%d emitted=%d", readBytes, decodedBytes, emitted)
+			trace.Logf(ctx, "tail.replay-wal-bytes", "from=%d through=%d read=%d decoded=%d emitted=%d", from, through, readBytes, decodedBytes, emitted)
 		}
 	}()
 	return c.withCaptureFile(func(input io.ReaderAt) error {

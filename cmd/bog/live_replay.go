@@ -45,6 +45,9 @@ func (s *retainedLive) NextBatch(ctx context.Context, dst []store.Row) (int, err
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if trace.IsEnabled() && s.next == s.queue.StartOrdinal() {
+		trace.Logf(ctx, "tail.start", "ordinal=%d", s.next)
+	}
 	if s.next == s.through {
 		n, through, err := s.queue.NextReplayBatch(ctx, s.next, dst)
 		if err != nil {

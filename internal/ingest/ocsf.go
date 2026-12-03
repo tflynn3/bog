@@ -88,12 +88,26 @@ func (f OCSFFilter) Matches(e OCSFEvent) bool {
 		(f.CommandLine == "" || f.CommandLine == e.CommandLine)
 }
 
+// ExactFieldKey selects the stable user or command key for a compact retained
+// seek. Status and the other predicates are verified on the resulting event.
+func (f OCSFFilter) ExactFieldKey() (uint64, bool) {
+	switch {
+	case f.ClassUID == Authentication && f.User != "":
+		return (EventFilter{ClassUID: Authentication, User: f.User}).IndexKey(), true
+	case f.ClassUID == ProcessActivity && f.CommandLine != "":
+		return eventKey(ProcessActivity, 0, sha256.Sum256([]byte(f.CommandLine))), true
+	default:
+		return 0, false
+	}
+}
+
 func (f OCSFFilter) IndexKey() uint64 {
 	if f.SourceIP != "" {
 		return sourceIPKey(f.ClassUID, f.SourceIP)
 	}
 	if f.ClassUID == ProcessActivity && f.CommandLine != "" {
-		return eventKey(ProcessActivity, 0, sha256.Sum256([]byte(f.CommandLine)))
+		key, _ := f.ExactFieldKey()
+		return key
 	}
 	switch f.ClassUID {
 	case ProcessActivity, AccountChange:
@@ -136,26 +150,12 @@ func sourceIPKey(class int, ip string) uint64 {
 // AppendPostings includes the existing no-IP combinations and one address
 // posting for events with an IP. The command applies all predicates on read.
 func (e OCSFEvent) AppendPostings(dst []Posting, ts time.Time, ordinal uint64, offset, aux, check uint32) []Posting {
-	event := e.Event
-	switch e.ClassUID {
-	case ProcessActivity, AccountChange:
-		event = Event{ClassUID: e.ClassUID}
-	}
-	start := len(dst)
-	dst = AppendPostings(dst, event, ts, ordinal, offset, aux, check)
-	if e.ClassUID == ProcessActivity && e.CommandLine != "" {
-		p := dst[start]
-		if key := eventKey(ProcessActivity, 0, sha256.Sum256([]byte(e.CommandLine))); key != p.Key {
-			p.Key = key
-			dst = append(dst, p)
-		}
-	}
+	var addressKey uint64
 	if e.SourceIP != "" {
-		p := dst[start]
-		p.Key = sourceIPKey(e.ClassUID, e.SourceIP)
-		dst = append(dst, p)
+		addressKey = sourceIPKey(e.ClassUID, e.SourceIP)
 	}
-	return dst
+	p := Posting{Ordinal: ordinal, Seconds: ts.Unix(), Nanos: uint32(ts.Nanosecond()), Offset: offset, Aux: aux, Check: check}
+	return appendPostingKeys(dst, p, e.PostingKeys(nil), addressKey)
 }
 
 // AppendTailPostings adds the same candidate combinations as AppendPostings,

@@ -90,10 +90,16 @@ var retainedEventLines struct {
 }
 
 func (r *eventLineReader) loadExact(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (store.Row, error) {
-	if p.Key&ingest.SourceIPKeyBit == 0 || s.seg.block.Info.DictionaryRows == 0 {
+	if p.Key&ingest.SourceIPKeyBit == 0 {
 		return r.load(s, p, work)
 	}
+	return r.loadCached(s, p, work)
+}
 
+func (r *eventLineReader) loadCached(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+	if s.seg.block.Info.DictionaryRows == 0 {
+		return r.load(s, p, work)
+	}
 	key := eventLineKey{s.seg.digest, p}
 	cache := &retainedEventLines
 	cache.mu.Lock()

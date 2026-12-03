@@ -82,25 +82,30 @@ func (v *retainedView) eventCursors(ctx context.Context, req httpapi.EventReques
 	}
 	defer trace.StartRegion(ctx, "events retained planning").End()
 	filter := req.Filter
+	if filter.SourceIP == "" {
+		if key, ok := filter.ExactFieldKey(); ok {
+			return v.reader.ExactFieldEventRuns(ctx, req.Start, req.End, key, work, scratch, func(run ingest.EventRun) error {
+				return scan(key, run)
+			})
+		}
+	}
 	key := filter.IndexKey()
 	add := func(run ingest.EventRun) error { return scan(key, run) }
-	selectiveText := filter.ClassUID == ingest.Authentication && filter.User != "" ||
-		filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
-	if selectiveText && filter.SourceIP == "" {
+	if filter.ClassUID == ingest.HTTPActivity && filter.Path != "" && filter.SourceIP == "" {
 		return v.reader.EventQueryRuns(ctx, req.Start, req.End, key, filter.EventFilter, work, scratch, add)
 	}
 	return v.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
 }
 
-// eventMatch retains just the posting and the operations needed to resolve
-// it again within the capture. In particular, it does not keep a seek
-// cursor or the list of postings from the short-window optimization.
+// An event match keeps its position and source within the capture. Small
+// limits can also retain decoded values within the per-match reservation.
 type eventMatch struct {
 	posting   ingest.Posting
 	offset    uint64
 	load      func(ingest.Posting, *store.QueryWork) (store.Row, error)
 	project   func(ingest.Posting, *store.QueryWork) (ingest.OCSFEvent, error)
 	projector *ingest.EventProjector
+	values    *httpapi.EventRow
 }
 
 func compareEventMatches(a, b eventMatch) int {
@@ -142,8 +147,8 @@ func (h *eventMatches) collect(ctx context.Context, req httpapi.EventRequest, wo
 		if len(*h) == req.Limit && compareEventPositions(p, view.offset, (*h)[0].posting, (*h)[0].offset) >= 0 {
 			return nil
 		}
-		match := eventMatch{p, view.offset, cursor.Run.Load, cursor.Run.Project, view.projector}
-		_, event, projected, err := match.value(ctx, work)
+		match := eventMatch{posting: p, offset: view.offset, load: cursor.Run.Load, project: cursor.Run.Project, projector: view.projector}
+		row, event, projected, err := match.value(ctx, work)
 		if err != nil {
 			return err
 		}
@@ -153,6 +158,7 @@ func (h *eventMatches) collect(ctx context.Context, req httpapi.EventRequest, wo
 		if err := work.Charge(2 * uint64(bits.Len(uint(len(*h)+1)))); err != nil {
 			return err
 		}
+		match.keepValues(req.Limit, row, event)
 		if len(*h) < req.Limit {
 			heap.Push(h, match)
 		} else {
@@ -198,7 +204,7 @@ func (runs eventHeap) deliver(ctx context.Context, req httpapi.EventRequest, wor
 		}
 		first := &runs[0]
 		run := first.cursor.Run
-		locator := eventMatch{first.posting, first.offset, run.Load, run.Project, first.projector}
+		locator := eventMatch{posting: first.posting, offset: first.offset, load: run.Load, project: run.Project, projector: first.projector}
 		row, match, err := locator.row(ctx, req.Filter, work)
 		if err != nil {
 			return err
@@ -240,7 +246,29 @@ type eventCandidate struct {
 	projector *ingest.EventProjector
 }
 
+func (m *eventMatch) keepValues(limit int, row store.Row, event ingest.OCSFEvent) {
+	// The limited path reserves 768 bytes per match. Leave room for the
+	// heap entry, source closures, and decoded structs.
+	const maxText = 256
+	if limit > 16 || len(row.Line)+len(event.User)+len(event.SourceIP)+len(event.Method)+
+		len(event.Path)+len(event.ActorUID)+len(event.UserUID)+len(event.CommandLine) > maxText {
+		return
+	}
+	// Retained projections own their decoded strings. WAL substrings can
+	// only refer to the raw line retained alongside the event.
+	m.values = &httpapi.EventRow{Raw: row, Event: event}
+}
+
 func (m eventMatch) row(ctx context.Context, filter ingest.OCSFFilter, work *store.QueryWork) (httpapi.EventRow, bool, error) {
+	if m.values != nil {
+		value := *m.values
+		if m.project != nil {
+			row, err := m.rawLine(ctx, work)
+			value.Raw = row
+			return value, err == nil, err
+		}
+		return value, true, nil
+	}
 	row, event, ok, err := m.value(ctx, work)
 	if err != nil || !ok || !filter.Matches(event) {
 		return httpapi.EventRow{}, false, err

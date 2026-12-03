@@ -1096,7 +1096,7 @@ func TestPackedProjectedEventsScanAndRebuild(t *testing.T) {
 		for _, name := range files {
 			data, err := os.ReadFile(name)
 			requireCheckpointOK(t, err)
-			if !bytes.HasPrefix(data, []byte("BOGPROJ1")) {
+			if !bytes.HasPrefix(data, []byte("BOGPRJX1")) {
 				t.Fatalf("expected compact index in %s", name)
 			}
 			saved[name] = data

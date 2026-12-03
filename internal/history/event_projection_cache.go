@@ -7,7 +7,7 @@ import (
 	"bog/internal/store"
 )
 
-// Cache short projections for repeated exact address lookups. Entries own
+// Cache short projections for repeated exact address and field lookups. Entries own
 // their strings and use the verified sidecar's stat snapshot as identity.
 // The FIFO bounds both the row count and retained text bytes.
 const (

@@ -535,7 +535,7 @@ func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end ti
 func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
-	return r.eventCandidateRuns(ctx, start, end, 0, nil, work, scratch, visit)
+	return r.eventCandidateRuns(ctx, start, end, 0, false, nil, work, scratch, visit)
 }
 
 // EventQueryRuns supplies candidates for one fixed text filter, its posting
@@ -543,10 +543,18 @@ func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, w
 func (r *Reader) EventQueryRuns(ctx context.Context, start, end time.Time, key uint64, filter ingest.EventFilter, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
-	return r.eventCandidateRuns(ctx, start, end, key, &filter, work, scratch, visit)
+	return r.eventCandidateRuns(ctx, start, end, key, false, &filter, work, scratch, visit)
 }
 
-func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, key uint64, filter *ingest.EventFilter, work *store.QueryWork,
+// ExactFieldEventRuns supplies only the retained ranges for an ExactFieldKey.
+// Small legacy segments seek their original fixed-width posting file.
+func (r *Reader) ExactFieldEventRuns(ctx context.Context, start, end time.Time, key uint64, work *store.QueryWork,
+	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
+) error {
+	return r.eventCandidateRuns(ctx, start, end, key, true, nil, work, scratch, visit)
+}
+
+func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, key uint64, exact bool, filter *ingest.EventFilter, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
 	r.mu.Lock()
@@ -576,26 +584,39 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		if events.count == 0 {
 			continue
 		}
-		source := eventSegmentSource{seg: s, dir: g.dir, events: events}
-		run := ingest.EventRun{Reader: source, Base: int64(eventHeaderSize), Count: events.count,
-			Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
-				return scratch.raw.loadExact(source, p, work)
-			},
+		source := eventSegmentSource{seg: s, dir: g.dir}
+		run := ingest.EventRun{Reader: eventSegmentSource{seg: s, events: events}, Base: int64(eventHeaderSize), Count: events.count}
+		run.Load = func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+			return scratch.raw.loadExact(source, p, work)
 		}
 		if events.projection.postings != 0 {
 			postings := projectedPostings{index: &events.projection, segment: s, scratch: scratch, work: work, next: g.info.Boundary.NextOrdinal}
-			run.SeekKey = postings.seek
-			run.ReadCandidate = postings.readCandidate
-			run.Project = postings.project
-			run.ReadPosting = postings.readPosting
-			// Dense indexes always have inline posting keys. Explicit-key
-			// indexes can also use the time path when they have no text table.
-			if filter != nil && (events.projection.dense || events.projection.textCount() == 0) {
-				if err := postings.pruneByTime(ctx, &run, key, *filter, start, end); err != nil {
+			if exact {
+				r, err := postings.exactRange(key)
+				if err != nil {
 					return fmt.Errorf("search segment %s: %w", s.name, err)
 				}
-				if run.Count == 0 {
+				if r.count == 0 {
 					continue
+				}
+				postings.restrictToRange(&run, r)
+				run.Load = func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+					return scratch.raw.loadCached(source, p, work)
+				}
+			} else {
+				run.SeekKey = postings.seek
+				run.ReadCandidate = postings.readCandidate
+				run.Project = postings.project
+				run.ReadPosting = postings.readPosting
+				// Dense indexes always have inline posting keys. Explicit-key
+				// indexes can also use the time path when they have no text table.
+				if filter != nil && (events.projection.dense || events.projection.textCount() == 0) {
+					if err := postings.pruneByTime(ctx, &run, key, *filter, start, end); err != nil {
+						return fmt.Errorf("search segment %s: %w", s.name, err)
+					}
+					if run.Count == 0 {
+						continue
+					}
 				}
 			}
 		}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,7 +44,9 @@ func TestEventCandidatesMergeBackdatedCommit(t *testing.T) {
 		EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity, Status: ingest.Success},
 		ActorUID:    "42", CommandLine: "stat /café", SourceIP: "2001:db8::7",
 	}
-	req := httpapi.EventRequest{Start: at, End: end, Filter: filter, Limit: 2}
+	exactFilter := filter
+	exactFilter.SourceIP = ""
+	req := httpapi.EventRequest{Start: at, End: end, Filter: exactFilter, Limit: 2}
 	req.ScanBytes = s.EventScanBytes(req)
 	held, err := s.OpenEvents(t.Context(), req, nil)
 	requireCheckpointOK(t, err)
@@ -52,6 +55,8 @@ func TestEventCandidatesMergeBackdatedCommit(t *testing.T) {
 	post(event(at, "id", 8), backdated, duplicate)
 	const query = "/events?start=2026-01-02T00:00:10Z&end=2026-01-02T00:00:11Z&limit=2" +
 		"&class_uid=1007&status_id=1&actor.user.uid=42&process.cmd_line=stat+%2Fcaf%C3%A9"
+	requireEvents(t, eventRequest(t, h, http.MethodGet, query), old, backdated)
+	requireEvents(t, eventRequest(t, h, http.MethodGet, query+"&activity_id=1"), old, backdated)
 	requireEvents(t, eventRequest(t, h, http.MethodGet, query+"&src_endpoint.ip=2001:DB8:0::7"), old, backdated)
 	requireEvents(t, eventRequest(t, h, http.MethodGet, query+"&src_endpoint.ip=2001:db8::8"))
 
@@ -89,23 +94,23 @@ func TestEventCandidatesRebuildPreviousCompactFormat(t *testing.T) {
 	}
 	data, err := os.ReadFile(files[0])
 	requireCheckpointOK(t, err)
-	if !bytes.HasPrefix(data, []byte("BOGPROJ4")) {
+	if !bytes.HasPrefix(data, []byte("BOGPROJ5")) {
 		t.Fatalf("expected dense projection format, got %q", data[:8])
 	}
 	old := bytes.Clone(data)
-	copy(old, "BOGPROJ2")
+	copy(old, "BOGPROJ4")
 	sum := sha256.Sum256(old[:len(old)-sha256.Size])
 	copy(old[len(old)-sha256.Size:], sum[:])
 	requireCheckpointOK(t, os.WriteFile(files[0], old, 0600))
 
 	_, h := eventServer(t, dir, 8<<20)
 	const lookup = "/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:01:00Z" +
-		"&class_uid=3002&src_endpoint.ip=192.0.2.17&user.name=Ana"
+		"&class_uid=3002&user.name=Ana&status_id=1&limit=4"
 	requireEvents(t, eventRequest(t, h, http.MethodGet, lookup), target)
 	rebuilt, err := os.ReadFile(files[0])
 	requireCheckpointOK(t, err)
 	if !bytes.Equal(data, rebuilt) {
-		t.Fatal("the verified raw segment did not reproduce the address sidecar")
+		t.Fatal("the verified raw segment did not reproduce the exact range sidecar")
 	}
 }
 
@@ -126,7 +131,7 @@ func TestWarmExactEventRechecksPackedSegment(t *testing.T) {
 		t.Fatalf("expected one packed segment, got %d segments and %d packed rows", len(manifest.Segments), s.current.PackedRows)
 	}
 	const lookup = "/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:00:02Z" +
-		"&class_uid=1007&src_endpoint.ip=10.0.2.1&process.cmd_line=stat+%2Fsrv%2F513"
+		"&class_uid=1007&process.cmd_line=stat+%2Fsrv%2F513&limit=4"
 	t.Run("warm", func(t *testing.T) {
 		for worker := range 2 {
 			t.Run(fmt.Sprint(worker), func(t *testing.T) {
@@ -145,7 +150,7 @@ func TestWarmExactEventRechecksPackedSegment(t *testing.T) {
 	}
 }
 
-func TestSelectiveEventTimeWindowAcrossPackedCutover(t *testing.T) {
+func TestExactUserWindowAcrossPackedCutover(t *testing.T) {
 	s, h := eventServer(t, t.TempDir(), 8<<20)
 	stamp := func(i int) time.Time { return eventEpoch.Add(time.Duration(i) * time.Millisecond) }
 	row := func(i int, user string, pid int) store.Row {
@@ -158,8 +163,7 @@ func TestSelectiveEventTimeWindowAcrossPackedCutover(t *testing.T) {
 	}
 	old := row(99, "Alice", 1)
 	seed[98], seed[99], seed[100] = row(99, "alice", 1), old, row(100, "Alice", 2)
-	// Leave a timestamp tie across projection pages. The time shortcut
-	// must fall back to postings when a window can extend into a later page.
+	// Leave a time tie across projection pages in a long posting range.
 	for i := 500; i < 530; i++ {
 		seed[i] = row(515, "Alice", i)
 	}
@@ -189,4 +193,72 @@ func TestSelectiveEventTimeWindowAcrossPackedCutover(t *testing.T) {
 	query(99, 100, "alice", seed[98])
 	query(99, 100, "ALICE")
 	query(515, 516, "Alice", seed[500:530]...)
+}
+
+func TestLimitedEventMatchesReuseValidatedValues(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		limit           int
+		retained        bool
+		command         string
+		loads, projects int
+	}{
+		{"short WAL row", 4, false, "stat /café", 1, 0},
+		{"short retained projection", 4, true, "stat /café", 1, 1},
+		{"oversized WAL row", 4, false, strings.Repeat("x", 300), 2, 0},
+		{"oversized retained projection", 4, true, strings.Repeat("x", 300), 1, 2},
+		{"bulk limit", 500, true, "id", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := store.Row{TS: eventEpoch, Line: fmt.Sprintf("type=USER_CMD cmd=%q addr=2001:0DB8::7 res=success", tc.command)}
+			filter := ingest.OCSFFilter{
+				EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity, Status: ingest.Success},
+				CommandLine: tc.command, SourceIP: "2001:db8::7",
+			}
+			req := httpapi.EventRequest{Start: row.TS, End: row.TS.Add(time.Second), Filter: filter, Limit: tc.limit}
+			var loads, projects int
+			key := filter.IndexKey()
+			run := ingest.EventRun{
+				Count: 1,
+				ReadPosting: func(int) (ingest.Posting, error) {
+					return ingest.Posting{Key: key, Seconds: row.TS.Unix()}, nil
+				},
+				Load: func(ingest.Posting, *store.QueryWork) (store.Row, error) {
+					loads++
+					return row, nil
+				},
+			}
+			if tc.retained {
+				run.Project = func(ingest.Posting, *store.QueryWork) (ingest.OCSFEvent, error) {
+					projects++
+					event, ok := ingest.ProjectEvent(row.Line)
+					if !ok {
+						return ingest.OCSFEvent{}, fmt.Errorf("could not project %q", row.Line)
+					}
+					return event, nil
+				}
+			}
+			ctx := t.Context()
+			work := store.NewQueryWork(ctx, 1<<20)
+			cursor, err := run.Candidates(ctx, key, req.Start, req.End, work)
+			requireCheckpointOK(t, err)
+			var matches eventMatches
+			requireCheckpointOK(t, matches.collect(ctx, req, work, cursor, &retainedView{}))
+			if len(matches) != 1 {
+				t.Fatalf("collect kept %d matches", len(matches))
+			}
+			delivered := 0
+			requireCheckpointOK(t, matches.deliver(ctx, filter, work, func(match httpapi.EventRow) error {
+				delivered++
+				if match.Raw != row || !filter.Matches(match.Event) {
+					return fmt.Errorf("unexpected match %+v", match)
+				}
+				return nil
+			}))
+			if delivered != 1 || loads != tc.loads || projects != tc.projects {
+				t.Fatalf("delivered %d matches with %d loads and %d projections, want 1 match, %d loads and %d projections",
+					delivered, loads, projects, tc.loads, tc.projects)
+			}
+		})
+	}
 }

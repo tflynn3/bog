@@ -42,7 +42,8 @@ func openEventsWithScanReservation(ctx context.Context, req httpapi.EventRequest
 	}
 	// Admit the requested scan against the immutable sizes in the same
 	// generation and WAL suffix that it will read. Limited scans reserve
-	// one serial workspace and at most Limit exact-match locators.
+	// one serial workspace and space per match for its locator and any
+	// retained short values.
 	capture, err := pinEventCapture(ctx, work, available, pin, owner)
 	if err != nil {
 		return nil, err

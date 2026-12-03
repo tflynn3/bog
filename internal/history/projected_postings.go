@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"math/bits"
 	"os"
@@ -32,7 +33,7 @@ func encodeProjectionPostings(dst []byte, posts []ingest.Posting) []byte {
 	var prev ingest.Posting
 	for _, post := range posts {
 		dst = binary.AppendUvarint(dst, post.Key-prev.Key)
-		dst = binary.AppendVarint(dst, int64(post.Check)-int64(prev.Check))
+		dst = binary.AppendVarint(dst, int64(post.Check>>3)-int64(prev.Check>>3))
 		prev = post
 	}
 	return dst
@@ -64,6 +65,9 @@ type EventCandidateScratch struct {
 	postPage, locatorPage   projectedPage
 	locatorStat             os.FileInfo
 	posts, locators         projectionCodec
+	rangeStat               os.FileInfo
+	rangePage               projectedPage
+	keyRanges               [postingPageRows]projectedKeyRange
 	refs                    [postingPageRows]projectedPosting
 	dense                   [postingPageRows]densePostingRef
 	states                  [projectedPageRows]projectionState
@@ -204,28 +208,21 @@ func (p projectedPostings) readPosting(at int) (ingest.Posting, error) {
 }
 
 func (p projectedPostings) seek(key uint64, start time.Time, work *store.QueryWork) (int, error) {
-	i, err := p.index.findPage(false, work, func(page projectedPage) bool { return page.lastTime.Before(start) })
-	if err != nil {
-		return 0, err
-	}
-	if i == p.index.pageCount(false) {
-		return p.index.postings, nil
-	}
-	page, err := p.index.pageAt(i, false, work)
-	if err != nil {
-		return 0, err
+	row, err := p.firstRowAt(start, work)
+	if err != nil || row == p.index.rows {
+		return p.index.postings, err
 	}
 	// Rows are ordered by time and ordinal. Starting at the containing
 	// page's first row avoids decoding any projection on an address miss.
-	lower := projectedPosting{key, page.first}
-	i, err = p.index.findPage(true, work, func(page projectedPage) bool { return page.lastPosting.less(lower) })
+	lower := projectedPosting{key, row}
+	i, err := p.index.findPage(true, work, func(page projectedPage) bool { return page.lastPosting.less(lower) })
 	if err != nil {
 		return 0, err
 	}
 	if i == p.index.pageCount(true) {
 		return p.index.postings, nil
 	}
-	page, err = p.index.pageAt(i, true, work)
+	page, err := p.index.pageAt(i, true, work)
 	if err != nil {
 		return 0, err
 	}
@@ -252,7 +249,7 @@ func (p projectedPostings) seek(key uint64, start time.Time, work *store.QueryWo
 }
 
 func (p projectedPostings) reference(at int, target uint64, keyed bool) (projectedPosting, error) {
-	page, err := p.index.pageAt(at/postingPageRows, true, p.work)
+	page, err := p.postingPageAt(at)
 	if err != nil {
 		return projectedPosting{}, err
 	}
@@ -262,33 +259,13 @@ func (p projectedPostings) reference(at int, target uint64, keyed bool) (project
 	if keyed && target > page.lastPosting.key {
 		return page.lastPosting, nil
 	}
-	s := p.scratch
-	if s.postIndex != p.index || s.postPage != page {
-		if err := chargeProjectionPage(p.work, page); err != nil {
-			return projectedPosting{}, err
-		}
-		s.postIndex = nil
-		data, err := s.posts.decode(p.index.readAt, page)
-		if err != nil {
-			return projectedPosting{}, err
-		}
-		in := projectInput{data: data}
-		var ok bool
-		if p.index.dense {
-			ok = decodeDensePostings(&in, s.dense[:page.count], p.index.rows)
-		} else {
-			ok = decodeProjectionPostings(&in, s.refs[:page.count], p.index.rows)
-		}
-		if !ok {
-			return projectedPosting{}, corrupt(p.index.name, "invalid posting page")
-		}
-		s.postIndex, s.postPage = p.index, page
+	ref, err := p.postingReference(page, at)
+	if err != nil {
+		return projectedPosting{}, err
 	}
-	i := at - page.first
 	if !p.index.dense {
-		return s.refs[i], nil
+		return projectedPosting{ref.key, ref.row}, nil
 	}
-	ref := s.dense[i]
 	if page.firstKey == page.lastPosting.key {
 		return projectedPosting{page.firstKey, ref.row}, nil
 	}
@@ -301,11 +278,67 @@ func (p projectedPostings) reference(at int, target uint64, keyed bool) (project
 	if err != nil {
 		return projectedPosting{}, err
 	}
-	keys := eventProjectionKeys(row.event)
+	keys := eventProjectionKeys(row.event, nil)
 	if ref.selector >= keys.count {
 		return projectedPosting{}, corrupt(p.index.name, "invalid dense posting selector")
 	}
 	return projectedPosting{keys.keys[ref.selector], ref.row}, nil
+}
+
+func (p projectedPostings) firstRowAt(start time.Time, work *store.QueryWork) (int, error) {
+	i, err := p.index.findPage(false, work, func(page projectedPage) bool { return page.lastTime.Before(start) })
+	if err != nil || i == p.index.pageCount(false) {
+		return p.index.rows, err
+	}
+	page, err := p.index.pageAt(i, false, work)
+	return page.first, err
+}
+
+func (p projectedPostings) referenceAt(at int) (densePostingRef, error) {
+	page, err := p.postingPageAt(at)
+	if err != nil {
+		return densePostingRef{}, err
+	}
+	return p.postingReference(page, at)
+}
+
+func (p projectedPostings) postingPageAt(at int) (projectedPage, error) {
+	s := p.scratch
+	if s.postIndex == p.index && at >= s.postPage.first && at < s.postPage.first+s.postPage.count {
+		return s.postPage, nil
+	}
+	return p.index.pageAt(at/postingPageRows, true, p.work)
+}
+
+func (p projectedPostings) postingReference(page projectedPage, at int) (densePostingRef, error) {
+	s := p.scratch
+	if s.postIndex != p.index || s.postPage != page {
+		if err := chargeProjectionPage(p.work, page); err != nil {
+			return densePostingRef{}, err
+		}
+		s.postIndex = nil
+		data, err := s.posts.decode(p.index.readAt, page)
+		if err != nil {
+			return densePostingRef{}, err
+		}
+		in := projectInput{data: data}
+		var ok bool
+		if p.index.dense {
+			ok = decodeDensePostings(&in, s.dense[:page.count], p.index.rows)
+		} else {
+			ok = decodeProjectionPostings(&in, s.refs[:page.count], p.index.rows)
+		}
+		if !ok {
+			return densePostingRef{}, corrupt(p.index.name, "invalid posting page")
+		}
+		s.postIndex, s.postPage = p.index, page
+	}
+	i := at - page.first
+	if p.index.dense {
+		return s.dense[i], nil
+	}
+	ref := s.refs[i]
+	return densePostingRef{row: ref.row, key: ref.key}, nil
 }
 
 func (p projectedPostings) posting(at int, key uint64, keyed bool) (ingest.Posting, error) {
@@ -313,9 +346,14 @@ func (p projectedPostings) posting(at int, key uint64, keyed bool) (ingest.Posti
 	if err != nil || keyed && ref.key != key {
 		return ingest.Posting{Key: ref.key}, err
 	}
+	return p.resolvePosting(ref, ref.key&ingest.SourceIPKeyBit != 0)
+}
+
+func (p projectedPostings) resolvePosting(ref projectedPosting, exact bool) (ingest.Posting, error) {
 	var row projectedRow
 	var cached bool
-	if ref.key&ingest.SourceIPKeyBit != 0 {
+	var err error
+	if exact {
 		row, cached, err = p.cachedProjection(ref.row, p.work)
 	}
 	if err == nil && !cached {
@@ -334,11 +372,18 @@ func (r projectedRow) posting(key uint64, id int) ingest.Posting {
 }
 
 func (p projectedPostings) project(post ingest.Posting, work *store.QueryWork) (ingest.OCSFEvent, error) {
+	return p.projectPosting(post, work, post.Key&ingest.SourceIPKeyBit != 0)
+}
+
+func (p projectedPostings) projectExact(post ingest.Posting, work *store.QueryWork) (ingest.OCSFEvent, error) {
+	return p.projectPosting(post, work, true)
+}
+
+func (p projectedPostings) projectPosting(post ingest.Posting, work *store.QueryWork, exact bool) (ingest.OCSFEvent, error) {
 	if err := work.Charge(1); err != nil {
 		return ingest.OCSFEvent{}, err
 	}
 	id := int(post.Check)
-	exact := post.Key&ingest.SourceIPKeyBit != 0
 	if exact {
 		if row, ok, err := p.cachedProjection(id, work); ok || err != nil {
 			return row.event, err
@@ -440,4 +485,87 @@ func (p projectedPostings) advanceLocators(to int) error {
 		s.states[s.located], s.offsets[s.located] = state, len(s.data)-len(in.data)
 	}
 	return nil
+}
+
+// Dense posting pages delta-code (projection index, selector). Address
+// references also delta-code their key so seeks need no projection reads.
+type densePostingRef struct {
+	row      int
+	selector uint8
+	key      uint64
+}
+
+func encodeDensePostings(dst []byte, posts []ingest.Posting) []byte {
+	var previous int64
+	lastIP := ingest.SourceIPKeyBit
+	for _, post := range posts {
+		current := int64(post.Check)
+		dst = binary.AppendVarint(dst, current-previous)
+		previous = current
+		if post.Key&ingest.SourceIPKeyBit != 0 {
+			dst = binary.AppendUvarint(dst, post.Key-lastIP)
+			lastIP = post.Key
+		}
+	}
+	return dst
+}
+
+func decodeDensePostings(in *projectInput, refs []densePostingRef, rows int) bool {
+	var previous int64
+	limit := int64(rows) * 8
+	lastIP := ingest.SourceIPKeyBit
+	for i := range refs {
+		delta := in.signed()
+		if in.bad || delta <= -limit || delta >= limit {
+			return false
+		}
+		previous += delta
+		if previous < 0 || previous >= limit {
+			return false
+		}
+		ref := densePostingRef{row: int(previous >> 3), selector: uint8(previous & 7)}
+		if ref.selector == ingest.SourceIPSelector {
+			ref.key = lastIP + in.unsigned()
+			if in.bad || ref.key < lastIP {
+				return false
+			}
+			lastIP = ref.key
+		} else if ref.selector > ingest.SourceIPSelector {
+			return false
+		}
+		refs[i] = ref
+	}
+	return len(in.data) == 0
+}
+
+type projectionKeys struct {
+	keys      [4]uint64
+	ip        uint64
+	count     uint8
+	selective bool
+}
+
+func eventIPKey(event ingest.OCSFEvent) uint64 {
+	if event.SourceIP == "" {
+		return 0
+	}
+	return (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: event.ClassUID}, SourceIP: event.SourceIP}).IndexKey()
+}
+
+func eventProjectionKeys(event ingest.OCSFEvent, hash *[sha256.Size]byte) projectionKeys {
+	keys := projectionKeys{ip: eventIPKey(event), selective: hasExactField(event.ClassUID)}
+	for _, key := range event.PostingKeys(hash) {
+		if !slices.Contains(keys.keys[:keys.count], key) {
+			keys.keys[keys.count] = key
+			keys.count++
+		}
+	}
+	return keys
+}
+
+func (k projectionKeys) contains(key uint64) bool {
+	if key&ingest.SourceIPKeyBit != 0 {
+		return k.ip == key
+	}
+	return slices.Contains(k.keys[:k.count], key)
 }

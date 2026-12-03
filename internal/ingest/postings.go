@@ -3,6 +3,7 @@ package ingest
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"io"
 	"slices"
@@ -71,6 +72,35 @@ func AppendPostings(dst []Posting, event Event, ts time.Time, ordinal uint64, of
 		}
 	}
 	return appendPostingKeys(dst, p, event.indexKeys(), 0)
+}
+
+// PostingKeys gives the retained non-address keys in selector order. A
+// verified text table can supply the hash of its referenced field up front.
+// Repeated keys are emitted only once when building a posting list.
+func (e OCSFEvent) PostingKeys(textHash *[sha256.Size]byte) [4]uint64 {
+	switch e.ClassUID {
+	case ProcessActivity:
+		key := processClassKey
+		if e.CommandLine != "" {
+			if textHash == nil {
+				hash := sha256.Sum256([]byte(e.CommandLine))
+				textHash = &hash
+			}
+			key = eventKey(ProcessActivity, 0, *textHash)
+		}
+		return [4]uint64{processClassKey, key, key, processClassKey}
+	case AccountChange:
+		return [4]uint64{accountClassKey, accountClassKey, accountClassKey, accountClassKey}
+	}
+	if textHash == nil {
+		return e.Event.indexKeys()
+	}
+	number := e.Status
+	if e.ClassUID == HTTPActivity {
+		number = e.Code
+	}
+	class, numeric := classAndNumberKeys(e.ClassUID, number)
+	return [4]uint64{class, eventKey(e.ClassUID, 0, *textHash), eventKey(e.ClassUID, number, *textHash), numeric}
 }
 
 func appendPostingKeys(dst []Posting, p Posting, keys [4]uint64, addressKey uint64) []Posting {

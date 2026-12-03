@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,6 +18,104 @@ import (
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+func TestEventCaptureSkipsIdleMaintenanceWake(t *testing.T) {
+	s, h := eventServer(t, t.TempDir(), 8<<20)
+	requireEvents(t, eventRequest(t, h, http.MethodGet, eventURL))
+
+	rejected := errors.New("scan reservation rejected")
+	req := httpapi.EventRequest{Start: eventEpoch, End: eventEpoch.Add(time.Second), Limit: 1}
+	capture, err := s.OpenEventsWithScanReservation(t.Context(), req, nil, func(uint64) error { return rejected })
+	if capture != nil || !errors.Is(err, rejected) {
+		t.Fatalf("rejected reservation returned capture %v and error %v", capture, err)
+	}
+	select {
+	case <-s.wake:
+		t.Fatal("event capture release woke idle maintenance")
+	default:
+	}
+}
+
+func TestEventCaptureWakesRetiredOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name                                 string
+		paired, retireActive, retireOriginal bool
+	}{
+		{name: "standalone", retireActive: true},
+		{name: "active only", paired: true, retireActive: true},
+		{name: "original only", paired: true, retireOriginal: true},
+		{name: "both owners", paired: true, retireActive: true, retireOriginal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			seed := func() *retained {
+				s, h := eventServer(t, t.TempDir(), 8<<20)
+				w := eventRequest(t, h, http.MethodPost, "/ingest", eventTestRow(0, "/target"))
+				if w.Code != http.StatusNoContent {
+					t.Fatalf("ingest = %d %q", w.Code, w.Body)
+				}
+				return s
+			}
+			ctx := t.Context()
+			active := seed()
+			var source httpapi.EventSourceScanReservation = active
+			owners := []*retained{active}
+			retire := []bool{tc.retireActive}
+			if tc.paired {
+				original := seed()
+				source = &volumeSource{original: original, active: active, cutoff: 1}
+				owners = append(owners, original)
+				retire = append(retire, tc.retireOriginal)
+			}
+			req := httpapi.EventRequest{Start: eventEpoch, End: eventEpoch.Add(time.Second), Limit: 2}
+			capture, err := source.OpenEventsWithScanReservation(ctx, req, nil, func(uint64) error { return nil })
+			requireCheckpointOK(t, err)
+			defer func() {
+				if capture != nil {
+					requireCheckpointOK(t, capture.Close())
+				}
+			}()
+
+			for i, owner := range owners {
+				if !retire[i] {
+					continue
+				}
+				requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 1}))
+				requireCheckpointOK(t, owner.reclaim(ctx))
+				if len(owner.retired) != 1 || drained(owner.retired[0].generation.Drained) || drained(owner.retired[0].tail.Drained) {
+					t.Fatalf("owner %d predecessor lost its generation or tail pin", i)
+				}
+			}
+			for i, owner := range owners {
+				select {
+				case <-owner.wake:
+					t.Fatalf("owner %d woke before event capture release", i)
+				default:
+				}
+			}
+			err = capture.Close()
+			capture = nil
+			requireCheckpointOK(t, err)
+
+			for i, owner := range owners {
+				select {
+				case <-owner.wake:
+					if !retire[i] {
+						t.Fatalf("owner %d woke without a retired generation", i)
+					}
+				default:
+					if retire[i] {
+						t.Fatalf("owner %d did not wake after event capture release", i)
+					}
+				}
+				requireCheckpointOK(t, owner.reclaim(ctx))
+				if len(owner.retired) != 0 {
+					t.Fatalf("owner %d still has %d retired generations", i, len(owner.retired))
+				}
+			}
+		})
+	}
+}
 
 func TestEventCandidatesMergeBackdatedCommit(t *testing.T) {
 	s, h := eventServer(t, t.TempDir(), 8<<20)

@@ -131,7 +131,11 @@ type eventCapture struct {
 
 func (c *eventCapture) Close() error {
 	err := c.view.close()
-	c.owner.signalMaintenance()
+	// Release both members before either maintenance worker can reclaim.
+	c.owner.signalPinRelease()
+	if original := c.view.original; original != nil {
+		original.s.signalPinRelease()
+	}
 	return err
 }
 

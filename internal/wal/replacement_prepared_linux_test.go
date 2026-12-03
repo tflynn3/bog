@@ -227,7 +227,11 @@ func TestPreparedReplacementReconcilesAppends(t *testing.T) {
 			cutoff := mustCapture(t, l)
 			appendOne()
 			old := mustCapture(t, l)
-			p, err := l.PrepareReplacement(t.Context(), emptySuccessor(cutoff), "")
+			a := emptySuccessor(cutoff)
+			generation := a.Generation
+			a.Generation = ""
+			a.CommittedEnd, a.CommittedOrdinal = old.CommittedEnd(), old.NextOrdinal()
+			p, err := l.PrepareCapturedReplacement(t.Context(), a, "", old, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -245,6 +249,18 @@ func TestPreparedReplacementReconcilesAppends(t *testing.T) {
 				r := l.BeginReplacement()
 				defer r.Close()
 				return r.SelectPrepared(t.Context(), p, nil, nil)
+			}
+			if retired, err := selectTail(); !errors.Is(err, os.ErrInvalid) || retired.Drained != nil {
+				t.Fatalf("unbound tail selected: %+v %v", retired, err)
+			}
+			if err := p.BindGeneration("invalid"); !errors.Is(err, os.ErrInvalid) {
+				t.Fatalf("invalid manifest binding: %v", err)
+			}
+			if err := p.BindGeneration(generation); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.BindGeneration(generation); !errors.Is(err, os.ErrInvalid) {
+				t.Fatalf("rebound prepared tail: %v", err)
 			}
 			if extra > replacementDeltaFrames {
 				if retired, err := selectTail(); !errors.Is(err, ErrReplacementDelta) || retired.Drained != nil {
@@ -341,8 +357,9 @@ func TestPreparedReplacementStagesLargeByteDeltaWithoutFence(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	payload, rows = testBatch(t, strings.Repeat("x", replacementDeltaBytes/2))
-	for range 2 {
+	const extra = 3
+	payload, rows = testBatch(t, strings.Repeat("x", replacementDeltaBytes/extra))
+	for range extra {
 		if err := l.Append(payload, rows); err != nil {
 			t.Fatal(err)
 		}
@@ -365,7 +382,7 @@ func TestPreparedReplacementStagesLargeByteDeltaWithoutFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, err := l.ReadAuthority()
-	if err != nil || a.NextOrdinal != 1 || a.CommittedOrdinal != 3 || a.CommittedEnd-a.CoveredOffset != 2*int64(len(payload)+frameHeader) {
+	if err != nil || a.NextOrdinal != 1 || a.CommittedOrdinal != 1+extra || a.CommittedEnd-a.CoveredOffset != extra*int64(len(payload)+frameHeader) {
 		t.Fatalf("selected authority after catch-up: %+v %v", a, err)
 	}
 }

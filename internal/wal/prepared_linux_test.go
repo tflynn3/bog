@@ -34,7 +34,7 @@ func TestPreparedBatchCrossesTailReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts, err := l.beginPreparation(nil)
+	opts, err := l.beginPreparation(nil, int64(len(batchPayload))+frameHeader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestPreparedBatchRefusalRefundsSummary(t *testing.T) {
 			l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 			baseline := frameSearchBytes.Load()
 			payload, rows := testBatch(t, "private until selected")
-			opts, err := l.beginPreparation(nil)
+			opts, err := l.beginPreparation(nil, int64(len(payload))+frameHeader)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -222,7 +222,7 @@ func TestPreparedPostingLimitFallsBackToOwner(t *testing.T) {
 	count := maxPreparedPostings/perRow + 1
 	payload := []byte(strings.Repeat(string(raw)+"\n", count))
 	rows := slices.Repeat(row, count)
-	opts, err := l.beginPreparation(nil)
+	opts, err := l.beginPreparation(nil, int64(len(payload))+frameHeader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,11 +252,11 @@ func TestContendedPreparationUsesExactScanForLargeFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	free, err := l.beginPreparation(nil)
+	free, err := l.beginPreparation(nil, int64(len(payload))+frameHeader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	busy, err := l.beginPreparation(nil)
+	busy, err := l.beginPreparation(nil, int64(len(payload))+frameHeader)
 	if err != nil {
 		t.Fatal(err)
 	}

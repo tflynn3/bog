@@ -11,11 +11,13 @@ import (
 )
 
 const (
-	maxGroup     = 16
-	groupWindow  = 400 * time.Microsecond
-	refillGrace  = 750 * time.Microsecond
-	refillWindow = 6 * time.Millisecond
-	writerIdle   = 25 * time.Millisecond
+	maxGroup       = 32
+	maxBulkGroup   = 16
+	bulkFrameBytes = 64 << 10
+	groupWindow    = 400 * time.Microsecond
+	refillGrace    = 750 * time.Microsecond
+	refillWindow   = 6 * time.Millisecond
+	writerIdle     = 25 * time.Millisecond
 )
 
 type appendRequest struct {
@@ -69,7 +71,7 @@ func (p *IngestPreparation) AppendValidated(batch store.ValidatedBatch) error {
 // Append waits for admission and for its entire batch to become durable and visible.
 // Callers must keep payload and rows unmodified until Append returns.
 func (l *Log) Append(payload []byte, rows []store.Row) error {
-	opts, err := l.beginPreparation(nil)
+	opts, err := l.beginPreparation(nil, int64(len(payload))+frameHeader)
 	if err != nil {
 		return err
 	}
@@ -85,7 +87,8 @@ func (l *Log) AppendValidated(batch store.ValidatedBatch) error {
 }
 
 func (l *Log) appendValidated(batch store.ValidatedBatch, preparation *IngestPreparation) error {
-	opts, err := l.beginPreparation(preparation)
+	payload, _ := batch.Borrow()
+	opts, err := l.beginPreparation(preparation, int64(len(payload))+frameHeader)
 	if err != nil {
 		return err
 	}
@@ -101,11 +104,12 @@ func (l *Log) appendValidated(batch store.ValidatedBatch, preparation *IngestPre
 
 // Reserve one slot before constructing artifacts. The owner has at most
 // maxGroup prepared or preparing requests behind a group of at most maxGroup.
-func (l *Log) beginPreparation(preparation *IngestPreparation) (prepareOptions, error) {
+func (l *Log) beginPreparation(preparation *IngestPreparation, frameBytes int64) (prepareOptions, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.initCond()
-	for l.preparing+len(l.queue) >= maxGroup && l.admissionError() == nil {
+	limit := appendGroupLimit(frameBytes)
+	for l.preparing+len(l.queue) >= limit && l.admissionError() == nil {
 		l.cond.Wait()
 	}
 	// Keep the request counted while waiting for a slot, and transfer the
@@ -175,7 +179,7 @@ func (l *Log) run() {
 			return
 		}
 		region := trace.StartRegion(context.Background(), "wal.coalesce")
-		l.coalesce(&timer)
+		digest := l.coalesce(&timer)
 		region.End()
 		l.mu.Unlock()
 
@@ -186,8 +190,12 @@ func (l *Log) run() {
 		l.ioMu.Lock()
 		wait.End()
 		l.mu.Lock()
-		group := l.queue
-		l.queue = nil
+		count := min(appendGroupLimit(l.queue[0].frame.End), len(l.queue))
+		group := l.queue[:count:count]
+		l.queue = l.queue[count:]
+		if len(l.queue) == 0 {
+			l.queue = nil
+		}
 		l.committing = len(group)
 		if trace.IsEnabled() {
 			trace.Logf(context.Background(), "wal.dispatch", "ready=%d preparing=%d peak=%d",
@@ -199,7 +207,11 @@ func (l *Log) run() {
 		if trace.IsEnabled() {
 			trace.Logf(context.Background(), "wal.group", "%d", len(group))
 		}
-		operation, err := l.appendGroup(group)
+		fence := trace.StartRegion(context.Background(), "wal.writer-fence")
+		operation, err := l.appendGroup(group, digest)
+		if trace.IsEnabled() && errors.Is(err, ErrCapacity) {
+			trace.Logf(context.Background(), "wal.capacity", "frames=%d", len(group))
+		}
 		outcome := newCommitOutcome(operation, err)
 		l.mu.Lock()
 		if !errors.Is(err, ErrCapacity) {
@@ -225,6 +237,7 @@ func (l *Log) run() {
 			req.done <- err
 		}
 		l.mu.Unlock()
+		fence.End()
 		l.ioMu.Unlock()
 	}
 }
@@ -234,17 +247,25 @@ func (l *Log) run() {
 // that is still reading or preparing. Partial refills get another short
 // grace period within the same absolute deadline.
 // The caller holds mu without taking ioMu.
-func (l *Log) coalesce(timer **time.Timer) {
-	goal := min(l.appendPeak, maxGroup)
-	if !l.shouldCoalesce(goal) {
-		return
+func (l *Log) coalesce(timer **time.Timer) (digest groupDigest) {
+	groupLimit := appendGroupLimit(l.queue[0].frame.End)
+	goal := min(l.appendPeak, groupLimit)
+	if !l.shouldCoalesce(goal, groupLimit) {
+		return digest
 	}
 	if l.groupWake == nil {
 		l.groupWake = make(chan struct{}, 1)
 	}
 	grace, window := groupWindow, groupWindow
-	if goal >= 4 && l.queue[0].frame.End >= 64<<10 {
+	if goal >= 4 && groupLimit == maxBulkGroup {
 		grace, window = refillGrace, refillWindow
+		if l.suffix != nil {
+			// The published digest is immutable. A checkpoint may replace
+			// it while the mutex is released; appendGroup checks its identity.
+			if sum, err := l.suffix.Clone(); err == nil {
+				digest = groupDigest{base: l.suffix, sum: sum}
+			}
+		}
 	}
 	start := time.Now()
 	if *timer == nil {
@@ -255,13 +276,19 @@ func (l *Log) coalesce(timer **time.Timer) {
 	defer (*timer).Stop()
 	observed := l.admittedAppends()
 	refill := false
-	for l.shouldCoalesce(max(goal, l.appendPeak)) {
+	for l.shouldCoalesce(max(goal, l.appendPeak), groupLimit) {
 		admitted := l.admittedAppends()
 		if refill && admitted == len(l.queue) {
 			l.observeMissedRefill(admitted)
-			return
+			return digest
 		}
+		ready := l.queue[digest.count:len(l.queue):len(l.queue)]
 		l.mu.Unlock()
+		if digest.sum != nil && len(ready) != 0 {
+			region := trace.StartRegion(context.Background(), "wal.authority-digest-preparation")
+			digest.write(ready)
+			region.End()
+		}
 		select {
 		case <-(*timer).C:
 			l.mu.Lock()
@@ -269,7 +296,7 @@ func (l *Log) coalesce(timer **time.Timer) {
 			switch {
 			case remaining <= 0:
 				l.observeMissedRefill(admitted)
-				return
+				return digest
 			case admitted > len(l.queue):
 				refill = true
 				(*timer).Reset(remaining)
@@ -278,18 +305,28 @@ func (l *Log) coalesce(timer **time.Timer) {
 				(*timer).Reset(min(grace, remaining))
 			default:
 				l.observeMissedRefill(admitted)
-				return
+				return digest
 			}
 		case <-l.groupWake:
 			l.mu.Lock()
 		}
 	}
+	return digest
 }
 
 func (r *appendRequest) prepareIndexes() error {
 	defer trace.StartRegion(context.Background(), "wal.prepare-indexes").End()
 	r.needsIndexes = false
 	return r.buildIndexes()
+}
+
+// Limit each large write and leave the other admitted appends eligible to
+// prepare during sync. Small batches can share the wider group.
+func appendGroupLimit(frameBytes int64) int {
+	if frameBytes >= bulkFrameBytes {
+		return maxBulkGroup
+	}
+	return maxGroup
 }
 
 // AppendPending reports admitted body reads, preparation, or publication.
@@ -311,8 +348,8 @@ func (l *Log) observeMissedRefill(admitted int) {
 	}
 }
 
-func (l *Log) shouldCoalesce(goal int) bool {
-	return l.admissionError() == nil && len(l.queue) < min(goal, maxGroup)
+func (l *Log) shouldCoalesce(goal, limit int) bool {
+	return l.admissionError() == nil && len(l.queue) < min(goal, limit)
 }
 
 // wakeGroup is called with mu held. A full channel already carries a wakeup.

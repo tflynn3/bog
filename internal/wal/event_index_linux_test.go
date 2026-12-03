@@ -800,7 +800,7 @@ func TestGroupedEventSpoolAcrossFallback(t *testing.T) {
 			group = append(group, &appendRequest{preparedBatch: b, needsIndexes: i == 4})
 		}
 		l.ioMu.Lock()
-		op, err := l.appendGroup(group)
+		op, err := l.appendGroup(group, groupDigest{})
 		l.ioMu.Unlock()
 		if !errors.Is(err, wantErr) || errors.Is(err, ErrUncertain) {
 			t.Fatalf("append group at %s = %v, want %v", op, err, wantErr)

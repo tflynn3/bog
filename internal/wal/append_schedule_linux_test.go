@@ -2,8 +2,10 @@ package wal
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -174,6 +176,121 @@ func TestDeferredGroupPublishesIndexesAfterSelectorSync(t *testing.T) {
 	})
 	if err != nil || seen != 2*rowsPerBatch || after.NextOrdinal() != seen || before.NextOrdinal() != 0 {
 		t.Fatalf("after selection: %d postings, %d rows, err %v", seen, after.NextOrdinal(), err)
+	}
+}
+
+func TestGroupDigestUsesSelectedSuffix(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checkpoint between preparation and selection=%t", replace), func(t *testing.T) {
+			l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+			selectAtHead := func(sequence uint64, predecessor, generation string) {
+				t.Helper()
+				a := emptySuccessor(mustCapture(t, l))
+				a.Sequence, a.Generation = sequence, generation
+				p, err := l.PrepareReplacement(t.Context(), a, predecessor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := p.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
+				r := l.BeginReplacement()
+				defer r.Close()
+				if _, err := r.SelectPrepared(t.Context(), p, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			appendLine := func(line string) {
+				t.Helper()
+				wire, rows := testBatch(t, line)
+				if err := l.Append(wire, rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+			appendLine("covered by first checkpoint")
+			first := strings.Repeat("a", 64)
+			selectAtHead(1, "", first)
+			appendLine("survives only the first checkpoint")
+			var group []*appendRequest
+			defer func() {
+				for _, req := range group {
+					req.release()
+				}
+			}()
+			for _, line := range []string{"hashed during coalescing", "joined just before dispatch"} {
+				wire, rows := testBatch(t, line)
+				group = append(group, prepareTestRequest(t, l, wire, rows))
+			}
+			sum, err := l.suffix.Clone()
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := groupDigest{base: l.suffix, sum: sum}
+			digest.write(group[:1])
+			if replace {
+				selectAtHead(2, first, strings.Repeat("b", 64))
+			}
+			if op, err := l.appendGroup(group, digest); err != nil {
+				t.Fatalf("%s: %v", op, err)
+			}
+			a, err := l.ReadAuthority()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pinned := mustCapture(t, l)
+			content, err := io.ReadAll(io.NewSectionReader(pinned, a.CoveredOffset, a.CommittedEnd-a.CoveredOffset))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.CommittedOrdinal != 4 || a.SuffixSHA256 != fmt.Sprintf("%x", sha256.Sum256(content)) {
+				t.Fatalf("selector does not match the new suffix: %+v", a)
+			}
+		})
+	}
+}
+
+func TestBulkGroupsPublishAtSeparateBoundaries(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	payload, _ := testBatch(t, strings.Repeat("x", 64<<10))
+	batch, err := store.DecodeValidatedBatch(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := make([]*appendRequest, maxGroup)
+	for i := range group {
+		prepared, err := prepareValidatedFrames(batch, prepareOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		group[i] = &appendRequest{preparedBatch: prepared, done: make(chan error, 1)}
+	}
+	var boundaries []uint64
+	syncDir := l.syncDir
+	l.syncDir = func() error {
+		before, err := l.Capture(t.Context())
+		if err != nil {
+			return err
+		}
+		boundaries = append(boundaries, before.NextOrdinal())
+		return errors.Join(before.Release(), syncDir())
+	}
+	l.mu.Lock()
+	l.initCond()
+	l.queue, l.running, l.appendPeak = group, true, maxGroup
+	l.mu.Unlock()
+	l.run()
+	for i, req := range group {
+		if err := <-req.done; err != nil {
+			t.Fatalf("batch %d failed: %v", i, err)
+		}
+	}
+	if want := []uint64{0, maxBulkGroup}; !slices.Equal(boundaries, want) {
+		t.Fatalf("committed boundaries before sync = %v, want %v", boundaries, want)
+	}
+	if current := mustCapture(t, l); current.NextOrdinal() != maxGroup || current.FrameCount() != maxGroup {
+		t.Fatal("bulk groups did not publish every frame")
 	}
 }
 
@@ -397,7 +514,7 @@ func TestIngestPreparationTransfersWhenWALHasRoom(t *testing.T) {
 		defer preparation.Close()
 		done := make(chan error, 1)
 		go func() {
-			_, err := l.beginPreparation(preparation)
+			_, err := l.beginPreparation(preparation, 0)
 			done <- err
 		}()
 		synctest.Wait()

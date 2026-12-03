@@ -679,7 +679,7 @@ func TestGroupFramesAndRollback(t *testing.T) {
 			b := []byte(`{"ts":"2025-01-01T00:00:00Z","line":"second"}`)
 			ar, _ := store.Decode(a)
 			br, _ := store.Decode(b)
-			_, err = l.appendGroup([]*appendRequest{prepareTestRequest(t, l, a, ar), prepareTestRequest(t, l, b, br)})
+			_, err = l.appendGroup([]*appendRequest{prepareTestRequest(t, l, a, ar), prepareTestRequest(t, l, b, br)}, groupDigest{})
 			if fail {
 				if err == nil || errors.Is(err, ErrUncertain) {
 					t.Fatalf("failure: %v", err)

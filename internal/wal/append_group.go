@@ -17,7 +17,14 @@ import (
 	"unsafe"
 )
 
-func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
+// A coalescing group can hash an immutable queue prefix before it acquires
+// the fence. Its plan is usable only while the same digest is authoritative.
+type groupDigest struct {
+	base, sum hash.Cloner
+	count     int
+}
+
+func (l *Log) appendGroup(group []*appendRequest, digest groupDigest) (_ string, err error) {
 	l.mu.Lock()
 	poisoned := l.poisoned
 	l.mu.Unlock()
@@ -55,12 +62,15 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 			}
 		}()
 	}
-	var digest hash.Cloner
-	if l.suffix != nil {
-		var err error
-		digest, err = l.suffix.Clone()
-		if err != nil {
-			return "authority_preparation", err
+	if l.suffix == nil {
+		digest = groupDigest{}
+	} else {
+		if digest.base != l.suffix {
+			sum, err := l.suffix.Clone()
+			if err != nil {
+				return "authority_preparation", err
+			}
+			digest = groupDigest{base: l.suffix, sum: sum}
 		}
 		a.CommittedEnd, a.CommittedOrdinal = next, ordinal
 	}
@@ -73,7 +83,7 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 		}
 	}
 	l.mu.Lock()
-	l.offset, l.suffix, l.authority = next-a.TailBase, digest, a
+	l.offset, l.suffix, l.authority = next-a.TailBase, digest.sum, a
 	l.committed = captureBoundary{next, ordinal}
 	if l.s == nil {
 		for i, frame := range prepared[:len(group)] {
@@ -101,7 +111,7 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 
 // writeAndCommitGroup owns the staged marker and joins all I/O and index
 // preparation on every path. The caller publishes only on success.
-func (l *Log) writeAndCommitGroup(a *Authority, digest hash.Cloner, tail *captureFile, events *eventTailWriter,
+func (l *Log) writeAndCommitGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
 	frames []Frame, group []*appendRequest, next int64,
 ) (string, error) {
 	var operation string
@@ -117,7 +127,7 @@ func (l *Log) writeAndCommitGroup(a *Authority, digest hash.Cloner, tail *captur
 	return operation, err
 }
 
-func (l *Log) commitConcurrentGroup(a *Authority, digest hash.Cloner, tail *captureFile, events *eventTailWriter,
+func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
 	frames []Frame, group []*appendRequest, next int64,
 ) (string, error) {
 	synced := make(chan walGroupIO, 1)
@@ -125,6 +135,12 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest hash.Cloner, tail *capt
 	if l.root != nil {
 		walWritten, recordWritten = make(chan struct{}), make(chan struct{})
 	}
+	// A retained group hashes the entire write before its selector can
+	// reach disk. Start syncing the WAL independently for these groups.
+	// Ordinary markers are cheap to stage, so keep their writes together
+	// for the filesystem journal.
+	overlapDigest := digest.sum != nil && digest.count < len(group) && len(group) > 1 &&
+		next-frames[digest.count].Start >= 1<<20
 	go func() {
 		err := l.writeGroupWAL(group, next-a.TailBase)
 		if walWritten != nil {
@@ -134,7 +150,7 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest hash.Cloner, tail *capt
 			synced <- walGroupIO{"wal_write", err}
 			return
 		}
-		if recordWritten != nil {
+		if recordWritten != nil && !overlapDigest {
 			<-recordWritten
 		}
 		synced <- walGroupIO{"wal_sync", l.syncGroupWAL()}
@@ -164,7 +180,7 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest hash.Cloner, tail *capt
 // A single append during interactive reads uses one disk worker. Running the
 // WAL and selector syncs simultaneously can delay scheduling HTTP connections
 // while the runtime reclaims processors from the blocking filesystem calls.
-func (l *Log) commitSerialGroup(a *Authority, digest hash.Cloner, tail *captureFile, events *eventTailWriter,
+func (l *Log) commitSerialGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
 	frames []Frame, group []*appendRequest, next int64,
 ) (string, error) {
 	if err := l.writeGroupWAL(group, next-a.TailBase); err != nil {
@@ -193,23 +209,29 @@ func (l *Log) writeGroupWAL(group []*appendRequest, end int64) error {
 		return err
 	}
 	if disk, ok := l.f.(*os.File); ok && l.root != nil && end-l.offset >= 256<<10 {
+		defer trace.StartRegion(context.Background(), "wal.writeback").End()
 		return startWALWriteback(disk, l.offset, end)
 	}
 	return nil
 }
 
-func hashGroup(a *Authority, digest hash.Cloner, group []*appendRequest) {
-	if digest == nil {
+func hashGroup(a *Authority, digest groupDigest, group []*appendRequest) {
+	if digest.sum == nil {
 		return
 	}
 	defer trace.StartRegion(context.Background(), "wal.authority-digest").End()
+	digest.write(group[digest.count:])
+	var sum [32]byte
+	a.SuffixSHA256 = hex.EncodeToString(digest.sum.Sum(sum[:0]))
+}
+
+func (d *groupDigest) write(group []*appendRequest) {
 	for _, req := range group {
 		// SHA-256 Write cannot fail.
-		digest.Write(req.header[:])
-		digest.Write(req.payload)
+		d.sum.Write(req.header[:])
+		d.sum.Write(req.payload)
 	}
-	var sum [32]byte
-	a.SuffixSHA256 = hex.EncodeToString(digest.Sum(sum[:0]))
+	d.count += len(group)
 }
 
 type walGroupIO struct {
@@ -304,7 +326,7 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 func writeGroupFrames(f file, group []*appendRequest) error {
 	defer trace.StartRegion(context.Background(), "wal.write").End()
 	if disk, ok := f.(*os.File); ok {
-		// A group is at most 32 vectors. The owner serializes writes and
+		// A group is at most 64 vectors. The owner serializes writes and
 		// keeps every frame alive until the syscall and commit complete.
 		var vectors [2 * maxGroup]syscall.Iovec
 		defer runtime.KeepAlive(group)

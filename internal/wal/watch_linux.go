@@ -117,7 +117,7 @@ func (c *Capture) ScanUnfilteredPrefix(ctx context.Context, start, end time.Time
 			if err := work.Charge(uint64(f.End-f.Start+4095)/4096, f.NextOrdinal-f.FirstOrdinal); err != nil {
 				return err
 			}
-			return reader.scanLiteral(ctx, f, start, work, func(ordinal uint64, row store.Row) error {
+			return reader.scanLiteral(ctx, f, start, end, work, func(ordinal uint64, row store.Row) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}

@@ -269,9 +269,18 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 	if os.Getenv("BOG_DURABLE_INGEST_CHECK") != "1" {
 		t.Skip("set BOG_DURABLE_INGEST_CHECK=1 to measure eight-writer durable ingest")
 	}
-	const seed, batch, writers = 200_000, 1000, 8
+	const seed, batch = 200_000, 1000
 	const seedDeadline, ingestDeadline, coverageDeadline = 12 * time.Second, 15 * time.Second, 16 * time.Second
 	total := 520_000
+	writers := 8
+	if value := os.Getenv("BOG_DURABLE_INGEST_WRITERS"); value != "" {
+		var err error
+		writers, err = strconv.Atoi(value)
+		requireCheckpointOK(t, err)
+		if writers < 1 || writers > standaloneIngestRequests {
+			t.Fatalf("writer count %d exceeds standalone ingest limits", writers)
+		}
+	}
 	if value := os.Getenv("BOG_DURABLE_INGEST_ROWS"); value != "" {
 		var err error
 		total, err = strconv.Atoi(value)

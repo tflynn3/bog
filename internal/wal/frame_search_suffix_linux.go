@@ -3,6 +3,7 @@ package wal
 import (
 	"bytes"
 	"context"
+	"errors"
 	"runtime/trace"
 	"sync"
 	"time"
@@ -58,15 +59,19 @@ func (v *literalFrameVerifier) matches(f frameFingerprint, data []byte) bool {
 	return true
 }
 
-func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start time.Time, work *store.QueryWork, visit func(uint64, store.Row) error) error {
+var errLiteralFrameEnd = errors.New("WAL literal frame reached end of window")
+
+func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start, end time.Time, work *store.QueryWork, visit func(uint64, store.Row) error) error {
 	size := int(frame.End - frame.Start)
 	// Try a small suffix for large, ordered frames when the lower bound
 	// is near the end. Time proximity only predicts whether the probe
 	// will pay off. The decoded rows establish whether it covers the range.
 	// The caller has already charged the full frame's bytes and row count.
-	if !frame.Ordered || size < 64<<10 || frame.NextOrdinal-frame.FirstOrdinal <= 2*literalSuffixRows ||
-		!frame.MinTime.Before(start) || frame.MaxTime.Sub(start) > frame.MaxTime.Sub(frame.MinTime)/8 ||
-		!work.CanCharge(literalSuffixWork) {
+	suffix := frame.Ordered && size >= 64<<10 && frame.NextOrdinal-frame.FirstOrdinal > 2*literalSuffixRows &&
+		frame.MinTime.Before(start) && frame.MaxTime.Sub(start) <= frame.MaxTime.Sub(frame.MinTime)/8 &&
+		work.CanCharge(literalSuffixWork)
+	stopAtEnd := frame.Ordered && !frame.MaxTime.Before(end)
+	if !suffix && !stopAtEnd {
 		return r.scan(frame, visit)
 	}
 
@@ -81,6 +86,36 @@ func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start ti
 		return err
 	}
 	payload := data[frameHeader:]
+	if suffix {
+		covered, err := scanLiteralSuffix(ctx, frame, payload, start, visit)
+		if covered || err != nil {
+			return err
+		}
+		// A dense tie or long record may extend beyond the probe.
+		defer trace.StartRegion(ctx, "query.wal-suffix-fallback").End()
+		if err := work.Charge(literalSuffixWork); err != nil {
+			return err
+		}
+	}
+	// A verified monotone frame can stop at its first excluded timestamp,
+	// including for a window at the minimum where the suffix cannot help.
+	defer trace.StartRegion(ctx, "query.wal-literal-decode").End()
+	next := frame.FirstOrdinal
+	err = store.VisitDecoded(payload, func(row store.Row) error {
+		if stopAtEnd && !row.TS.Before(end) {
+			return errLiteralFrameEnd
+		}
+		err := visit(next, row)
+		next++
+		return err
+	})
+	if err == errLiteralFrameEnd {
+		return ctx.Err()
+	}
+	return err
+}
+
+func scanLiteralSuffix(ctx context.Context, frame *Frame, payload []byte, start time.Time, visit func(uint64, store.Row) error) (bool, error) {
 	lo, end := max(0, len(payload)-literalSuffixBytes), len(payload)
 	if end > 0 && payload[end-1] == '\n' {
 		end--
@@ -92,7 +127,7 @@ func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start ti
 			break
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		prev := bytes.LastIndexByte(payload[lo:end], '\n')
 		if prev < 0 && lo != 0 {
@@ -105,7 +140,7 @@ func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start ti
 			row, found = decoded, true
 			return nil
 		}); err != nil {
-			return err
+			return false, err
 		}
 		end = line - 1
 		if !found {
@@ -116,25 +151,14 @@ func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start ti
 			// the requested timestamp ties with several other rows.
 			for i := count - 1; i >= 0; i-- {
 				if err := visit(frame.NextOrdinal-1-uint64(i), rows[i]); err != nil {
-					return err
+					return true, err
 				}
 			}
-			return nil
+			return true, nil
 		}
 		rows[count] = row
 		count++
 	}
 
-	// A dense tie or a long record can extend beyond the probe. Decode the
-	// same verified buffer in order and charge for the additional work.
-	defer trace.StartRegion(ctx, "query.wal-suffix-fallback").End()
-	if err := work.Charge(literalSuffixWork); err != nil {
-		return err
-	}
-	next := frame.FirstOrdinal
-	return store.VisitDecoded(payload, func(row store.Row) error {
-		err := visit(next, row)
-		next++
-		return err
-	})
+	return false, nil
 }

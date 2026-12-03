@@ -142,6 +142,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	case a.slots <- struct{}{}:
 		defer func() { <-a.slots }()
 	default:
+		trace.Log(r.Context(), "ingest.admission", "handler slots full")
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
@@ -157,7 +158,11 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	reuseBody := canAppendValidated && r.ContentLength >= 0 && validatePolicy == nil
 	if b := a.standaloneIngest; b != nil {
 		charge := standaloneIngestCharge(int(limit), reuseBody)
-		if !b.reserve(r.Context(), charge, r.ContentLength >= 0) {
+		admit := trace.StartRegion(r.Context(), "ingest.byte-admission")
+		reserved := b.reserve(r.Context(), charge, r.ContentLength >= 0)
+		admit.End()
+		if !reserved {
+			trace.Log(r.Context(), "ingest.admission", "byte reservation refused")
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 			return
 		}

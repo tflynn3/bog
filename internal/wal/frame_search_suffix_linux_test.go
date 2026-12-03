@@ -156,7 +156,7 @@ func TestLiteralSuffixFallbackReusesVerifiedFrame(t *testing.T) {
 			reader := frameRowReader{input: input}
 			var got []store.Row
 			work := store.NewQueryWork(t.Context(), tc.budget)
-			err := reader.scanLiteral(t.Context(), &frame, start, work, func(ordinal uint64, row store.Row) error {
+			err := reader.scanLiteral(t.Context(), &frame, start, rows[len(rows)-1].TS, work, func(ordinal uint64, row store.Row) error {
 				if row.TS.Equal(start) {
 					if ordinal != uint64(first+len(got)) {
 						t.Fatalf("ordinal %d after %d matches", ordinal, len(got))
@@ -175,6 +175,44 @@ func TestLiteralSuffixFallbackReusesVerifiedFrame(t *testing.T) {
 				t.Fatal("did not charge the fallback work")
 			}
 		})
+	}
+}
+
+func TestLiteralFrameMinimumStopsAtExclusiveEnd(t *testing.T) {
+	rows := literalFrameTestRows(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+	rows[1].TS = rows[0].TS
+	rows[1].Line = " second \t雪 "
+	var payload bytes.Buffer
+	encoder := json.NewEncoder(&payload)
+	for _, row := range rows {
+		if err := encoder.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch, err := new(Log).prepareBatch(payload.Bytes(), rows, prepareOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer batch.release()
+	data := append(batch.header[:frameHeader:frameHeader], payload.Bytes()...)
+	scan := func(data []byte) ([]store.Row, error) {
+		reader := frameRowReader{input: bytes.NewReader(data)}
+		var got []store.Row
+		err := reader.scanLiteral(t.Context(), &batch.frame, rows[0].TS, rows[2].TS, nil, func(ordinal uint64, row store.Row) error {
+			if ordinal != uint64(len(got)) {
+				t.Fatalf("match ordinal %d after %d rows", ordinal, len(got))
+			}
+			got = append(got, row)
+			return nil
+		})
+		return got, err
+	}
+	if got, err := scan(data); err != nil || !slices.Equal(got, rows[:2]) {
+		t.Fatalf("minimum scan returned %d rows, err=%v", len(got), err)
+	}
+	data[len(data)-3] ^= 1
+	if got, err := scan(data); err == nil || len(got) != 0 {
+		t.Fatalf("scan omitted verification after exclusive end: %d rows, err=%v", len(got), err)
 	}
 }
 
@@ -326,7 +364,7 @@ func BenchmarkScanLiteralNarrowFrame(b *testing.B) {
 			return r.scan(&frame, visit)
 		}},
 		{"bounded suffix", func(r *frameRowReader, visit func(uint64, store.Row) error) error {
-			return r.scanLiteral(context.Background(), &frame, start, nil, visit)
+			return r.scanLiteral(context.Background(), &frame, start, end, nil, visit)
 		}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {

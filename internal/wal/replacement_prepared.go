@@ -20,12 +20,16 @@ import (
 )
 
 // Limit the work added to the writer fence by commits made during staging.
+// One full group of typical bulk requests can exceed a single MaxBatch.
+// An advance that reuses its inode can verify more because it needs neither
+// a suffix copy nor a second data sync.
 const (
-	replacementDeltaBytes  = store.MaxBatch + frameHeader
-	replacementDeltaFrames = 32
-	replacementCopyBytes   = 1 << 20
-	replacementWriteback   = 16 << 20
-	retainedPrefixBytes    = MaxTailBytes / 2
+	replacementDeltaBytes      = 8 << 20
+	replacementReuseDeltaBytes = 16 << 20
+	replacementDeltaFrames     = maxGroup
+	replacementCopyBytes       = 1 << 20
+	replacementWriteback       = 16 << 20
+	retainedPrefixBytes        = MaxTailBytes / 2
 )
 
 // TailRebaseBytes is the physical size at which a prepared replacement
@@ -72,12 +76,24 @@ func (l *Log) PrepareReplacement(ctx context.Context, a Authority, predecessor s
 // PrepareCapturedReplacement verifies and hashes the remainder of the same
 // capture used to build the checkpoint. It also stages any newer committed
 // frames. An active advance can keep a bounded covered prefix in the inode.
+// If the generation is still being built, BindGeneration supplies its ID
+// before selection.
 func (l *Log) PrepareCapturedReplacement(ctx context.Context, a Authority, predecessor string, capture *Capture, active bool) (*PreparedReplacement, error) {
 	if capture == nil {
 		return nil, os.ErrInvalid
 	}
 	a.SuffixSHA256 = ""
 	return l.prepareReplacement(ctx, a, predecessor, capture, active)
+}
+
+// BindGeneration associates a staged tail with the finished manifest. It
+// does not change the cutoff or any bytes previously read from the capture.
+func (p *PreparedReplacement) BindGeneration(generation string) error {
+	if p.log == nil || p.selected || p.a.Generation != "" || !digestText(generation, sha256.Size) {
+		return os.ErrInvalid
+	}
+	p.a.Generation = generation
+	return nil
 }
 
 func (l *Log) prepareReplacement(ctx context.Context, a Authority, predecessor string, capture *Capture, active bool) (_ *PreparedReplacement, err error) {
@@ -348,7 +364,7 @@ func (p *PreparedReplacement) sync(ctx context.Context) error {
 // beforePublish takes the caller's catalog lock after durable selection.
 func (r *Replacement) SelectPrepared(ctx context.Context, p *PreparedReplacement, prepare func() error, beforePublish func()) (_ RetiredTail, err error) {
 	l := r.l
-	if p == nil || p.log != l || p.selected {
+	if p == nil || p.log != l || p.selected || !digestText(p.a.Generation, sha256.Size) {
 		return RetiredTail{}, os.ErrInvalid
 	}
 	c, err := p.captureDelta(true)
@@ -445,7 +461,11 @@ func (p *PreparedReplacement) captureDelta(bounded bool) (*Capture, error) {
 	if bounded {
 		bytes := l.committed.end - p.a.CommittedEnd
 		frames := len(l.frames) - sort.Search(len(l.frames), func(i int) bool { return l.frames[i].End > p.a.CommittedEnd })
-		if bytes > replacementDeltaBytes || frames > replacementDeltaFrames {
+		limit := int64(replacementDeltaBytes)
+		if p.writer == nil {
+			limit = replacementReuseDeltaBytes
+		}
+		if bytes > limit || frames > replacementDeltaFrames {
 			return nil, fmt.Errorf("%w: %d bytes in %d frames", ErrReplacementDelta, bytes, frames)
 		}
 	}

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -477,6 +476,13 @@ func TestCheckpointPreparationRefusalLeavesPredecessor(t *testing.T) {
 	if old.CommittedEnd-cutoff < 8<<20 {
 		t.Fatal("fixture does not exercise concurrent suffix preparation")
 	}
+	boundary := wal.Authority{
+		Sequence: old.Sequence + 1, CoveredOffset: cutoff, NextOrdinal: 2,
+		CommittedEnd: old.CommittedEnd, CommittedOrdinal: old.CommittedOrdinal,
+	}
+	staged, err := s.wal.PrepareCapturedReplacement(ctx, boundary, old.Generation, view.tail, false)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, staged.Close()) }()
 	published, err := s.publisher.PublishPreparedRecoveryView(ctx, view, cutoff, 2,
 		func(ctx context.Context, g checkpoint.PreparedGeneration) error {
 			name := checkpoint.GenerationManifestName(g.ID())
@@ -487,7 +493,7 @@ func TestCheckpointPreparationRefusalLeavesPredecessor(t *testing.T) {
 				CommittedEnd: old.CommittedEnd, CommittedOrdinal: old.CommittedOrdinal,
 			}
 			selected, err := s.prepareCheckpoint(ctx, ticket, g, point, old.Sequence+1,
-				hex.EncodeToString(s.current.ID[:]), time.Now(), view.tail, false)
+				false, time.Now(), func(context.Context) (*wal.PreparedReplacement, error) { return staged, nil }, true)
 			requireCheckpointOK(t, s.root.Rename(saved, name))
 			if selected || !errors.Is(err, os.ErrNotExist) || errors.Is(err, wal.ErrUncertain) {
 				t.Errorf("missing successor selected=%t, err=%v", selected, err)
@@ -498,6 +504,7 @@ func TestCheckpointPreparationRefusalLeavesPredecessor(t *testing.T) {
 		t.Fatalf("missing successor published=%v, err=%v", published, err)
 	}
 	ticket.Close()
+	requireCheckpointOK(t, staged.Close())
 	if got := tails(); !slices.Equal(got, before) {
 		t.Fatalf("refusal left staged tail: %v, before %v", got, before)
 	}

@@ -251,11 +251,16 @@ func (l *Log) run() {
 			trace.Logf(context.Background(), "wal.group", "%d", len(group))
 		}
 		fence := trace.StartRegion(context.Background(), "wal.writer-fence")
+		l.reserveAppendExtent(group)
 		operation, err := l.appendGroup(group, digest)
+		if err != nil {
+			l.extent = appendExtent{}
+		}
 		if trace.IsEnabled() && errors.Is(err, ErrCapacity) {
 			trace.Logf(context.Background(), "wal.capacity", "frames=%d", len(group))
 		}
 		outcome := newCommitOutcome(operation, err)
+		var discarded []*appendRequest
 		l.mu.Lock()
 		if !errors.Is(err, ErrCapacity) {
 			l.lastOutcome.Store(&outcome)
@@ -263,10 +268,7 @@ func (l *Log) run() {
 		if outcome.State == CommitUncertain {
 			l.poisoned = err
 			l.closeLive(err)
-			for _, req := range l.queue {
-				req.release()
-				req.done <- err
-			}
+			discarded = l.queue
 			l.queue = nil
 			l.cond.Broadcast()
 		}
@@ -278,11 +280,17 @@ func (l *Log) run() {
 		if err == nil && len(group) >= 4 && group[0].frame.End >= bulkFrameBytes {
 			l.lastBulk = outcome.At
 		}
+		l.mu.Unlock()
+		// Published artifacts now belong to the captured file. Returning
+		// private buffers must not block fresh captures on pool locks.
 		for _, req := range group {
 			req.release()
 			req.done <- err
 		}
-		l.mu.Unlock()
+		for _, req := range discarded {
+			req.release()
+			req.done <- err
+		}
 		fence.End()
 		l.ioMu.Unlock()
 	}

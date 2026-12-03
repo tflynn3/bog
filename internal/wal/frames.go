@@ -229,12 +229,19 @@ func (c *Capture) ScanBounds() (frameBytes, lineBytes int) {
 
 type frameBounds struct {
 	frameBytes, lineBytes int
+	minTime, maxTime      time.Time
 	unordered             bool
 	eventFrames           int
 	eventRowBytes         int
 }
 
 func (b *frameBounds) add(frame Frame, previous *Frame) {
+	if previous == nil || frame.MinTime.Before(b.minTime) {
+		b.minTime = frame.MinTime
+	}
+	if previous == nil || frame.MaxTime.After(b.maxTime) {
+		b.maxTime = frame.MaxTime
+	}
 	if frame.eventCount != 0 {
 		b.eventFrames++
 		b.eventRowBytes = max(b.eventRowBytes, frame.eventRowBytes)

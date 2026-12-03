@@ -57,6 +57,59 @@ func scanSearchTest(c *Capture, literal string) ([]store.Row, error) {
 	return rows, err
 }
 
+func TestFrameTimeIndexPrunesBackfillOverflowAcrossCaptures(t *testing.T) {
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	var lease captureLease
+	add := func(at time.Time) {
+		var previous *Frame
+		if n := len(lease.frames); n != 0 {
+			previous = &lease.frames[n-1]
+		}
+		id := uint64(len(lease.frames))
+		frame := Frame{MinTime: at, MaxTime: at, Ordered: true, FirstOrdinal: id, NextOrdinal: id + 1}
+		lease.bounds.add(frame, previous)
+		lease.times.add(frame, lease.frames)
+		lease.frames = append(lease.frames, frame)
+	}
+	// Descending timestamps fill the monotone runs and then overflow.
+	for i := range len(lease.times.runs) + 3*frameTimeWindowSize - 1 {
+		add(base.Add(time.Duration(200-i) * time.Second))
+	}
+	before := lease
+	add(base)
+	add(base)
+	if len(lease.times.windows) != 3 || len(before.times.windows) != 2 {
+		t.Fatalf("overflow window counts changed: captured=%d current=%d", len(before.times.windows), len(lease.times.windows))
+	}
+	for _, test := range []struct {
+		name   string
+		lease  *captureLease
+		want   int
+		budget uint64
+	}{
+		{name: "captured before backfill", lease: &before, budget: 2},
+		{name: "both boundary ties", lease: &lease, want: 2, budget: 60},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			capture := Capture{lease: test.lease}
+			work := store.NewQueryWork(t.Context(), test.budget)
+			matches := 0
+			err := capture.visitLiteralFrames(base, base.Add(time.Second), work, func(f *Frame) error {
+				if err := work.Charge(1); err != nil {
+					return err
+				}
+				if f.MinTime.Equal(base) {
+					matches++
+				}
+				return nil
+			})
+			if err != nil || matches != test.want {
+				t.Fatalf("got %d matches, err=%v, want %d", matches, err, test.want)
+			}
+		})
+	}
+}
+
 func TestFrameLiteralSeeksInterleavedTimes(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -141,6 +194,11 @@ func TestFrameTimeIndexOverflow(t *testing.T) {
 	for i := range len(c.lease.times.runs) + 1 {
 		// Decreasing maxima require separate runs even when the starts tie.
 		frame := Frame{MinTime: base, MaxTime: base.Add(time.Duration(10-i) * time.Second)}
+		var previous *Frame
+		if i != 0 {
+			previous = &c.lease.frames[i-1]
+		}
+		c.lease.bounds.add(frame, previous)
 		c.lease.times.add(frame, c.lease.frames)
 		c.lease.frames = append(c.lease.frames, frame)
 	}

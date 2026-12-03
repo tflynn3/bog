@@ -43,15 +43,15 @@ func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxR
 	if !start.Before(end) || maxRows <= 0 || maxBytes < 64<<10 {
 		return WholeFrame{}, nil
 	}
-	frames := c.lease.frames
-	if len(frames) == 0 {
+	if len(c.lease.frames) == 0 {
 		return WholeFrame{}, nil
 	}
 	if c.Ordered() {
 		if err := work.Charge(2); err != nil {
 			return WholeFrame{}, err
 		}
-		if !frames[0].MinTime.Before(end) || frames[len(frames)-1].MaxTime.Before(start) {
+		bounds := &c.lease.bounds
+		if bounds.maxTime.Before(start) || !bounds.minTime.Before(end) {
 			return WholeFrame{}, nil
 		}
 	}
@@ -110,7 +110,14 @@ func (c *Capture) ReadWholeFrame(ctx context.Context, start, end time.Time, maxR
 type frameTimeIndex struct {
 	runs     [8][]uint32
 	overflow []uint32
+	windows  []frameTimeWindow
 }
+
+// Sparse backfill can fill every monotone run. Summarize complete groups
+// of remaining frames without changing any entries that a capture can see.
+const frameTimeWindowSize = 32
+
+type frameTimeWindow struct{ start, end time.Time }
 
 func (index *frameTimeIndex) add(frame Frame, prefix []Frame) {
 	id := uint32(len(prefix))
@@ -125,6 +132,19 @@ func (index *frameTimeIndex) add(frame Frame, prefix []Frame) {
 		return
 	}
 	index.overflow = append(index.overflow, id)
+	if n := len(index.overflow); n%frameTimeWindowSize == 0 {
+		window := frameTimeWindow{frame.MinTime, frame.MaxTime}
+		for _, id := range index.overflow[n-frameTimeWindowSize : n-1] {
+			f := &prefix[id]
+			if f.MinTime.Before(window.start) {
+				window.start = f.MinTime
+			}
+			if f.MaxTime.After(window.end) {
+				window.end = f.MaxTime
+			}
+		}
+		index.windows = append(index.windows, window)
+	}
 }
 
 func (index *frameTimeIndex) covers(n int) bool {
@@ -220,6 +240,18 @@ func (c *Capture) ScanLiteral(ctx context.Context, start, end time.Time, literal
 
 func (c *Capture) visitLiteralFrames(start, end time.Time, work *store.QueryWork, visit func(*Frame) error) error {
 	frames := c.lease.frames
+	if len(frames) == 0 {
+		return work.Charge()
+	}
+	if !c.Ordered() {
+		if err := work.Charge(2); err != nil {
+			return err
+		}
+		bounds := &c.lease.bounds
+		if bounds.maxTime.Before(start) || !bounds.minTime.Before(end) {
+			return nil
+		}
+	}
 	index := &c.lease.times
 	if c.Ordered() || !index.covers(len(frames)) {
 		frames, err := c.framesInRange(start, end, work)
@@ -254,7 +286,23 @@ func (c *Capture) visitLiteralFrames(start, end time.Time, work *store.QueryWork
 			}
 		}
 	}
-	for _, id := range index.overflow {
+	overflow := index.overflow
+	for _, window := range index.windows {
+		ids := overflow[:frameTimeWindowSize]
+		overflow = overflow[frameTimeWindowSize:]
+		if err := work.Charge(2); err != nil {
+			return err
+		}
+		if window.end.Before(start) || !window.start.Before(end) {
+			continue
+		}
+		for _, id := range ids {
+			if err := visit(&frames[id]); err != nil {
+				return err
+			}
+		}
+	}
+	for _, id := range overflow {
 		if err := visit(&frames[id]); err != nil {
 			return err
 		}

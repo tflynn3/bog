@@ -30,7 +30,7 @@ const maintenanceIntakeInterval = 10 * time.Millisecond
 const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
 const maintenanceActiveInterval = 100 * time.Millisecond
-const maintenanceBulkGrace = 750 * time.Millisecond
+const maintenanceBulkGrace = 1250 * time.Millisecond
 
 // Small advances reread the remaining suffix. Bound each reread and charge
 // its estimated cost to the cooldown before the next advance.

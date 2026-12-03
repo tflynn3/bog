@@ -195,8 +195,9 @@ func compactRow(row []byte, arena *strings.Builder) (ts []byte, line string, ok 
 	if !ok {
 		return nil, "", false
 	}
-	// Escaped timestamps need the general field decoder.
-	if jsonPlainPrefix(stamp) != len(stamp) {
+	// The RFC3339 parser checks all unescaped timestamp bytes. Only an
+	// escape needs the general field decoder before that validation.
+	if bytes.IndexByte(stamp, '\\') >= 0 {
 		return nil, "", false
 	}
 	value := raw[1 : len(raw)-1]
@@ -259,9 +260,9 @@ func (c *batchClock) parse(ts string) (time.Time, error) {
 					}
 					nanos = nanos*10 + int(digit)
 				}
-				t := c.second.Add(time.Duration(nanos * fractionNanos[len(fraction)]))
-				if !t.Equal(latestQueryEnd) {
-					return t, nil
+				nanos *= fractionNanos[len(fraction)]
+				if nanos != int(time.Second)-1 || !c.second.Equal(latestQueryEnd.Truncate(time.Second)) {
+					return c.second.Add(time.Duration(nanos)), nil
 				}
 			}
 		}

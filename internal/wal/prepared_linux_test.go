@@ -287,6 +287,99 @@ func TestContendedPreparationUsesExactScanForLargeFrame(t *testing.T) {
 	}
 }
 
+func TestValidatedAppendWithRecentRawReader(t *testing.T) {
+	const literal = " 雪\t0007 "
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name       string
+		active     bool
+		small      bool
+		wantBitmap bool
+	}{
+		{name: "writer alone", wantBitmap: true},
+		{name: "recent reader", active: true},
+		{name: "recent reader with small batch", active: true, small: true, wantBitmap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+			if err := l.EnableEventSearch(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			count := 999
+			if tc.small {
+				count = 3
+			}
+			var payload []byte
+			for i := range count {
+				line := strings.Repeat("word ", 20)
+				switch i {
+				case 0:
+					line = "Jan 2 00:00:00 host sshd[42]: Failed password for ana from 192.0.2.10 port 4242 ssh2"
+				case count - 1, count - 2:
+					line += literal
+				}
+				if i == count-1 {
+					line += "service=api request_id=x"
+				}
+				stamp := start.Add(time.Duration(i/3) * time.Millisecond)
+				payload = fmt.Appendf(payload, "{\"ts\":\"%s\",\"line\":%q}\n", stamp.Format(time.RFC3339Nano), line)
+			}
+			batch, err := store.DecodeValidatedBatch(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if large := len(payload)+frameHeader >= deferredIndexFrameBytes; large == tc.small {
+				t.Fatalf("fixture incorrectly classified as large=%t", large)
+			}
+			if tc.active {
+				l.ObserveRawQuery()
+			}
+			if err := l.AppendValidated(batch); err != nil {
+				t.Fatal(err)
+			}
+			view := mustCapture(t, l)
+			if view.FrameCount() != 1 || view.NextOrdinal() != uint64(count) {
+				t.Fatalf("published %d frames and %d rows, want one frame containing %d rows", view.FrameCount(), view.NextOrdinal(), count)
+			}
+			frame := view.lease.frames[0]
+			if frame.requests == nil {
+				t.Fatal("request locators were not published")
+			}
+			key := (ingest.RequestFilter{Service: "api", RequestID: "x"}).Key()
+			locators := frame.requests.candidates(key)
+			if (frame.search != nil) != tc.wantBitmap || frame.eventCount == 0 || len(locators) != 1 || locators[0].ordinal != uint32(count-1) {
+				t.Fatalf("bitmap=%t, want %t; event count=%d, request locators=%v",
+					frame.search != nil, tc.wantBitmap, frame.eventCount, locators)
+			}
+			want := batch.Rows()[count-2:]
+			check := func(view *Capture) {
+				t.Helper()
+				var got []store.Row
+				err := view.ScanLiteral(t.Context(), start, start.Add(time.Second), literal, nil, nil, func(ord uint64, row store.Row) error {
+					if ord != uint64(count-2+len(got)) {
+						t.Errorf("unexpected matching ordinal %d", ord)
+					}
+					got = append(got, row)
+					return nil
+				})
+				if err != nil || !slices.Equal(got, want) {
+					t.Fatalf("exact literal scan = %v, %v; want %v", got, err, want)
+				}
+			}
+			check(view)
+			if !tc.wantBitmap {
+				if err := view.Release(); err != nil {
+					t.Fatal(err)
+				}
+				closeLog(t, l)
+				reopened := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+				check(mustCapture(t, reopened))
+			}
+		})
+	}
+}
+
 func TestFrameFingerprintRejectsBackedDataChanges(t *testing.T) {
 	payload, _ := testBatch(t, "original")
 	wire := replayTestFrame(payload)

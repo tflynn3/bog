@@ -91,7 +91,7 @@ func (l *Log) appendValidated(batch store.ValidatedBatch, preparation *IngestPre
 	}
 	region := trace.StartRegion(context.Background(), "wal.prepare")
 	prepared, err := prepareValidatedFrames(batch, opts)
-	deferIndexes := prepared.frame.End >= 64<<10
+	deferIndexes := prepared.frame.End >= deferredIndexFrameBytes
 	if err == nil && !deferIndexes {
 		prepared, err = prepareBatchIndexes(prepared)
 	}

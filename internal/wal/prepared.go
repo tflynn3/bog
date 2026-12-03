@@ -24,9 +24,12 @@ const (
 )
 
 // A large frame can spend more time constructing disposable byte-gram
-// summaries than validating rows. During concurrent ingest, favor smaller
-// summaries and use the existing exact, time-pruned scan for larger frames.
-const maxContendedGramRows = 256
+// summaries than validating rows. Keep this optional work bounded when
+// writes share the processor with other admitted requests.
+const (
+	maxContendedGramRows    = 256
+	deferredIndexFrameBytes = 64 << 10
+)
 
 // A short grace period covers the gap between requests on a reader's
 // connection. Ingest without recent raw queries uses its normal scheduler.
@@ -35,7 +38,7 @@ const rawQueryGrace = time.Second
 var rawQueryEpoch = time.Now()
 
 // ObserveRawQuery informs append preparation that a raw reader was admitted.
-// The timestamp only governs cooperative scheduling of derived index work.
+// The timestamp only governs preparation of optional raw-search summaries.
 func (l *Log) ObserveRawQuery() {
 	now := time.Since(rawQueryEpoch).Nanoseconds()
 	for prev := l.lastRawQuery.Load(); now > prev; prev = l.lastRawQuery.Load() {
@@ -65,6 +68,14 @@ type prepareOptions struct {
 	contended      bool
 	projector      *ingest.EventProjector
 	lastRawQuery   *atomic.Int64
+}
+
+func (o prepareOptions) recentRawQuery() bool {
+	if o.lastRawQuery == nil {
+		return false
+	}
+	last := o.lastRawQuery.Load()
+	return last > 0 && time.Since(rawQueryEpoch)-time.Duration(last) < rawQueryGrace
 }
 
 // Call under mu. The immutable projector can be used after releasing mu.
@@ -195,19 +206,22 @@ func (batch *preparedBatch) buildIndexes() error {
 	}
 	if batch.options.search {
 		defer trace.StartRegion(context.Background(), "wal.prepare-raw-search").End()
-		if !batch.options.contended || len(batch.rows) <= maxContendedGramRows {
+		recentReader := batch.options.recentRawQuery()
+		// Large, deferred indexes run on the durable writer's path. Even
+		// with cooperative yields, building a gram filter can keep a query
+		// connection waiting to run. Use time pruning and exact WAL scans
+		// for these frames. Request locators and OCSF postings are independent.
+		contended := batch.options.contended || recentReader && f.End >= deferredIndexFrameBytes
+		if !contended || len(batch.rows) <= maxContendedGramRows {
 			f.search = reserveFrameSearch()
 		}
 		requests := newRequestFrameBuilder(batch.payload)
 		requests.records = batch.records
 		complete := true
 		var grams gramChunkCache
-		if activity := batch.options.lastRawQuery; activity != nil {
-			last := activity.Load()
-			if last > 0 && time.Since(rawQueryEpoch)-time.Duration(last) < rawQueryGrace {
-				// Limit scheduling handoffs even for a maximum-sized frame.
-				grams.yieldBytes = max(16<<10, len(batch.payload)/16)
-			}
+		if recentReader {
+			// Limit scheduling handoffs even for a maximum-sized frame.
+			grams.yieldBytes = max(16<<10, len(batch.payload)/16)
 		}
 		for i, row := range batch.rows {
 			if f.search != nil {

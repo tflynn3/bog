@@ -161,7 +161,8 @@ func TestPackedCheckpointArchiveAllocation(t *testing.T) {
 				liveWindow = append(liveWindow, row)
 			}
 		}
-		next := string(encodePackedJourneyBatch(fill(first + len(rows))))
+		even := fill(first + len(rows))
+		next := string(encodePackedJourneyBatch(even))
 		if originalBytes != prefix.liveBytes || referenceBytes != prefix.referenceBytes {
 			t.Fatalf("%d rows: original and reference prefixes have %d and %d bytes, want %d and %d",
 				prefix.rows, originalBytes, referenceBytes, prefix.liveBytes, prefix.referenceBytes)
@@ -190,6 +191,28 @@ func TestPackedCheckpointArchiveAllocation(t *testing.T) {
 		nextWrite = measureArchiveReadOverlap(t, ctx, writes, next, windows, read).Add(250 * time.Millisecond)
 		checkArchiveAllocation(t, ctx, dir, prefix)
 		checkPackedVmHWM(t, p, 96<<10)
+
+		// The overlapping append can omit its byte-gram summary. Query a
+		// literal in the middle of the acknowledged frame to cover exact
+		// scanning beyond the narrow timestamp suffix path.
+		witness := even[len(even)/2]
+		params := url.Values{
+			"start":    {witness.TS.Format(time.RFC3339Nano)},
+			"end":      {witness.TS.Add(time.Millisecond).Format(time.RFC3339Nano)},
+			"contains": {witness.Line},
+		}
+		_, body := reads.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+		got, err := store.Decode(body)
+		requireCheckpointOK(t, err)
+		var want []store.Row
+		for _, row := range even {
+			if row.TS.Equal(witness.TS) && strings.Contains(row.Line, witness.Line) {
+				want = append(want, row)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("acknowledged frame literal query yielded %+v, want %+v", got, want)
+		}
 	}
 	if marked.TS.IsZero() {
 		t.Fatal("fixture has no marked system row")

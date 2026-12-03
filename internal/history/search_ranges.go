@@ -3,6 +3,8 @@ package history
 import (
 	"context"
 	"hash/maphash"
+	"math"
+	"runtime/trace"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -208,4 +210,66 @@ func (c *cursor) selectRange(ctx context.Context, end time.Time, probes searchPr
 	}
 	c.nextRange = i + 1
 	return candidate != nil, nil
+}
+
+type rawPageSource struct {
+	seg   *segment
+	pages []rawPage
+}
+
+// Verify complete coverage and strict segment order before visiting any rows.
+// Even a short window uses the ordered merge if blocks can contain ties or
+// backfill relative to one another.
+func (g *generation) selectRawPages(ctx context.Context, lower Position, strict bool, end time.Time,
+	literal string, work *store.QueryWork, sources []rawPageSource,
+) (n int, covered bool, err error) {
+	if g.info.ArchiveCount == 0 {
+		trace.Log(ctx, "query.raw-page", "no archive")
+		return 0, false, nil
+	}
+	if literal != "" && len(literal) < rawIndexWindow {
+		trace.Log(ctx, "query.raw-page", "short literal")
+		return 0, false, nil
+	}
+	remaining := math.MaxInt
+	if literal == "" {
+		remaining = rawWindowPages
+	}
+	for i := range g.segments {
+		if err := ctx.Err(); err != nil {
+			return 0, true, err
+		}
+		if err := work.Charge(1); err != nil {
+			return 0, true, err
+		}
+		s := &g.segments[i]
+		if s.hi.Before(lower.Time) || !s.lo.Before(end) {
+			continue
+		}
+		if n == len(sources) || len(s.search) == 0 || len(s.search[0].pages) == 0 {
+			trace.Log(ctx, "query.raw-page", "incomplete coverage")
+			return 0, false, nil
+		}
+		if n > 0 && !sources[n-1].seg.hi.Before(s.lo) {
+			trace.Log(ctx, "query.raw-page", "overlapping segments")
+			return 0, false, nil
+		}
+		pages, wide, err := rawPagesInRange(s.search[0].pages, lower, strict, end, remaining, work)
+		if err != nil {
+			return 0, true, err
+		}
+		if wide {
+			trace.Log(ctx, "query.raw-page", "wide window")
+			return 0, false, nil
+		}
+		remaining -= len(pages)
+		sources[n] = rawPageSource{s, pages}
+		n++
+	}
+	if n == 0 {
+		trace.Log(ctx, "query.raw-page", "outside archive")
+	} else {
+		trace.Log(ctx, "query.raw-page", "covered")
+	}
+	return n, true, ctx.Err()
 }

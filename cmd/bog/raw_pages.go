@@ -62,7 +62,10 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 	// The view may have advanced since HTTP computed the reservation. Check
 	// the pinned view before allocating any frame, merge or result backing.
 	if req.ScanBytes != 0 || req.GrowScan != nil {
-		if need := v.pageScanBound(req); need > req.ScanBytes {
+		region := trace.StartRegion(ctx, "query.pinned-scan-bound")
+		need := v.pageScanBound(req)
+		region.End()
+		if need > req.ScanBytes {
 			if req.GrowScan == nil {
 				return result, httpapi.ErrQueryScanCapacityExhausted
 			}
@@ -95,7 +98,9 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 	if req.EncodedBytes >= 64<<10 && req.Capture == "" && after == nil && !req.Snapshot && req.Filter.Contains == "" {
 		frameBytes, _ := v.tail.ScanBounds()
 		if frameBytes >= 64<<10 && work.CanCharge(4*uint64(frameBytes)+64<<10) {
+			region := trace.StartRegion(ctx, "query.tail-wire")
 			result, err := v.encodedPage(ctx, req, work)
+			region.End()
 			if result.Encoded != nil || err != nil {
 				return result, err
 			}
@@ -133,7 +138,14 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 		return httpapi.PageResult{}, nil
 	}
 	region := trace.StartRegion(ctx, "query.tail-scan")
-	tail, err := v.scanPageTail(ctx, req, after, work)
+	var tail tailPrefix
+	var err error
+	// An empty captured suffix needs no additional WAL read lease. Only
+	// inspect the immutable capture, so a racing append cannot change the
+	// result of this check or the query's snapshot.
+	if v.tail.FrameCount() != 0 {
+		tail, err = v.scanPageTail(ctx, req, after, work)
+	}
 	region.End()
 	if err != nil {
 		return httpapi.PageResult{}, err

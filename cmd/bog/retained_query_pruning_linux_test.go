@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -994,4 +995,39 @@ func TestRetainedArchiveShortWindowWithBackfill(t *testing.T) {
 	requireCheckpointOK(t, s.Release(query(req, false, neighbor, duplicate, duplicate, backfill, lowercase).Capture))
 	req.Filter.Contains = "café Worker Retry"
 	requireCheckpointOK(t, s.Release(query(req, false).Capture))
+
+	// Exercise fresh, unfiltered PageSource windows while the committed tail
+	// changes, including postings at the exclusive end. The rows in these
+	// windows remain the same even as captures pin different WAL prefixes.
+	live := []store.Row{
+		{TS: windowEnd, Line: literal + " in a new frame at the end"},
+		{TS: windowEnd.Add(time.Millisecond), Line: " café exact outside "},
+	}
+	payload := encodeCheckpointBatch(t, live)
+	var writer sync.WaitGroup
+	var appendErr error
+	started := make(chan struct{})
+	writer.Go(func() {
+		close(started)
+		for range 16 {
+			if appendErr = s.AppendContext(ctx, payload, live); appendErr != nil {
+				return
+			}
+		}
+	})
+	t.Cleanup(writer.Wait)
+	<-started
+	for i := range 16 {
+		req.Filter = httpapi.PageFilter{Start: stamp(100 + 4*i), End: stamp(104 + 4*i)}
+		var want [4]store.Row
+		for j := range want {
+			id := 100 + 4*i + j
+			want[j] = store.Row{TS: stamp(id), Line: fmt.Sprintf("worker=%d status=idle peer=10.0.0.%d", id%32, id%255)}
+		}
+		requireCheckpointOK(t, s.Release(query(req, false, want[:]...).Capture))
+		req.Filter = filter
+		requireCheckpointOK(t, s.Release(query(req, false, neighbor, duplicate, duplicate, backfill, lowercase).Capture))
+	}
+	writer.Wait()
+	requireCheckpointOK(t, appendErr)
 }

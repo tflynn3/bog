@@ -35,3 +35,27 @@ Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search durati
 
 
 For inferred recurring log shapes and typed field filters, use `GET /patterns` and `GET /patterns/rows`. See [pattern search](pattern-search.md) for requests, result coverage, and limits.
+
+## Live and operational routes
+
+These examples use the standalone listener. See [shared mode](shared-mode.md) for project-prefixed routes and authentication.
+
+| Route | Behavior |
+| --- | --- |
+| `GET /tail` | Server-sent events for newly published rows in publication order. A `ready` event confirms subscription; subsequent `data` events contain `ts` and `line`. It is a live stream, not a historical replay. Subscription failure returns 503. |
+| `GET /healthz` | Empty 200 response for liveness; other methods return 405. |
+| `GET /ready` | Write readiness, including active filesystem headroom and the latest terminal commit outcome. |
+| `GET /statusz` | Database and follower diagnostics. |
+| `GET /checkpointz` | Checkpoint and WAL status; checkpoint counts do not include all query-visible WAL rows. |
+| `GET /metrics` | Process-local OpenMetrics gauges and search duration histograms. |
+| `GET /` | Embedded browser interface for search, live views, and investigation. |
+
+```sh
+curl -N http://127.0.0.1:8080/tail
+# In another terminal:
+curl -i http://127.0.0.1:8080/healthz
+curl http://127.0.0.1:8080/statusz
+curl http://127.0.0.1:8080/checkpointz
+```
+
+Stop the live stream with Ctrl-C. See [monitoring](monitoring.md) for status interpretation, metrics, and shared-mode access; see [source following](source-following.md) for follower diagnostics.

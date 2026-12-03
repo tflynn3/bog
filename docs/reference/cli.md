@@ -14,6 +14,7 @@ Build on Linux with Go 1.27: `go build ./cmd/bog`. Run `./bog -h` for command he
 | `-follow-file` | none | Follow a timestamped application log file; repeat for multiple files |
 | `-follow-journal` | `false` | Import and follow the local Linux journal using `journalctl` |
 | `-journal-file` | empty | Follow an explicit journal file; requires `-follow-journal` |
+| `-ocsf` | `true` | Enable OCSF projection in standalone mode; `false` requires standalone mode without mappings |
 | `-ocsf-mappings` | empty | Load local OCSF projection rules from a JSON file at startup |
 | `-upgrade-receipt` | empty | Validate a rehearsed shared upgrade before recovery and listening |
 | `-export-stopped` | `false` | Export committed history from a stopped database as NDJSON and exit |

@@ -90,6 +90,18 @@ func (s *retained) signalMaintenance() {
 	}
 }
 
+// A released query pin can unblock reclamation of a retired generation.
+// Avoid waking the maintenance worker for ordinary pages when there is
+// nothing retired; publication schedules its own maintenance pass.
+func (s *retained) signalPinRelease() {
+	s.mu.Lock()
+	retired := len(s.retired) != 0
+	s.mu.Unlock()
+	if retired {
+		s.signalMaintenance()
+	}
+}
+
 func (s *retained) startMaintenance(manual bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel

@@ -162,7 +162,7 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 		defer func() {
 			if result.Capture == "" {
 				err = errors.Join(err, v.close())
-				s.signalMaintenance()
+				s.signalPinRelease()
 			}
 		}()
 	}
@@ -204,7 +204,7 @@ func (s *retained) donePage(v *retainedView) error {
 	s.mu.Unlock()
 	if closeView {
 		err := v.close()
-		s.signalMaintenance()
+		s.signalPinRelease()
 		return err
 	}
 	return nil
@@ -225,7 +225,7 @@ func (s *retained) Release(id string) error {
 	s.mu.Unlock()
 	if closeView {
 		err := v.close()
-		s.signalMaintenance()
+		s.signalPinRelease()
 		return err
 	}
 	return nil

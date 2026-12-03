@@ -386,3 +386,22 @@ func TestRawLiteralCacheBounds(t *testing.T) {
 		cache.finish(key, nil)
 	}
 }
+
+func TestPinReleaseMaintenanceWake(t *testing.T) {
+	s := &retained{wake: make(chan struct{}, 1)}
+	s.signalPinRelease()
+	select {
+	case <-s.wake:
+		t.Fatal("unneeded maintenance wake")
+	default:
+	}
+	s.mu.Lock()
+	s.retired = append(s.retired, retiredGeneration{})
+	s.mu.Unlock()
+	s.signalPinRelease()
+	select {
+	case <-s.wake:
+	default:
+		t.Fatal("retired generation did not wake maintenance")
+	}
+}

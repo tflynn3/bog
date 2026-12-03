@@ -26,10 +26,7 @@ const (
 // A large frame can spend more time constructing disposable byte-gram
 // summaries than validating rows. Keep this optional work bounded when
 // writes share the processor with other admitted requests.
-const (
-	maxContendedGramRows      = 256
-	interactiveGramFrameBytes = 64 << 10
-)
+const maxContendedGramRows = 256
 
 // Defer bulk indexes to the commit path, which usually builds them during
 // WAL and selector sync. Small batches still prepare before entering the owner.
@@ -223,9 +220,14 @@ func (batch *preparedBatch) buildIndexes() error {
 		// for these frames. Bulk event batches also avoid the expensive optional
 		// gram summary: their private OCSF postings and request locators remain
 		// available, and raw queries can still scan the time-pruned frame.
-		contended := batch.options.contended || batch.options.events && len(batch.rows) > maxContendedGramRows || recentReader && f.End >= interactiveGramFrameBytes
-		if !contended || len(batch.rows) <= maxContendedGramRows {
+		contended := batch.options.contended || batch.options.events && len(batch.rows) > maxContendedGramRows
+		bulkReadOverlap := recentReader && f.End >= deferredIndexFrameBytes
+		if !bulkReadOverlap && (!contended || len(batch.rows) < maxContendedGramRows) {
 			f.search = reserveFrameSearch()
+		}
+		withGrams := f.search != nil
+		if f.Ordered && f.End >= deferredIndexFrameBytes {
+			f.search = addLiteralFrameSeek(f.search, batch.records, batch.rows)
 		}
 		requests := newRequestFrameBuilder(batch.payload)
 		requests.records = batch.records
@@ -236,11 +238,11 @@ func (batch *preparedBatch) buildIndexes() error {
 			grams.yieldBytes = max(16<<10, len(batch.payload)/16)
 		}
 		for i, row := range batch.rows {
-			if f.search != nil {
+			if withGrams {
 				grams.add(f.search, row.Line)
 			}
 			complete = complete && requests.add(i, row)
-			if !complete && f.search == nil {
+			if !complete && !withGrams {
 				break
 			}
 		}

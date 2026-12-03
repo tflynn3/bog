@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"runtime"
+	"runtime/trace"
 	"slices"
 	"sort"
 
@@ -16,6 +18,11 @@ const blockPayload = MaxBlockSize - blockHeaderSize
 // index building. Oversized lines and capacity-driven merges still use the
 // full block limit.
 const packedBlockTarget = 2 << 20
+
+// Start the two-block pipeline once an advance is large enough to keep
+// both stages busy. The WAL decoder and staged-file ledger each retain a
+// single owner, even on active advances below the parallel WAL read threshold.
+const archivePipelineBytes = 4 * packedBlockTarget
 
 type segmentBuilder struct {
 	attempt       *publicationAttempt
@@ -30,7 +37,10 @@ type segmentBuilder struct {
 func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(func(uint64, []store.Row) error) error) (err error) {
 	builder := segmentBuilder{attempt: a, old: m.Segments, oldOrdinal: m.NextOrdinal, archives: m.Version == 3}
 	var pipeline *archiveBlockPipeline
-	if builder.archives && a.pub.pipelineArchivePacking {
+	pipelineArchive := a.pub.pipelineArchivePacking || a.pub.selectionValidatesBlocks &&
+		a.pub.archivePacking && m.Advance != nil && m.CoveredOffset-m.Advance.CoveredOffset >= archivePipelineBytes &&
+		runtime.GOMAXPROCS(0) >= 4
+	if builder.archives && pipelineArchive {
 		pipeline = &archiveBlockPipeline{builder: &builder, packing: new(archiveBlockPacking)}
 		defer func() {
 			// A scan error may leave one block in the staging worker.
@@ -133,6 +143,7 @@ func (p *archiveBlockPipeline) submit(rows []BlockRow) ([]BlockRow, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	plan := trace.StartRegion(ctx, "checkpoint.plan-archive-block")
 	slices.SortFunc(rows, compareMergeRows)
 	packing := p.packing
 	packing.plan.reset()
@@ -140,10 +151,12 @@ func (p *archiveBlockPipeline) submit(rows []BlockRow) ([]BlockRow, error) {
 	if len(rows) >= 16 {
 		dictionary, err := selectTypedTemplates(ctx, rows, true, true, &packing.plan)
 		if err != nil {
+			plan.End()
 			return nil, err
 		}
 		packing.dictionary = dictionary
 	}
+	plan.End()
 	reuse, next, err := p.join()
 	if err != nil {
 		return nil, err
@@ -159,7 +172,9 @@ func (p *archiveBlockPipeline) submit(rows []BlockRow) ([]BlockRow, error) {
 		if len(rows) >= 16 {
 			plan = packing
 		}
+		pack := trace.StartRegion(ctx, "checkpoint.pack-archive-block")
 		err := p.builder.writeArchive(rows, plan)
+		pack.End()
 		done <- archiveBlockResult{rows: rows, packing: packing, err: err}
 	}()
 	return reuse, nil
@@ -169,6 +184,7 @@ func (p *archiveBlockPipeline) join() ([]BlockRow, *archiveBlockPacking, error) 
 	if p.pending == nil {
 		return nil, nil, nil
 	}
+	defer trace.StartRegion(p.builder.attempt.ctx, "checkpoint.wait-archive-block").End()
 	result := <-p.pending
 	p.pending = nil
 	return result.rows, result.packing, result.err

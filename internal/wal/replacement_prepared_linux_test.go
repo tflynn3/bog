@@ -387,6 +387,114 @@ func TestPreparedReplacementStagesLargeByteDeltaWithoutFence(t *testing.T) {
 	}
 }
 
+func TestPreparedReplacementStagesSelectorWithoutChangingAuthority(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late append=%t", late), func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+			appendBatch := func(line string) {
+				t.Helper()
+				payload, rows := testBatch(t, line)
+				if err := l.Append(payload, rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+			selectTail := func(p *PreparedReplacement) error {
+				r := l.BeginReplacement()
+				defer r.Close()
+				_, err := r.SelectPrepared(ctx, p, nil, nil)
+				return err
+			}
+			appendBatch("first checkpoint")
+			first, err := l.PrepareReplacement(ctx, emptySuccessor(mustCapture(t, l)), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(selectTail(first), first.Close()); err != nil {
+				t.Fatal(err)
+			}
+			appendBatch("second checkpoint")
+			old, err := l.ReadAuthority()
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := emptySuccessor(mustCapture(t, l))
+			next.Sequence, next.Generation = old.Sequence+1, strings.Repeat("b", 64)
+			p, err := l.PrepareReplacement(ctx, next, old.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := p.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			// The staged record can become durable while the writer fence
+			// is occupied. It must leave the predecessor selected.
+			fence := l.BeginReplacement()
+			err = p.CatchUp(ctx)
+			fence.Close()
+			if err != nil || p.marker == "" {
+				t.Fatalf("marker = %q, stage error = %v", p.marker, err)
+			}
+			stage := filepath.Join(dir, p.marker)
+			wire, err := os.ReadFile(stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			staged, err := decodeAuthority(wire)
+			if err != nil || staged != p.a {
+				t.Fatalf("staged authority = %+v, error = %v", staged, err)
+			}
+			if a, err := l.ReadAuthority(); err != nil || a != old {
+				t.Fatalf("staging changed the predecessor: %+v, %v", a, err)
+			}
+			if late {
+				appendBatch("acknowledged after staging")
+			}
+			before := mustCapture(t, l)
+			syncDir := l.syncDir
+			l.syncDir = func() error {
+				view, err := l.Capture(ctx)
+				if err != nil {
+					return err
+				}
+				err = view.Release()
+				if view.Identity() != before.Identity() || view.NextOrdinal() != before.NextOrdinal() {
+					err = errors.Join(err, errors.New("successor was published before the directory sync"))
+				}
+				return errors.Join(err, syncDir())
+			}
+			err = selectTail(p)
+			l.syncDir = syncDir
+			if err := errors.Join(err, p.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("private selector still exists: %v", err)
+			}
+			want := before.NextOrdinal()
+			if a, err := l.ReadAuthority(); err != nil || a.Generation != next.Generation || a.CommittedOrdinal != want {
+				t.Fatalf("selected authority = %+v, error = %v, want ordinal %d", a, err, want)
+			}
+			closeLog(t, l)
+			reopened := openFrameSearchTestLog(t, dir, func(l *Log) error {
+				a, err := l.ReadAuthority()
+				if err != nil {
+					return err
+				}
+				return l.OpenSelected(a, func(*Capture) error { return nil })
+			})
+			after := mustCapture(t, reopened)
+			if after.NextOrdinal() != want || after.FrameCount() != int(want-next.NextOrdinal) {
+				t.Fatalf("restart = %d rows and %d suffix frames, want %d and %d",
+					after.NextOrdinal(), after.FrameCount(), want, want-next.NextOrdinal)
+			}
+		})
+	}
+}
+
 func TestPreparedReplacementFailedSelectorFences(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	payload, rows := testBatch(t, "one")

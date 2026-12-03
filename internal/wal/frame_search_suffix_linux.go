@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/bits"
 	"runtime/trace"
+	"sort"
 	"sync"
 	"time"
 
@@ -71,7 +73,13 @@ func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start, e
 		frame.MinTime.Before(start) && frame.MaxTime.Sub(start) <= frame.MaxTime.Sub(frame.MinTime)/8 &&
 		work.CanCharge(literalSuffixWork)
 	stopAtEnd := frame.Ordered && !frame.MaxTime.Before(end)
-	if !suffix && !stopAtEnd {
+	var seek literalFrameSeek
+	if frame.search != nil && frame.Ordered && (frame.MinTime.Before(start) || stopAtEnd) {
+		seek = frame.search.seek
+	}
+	seekWork := uint64(2 * bits.Len(uint(len(seek.points))))
+	useSeek := len(seek.points) != 0 && work.CanCharge(seekWork)
+	if !suffix && !stopAtEnd && !useSeek {
 		return r.scan(frame, visit)
 	}
 
@@ -86,7 +94,26 @@ func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start, e
 		return err
 	}
 	payload := data[frameHeader:]
-	if suffix {
+	next := frame.FirstOrdinal
+	if useSeek {
+		if err := work.Charge(seekWork); err != nil {
+			return err
+		}
+		// The fingerprint covers even the skipped bytes. The directory
+		// points only to validated records, so blank NDJSON lines cannot
+		// shift ordinals. Start before the first tie at the lower bound.
+		lo := sort.Search(len(seek.points), func(i int) bool { return !seek.points[i].time.Before(start) })
+		hi := lo + sort.Search(len(seek.points)-lo, func(i int) bool {
+			return !seek.points[lo+i].time.Before(end)
+		})
+		if hi < len(seek.points) {
+			payload = payload[:seek.points[hi].offset]
+		}
+		if lo != 0 {
+			payload = payload[seek.points[lo-1].offset:]
+			next += uint64(lo * seek.stride)
+		}
+	} else if suffix {
 		covered, err := scanLiteralSuffix(ctx, frame, payload, start, visit)
 		if covered || err != nil {
 			return err
@@ -100,7 +127,6 @@ func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start, e
 	// A verified monotone frame can stop at its first excluded timestamp,
 	// including for a window at the minimum where the suffix cannot help.
 	defer trace.StartRegion(ctx, "query.wal-literal-decode").End()
-	next := frame.FirstOrdinal
 	err = store.VisitDecoded(payload, func(row store.Row) error {
 		if stopAtEnd && !row.TS.Before(end) {
 			return errLiteralFrameEnd

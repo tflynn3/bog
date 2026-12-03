@@ -158,6 +158,25 @@ func TestRawPagePostingsSelectRowsWithoutInflation(t *testing.T) {
 	}
 }
 
+func TestRawPagePostingsCombineSparseAndDenseRows(t *testing.T) {
+	signatures := []uint64{0, 1, 4, 5, ^uint64(0), ^uint64(1), ^uint64(4), ^uint64(5)}
+	var postings rawPagePostings
+	for i, signature := range signatures {
+		postings.add(i, signature)
+	}
+	for _, needle := range signatures {
+		var want uint32
+		for i, signature := range signatures {
+			if signature&needle == needle {
+				want |= uint32(1) << i
+			}
+		}
+		if got := postings.candidates(rawPageRowMask(len(signatures)), needle); got != want {
+			t.Fatalf("needle %016x: posting mask %08b, want %08b", needle, got, want)
+		}
+	}
+}
+
 func TestRawPageWindowMasksBeforeInflation(t *testing.T) {
 	seg, rows := rawPageFixture(t)
 	p := seg.search[0].pages[0]
@@ -353,6 +372,54 @@ func TestRawSearchPagesCheckSegmentIdentity(t *testing.T) {
 		})
 	if !used || !errors.Is(err, ErrIntegrity) {
 		t.Fatalf("fast path used = %t, error = %v, want segment integrity error", used, err)
+	}
+}
+
+func TestRawSearchPagesMergeOverlappingUnfilteredWindows(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	requireRawPageOK(t, err)
+	t.Cleanup(func() { requireRawPageOK(t, dir.Close()) })
+	tie := epoch.Add(time.Microsecond)
+	end := tie.Add(time.Microsecond)
+	inputs := [][]checkpoint.BlockRow{
+		{row(epoch, 7, "early"), row(tie, 10, " café "), row(tie, 30, " café "), row(end, 50, "excluded")},
+		{row(epoch, 8, "early"), row(tie, 15, "other original"), row(tie, 25, ""), row(end, 60, "excluded")},
+	}
+	g := generation{dir: dir, info: Generation{ArchiveCount: 2}}
+	for i, input := range inputs {
+		b := rawPageBuilder{left: 16 << 10}
+		for _, item := range input {
+			requireRawPageOK(t, b.add(0, Position{item.Row.TS, item.Ordinal}, []byte(item.Row.Line)))
+		}
+		requireRawPageOK(t, b.flush())
+		name := fmt.Sprintf("segment-%d", i)
+		path := filepath.Join(dir.Name(), name)
+		requireRawPageOK(t, os.WriteFile(path, []byte(name), 0600))
+		info, err := os.Stat(path)
+		requireRawPageOK(t, err)
+		g.segments = append(g.segments, segment{name: name, stat: info, lo: epoch, hi: end, search: []searchRange{{pages: b.pages}}})
+	}
+	const budget = 4096
+	work := store.NewQueryWork(t.Context(), budget)
+	var got []checkpoint.BlockRow
+	lower := Position{tie, 10}
+	used, err := g.tryRawPages(t.Context(), lower, true, end, "", work, func(item checkpoint.BlockRow) error {
+		got = append(got, item)
+		return nil
+	})
+	requireRawPageOK(t, err)
+	want := []checkpoint.BlockRow{inputs[1][1], inputs[1][2], inputs[0][2]}
+	if !used || !slices.Equal(got, want) {
+		t.Fatalf("used = %t, rows = %v, want %v", used, got, want)
+	}
+	exact := retainedSearchWorkUsed(t, work, budget)
+	used, err = g.tryRawPages(t.Context(), lower, true, end, "", store.NewQueryWork(t.Context(), exact-1),
+		func(checkpoint.BlockRow) error {
+			t.Fatal("merge visited a row before charging its comparisons")
+			return nil
+		})
+	if !used || !errors.Is(err, store.ErrQueryWorkExhausted) {
+		t.Fatalf("used = %t, error = %v, want budget exhaustion", used, err)
 	}
 }
 

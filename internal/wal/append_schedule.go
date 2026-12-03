@@ -195,7 +195,12 @@ func (l *Log) run() {
 		l.ioMu.Lock()
 		wait.End()
 		l.mu.Lock()
-		count := appendGroupCount(l.queue)
+		count := l.commitGroupCount(l.queue)
+		if digest.count > count {
+			// Coalescing may have hashed frames that no longer fit
+			// after a checkpoint changed the physical tail boundary.
+			digest = groupDigest{}
+		}
 		group := l.queue[:count:count]
 		l.queue = l.queue[count:]
 		if len(l.queue) == 0 {
@@ -349,6 +354,40 @@ func appendGroupCount(queue []*appendRequest) int {
 		}
 	}
 	return limit
+}
+
+// The I/O fence fixes the physical tail and its selected frame count.
+// Commit a fitting prefix when capacity is tight so one large request
+// cannot make earlier, admissible requests wait for the next checkpoint.
+func (l *Log) commitGroupCount(queue []*appendRequest) int {
+	count := appendGroupCount(queue)
+	if l.s != nil || count <= 1 {
+		return count
+	}
+	frames := MaxLiveFrames - len(l.frames)
+	if frames <= 0 {
+		// No request can fit. Return the entire group to capacity waiters.
+		return count
+	}
+	room := int64(MaxTailBytes) - l.offset + max(0, int64(len(magic))-l.authority.TailBase)
+	if queue[0].frame.End > room {
+		// Refuse consecutive requests that cannot fit individually, and
+		// leave the first smaller request to be considered in order.
+		for i, req := range queue[1:count] {
+			if req.frame.End <= room {
+				return i + 1
+			}
+		}
+		return count
+	}
+	count = min(count, frames)
+	for i, req := range queue[:count] {
+		if req.frame.End > room {
+			return i
+		}
+		room -= req.frame.End
+	}
+	return count
 }
 
 // AppendPending reports admitted body reads, preparation, or publication.

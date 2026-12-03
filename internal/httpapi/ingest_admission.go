@@ -131,6 +131,12 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if trace.IsEnabled() {
+		ctx, task := trace.NewTask(r.Context(), "ingest")
+		defer task.End()
+		r = r.WithContext(ctx)
+		trace.Logf(ctx, "ingest.request", "content_length=%d", r.ContentLength)
+	}
 	if admission != nil {
 		if !admission.TryAcquire() {
 			projectLimitReached(w, r, "write")
@@ -179,6 +185,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 			charge *= 8
 		}
 		if err := reserved.grow(charge); err != nil {
+			trace.Log(r.Context(), "ingest.admission", "byte reservation refused")
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 			return
 		}
@@ -241,6 +248,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 			return
 		}
 	}
+	appendRegion := trace.StartRegion(r.Context(), "ingest.append")
 	if canAppendValidated {
 		err = appendValidated(r.Context(), batch)
 	} else if w, ok := a.wal.(contextualAppender); ok {
@@ -248,15 +256,18 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	} else {
 		err = a.wal.Append(b, rows)
 	}
+	appendRegion.End()
 	if isUncertainAppend(err) {
 		a.fatal()
 		return
 	}
 	if errors.Is(err, syscall.ENOSPC) {
+		trace.Log(r.Context(), "ingest.refused", "disk full")
 		http.Error(w, "disk full", http.StatusServiceUnavailable)
 		return
 	}
 	if err != nil {
+		trace.Log(r.Context(), "ingest.refused", "WAL unavailable")
 		http.Error(w, "WAL unavailable", http.StatusServiceUnavailable)
 		return
 	}

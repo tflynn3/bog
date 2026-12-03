@@ -40,18 +40,28 @@ type rawPage struct {
 // Each hash bucket has a bitmap of rows containing a nine-byte gram in
 // that bucket. Intersect only the requested buckets before inflating a
 // page. Hash collisions admit candidates for exact verification.
-type rawPagePostings [64]uint32
+type rawPagePostings struct {
+	buckets [64]uint32
+	dense   uint32
+}
 
 func (p *rawPagePostings) add(row int, grams uint64) {
+	bit := uint32(1) << row
+	// Long log lines often occupy most of the buckets. Record the smaller
+	// set and use one page-local mask to recover the original postings.
+	if bits.OnesCount64(grams) > len(p.buckets)/2 {
+		p.dense |= bit
+		grams = ^grams
+	}
 	for grams != 0 {
-		p[bits.TrailingZeros64(grams)] |= uint32(1) << row
+		p.buckets[bits.TrailingZeros64(grams)] |= bit
 		grams &= grams - 1
 	}
 }
 
 func (p *rawPagePostings) candidates(mask uint32, grams uint64) uint32 {
 	for grams != 0 && mask != 0 {
-		mask &= p[bits.TrailingZeros64(grams)]
+		mask &= p.buckets[bits.TrailingZeros64(grams)] ^ p.dense
 		grams &= grams - 1
 	}
 	return mask
@@ -156,14 +166,14 @@ func (b *rawPageBuilder) flush() error {
 		size: len(b.plain), rangeID: b.rangeID, data: data, postings: &postings, short: b.short})
 	b.left -= cost
 	b.plain = b.plain[:0]
-	clear(b.postings[:])
+	b.postings = rawPagePostings{}
 	b.n = 0
 	return nil
 }
 
 func rawPageCost(dataBytes int) int {
 	// Include metadata and spare slice capacity, postings and rounding.
-	return 256 + dataBytes + dataBytes/8 + 4*len(rawPagePostings{})
+	return 256 + dataBytes + dataBytes/8 + 4*(1+len(rawPagePostings{}.buckets))
 }
 
 func (b *rawPageBuilder) compress(lines []byte) ([]byte, error) {
@@ -275,13 +285,17 @@ func (g *generation) tryRawPages(ctx context.Context, lower Position, strict boo
 ) (bool, error) {
 	var sources [residentArchiveBlocks]rawPageSource
 	region := trace.StartRegion(ctx, "query.raw-page-select")
-	n, used, err := g.selectRawPages(ctx, lower, strict, end, literal, work, sources[:])
+	n, used, overlaps, err := g.selectRawPages(ctx, lower, strict, end, literal, work, sources[:])
 	region.End()
 	if err != nil || !used || n == 0 {
 		return used, err
 	}
 	var scratch rawPageScratch
 	defer scratch.release()
+	if overlaps {
+		defer trace.StartRegion(ctx, "query.raw-page-merge").End()
+		return true, g.mergeRawPageWindow(ctx, sources[:n], &scratch, lower, strict, end, work, visit)
+	}
 	var probes searchProbes
 	var signature uint64
 	if literal != "" {
@@ -304,6 +318,65 @@ func (g *generation) tryRawPages(ctx context.Context, lower Position, strict boo
 		}
 	}
 	return true, ctx.Err()
+}
+
+func (g *generation) mergeRawPageWindow(ctx context.Context, sources []rawPageSource, scratch *rawPageScratch,
+	lower Position, strict bool, end time.Time, work *store.QueryWork, visit func(checkpoint.BlockRow) error,
+) error {
+	// Selection limits this unfiltered window to rawWindowPages. Collect only
+	// matching rows and finish checking each contributing segment first.
+	type run struct{ at, end int }
+	var backing [rawWindowPages]run
+	runs := backing[:0]
+	var rows []checkpoint.BlockRow
+	for _, source := range sources {
+		if err := source.seg.checkIdentity(g.dir); err != nil {
+			return err
+		}
+		first := len(rows)
+		if err := scanRawPages(ctx, source.seg, source.pages, scratch, lower, strict, end,
+			nil, searchProbes{}, 0, work, func(row checkpoint.BlockRow) error {
+				rows = append(rows, row)
+				return nil
+			}); err != nil {
+			return err
+		}
+		if len(rows) != first {
+			runs = append(runs, run{first, len(rows)})
+		}
+	}
+
+	// Plan the small ordered merge before giving any rows to the caller.
+	// A single comparison per pair of live heads keeps work proportional
+	// to the actual matches, including windows with no rows in some pages.
+	var order [rawWindowPages * rawPageRows]uint16
+	for i := range rows {
+		if err := work.Charge(uint64(len(runs) - 1)); err != nil {
+			return err
+		}
+		best := 0
+		for j := 1; j < len(runs); j++ {
+			a, b := rows[runs[j].at], rows[runs[best].at]
+			if (Position{a.Row.TS, a.Ordinal}).less(Position{b.Row.TS, b.Ordinal}) {
+				best = j
+			}
+		}
+		order[i] = uint16(runs[best].at)
+		runs[best].at++
+		if runs[best].at == runs[best].end {
+			runs[best] = runs[len(runs)-1]
+			runs = runs[:len(runs)-1]
+		}
+	}
+	for _, at := range order[:len(rows)] {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := visit(rows[at]); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func scanRawPages(ctx context.Context, seg *segment, pages []rawPage, scratch *rawPageScratch, lower Position, strict bool, end time.Time,

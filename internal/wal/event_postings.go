@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
@@ -71,12 +72,19 @@ func encodePreparedEventPostings(dst []byte, f *Frame, postings []ingest.Posting
 	// low bits and original index, without moving entire postings.
 	const indexBits = preparedPostingIndexBits
 	var offsets [1 << indexBits]uint16
+	var active [len(offsets) / 64]uint64
 	for _, p := range postings {
-		offsets[p.Key>>(64-indexBits)]++
+		bucket := p.Key >> (64 - indexBits)
+		offsets[bucket]++
+		active[bucket/64] |= uint64(1) << (bucket % 64)
 	}
 	var next uint16
-	for i, n := range offsets {
-		offsets[i], next = next, next+n
+	for word, mask := range active {
+		for mask != 0 {
+			i := word*64 + bits.TrailingZeros64(mask)
+			offsets[i], next = next, next+offsets[i]
+			mask &= mask - 1
+		}
 	}
 	var order [maxPreparedPostings]uint64
 	for i, p := range postings {
@@ -86,11 +94,15 @@ func encodePreparedEventPostings(dst []byte, f *Frame, postings []ingest.Posting
 		offsets[bucket]++
 	}
 	var start uint16
-	for _, end := range offsets {
-		if end-start > 1 {
-			slices.Sort(order[start:end])
+	for word, mask := range active {
+		for mask != 0 {
+			end := offsets[word*64+bits.TrailingZeros64(mask)]
+			if end-start > 1 {
+				slices.Sort(order[start:end])
+			}
+			start = end
+			mask &= mask - 1
 		}
-		start = end
 	}
 	return encodeEventPostings(dst, f, postings, order[:len(postings)])
 }

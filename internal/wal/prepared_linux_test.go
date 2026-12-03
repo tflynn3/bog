@@ -348,9 +348,10 @@ func TestValidatedAppendWithRecentRawReader(t *testing.T) {
 			}
 			key := (ingest.RequestFilter{Service: "api", RequestID: "x"}).Key()
 			locators := frame.requests.candidates(key)
-			if (frame.search != nil) != tc.wantBitmap || frame.eventCount == 0 || len(locators) != 1 || locators[0].ordinal != uint32(count-1) {
+			hasBitmap := frame.search != nil && frame.search.filter.BitmapBytes() != 0
+			if hasBitmap != tc.wantBitmap || frame.eventCount == 0 || len(locators) != 1 || locators[0].ordinal != uint32(count-1) {
 				t.Fatalf("bitmap=%t, want %t; event count=%d, request locators=%v",
-					frame.search != nil, tc.wantBitmap, frame.eventCount, locators)
+					hasBitmap, tc.wantBitmap, frame.eventCount, locators)
 			}
 			want := batch.Rows()[count-2:]
 			check := func(view *Capture) {

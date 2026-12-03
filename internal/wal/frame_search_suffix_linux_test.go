@@ -336,6 +336,92 @@ func literalFrameTestRows(base time.Time) []store.Row {
 	return rows
 }
 
+func TestValidatedLiteralFrameSeek(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	rows := literalFrameTestRows(base)
+	tie := rows[480].TS
+	for i := 470; i <= 485; i++ {
+		rows[i] = store.Row{TS: tie, Line: " \"café\"\t "}
+	}
+	var payload []byte
+	for i, row := range rows {
+		if i%32 == 0 {
+			payload = append(payload, '\n', '\r', '\n')
+		}
+		wire, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload = append(append(payload, wire...), '\n')
+	}
+	batch, err := store.DecodeBorrowedValidatedBatch(payload[:len(payload)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, searchBefore := literalSeekBytes.Load(), frameSearchBytes.Load()
+	if err := l.AppendValidated(batch); err != nil {
+		t.Fatal(err)
+	}
+	capture := mustCapture(t, l)
+	frame := capture.lease.frames[0]
+	if frame.search == nil || len(frame.search.seek.points) == 0 {
+		t.Fatal("missing validated record seek points")
+	}
+	wantCharge := frame.search.seek.bytes + int64(frame.search.filter.BitmapBytes())
+	if got := frameSearchBytes.Load() - searchBefore; got != wantCharge {
+		t.Fatalf("literal search budget charged %d bytes, want %d", got, wantCharge)
+	}
+	for _, tc := range []struct {
+		name       string
+		start, end time.Time
+		after      *store.TailPosition
+		first, n   int
+	}{
+		{"frame minimum", base, base.Add(time.Nanosecond), nil, 0, 1},
+		{"tie across a sample", tie, tie.Add(time.Nanosecond), nil, 470, 16},
+		{"resume tie", tie, tie.Add(time.Nanosecond), &store.TailPosition{Time: tie, Ordinal: 481}, 482, 4},
+		{"frame maximum", rows[999].TS, rows[999].TS.Add(time.Nanosecond), nil, 999, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := 0
+			err := capture.ScanLiteral(t.Context(), tc.start, tc.end, "", tc.after, nil, func(ord uint64, row store.Row) error {
+				i := tc.first + got
+				if got >= tc.n || ord != uint64(i) || row != rows[i] {
+					t.Fatalf("row %d = %+v at %d", got, row, ord)
+				}
+				got++
+				return nil
+			})
+			if err != nil || got != tc.n {
+				t.Fatalf("visited %d rows, error = %v, want %d", got, err, tc.n)
+			}
+		})
+	}
+	// An omitted prefix must still match the committed fingerprint.
+	if _, err := l.f.(*os.File).WriteAt([]byte{0}, frame.Start+frameHeader); err != nil {
+		t.Fatal(err)
+	}
+	err = capture.ScanLiteral(t.Context(), tie, tie.Add(time.Nanosecond), "", nil, nil,
+		func(uint64, store.Row) error {
+			t.Fatal("visited a row from a damaged frame")
+			return nil
+		})
+	if err == nil || !strings.Contains(err.Error(), "differs from committed frame") {
+		t.Fatalf("damaged prefix error = %v", err)
+	}
+	if err := capture.Release(); err != nil {
+		t.Fatal(err)
+	}
+	closeLog(t, l)
+	if got := literalSeekBytes.Load(); got != before {
+		t.Fatalf("seek backing = %d bytes after close, want %d", got, before)
+	}
+	if got := frameSearchBytes.Load(); got != searchBefore {
+		t.Fatalf("literal search budget = %d bytes after close, want %d", got, searchBefore)
+	}
+}
+
 func BenchmarkScanLiteralNarrowFrame(b *testing.B) {
 	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	rows := literalFrameTestRows(base)

@@ -3,6 +3,7 @@ package wal
 import (
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"slices"
 	"strings"
@@ -450,5 +451,34 @@ func BenchmarkRequestSearchFrame(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestRequestBuilderChecksumsOnlyCompleteCoverage(t *testing.T) {
+	payload := []byte("{\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"service=api request_id=x request_id=y\"}\n")
+	row := store.Row{TS: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Line: "service=api request_id=x request_id=y"}
+	builder := newRequestFrameBuilder(payload)
+	if !builder.add(0, row) || builder.count == 0 {
+		t.Fatal("expected complete locator coverage")
+	}
+	for _, loc := range builder.entries[:builder.count] {
+		if loc.check != 0 {
+			t.Fatal("checksum calculated before coverage was established")
+		}
+	}
+	index := builder.publish()
+	if index == nil || index == emptyRequestFrame {
+		t.Fatal("missing locator index")
+	}
+	defer index.release()
+	for _, loc := range index.entries {
+		if want := crc32.Checksum(payload[loc.offset:loc.offset+loc.size], table); loc.check != want {
+			t.Fatalf("checksum = %x, want %x", loc.check, want)
+		}
+	}
+	limited := newRequestFrameBuilder(payload)
+	limited.limit = 0
+	if limited.add(0, row) {
+		t.Fatal("expected incomplete coverage at capacity")
 	}
 }

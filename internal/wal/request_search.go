@@ -52,6 +52,7 @@ type requestFrameBuilder struct {
 	entries      [requestEntriesPerFrame]requestLocator
 	records      store.ValidatedBatch
 	remaining    []byte
+	payload      []byte
 	next, size   int
 	count, limit int
 }
@@ -64,7 +65,7 @@ func newRequestFrameBuilder(payload []byte) requestFrameBuilder {
 	if requestFrameCount.Load() < requestFrameLimit {
 		limit = int(min(requestEntriesPerFrame, max(0, requestEntryLimit-requestEntryCount.Load())))
 	}
-	return requestFrameBuilder{remaining: payload, size: len(payload), limit: limit}
+	return requestFrameBuilder{remaining: payload, payload: payload, size: len(payload), limit: limit}
 }
 
 // Locate the original NDJSON only for rows that supply keys. The validated
@@ -81,7 +82,7 @@ func (b *requestFrameBuilder) add(ordinal int, row store.Row) bool {
 				return false
 			}
 			loc = requestLocator{ordinal: uint32(ordinal), offset: uint32(offset),
-				size: uint32(len(raw)), check: crc32.Checksum(raw, table),
+				size:   uint32(len(raw)),
 				second: row.TS.Unix(), nanos: uint32(row.TS.Nanosecond())}
 		}
 		loc.key = key
@@ -124,6 +125,19 @@ func (b *requestFrameBuilder) publish() *requestFrameIndex {
 		requestEntryCount.Add(-n)
 		requestFrameCount.Add(-1)
 		return nil
+	}
+	// Calculate checksums only after full coverage and admission are known.
+	// Dense frames discard their partial locator set, so checksumming while
+	// collecting keys would do this work without ever using the result.
+	var previousOrdinal uint32
+	var check uint32
+	for n := 0; n < b.count; n++ {
+		loc := &b.entries[n]
+		if n == 0 || loc.ordinal != previousOrdinal {
+			check = crc32.Checksum(b.payload[loc.offset:loc.offset+loc.size], table)
+			previousOrdinal = loc.ordinal
+		}
+		loc.check = check
 	}
 	// Pay for heap backing only when this frame has full coverage and
 	// space in the live locator budget. Dense frames take the scan path.

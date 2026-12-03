@@ -29,7 +29,7 @@
     source = connection;
     // Keep the current searches for Stop while the project shows live rows.
     for (const search of searches) search.remove();
-    connection.addEventListener('ready', () => {
+    connection.addEventListener(prefix ? 'ready' : 'open', () => {
       if (source === connection) status.textContent = 'Live';
     });
     connection.onmessage = event => {

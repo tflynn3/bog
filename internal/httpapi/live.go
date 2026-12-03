@@ -33,8 +33,8 @@ const (
 	liveWriteTimeout = time.Second
 )
 
-// NewLiveHandler streams newly published rows as SSE messages. The ready event
-// acknowledges a successful subscription. Cancel lifetime before HTTP drain.
+// NewLiveHandler streams newly published rows as SSE messages. It flushes a
+// ready marker after subscribing. Cancel lifetime before HTTP drain.
 func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -69,8 +69,9 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		// An empty data field dispatches the standalone browser's ready event.
-		ready := "event: ready\ndata:\n\n"
+		// Standalone clients can use EventSource open. Only committed rows
+		// carry data fields on this stream.
+		ready := "event: ready\n\n"
 		if projectCursorScopeFor(r.Context()).project != "" {
 			// Project tail clients expect a JSON ready payload.
 			ready = "event: ready\ndata: {}\n\n"

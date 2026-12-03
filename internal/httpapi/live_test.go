@@ -62,34 +62,47 @@ func (w *testLiveWriter) Flush() {
 }
 
 func TestLiveHandlerFlushesReadyAndDrainedBatch(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	source := &testLiveSource{make(chan store.Row, 3), make(chan struct{})}
-	stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for _, line := range []string{"first", "second", "third"} {
-		source.rows <- store.Row{TS: stamp, Line: line}
-	}
-	writer := &testLiveWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
-	handler := NewLiveHandler(ctx, func() (LiveSubscription, error) {
-		if writer.flushes != 0 || writer.Body.Len() != 0 {
-			t.Fatal("stream sent bytes before subscription registration")
-		}
-		return source, nil
-	})
-	handler.ServeHTTP(writer, httptest.NewRequestWithContext(ctx, http.MethodGet, "/tail", nil))
-
-	const ready = "event: ready\ndata:\n\n"
-	if writer.ready != ready {
-		t.Fatalf("first flush = %q, want %q", writer.ready, ready)
-	}
-	want := ready +
-		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"first\"}\n\n" +
+	const rows = "data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"first\"}\n\n" +
 		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"second\"}\n\n" +
 		"data: {\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"third\"}\n\n"
-	if got := writer.Body.String(); writer.flushes != 2 || got != want {
-		t.Fatalf("flushes=%d, body=%q", writer.flushes, got)
+	for _, tc := range []struct {
+		name  string
+		scope projectCursorScope
+		ready string
+	}{
+		{name: "standalone", ready: "event: ready\n\n"},
+		{name: "project", scope: projectCursorScope{account: "reader", project: "a"}, ready: "event: ready\ndata: {}\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			source := &testLiveSource{make(chan store.Row, 3), make(chan struct{})}
+			stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			for _, line := range []string{"first", "second", "third"} {
+				source.rows <- store.Row{TS: stamp, Line: line}
+			}
+			writer := &testLiveWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+			handler := NewLiveHandler(ctx, func() (LiveSubscription, error) {
+				if writer.flushes != 0 || writer.Body.Len() != 0 {
+					t.Fatal("stream sent bytes before subscription registration")
+				}
+				return source, nil
+			})
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/tail", nil)
+			if tc.scope.project != "" {
+				req = req.WithContext(context.WithValue(req.Context(), projectCursorScopeKey{}, tc.scope))
+			}
+			handler.ServeHTTP(writer, req)
+
+			if writer.ready != tc.ready {
+				t.Fatalf("first flush = %q, want %q", writer.ready, tc.ready)
+			}
+			if got, want := writer.Body.String(), tc.ready+rows; writer.flushes != 2 || got != want {
+				t.Fatalf("flushes=%d, body=%q, want %q", writer.flushes, got, want)
+			}
+			waitForAdmission(t, source.closed, "drained stream to close")
+		})
 	}
-	waitForAdmission(t, source.closed, "drained stream to close")
 }
 
 func TestAppendLiveRowRoundTrip(t *testing.T) {
@@ -169,8 +182,8 @@ func TestLiveHandlerStream(t *testing.T) {
 		}
 		return line
 	}
-	if a, b, c := read(), read(), read(); a != "event: ready\n" || b != "data:\n" || c != "\n" {
-		t.Fatalf("ready framing: %q %q %q", a, b, c)
+	if a, b := read(), read(); a != "event: ready\n" || b != "\n" {
+		t.Fatalf("ready framing: %q %q", a, b)
 	}
 	// The server's normal write deadline would expire during this idle period.
 	time.Sleep(3 * server.Config.WriteTimeout)
@@ -291,8 +304,10 @@ func TestLiveHandlerStalledWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := bufio.NewReader(resp.Body)
-	if line, err := reader.ReadString('\n'); err != nil || line != "event: ready\n" {
-		t.Fatalf("ready: %q, %v", line, err)
+	for _, want := range []string{"event: ready\n", "\n"} {
+		if line, err := reader.ReadString('\n'); err != nil || line != want {
+			t.Fatalf("ready: got %q, want %q (%v)", line, want, err)
+		}
 	}
 	select {
 	case source.rows <- store.Row{TS: time.Now().UTC(), Line: strings.Repeat("x", 4<<20)}:

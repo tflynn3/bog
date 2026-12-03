@@ -75,27 +75,21 @@ func TestLiveTailCommand(t *testing.T) {
 		}
 		return line
 	}
-	readEvent := func(want string) string {
-		t.Helper()
-		kind, dataLine := "message", read()
-		if named, ok := strings.CutPrefix(dataLine, "event: "); ok {
-			kind, dataLine = strings.TrimSuffix(named, "\n"), read()
+	for _, want := range []string{"event: ready\n", "\n"} {
+		if got := read(); got != want {
+			t.Fatalf("live ready: got %q, want %q", got, want)
 		}
-		data, ok := strings.CutPrefix(strings.TrimSuffix(dataLine, "\n"), "data:")
-		if end := read(); kind != want || !ok || end != "\n" {
-			t.Fatalf("live frame: type %q, data %q, end %q, want type %q", kind, dataLine, end, want)
-		}
-		return strings.TrimPrefix(data, " ")
-	}
-	if data := readEvent("ready"); data != "" {
-		t.Fatalf("standalone ready data = %q", data)
 	}
 	if !readyDeadline.Stop() {
 		t.Fatal("tail readiness exceeded two seconds")
 	}
 	readRow := func() store.Row {
 		t.Helper()
-		data := readEvent("message")
+		line, end := read(), read()
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok || end != "\n" {
+			t.Fatalf("live row framing: %q %q", line, end)
+		}
 		var row store.Row
 		if err := json.Unmarshal([]byte(data), &row); err != nil || row.TS.IsZero() || row.Line == "" {
 			t.Fatalf("invalid live row frame: %q (%v)", data, err)
@@ -207,19 +201,19 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 		})
 	}
 	var arrivals [len(rows)]time.Time
-	var next [writers]int
+	previous := -1
 	for count := range rows {
 		row := readRow()
 		at := time.Now()
 		i := int(row.TS.Sub(rows[0].TS) / time.Millisecond)
-		if i < 0 || i >= len(rows) || row != rows[i] {
-			t.Fatalf("unexpected row during sealing: %+v", row)
+		if i < 0 || i >= len(rows) || row != rows[i] || !arrivals[i].IsZero() {
+			t.Fatalf("unexpected or duplicate row during sealing: %+v", row)
 		}
-		writer := i / batchRows
-		if i%batchRows != next[writer] {
-			t.Fatalf("ingest request %d row %d arrived at position %d", writer, i%batchRows, next[writer])
+		offset := count % batchRows
+		if i%batchRows != offset || (offset != 0 && i != previous+1) {
+			t.Fatalf("row %d followed row %d at stream position %d, want whole batches in publication order", i, previous, count)
 		}
-		next[writer]++
+		previous = i
 		arrivals[i] = at
 		if count == 0 {
 			select {

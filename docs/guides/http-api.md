@@ -42,13 +42,19 @@ These examples use the standalone listener. See [shared mode](shared-mode.md) fo
 
 | Route | Behavior |
 | --- | --- |
-| `GET /tail` | Server-sent events for newly published rows in publication order. A `ready` event confirms subscription; subsequent `data` events contain `ts` and `line`. It is a live stream, not a historical replay. Subscription failure returns 503. |
+| `GET /tail` | Server-sent events for rows committed after subscription, in publication order. Subscription failure returns 503. |
 | `GET /healthz` | Empty 200 response for liveness; other methods return 405. |
 | `GET /ready` | Write readiness, including active filesystem headroom and the latest terminal commit outcome. |
 | `GET /statusz` | Database and follower diagnostics. |
 | `GET /checkpointz` | Checkpoint and WAL status; checkpoint counts do not include all query-visible WAL rows. |
 | `GET /metrics` | Process-local OpenMetrics gauges and search duration histograms. |
 | `GET /` | Embedded browser interface for search, live views, and investigation. |
+
+After subscribing, standalone `/tail` flushes `event: ready` followed by a blank
+line. The marker has no `data` field, so browsers use the EventSource `open`
+event to detect readiness. Each subsequent `data:` field contains one JSON
+object with the committed row's `ts` and exact `line`. Project-prefixed tails
+continue to send a named `ready` event with `data: {}`.
 
 ```sh
 curl -N http://127.0.0.1:8080/tail

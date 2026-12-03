@@ -16,7 +16,7 @@ choose the deployment and maintenance procedures for your installation.
 
 ## Observe and investigate
 
-Use `/healthz` for liveness, `/ready` for write readiness, `/statusz` and
+In standalone mode, use `/healthz` for liveness, `/ready` for write readiness, `/statusz` and
 `/checkpointz` for status, and `/metrics` for OpenMetrics measurements. See
 [monitoring](monitoring.md) for interpretation and shared-mode access. A
 checkpoint's row count does not include every query-visible WAL row.
@@ -38,3 +38,18 @@ complete paginated raw walk and release captures when finished.
 | Rehearse a shared upgrade | [Upgrade to v6](upgrade-v6.md) describes the same-host procedure from v5.4.0. |
 | Upgrade an older installation | [Upgrade to v2](upgrade-v2.md) covers the paused-intake procedure from v1.23.0. |
 | Export or verify | See the [exporter](../../cmd/bog-export/README.md) and [verifier](../../cmd/bog-verify/README.md) command guides. |
+
+## Plan for retained history
+
+Packed checkpoints and archive rollover let searches span retained history
+and newly committed writes while intake continues. Actual disk use and query
+work depend on the data and filters; provision for the WAL, indexes and
+maintenance as well as checkpoint segments. Check the
+[packed checkpoint guide](packed-checkpoints.md) and
+[storage operations](storage-operations.md) before sizing a deployment.
+
+The v8.0.0 release-scale rollover tests exercise raw and OCSF searches during
+publication and after restart. The release commit records that a 50 GB run
+remained unqualified, so do not treat that scale as a verified capacity
+guarantee. Monitor your own workload and treat admission or work-budget
+failures as incomplete searches, not evidence of absent records.

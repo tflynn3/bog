@@ -27,3 +27,23 @@ Build on Linux with Go 1.27: `go build ./cmd/bog`. Run `./bog -h` for command he
 
 
 The `backup`, `verify-backup`, and `restore-backup` subcommands manage backup bundles; `prepare-upgrade` rehearses a shared upgrade. See [backup and restore](../guides/backup-restore.md) and [upgrade to v6](../guides/upgrade-v6.md) for commands and constraints. For the other binaries, see [bog-export](../../cmd/bog-export/README.md) and [bog-verify](../../cmd/bog-verify/README.md).
+
+## Backup and upgrade subcommands
+
+These flags belong after the subcommand, rather than on the server invocation.
+Run `./bog <subcommand> -h` for usage and see the linked guides for the
+required storage and recovery conditions.
+
+| Command | Flags | Purpose |
+| --- | --- | --- |
+| `bog backup` | `-url`, `-name` | Request a live backup from a configured server. |
+| `bog verify-backup` | `-backup` | Verify a backup bundle. |
+| `bog restore-backup` | `-backup`, `-dest`, `-additional-data-dir` | Restore a bundle into destination directories. |
+| `bog prepare-upgrade` | `-backup`, `-work-dir` | Rehearse a shared upgrade in an empty private work directory. |
+
+Build the independent operator tools with `go build ./cmd/bog-export` and
+`go build ./cmd/bog-verify`. Their command-specific flags, exit statuses,
+and examples are in the [exporter](../../cmd/bog-export/README.md) and
+[verifier](../../cmd/bog-verify/README.md) guides. The exporter walks a live
+query snapshot; the verifier reads an immutable backup and can compare it
+with a separately restored server.

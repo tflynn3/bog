@@ -2,7 +2,11 @@
 
 This guide describes standalone routes. For authenticated project routes, see [shared mode](shared-mode.md).
 
-Ingest accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain exactly one string `ts` and one string `line`; timestamps are RFC3339 with an explicit zone and at most nine fractional digits. The whole batch is validated before writing. Invalid or empty batches return 400, oversized batches 413, and capacity or confirmed disk-full failures 503. An uncertain commit terminates the process; a lost response can leave the outcome unknown, and retries can duplicate rows. See [ingest and retries](ingest.md) for concurrent commits and client recovery; the [keyed retry design](../ingest-retries.md) is not yet integrated into production ingest.
+## Ingest
+
+`POST /ingest` accepts up to 4 MiB of UTF-8 NDJSON. Each nonblank object must contain exactly one string `ts` and one string `line`; timestamps are RFC3339 with an explicit zone and at most nine fractional digits. The whole batch is validated before writing. Invalid or empty batches return 400, oversized batches 413, and capacity or confirmed disk-full failures 503. An uncertain commit terminates the process; a lost response can leave the outcome unknown, and retries can duplicate rows. See [ingest and retries](ingest.md) for concurrent commits and client recovery; the [keyed retry design](../ingest-retries.md) is not yet integrated into production ingest.
+
+## Raw and request searches
 
 `GET /query` requires RFC3339 `start` and `end` and accepts a case-sensitive literal `contains` and a `limit` (default 500, 1–1000). The half-open interval is `[start,end)`. Results are NDJSON ordered by timestamp and append order, including duplicates. Add `page=1` to start a snapshot walk and send each `Bog-Next-Cursor` as `cursor` with the same bounds and filter until the header is absent. Cursors are process-local. An invalid or mismatched cursor returns 400, and an expired capture returns 410. A byte-limited ordinary query can be short without a cursor, so use pagination for a complete walk. See the [pagination walkthrough](../examples/pagination/README.md), [response limits](../query-response-limits.md), and [query admission](../query-admission.md).
 
@@ -16,7 +20,9 @@ For a step-by-step walk and retirement request, see [query captures](query-captu
 
 When all capture slots are occupied, new paginated walks and event searches can return 503 `query capacity exhausted`. An ordinary raw query without `page` or `cursor` does not consume a retained capture slot and can still run, subject to concurrent query, scan, response and work limits. Retire unused walks to free capacity; see [query admission](../query-admission.md).
 
-`/events` requires `start`, `end`, and `class_uid`; its optional `limit` has the same range. Filters are exact and case-sensitive, and all supplied filters must match.
+## OCSF events
+
+`GET /events` requires `start`, `end`, and `class_uid`; its optional `limit` has the same range. Filters are exact and case-sensitive, and all supplied filters must match.
 
 | `class_uid` | Supported input | Optional filters |
 | --- | --- | --- |
@@ -31,7 +37,7 @@ curl 'http://127.0.0.1:8080/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:
 
 All classes also accept `src_endpoint.ip`, a single bare IPv4 or IPv6 address compared in canonical form. `status_id` is 1 for success and 2 for failure. Event rows include the original line and mapped `event` object. URL-encode filter values; HTTP paths preserve percent escapes and omit the query string. Event search returns a single response without a cursor and shares query admission and work limits. All ingested lines remain available to raw search, including lines that do not map to an event. Use `-ocsf-mappings` to project local formats into these same classes; rules also apply to retained history after restart. See the [OCSF event guide](ocsf-events.md) and [local mapping guide](ocsf-mappings.md) for formats and examples. If the first matching row cannot fit the response limit, search returns 422; exhausted query work returns 503.
 
-Scrape `curl http://127.0.0.1:8080/metrics` for current gauges and search duration histograms. See the [monitoring guide](monitoring.md) for metric names, labels, and missing measurements.
+Scrape with `curl http://127.0.0.1:8080/metrics` for current gauges and search duration histograms. See the [monitoring guide](monitoring.md) for metric names, labels, and missing measurements.
 
 
 For inferred recurring log shapes and typed field filters, use `GET /patterns` and `GET /patterns/rows`. See [pattern search](pattern-search.md) for requests, result coverage, and limits.

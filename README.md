@@ -9,7 +9,7 @@ Bog is a Linux log database with an HTTP API and embedded browser UI. It stores 
 - Ingest NDJSON or follow application files and the Linux journal. A successful ingest acknowledges a whole durable batch; a lost response leaves its outcome unknown.
 - Search raw literals, exact service and request IDs, inferred patterns and fields, or supported OCSF events across committed WAL and retained checkpoints.
 - Investigate entries and context on a timeline, including new and rising patterns across shared projects.
-- Preserve raw lines in packed checkpoints; optional event projections and indexes can be rebuilt from authoritative data.
+- Preserve raw lines in packed checkpoints; optional event projections and indexes can be rebuilt from authoritative data. Retained searches cover archived history and the committed write-ahead log.
 - Operate with readiness and status endpoints, backups, export, and verification tools.
 
 ## Quickstart
@@ -51,7 +51,7 @@ A `204` acknowledges the batch after durable commit. Query bounds include `start
 | `-ocsf` | `true` | Enable standalone OCSF projection |
 | `-ocsf-mappings` | empty | Load local projection rules |
 
-See the [full flag and subcommand reference](docs/reference/cli.md) for defaults and constraints.
+Build the operator commands with `go build ./cmd/bog-export` and `go build ./cmd/bog-verify`. See the [full flag and subcommand reference](docs/reference/cli.md) for defaults and constraints.
 
 ## HTTP & OCSF Query API
 
@@ -65,7 +65,7 @@ See the [full flag and subcommand reference](docs/reference/cli.md) for defaults
 | `GET /tail` | Stream newly committed rows |
 | `GET /healthz`, `/ready`, `/statusz`, `/checkpointz`, `/metrics` | Check liveness, readiness and operational status |
 
-The [HTTP API guide](docs/guides/http-api.md) explains validation, pagination, event filters, and response codes. Shared project routes and monitoring differ; see [shared mode](docs/guides/shared-mode.md). A successful empty search describes only its requested range and snapshot; an error is not a miss.
+The [HTTP API guide](docs/guides/http-api.md) explains validation, pagination, event filters, and response codes. The table describes standalone routes; shared project routes and monitoring differ. See [shared mode](docs/guides/shared-mode.md). A successful empty search describes only its requested range and snapshot; an error is not a miss.
 
 ## Browser UI
 

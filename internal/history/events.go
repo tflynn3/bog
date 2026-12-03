@@ -505,7 +505,8 @@ func (c *Catalog) EventCandidateScanBytes(start, end time.Time, keepRuns bool) u
 func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end time.Time, keepRuns bool) uint64 {
 	// Shared posting and locator decoders, page offsets and states, and
 	// a raw codec with space for reloaded dictionaries and templates.
-	n := uint64(2*projectionDecodeScratchBytes + checkpoint.PackedScratchBytes + (512 << 10))
+	n := uint64(2*projectionDecodeScratchBytes + checkpoint.PackedScratchBytes + (512 << 10) +
+		2*projectionDirectoryWindowPages*projectedPageEntryBytes)
 	if g == nil || !start.Before(end) {
 		return n
 	}
@@ -629,6 +630,10 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 					if r.count != 0 {
 						postings.scanRange = true
 						postings.restrictToRange(&run, r)
+						run.SeekKey = postings.classSeek(r)
+						run.Load = func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+							return scratch.raw.loadRange(source, p, work)
+						}
 					}
 				}
 				// Dense indexes always have inline posting keys. Explicit-key

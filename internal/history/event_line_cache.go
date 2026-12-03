@@ -31,15 +31,38 @@ func (r *eventLineReader) release() {
 	}
 }
 
-func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (row store.Row, err error) {
+func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+	return r.loadLine(s, p, work, false)
+}
+
+func (r *eventLineReader) loadRange(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+	return r.loadLine(s, p, work, true)
+}
+
+func (r *eventLineReader) loadLine(s eventSegmentSource, p ingest.Posting, work *store.QueryWork, sequential bool) (store.Row, error) {
 	if r.scratch == nil {
 		scratch := checkpoint.NewIndexedBlockScratch(work)
 		r.scratch = &scratch
 	}
 	r.scratch.Work = work
 	offset, skip := r.cursor.Position().Coordinates()
-	reuse := r.reusable && r.digest == s.seg.digest && offset == p.Offset && skip <= p.Aux
+	reuse := r.reusable && r.digest == s.seg.digest
 	r.reusable = false
+	if sequential && reuse && offset < p.Offset && skip > 0 && p.Aux <= 1 &&
+		r.source.seg == s.seg && r.source.dir == s.dir {
+		// A class scan can skip the last row of a restart. Try one
+		// advance to keep the loaded dictionary and column buffers
+		// when the next match is immediately across that boundary.
+		if err := work.Charge(1); err != nil {
+			return store.Row{}, err
+		}
+		if _, err := r.cursor.Next(r.scratch); err != nil {
+			r.source.page = r.source.page[:0]
+			return store.Row{}, err
+		}
+		offset, skip = r.cursor.Position().Coordinates()
+	}
+	reuse = reuse && offset == p.Offset && skip <= p.Aux
 	if reuse {
 		if err := work.Charge(uint64(p.Aux - skip)); err != nil {
 			return store.Row{}, err
@@ -57,16 +80,22 @@ func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *sto
 		}
 		for ; skip < p.Aux; skip++ {
 			if _, err := r.cursor.Next(r.scratch); err != nil {
+				r.source.page = r.source.page[:0]
 				return store.Row{}, err
 			}
 		}
 	} else {
-		r.source = segmentSource{seg: s.seg, dir: s.dir, page: r.source.page[:0]}
+		if r.source.seg != s.seg || r.source.dir != s.dir {
+			r.source = segmentSource{seg: s.seg, dir: s.dir, page: r.source.page[:0]}
+		}
 		r.block, r.digest = s.seg.block, s.seg.digest
 		r.cursor = r.block.Cursor(&r.source, r.block.PositionAt(p.Offset, p.Aux))
 	}
-	row, err = readEventLine(s.seg.name, &r.cursor, p, work, r.scratch, r.line[:])
+	row, err := readEventLine(s.seg.name, &r.cursor, p, work, r.scratch, r.line[:])
 	r.reusable = err == nil && s.seg.block.Info.DictionaryRows != 0
+	if err != nil {
+		r.source.page = r.source.page[:0]
+	}
 	return row, err
 }
 

@@ -1,6 +1,7 @@
 package history
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,138 @@ import (
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+func TestClassPostingSeekAcrossPageBoundaries(t *testing.T) {
+	reader, rows := classPostingFixture(t)
+	for _, window := range []struct {
+		name       string
+		start, end int
+		second     bool
+	}{
+		{name: "segment start", start: 0, end: 6},
+		{name: "tied projection boundary", start: 170, end: 174},
+		{name: "interior posting pages", start: 512, end: 700},
+		{name: "last partial posting page", start: 1310, end: 1350},
+		{name: "after last class posting", start: 1340, end: 1360},
+		{name: "second class", start: 512, end: 700, second: true},
+	} {
+		t.Run(window.name, func(t *testing.T) {
+			t.Parallel()
+			class := ingest.Authentication
+			if window.second {
+				class = ingest.ProcessActivity
+			}
+			filter := ingest.EventFilter{ClassUID: class}
+			start, end := classPostingTime(window.start), classPostingTime(window.end)
+			var want []store.Row
+			for _, entry := range rows {
+				row := entry.Row
+				if row.TS.Before(start) || !row.TS.Before(end) {
+					continue
+				}
+				if e, ok := ingest.ProjectEvent(row.Line); ok && filter.Matches(e.Event) {
+					want = append(want, row)
+				}
+			}
+			var scratch EventCandidateScratch
+			defer scratch.Close()
+			ctx := t.Context()
+			work := store.NewQueryWork(ctx, 8<<20)
+			var got []store.Row
+			requireOK(t, readClassPostings(ctx, reader, start, end, filter, work, &scratch, func(row store.Row, event ingest.OCSFEvent) {
+				e, ok := ingest.ProjectEvent(row.Line)
+				if !ok || event != e {
+					t.Fatalf("projection = %+v for %q, want %+v", event, row.Line, e)
+				}
+				got = append(got, row)
+			}))
+			if !slices.Equal(got, want) {
+				t.Fatalf("read %d ordered rows, want %d", len(got), len(want))
+			}
+			if scratch.postDirectory.index == nil || scratch.locatorDirectory.index == nil {
+				t.Fatal("fixture did not use the on-disk projection directory")
+			}
+		})
+	}
+}
+
+func BenchmarkClassPostingWindow(b *testing.B) {
+	reader, _ := classPostingFixture(b)
+	ctx := b.Context()
+	var scratch EventCandidateScratch
+	defer scratch.Close()
+	filter := ingest.EventFilter{ClassUID: ingest.Authentication}
+	start, end := classPostingTime(512), classPostingTime(845)
+	b.ReportAllocs()
+	for b.Loop() {
+		scratch.postIndex, scratch.locatorIndex = nil, nil
+		scratch.postDirectory.index, scratch.locatorDirectory.index = nil, nil
+		scratch.raw.release()
+		work := store.NewQueryWork(ctx, 8<<20)
+		n := 0
+		requireOK(b, readClassPostings(ctx, reader, start, end, filter, work, &scratch, func(store.Row, ingest.OCSFEvent) { n++ }))
+		if n != 500 {
+			b.Fatalf("got %d matches, want 500", n)
+		}
+	}
+}
+
+func classPostingTime(ms int) time.Time {
+	return epoch.Add(time.Duration(ms) * time.Millisecond)
+}
+
+func classPostingFixture(t testing.TB) (*Reader, []checkpoint.BlockRow) {
+	t.Helper()
+	rows := make([]checkpoint.BlockRow, 4200)
+	for i := range rows {
+		line := fmt.Sprintf(`type=USER_CMD msg=audit(9.1:%d): auid=42 cmd="id %d" addr=2001:0DB8::7 res=success`, i, i)
+		if i < 4000 && i%2 == 0 {
+			line = fmt.Sprintf("Jan  2 00:00:01 edge sshd[%d]: Accepted password for u%d from 2001:0DB8::8 port 22 ssh2", i, i)
+		}
+		rows[i] = row(classPostingTime(i/3), uint64(i), line)
+	}
+	dir, _ := segmentFixture(t, [][]checkpoint.BlockRow{rows})
+	catalog := NewEventCatalog(nil)
+	t.Cleanup(func() { requireOK(t, catalog.Close()) })
+	_, err := catalog.Replace(t.Context(), dir)
+	requireOK(t, err)
+	reader, err := catalog.AcquireCurrent()
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, reader.Close()) })
+	s := &reader.gen.segments[0]
+	if !s.events.projection.dense {
+		t.Fatal("expected dense postings")
+	}
+	requireOK(t, s.events.projection.persistDirectory(t.Context(), s, nil))
+	return reader, rows
+}
+
+func readClassPostings(ctx context.Context, reader *Reader, start, end time.Time, filter ingest.EventFilter,
+	work *store.QueryWork, scratch *EventCandidateScratch, visit func(store.Row, ingest.OCSFEvent),
+) error {
+	key := filter.IndexKey()
+	return reader.EventQueryRuns(ctx, start, end, key, filter, work, scratch, func(run ingest.EventRun) error {
+		cursor, err := run.Candidates(ctx, key, start, end, work)
+		if err != nil {
+			return err
+		}
+		for {
+			p, ok, err := cursor.Next()
+			if err != nil || !ok {
+				return err
+			}
+			event, err := run.Project(p, work)
+			if err != nil {
+				return err
+			}
+			row, err := run.Load(p, work)
+			if err != nil {
+				return err
+			}
+			visit(row, event)
+		}
+	})
+}
 
 func TestSelectiveProjectionReusesLocatorPrefix(t *testing.T) {
 	for _, tc := range []struct {

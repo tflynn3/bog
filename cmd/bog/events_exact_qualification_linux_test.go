@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -30,12 +29,17 @@ func TestExactEventHTTPQualification(t *testing.T) {
 		t.Skip("set BOG_EXACT_EVENT_BASELINE to the binary from 814789a1d1513ef059edf9dfbd12417124a1ed8c")
 	}
 	t.Setenv("BOG_CAPACITY_CONTROL", "")
-	build, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
-	candidate := buildPackedBog(t, build, "../..")
-	cancel()
+	candidate := os.Getenv("BOG_EXACT_EVENT_CANDIDATE")
+	if candidate == "" {
+		build, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		candidate = buildPackedBog(t, build, "../..")
+		cancel()
+	}
 
+	t.Log("v8.0")
 	old := qualifyExactEventHTTP(t, baseline)
+	t.Log("candidate")
 	got := qualifyExactEventHTTP(t, candidate)
 	for _, name := range slices.Sorted(maps.Keys(old.samples)) {
 		previous, current := eventP95(old.samples[name]), eventP95(got.samples[name])
@@ -73,6 +77,10 @@ type exactEventRun struct {
 	sidecars int64
 }
 
+type exactEventTiming struct {
+	start, end time.Time
+}
+
 func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 	t.Helper()
 	addr, client := startupTestAddress(t)
@@ -93,11 +101,13 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 	cancelBoot()
 
 	rows := exactEventRows(0, 80_200)
-	post := func(rows []store.Row) error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.base+"/ingest", bytes.NewReader(encodePackedJourneyBatch(rows)))
+	post := func(rows []store.Row, timing *exactEventTiming) error {
+		input := encodePackedJourneyBatch(rows)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.base+"/ingest", bytes.NewReader(input))
 		if err != nil {
 			return err
 		}
+		timing.start = time.Now()
 		resp, err := writer.http.Do(req)
 		if err != nil {
 			return err
@@ -109,15 +119,21 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 		if resp.StatusCode != http.StatusNoContent {
 			return fmt.Errorf("ingest at %s: %s %q", rows[0].TS, resp.Status, body)
 		}
+		timing.end = time.Now()
 		return nil
 	}
 	var run exactEventRun
-	run.samples = make(map[string][]time.Duration, 9)
-	seedStart := time.Now()
+	run.samples = make(map[string][]time.Duration, 19)
+	var seedStart, seedEnd time.Time
 	for batch := range slices.Chunk(rows[:80_000], 1000) {
-		requireCheckpointOK(t, post(batch))
+		var timing exactEventTiming
+		requireCheckpointOK(t, post(batch, &timing))
+		if seedStart.IsZero() {
+			seedStart = timing.start
+		}
+		seedEnd = timing.end
 	}
-	run.seed = time.Since(seedStart)
+	run.seed = seedEnd.Sub(seedStart)
 	checkpoint, cancelCheckpoint := context.WithDeadline(ctx, seedStart.Add(20*time.Second))
 	defer cancelCheckpoint()
 	waitPackedCondition(t, checkpoint, func() bool {
@@ -128,7 +144,7 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 	})
 	cancelCheckpoint()
 	run.sidecars = exactEventAllocatedSidecars(t, dir)
-	requireCheckpointOK(t, post(rows[80_000:]))
+	requireCheckpointOK(t, post(rows[80_000:], new(exactEventTiming)))
 
 	stop := make(chan struct{})
 	stopWriter := sync.OnceFunc(func() { close(stop) })
@@ -137,16 +153,18 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 		stopWriter()
 		writerGroup.Wait()
 	}()
-	var acks atomic.Int64
+	var writes []exactEventTiming
 	var writerErr error
+	readStart := time.Now()
 	writerGroup.Go(func() {
 		tick := time.NewTicker(10 * time.Millisecond)
 		defer tick.Stop()
 		for i := 81_000; ; i += 16 {
-			if writerErr = post(exactEventRows(i, 16)); writerErr != nil {
+			var timing exactEventTiming
+			if writerErr = post(exactEventRows(i, 16), &timing); writerErr != nil {
 				return
 			}
-			acks.Add(1)
+			writes = append(writes, timing)
 			select {
 			case <-stop:
 				return
@@ -155,12 +173,15 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 		}
 	})
 
-	get := func(params url.Values, group string) []byte {
+	var firstRead time.Time
+	get := func(params url.Values) ([]byte, exactEventTiming) {
 		path := "/events?" + params.Encode()
 		before := time.Now()
+		if firstRead.IsZero() {
+			firstRead = before
+		}
 		_, body := client.expectResponseContext(t, ctx, http.MethodGet, path, "", http.StatusOK)
-		run.samples[group] = append(run.samples[group], time.Since(before))
-		return body
+		return body, exactEventTiming{before, time.Now()}
 	}
 	params := func(start, end, limit int) url.Values {
 		stamp := func(ms int) string {
@@ -177,20 +198,27 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 			}
 			q.Set("class_uid", class)
 			q.Set(field, value+strconv.Itoa(k))
-			group := fmt.Sprintf("%d %s", sweep, class)
-			body := get(q, group+" hit")
+			add := func(outcome string, timing exactEventTiming) {
+				d := timing.end.Sub(timing.start)
+				for _, group := range []string{
+					fmt.Sprintf("%d all", sweep), fmt.Sprintf("%d %s", sweep, class),
+					fmt.Sprintf("%d %s", sweep, outcome), fmt.Sprintf("%d %s %s", sweep, class, outcome),
+				} {
+					run.samples[group] = append(run.samples[group], d)
+				}
+			}
+			body, timing := get(q)
+			add("hit", timing)
 			checkExactEventResponse(t, body, []store.Row{rows[k], rows[k+80_000]}, k)
 			q.Set(field, value+"-1")
-			if body := get(q, group+" miss"); len(body) != 0 {
+			body, timing = get(q)
+			add("miss", timing)
+			if len(body) != 0 {
 				t.Fatalf("exact miss returned %q", body)
 			}
 		}
 	}
-	overlapping := acks.Load()
-	if overlapping == 0 {
-		t.Fatal("no durable write completed during exact searches")
-	}
-
+	var windows [20]exactEventTiming
 	for i := range 20 {
 		q := params(i*1000, (i+1)*1000, 500)
 		q.Set("class_uid", "3002")
@@ -198,11 +226,28 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 		for j := i * 1000; j < (i+1)*1000; j += 2 {
 			want = append(want, rows[j])
 		}
-		checkExactEventResponse(t, get(q, "bulk"), want, i*1000)
+		body, timing := get(q)
+		windows[i] = timing
+		run.samples["bulk"] = append(run.samples["bulk"], timing.end.Sub(timing.start))
+		checkExactEventResponse(t, body, want, i*1000)
 	}
 	stopWriter()
 	writerGroup.Wait()
 	requireCheckpointOK(t, writerErr)
+	duringReads := 0
+	for _, timing := range writes {
+		if !timing.end.Before(firstRead) && timing.end.Before(windows[len(windows)-1].end) {
+			duringReads++
+		}
+		t.Logf("writer request +%v, durable ACK +%v", timing.start.Sub(readStart), timing.end.Sub(readStart))
+	}
+	for i, timing := range windows {
+		t.Logf("bulk window %02d request +%v, body EOF +%v (%v)", i, timing.start.Sub(readStart),
+			timing.end.Sub(readStart), timing.end.Sub(timing.start))
+	}
+	if duringReads == 0 {
+		t.Fatal("no durable write completed during event searches")
+	}
 	if err := child.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
 		t.Fatalf("shutdown: %v: %s", err, child.logs.String())
 	}
@@ -214,7 +259,7 @@ func exactEventRows(first, n int) []store.Row {
 	for i := range rows {
 		k := (first + i) % 80_000
 		h := 1 + k%65535
-		line := fmt.Sprintf("Jan 2 00:00:01 edge sshd[%d]: Accepted password for u%d from 2001:0DB8::%x port 4242 ssh2", k, k, h)
+		line := fmt.Sprintf("Jan  2 00:00:01 edge sshd[%d]: Accepted password for u%d from 2001:0DB8::%x port 4242 ssh2", k, k, h)
 		if k%2 != 0 {
 			line = fmt.Sprintf(`type=USER_CMD msg=audit(1767312000:%d): auid=1001 cmd="echo job%d" addr=2001:0DB8::%x res=success`, k, k, h)
 		}

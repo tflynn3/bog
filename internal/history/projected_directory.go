@@ -203,6 +203,10 @@ func (p *projectedIndex) pageAt(index int, postings bool, work *store.QueryWork)
 	if err := p.directoryRead(b[:], int64(projectionDirectoryHeader+index*len(b)), work); err != nil {
 		return projectedPage{}, err
 	}
+	return decodeProjectedPage(b[:]), nil
+}
+
+func decodeProjectedPage(b []byte) projectedPage {
 	order := projectionDirectoryOrder
 	encoded := order.Uint32(b[8:12])
 	return projectedPage{
@@ -213,18 +217,23 @@ func (p *projectedIndex) pageAt(index int, postings bool, work *store.QueryWork)
 		firstKey: order.Uint64(b[40:48]), lastPosting: projectedPosting{
 			key: order.Uint64(b[48:56]), row: int(order.Uint32(b[36:40])),
 		},
-	}, nil
+	}
 }
 
 func (p *projectedIndex) findPage(postings bool, work *store.QueryWork, before func(projectedPage) bool) (int, error) {
-	hi := p.pageCount(postings)
+	return findProjectedPage(p.pageCount(postings), postings, work, p.pageAt, before)
+}
+
+func findProjectedPage(hi int, postings bool, work *store.QueryWork,
+	read func(int, bool, *store.QueryWork) (projectedPage, error), before func(projectedPage) bool,
+) (int, error) {
 	if err := work.Charge(uint64(bits.Len(uint(hi)))); err != nil {
 		return 0, err
 	}
 	lo := 0
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		page, err := p.pageAt(mid, postings, work)
+		page, err := read(mid, postings, work)
 		if err != nil {
 			return 0, err
 		}
@@ -235,6 +244,39 @@ func (p *projectedIndex) findPage(postings bool, work *store.QueryWork, before f
 		}
 	}
 	return lo, nil
+}
+
+// Read nearby directory entries together on a bounded class scan. Keep
+// separate windows for projection and posting pages, which are interleaved
+// by the scan but stored in disjoint regions of the directory.
+const projectionDirectoryWindowPages = 32
+
+type projectionDirectoryWindow struct {
+	index        *projectedIndex
+	first, count int
+	data         [projectionDirectoryWindowPages * projectedPageEntryBytes]byte
+}
+
+func (w *projectionDirectoryWindow) pageAt(p *projectedIndex, at int, postings bool, work *store.QueryWork) (projectedPage, error) {
+	if w.index != p || at < w.first || at >= w.first+w.count {
+		w.index = nil
+		first := at / projectionDirectoryWindowPages * projectionDirectoryWindowPages
+		count := min(projectionDirectoryWindowPages, p.pageCount(postings)-first)
+		n := count * projectedPageEntryBytes
+		if err := work.Charge(uint64(n+15) / 16); err != nil {
+			return projectedPage{}, err
+		}
+		base := first
+		if postings {
+			base += p.directory.pages
+		}
+		if err := p.directoryRead(w.data[:n], int64(projectionDirectoryHeader+base*projectedPageEntryBytes), work); err != nil {
+			return projectedPage{}, err
+		}
+		w.index, w.first, w.count = p, first, count
+	}
+	i := (at - w.first) * projectedPageEntryBytes
+	return decodeProjectedPage(w.data[i : i+projectedPageEntryBytes]), nil
 }
 
 func (p *projectedIndex) textCount() int {

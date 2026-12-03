@@ -20,13 +20,14 @@ const (
 // queryResponse buffers complete records until the status and cursor can be
 // committed. Each record's allocation is exact and never copies earlier rows.
 type queryResponse struct {
-	reserved queryReservation
-	rows     [][]byte
-	size     int
-	maxBytes int
-	stamp    [35]byte
-	scratch  bytes.Buffer
-	encoder  jsontext.Encoder
+	reserved   queryReservation
+	rows       [][]byte
+	size       int
+	maxBytes   int
+	stamp      [35]byte
+	scratch    bytes.Buffer
+	encoder    jsontext.Encoder
+	eventChunk []byte // Temporary assembly space charged to the event scan.
 }
 
 // The byte budget measures encoded record backing arrays. Each query slot
@@ -41,6 +42,7 @@ func (a *API) newQueryResponse() queryResponse {
 
 func (b *queryResponse) release() {
 	b.rows = nil
+	b.eventChunk = nil
 	b.reserved.release()
 }
 

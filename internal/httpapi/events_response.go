@@ -7,6 +7,19 @@ import (
 	"bog/internal/store"
 )
 
+const eventResponseChunkBytes = 16 << 10
+
+// Keep an exact-size backing array for delivery, covered by the per-record
+// reservations already taken during encoding.
+func (b *queryResponse) flushEventChunk() {
+	if len(b.eventChunk) != 0 {
+		body := make([]byte, len(b.eventChunk))
+		copy(body, b.eventChunk)
+		b.rows = append(b.rows, body)
+		b.eventChunk = b.eventChunk[:0]
+	}
+}
+
 type eventPart struct {
 	text   string
 	escape bool
@@ -109,7 +122,16 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 	if err := b.reserved.grow(uint64(size)); err != nil {
 		return err
 	}
-	record := make([]byte, 0, size)
+	if size > cap(b.eventChunk)-len(b.eventChunk) {
+		b.flushEventChunk()
+	}
+	inChunk := size <= cap(b.eventChunk)
+	var record []byte
+	if inChunk {
+		record = b.eventChunk[len(b.eventChunk):]
+	} else {
+		record = make([]byte, 0, size)
+	}
 	record = append(record, queryRecordPrefix...)
 	record = append(record, stamp...)
 	for _, part := range parts {
@@ -140,7 +162,11 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 		}
 		record = append(record, '"')
 	}
-	b.rows = append(b.rows, record)
+	if inChunk {
+		b.eventChunk = b.eventChunk[:len(b.eventChunk)+len(record)]
+	} else {
+		b.rows = append(b.rows, record)
+	}
 	b.size += size
 	return nil
 }

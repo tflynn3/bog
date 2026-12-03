@@ -342,6 +342,62 @@ func TestEventResponseStringEncodingAndLimits(t *testing.T) {
 	}
 }
 
+func TestBulkEventResponseCoalescesCompleteRecords(t *testing.T) {
+	row := EventRow{
+		Raw: store.Row{TS: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)},
+		Event: ingest.OCSFEvent{Event: ingest.Event{
+			ClassUID: ingest.Authentication, User: "a&雪", Status: ingest.Success,
+		}},
+	}
+	lines := []string{
+		strings.Repeat("a", eventResponseChunkBytes/2),
+		"small\t<row>",
+		strings.Repeat("b", eventResponseChunkBytes/2),
+		strings.Repeat("c", eventResponseChunkBytes+1),
+		"last\nrow",
+		"last\nrow",
+	}
+	const maxBytes = 4 * eventResponseChunkBytes
+	direct := queryResponse{maxBytes: maxBytes}
+	for _, line := range lines {
+		row.Raw.Line = line
+		if err := direct.appendEvent(row, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	budget := queryByteBudget{limit: uint64(direct.size), err: ErrQueryResponseCapacityExhausted}
+	bulk := queryResponse{
+		maxBytes:   direct.size,
+		reserved:   queryReservation{budget: &budget},
+		eventChunk: make([]byte, 0, eventResponseChunkBytes),
+	}
+	defer bulk.release()
+	for _, line := range lines {
+		row.Raw.Line = line
+		if err := bulk.appendEvent(row, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bulk.appendEvent(row, nil); !errors.Is(err, errEventResponseFull) {
+		t.Fatalf("append at exact response cap = %v", err)
+	}
+	bulk.flushEventChunk()
+	if want := 4; len(bulk.rows) != want {
+		t.Fatalf("got %d delivery buffers, want %d", len(bulk.rows), want)
+	}
+	for _, buf := range bulk.rows {
+		if cap(buf) != len(buf) || buf[len(buf)-1] != '\n' {
+			t.Fatal("delivery buffer must hold complete records in exact-size backing")
+		}
+	}
+	want, got := httptest.NewRecorder(), httptest.NewRecorder()
+	if !direct.write(want, "") || !bulk.write(got, "") ||
+		got.Header().Get("Content-Length") != want.Header().Get("Content-Length") ||
+		got.Body.String() != want.Body.String() || budget.used != uint64(want.Body.Len()) {
+		t.Fatalf("coalesced response size %d, reserved %d, want %d exact bytes", got.Body.Len(), budget.used, want.Body.Len())
+	}
+}
+
 func TestEventResponseReleasesCaptureAfterInterruptedDelivery(t *testing.T) {
 	for _, writeErr := range []error{io.ErrClosedPipe, nil} {
 		name := "short write"

@@ -63,6 +63,8 @@ func decodeProjectionPostings(in *projectInput, dst []projectedPosting, rows int
 type EventCandidateScratch struct {
 	postIndex, locatorIndex *projectedIndex
 	postPage, locatorPage   projectedPage
+	postDirectory           projectionDirectoryWindow
+	locatorDirectory        projectionDirectoryWindow
 	locatorStat             os.FileInfo
 	posts, locators         projectionCodec
 	rangeStat               os.FileInfo
@@ -101,6 +103,7 @@ func (s *EventCandidateScratch) Release() {
 	// Cached locator data has no reference to the view or its mapping.
 	// The next scan rechecks the sidecar before reusing it.
 	s.postIndex, s.locatorIndex = nil, nil
+	s.postDirectory.index, s.locatorDirectory.index = nil, nil
 	s.resolved = resolvedEventProjection{}
 	s.raw.release()
 	select {
@@ -297,12 +300,82 @@ func (p projectedPostings) reference(at int, target uint64, keyed bool) (project
 }
 
 func (p projectedPostings) firstRowAt(start time.Time, work *store.QueryWork) (int, error) {
-	i, err := p.index.findPage(false, work, func(page projectedPage) bool { return page.lastTime.Before(start) })
+	i, err := p.findLocatorPage(work, func(page projectedPage) bool { return page.lastTime.Before(start) })
 	if err != nil || i == p.index.pageCount(false) {
 		return p.index.rows, err
 	}
-	page, err := p.index.pageAt(i, false, work)
+	page, err := p.pageAt(i, false, work)
 	return page.first, err
+}
+
+func (p projectedPostings) pageAt(at int, postings bool, work *store.QueryWork) (projectedPage, error) {
+	if p.scanRange && p.index.directory != nil {
+		window := &p.scratch.locatorDirectory
+		if postings {
+			window = &p.scratch.postDirectory
+		}
+		return window.pageAt(p.index, at, postings, work)
+	}
+	return p.index.pageAt(at, postings, work)
+}
+
+func (p projectedPostings) findLocatorPage(work *store.QueryWork, before func(projectedPage) bool) (int, error) {
+	return findProjectedPage(p.index.pageCount(false), false, work, p.pageAt, before)
+}
+
+// classSeek uses the verified posting range and the last projection ID
+// of each full posting page. A seek decodes references from at most the
+// final page instead of opening and inflating a page at each midpoint.
+func (p projectedPostings) classSeek(r projectedKeyRange) func(uint64, time.Time, *store.QueryWork) (int, error) {
+	return func(_ uint64, start time.Time, work *store.QueryWork) (int, error) {
+		if !start.After(p.segment.lo) || r.count <= eventTimeCandidates {
+			return 0, nil
+		}
+		row, err := p.firstRowAt(start, work)
+		if err != nil || row == p.index.rows {
+			return r.count, err
+		}
+		end := r.first + r.count
+		lo, hi := r.first/postingPageRows, (end-1)/postingPageRows
+		if err := work.Charge(uint64(bits.Len(uint(hi - lo)))); err != nil {
+			return 0, err
+		}
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			page, err := p.pageAt(mid, true, work)
+			if err != nil {
+				return 0, err
+			}
+			// mid is strictly before the last page. Its final posting
+			// lies within the class range, even if its first does not.
+			if page.lastPosting.row < row {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		page, err := p.postingPageAt(lo * postingPageRows)
+		if err != nil {
+			return 0, err
+		}
+		first, last := max(r.first, page.first), min(end, page.first+page.count)
+		if err := work.Charge(uint64(bits.Len(uint(last - first)))); err != nil {
+			return 0, err
+		}
+		for first < last {
+			mid := first + (last-first)/2
+			ref, err := p.postingReference(page, mid)
+			if err != nil {
+				return 0, err
+			}
+			if ref.row < row {
+				first = mid + 1
+			} else {
+				last = mid
+			}
+		}
+		return first - r.first, nil
+	}
 }
 
 func (p projectedPostings) referenceAt(at int) (densePostingRef, error) {
@@ -318,7 +391,7 @@ func (p projectedPostings) postingPageAt(at int) (projectedPage, error) {
 	if s.postIndex == p.index && at >= s.postPage.first && at < s.postPage.first+s.postPage.count {
 		return s.postPage, nil
 	}
-	return p.index.pageAt(at/postingPageRows, true, p.work)
+	return p.pageAt(at/postingPageRows, true, p.work)
 }
 
 func (p projectedPostings) postingReference(page projectedPage, at int) (densePostingRef, error) {
@@ -453,14 +526,14 @@ func (p projectedPostings) row(row int, skipText, keyText bool) (projectedRow, e
 }
 
 func (p projectedPostings) loadLocators(row int) error {
-	i, err := p.index.findPage(false, p.work, func(page projectedPage) bool { return page.first+page.count <= row })
+	i, err := p.findLocatorPage(p.work, func(page projectedPage) bool { return page.first+page.count <= row })
 	if err != nil {
 		return err
 	}
 	if i == p.index.pageCount(false) {
 		return corrupt(p.index.name, "invalid projection reference")
 	}
-	page, err := p.index.pageAt(i, false, p.work)
+	page, err := p.pageAt(i, false, p.work)
 	if err != nil {
 		return err
 	}

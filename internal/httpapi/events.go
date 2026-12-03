@@ -190,6 +190,13 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 
 	response := a.newQueryResponse()
 	defer response.release()
+	if req.Limit >= 128 && response.maxBytes >= eventResponseChunkBytes {
+		// Use the scan budget for temporary coalescing. A busy scan
+		// budget can still use the ordinary per-record encoder.
+		if err := admission.scan.grow(eventResponseChunkBytes); err == nil {
+			response.eventChunk = make([]byte, 0, eventResponseChunkBytes)
+		}
+	}
 	visited := 0
 	err = capture.Scan(ctx, req, work, func(row EventRow) error {
 		defer trace.StartRegion(ctx, "events response preparation").End()
@@ -199,10 +206,14 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, source EventSource)
 		}
 		return response.appendEvent(row, work)
 	})
-	admission.scan.release()
 	if err == nil || errors.Is(err, errEventResponseFull) {
 		err = response.reserveDelivery(work)
+		if err == nil {
+			response.flushEventChunk()
+		}
 	}
+	response.eventChunk = nil
+	admission.scan.release()
 	if err != nil {
 		writeQueryError(w, err)
 		return

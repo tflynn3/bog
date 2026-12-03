@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"bog/internal/store"
 )
@@ -193,6 +194,83 @@ func TestStandaloneIngestReleasesReservations(t *testing.T) {
 			}
 			if bytesRead > store.MaxBatch+1 || tc.length > store.MaxBatch && bytesRead != 0 {
 				t.Fatalf("read %d bytes for Content-Length %d", bytesRead, tc.length)
+			}
+		})
+	}
+}
+
+func TestResourceConstructorAdmits32WritersAndBoundsSlots(t *testing.T) {
+	entered := make(chan struct{}, 32)
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	appender := admissionAppender(func(_ context.Context, batch store.ValidatedBatch) error {
+		_, rows := batch.Borrow()
+		if len(rows) != 1 || rows[0].Line != "admitted" {
+			t.Error("invalid appended batch")
+		}
+		entered <- struct{}{}
+		<-release
+		return nil
+	})
+	api := NewWithPageSourceAndQueryResources(nil, appender, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget, DefaultQueryResourceLimits())
+	var wg sync.WaitGroup
+	results := make(chan *httptest.ResponseRecorder, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out := httptest.NewRecorder()
+			api.ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(admissionBatch)))
+			results <- out
+		}()
+	}
+	for i := 0; i < 32; i++ {
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("writers did not reach append")
+		}
+	}
+	refused := httptest.NewRecorder()
+	api.ServeHTTP(refused, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(admissionBatch)))
+	if refused.Code != 503 || refused.Header().Get("Bog-Ingest-Refusal") != "slots" {
+		t.Errorf("saturation: %d %q", refused.Code, refused.Header().Get("Bog-Ingest-Refusal"))
+	}
+	unblock()
+	wg.Wait()
+	close(results)
+	for out := range results {
+		if out.Code != 204 || out.Body.Len() != 0 {
+			t.Errorf("response: %d %q", out.Code, out.Body.String())
+		}
+	}
+	if len(api.slots) != 0 || api.standaloneIngest.used != 0 {
+		t.Errorf("leaked reservations: %d slots, %d bytes", len(api.slots), api.standaloneIngest.used)
+	}
+}
+
+func TestIngestRefusalCategories(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		budget    uint64
+		appendErr error
+		category  string
+	}{
+		{"bytes", 1, nil, "bytes"},
+		{"disk", 1 << 20, syscall.ENOSPC, "storage"},
+		{"append", 1 << 20, errors.New("private detail"), "storage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newIngestAdmissionTestAPI(1, tc.budget, func(context.Context, store.ValidatedBatch) error { return tc.appendErr })
+			out := httptest.NewRecorder()
+			api.ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(admissionBatch)))
+			if out.Code != 503 || out.Header().Get("Bog-Ingest-Refusal") != tc.category || strings.Contains(out.Body.String(), "private detail") {
+				t.Fatalf("response %d %q %q", out.Code, out.Header().Get("Bog-Ingest-Refusal"), out.Body.String())
+			}
+			if len(api.slots) != 0 || api.standaloneIngest.used != 0 {
+				t.Fatal("reservation leaked")
 			}
 		})
 	}

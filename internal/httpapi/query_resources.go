@@ -91,7 +91,7 @@ func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes,
 	}
 	a.captures.resources = newQueryResources(limits)
 	a.captures.resources.requireScanBound = true
-	a.ingestBytes = compatibilityIngestBudget()
+	a.ConfigureStandaloneIngest(StandaloneIngestLimits{Requests: 32, Bytes: 96 << 20})
 	a.routes = a.handler(concurrency)
 	return a
 }

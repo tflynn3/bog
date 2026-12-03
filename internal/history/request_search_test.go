@@ -1,6 +1,7 @@
 package history
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +16,172 @@ import (
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+func denseRequestRows() []checkpoint.BlockRow {
+	// Dense 2 MiB archive blocks can exceed the old 8,192-locator cap
+	// even when many rows contain no request fields.
+	rows := make([]checkpoint.BlockRow, 24000)
+	for i := range rows {
+		line := "kernel: peer connection timed out"
+		if i%2 == 0 {
+			line = fmt.Sprintf("service=api request_id=r-%d", i)
+		}
+		rows[i] = row(epoch, uint64(i), line)
+	}
+	return rows
+}
+
+func TestRequestSearchDenseCoverageThroughAppend(t *testing.T) {
+	ctx := t.Context()
+	baseEntries, baseCache := liveRequestEntries.Load(), liveCachedRequests.Load()
+	rows := denseRequestRows()
+	path, manifest := segmentFixture(t, [][]checkpoint.BlockRow{rows})
+	var cat Catalog
+	cleanup(t, cat.Close)
+	gen, err := cat.Replace(ctx, path)
+	requireOK(t, err)
+	old, err := cat.AcquireCurrent()
+	requireOK(t, err)
+	cleanup(t, old.Close)
+	index := old.gen.segments[0].requests
+	if !index.covered || index.requestSegmentIndex == nil || len(index.entries) != len(rows)/2 {
+		t.Fatal("startup left the dense segment uncovered")
+	}
+	coveredEntries, coveredCache := liveRequestEntries.Load(), liveCachedRequests.Load()
+	check := func(reader *Reader, id string, want ...checkpoint.BlockRow) {
+		t.Helper()
+		filter := ingest.RequestFilter{Service: "api", RequestID: id}
+		var got []checkpoint.BlockRow
+		var timing RequestScanTiming
+		requireOK(t, reader.ScanRequests(ctx, epoch, epoch.Add(time.Second), filter, filter.Key(),
+			store.NewQueryWork(ctx, 512), RequestScanOptions{Timing: &timing}, func(ord uint64, row store.Row) error {
+				got = append(got, checkpoint.BlockRow{Ordinal: ord, Row: row})
+				return nil
+			}))
+		if !slices.Equal(got, want) || timing.Uncovered != 0 {
+			t.Fatalf("request %q got %v with timing %+v, want %v with full coverage", id, got, timing, want)
+		}
+	}
+	check(old, "r-23998", rows[23998])
+	check(old, "missing")
+
+	// Simulate other owners filling the budget except for a small new
+	// segment. The predecessor remains available through its reader.
+	entryPressure := maxLiveRequestEntries - coveredEntries - 64
+	cachePressure := maxLiveCachedRequests - coveredCache - 64
+	liveRequestEntries.Add(entryPressure)
+	liveCachedRequests.Add(cachePressure)
+	defer liveRequestEntries.Add(-entryPressure)
+	defer liveCachedRequests.Add(-cachePressure)
+
+	added := row(epoch, uint64(len(rows)), "service=api request_id=r-0 stage=new")
+	data, err := checkpoint.EncodeBlock([]checkpoint.BlockRow{added})
+	requireOK(t, err)
+	name := "bog-segment-00000000000000000000000000000001"
+	manifest.Segments = append(manifest.Segments, segmentMeta{Name: name, Size: int64(len(data)), SHA256: hashText(data)})
+	manifest.Advance = &checkpoint.Advance{
+		Generation: hex.EncodeToString(gen.ID[:]), CoveredOffset: manifest.CoveredOffset, NextOrdinal: manifest.NextOrdinal,
+	}
+	manifest.NextOrdinal++
+	manifest.CoveredOffset += 100
+	load := func() (*generation, error) {
+		dir, info, err := openDirectory(path)
+		requireOK(t, err)
+		next, err := loadAppendSuccessor(ctx, dir, info, manifest, GenerationID{}, validationOptions{search: true}, old.gen)
+		if next == nil {
+			err = errors.Join(err, dir.Close())
+		}
+		return next, err
+	}
+	if next, err := load(); next != nil || !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("append with missing segment returned %v", err)
+	}
+	if index.refs.Load() != 1 || liveRequestEntries.Load() != coveredEntries+entryPressure ||
+		liveCachedRequests.Load() != coveredCache+cachePressure {
+		t.Fatal("failed append changed predecessor references or charges")
+	}
+
+	writeFile(t, filepath.Join(path, name), data)
+	next, err := load()
+	requireOK(t, err)
+	if next == nil {
+		t.Fatal("append successor was not prepared")
+	}
+	lock, err := checkpoint.LockPublication(next.dir, false)
+	if err != nil {
+		next.releaseRequestIndexes()
+		t.Fatal(errors.Join(err, next.dir.Close()))
+	}
+	_, err = next.registerPin(ctx)
+	if err != nil {
+		next.releaseRequestIndexes()
+		t.Fatal(errors.Join(err, lock.Close(), next.dir.Close()))
+	}
+	next.refs.Store(1)
+	fresh := &Reader{gen: next}
+	cleanup(t, fresh.Close)
+	requireOK(t, lock.Close())
+	newIndex := next.segments[1].requests
+	if inherited := next.segments[0].requests; !inherited.covered || inherited.requestSegmentIndex != index.requestSegmentIndex {
+		t.Fatal("append did not inherit the verified request backing")
+	}
+	if !newIndex.covered || newIndex.requestSegmentIndex == nil || len(newIndex.entries) != 1 {
+		t.Fatal("append left the new segment uncovered")
+	}
+	check(old, "r-0", rows[0])
+	check(fresh, "r-0", rows[0], added)
+	check(fresh, "r-23998", rows[23998])
+	check(fresh, "missing")
+	requireOK(t, cat.Close())
+	requireOK(t, old.Close())
+	if index.refs.Load() != 1 || liveRequestEntries.Load() != coveredEntries+entryPressure+int64(cap(newIndex.entries)) ||
+		liveCachedRequests.Load() != coveredCache+cachePressure+int64(cap(newIndex.cache)) {
+		t.Fatal("retiring the predecessor changed the successor's request backing charge")
+	}
+	check(fresh, "r-0", rows[0], added)
+	requireOK(t, fresh.Close())
+	if liveRequestEntries.Load() != baseEntries+entryPressure || liveCachedRequests.Load() != baseCache+cachePressure {
+		t.Fatal("final release leaked request backing capacity")
+	}
+}
+
+func BenchmarkRetainedDenseRequestSearch(b *testing.B) {
+	ctx := b.Context()
+	rows := denseRequestRows()
+	dir, _ := segmentFixture(b, [][]checkpoint.BlockRow{rows})
+	var cat Catalog
+	cleanup(b, cat.Close)
+	_, err := cat.Replace(ctx, dir)
+	requireOK(b, err)
+	reader, err := cat.AcquireCurrent()
+	requireOK(b, err)
+	cleanup(b, reader.Close)
+	for _, tc := range []struct {
+		name, id string
+		hits     int
+	}{
+		{"cached_hit", "r-0", 1},
+		{"indexed_hit", "r-23998", 1},
+		{"miss", "missing", 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			filter := ingest.RequestFilter{Service: "api", RequestID: tc.id}
+			key := filter.Key()
+			end := epoch.Add(time.Second)
+			b.ReportAllocs()
+			for b.Loop() {
+				hits := 0
+				err := reader.ScanRequests(ctx, epoch, end, filter, key, nil, RequestScanOptions{}, func(_ uint64, _ store.Row) error {
+					hits++
+					return nil
+				})
+				if err != nil || hits != tc.hits {
+					b.Fatalf("got %d hits, want %d, scan error %v", hits, tc.hits, err)
+				}
+			}
+		})
+	}
+}
 
 func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
 	baseline, cached := liveRequestEntries.Load(), liveCachedRequests.Load()
@@ -39,7 +206,7 @@ func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
 	requireOK(t, err)
 	cleanup(t, held.Close)
 	if len(held.gen.segments[0].requests.entries) != 4 || len(held.gen.segments[0].requests.cache) != 3 || !held.gen.segments[0].requests.covered ||
-		held.gen.segments[1].requests.covered || held.gen.segments[1].requests.entries != nil {
+		held.gen.segments[1].requests.covered || held.gen.segments[1].requests.requestSegmentIndex != nil {
 		t.Fatal("unexpected indexed or uncovered segment metadata")
 	}
 	_, err = cat.Replace(ctx, replacement)

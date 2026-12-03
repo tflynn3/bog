@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"hash/maphash"
+	"sync"
 	"time"
 
 	"bog/internal/ingest"
@@ -135,7 +136,7 @@ func prepareFrameHeader(batch *preparedBatch) {
 }
 
 func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
-	if err := batch.buildIndexes(); err != nil {
+	if err := batch.buildIndexes(false); err != nil {
 		batch.release()
 		return preparedBatch{}, err
 	}
@@ -144,7 +145,26 @@ func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
 
 // buildIndexes changes only derived metadata. The commit I/O can read
 // header and payload concurrently without taking ownership of these indexes.
-func (batch *preparedBatch) buildIndexes() error {
+func (batch *preparedBatch) buildIndexes(parallel bool) error {
+	// A lone large request can build its raw summaries and private
+	// postings together while the WAL and selector sync. The builders
+	// read the same validated rows and own disjoint derived fields.
+	if parallel && batch.options.events && batch.options.search &&
+		(!batch.options.contended || len(batch.rows) <= maxContendedGramRows) {
+		var raw sync.WaitGroup
+		raw.Go(batch.buildSearchIndexes)
+		err := batch.buildEventIndex()
+		raw.Wait()
+		return err
+	}
+	if err := batch.buildEventIndex(); err != nil {
+		return err
+	}
+	batch.buildSearchIndexes()
+	return nil
+}
+
+func (batch *preparedBatch) buildEventIndex() error {
 	f := &batch.frame
 	if batch.options.events {
 		scratch := preparedPostingScratch.Get().(*[maxPreparedPostings + ingest.MaxEventPostings]ingest.Posting)
@@ -166,6 +186,11 @@ func (batch *preparedBatch) buildIndexes() error {
 			batch.postings, f.eventRowBytes = encoded, rowBytes
 		}
 	}
+	return nil
+}
+
+func (batch *preparedBatch) buildSearchIndexes() {
+	f := &batch.frame
 	if batch.options.search {
 		if !batch.options.contended || len(batch.rows) <= maxContendedGramRows {
 			f.search = reserveFrameSearch()
@@ -187,7 +212,6 @@ func (batch *preparedBatch) buildIndexes() error {
 			f.requests = requests.publish()
 		}
 	}
-	return nil
 }
 
 func (b *preparedBatch) release() {

@@ -286,10 +286,10 @@ func (l *Log) coalesce(timer **time.Timer) {
 	}
 }
 
-func (r *appendRequest) prepareIndexes() error {
+func (r *appendRequest) prepareIndexes(parallel bool) error {
 	defer trace.StartRegion(context.Background(), "wal.prepare-indexes").End()
 	r.needsIndexes = false
-	return r.buildIndexes()
+	return r.buildIndexes(parallel)
 }
 
 // AppendPending reports admitted body reads, preparation, or publication.

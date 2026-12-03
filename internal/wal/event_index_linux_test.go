@@ -849,9 +849,11 @@ func TestDeferredIndexesKeepDurablePublicationTogether(t *testing.T) {
 	if err := l.EnableEventSearch(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	const record = `{"ts":"2026-01-02T00:00:00Z","line":"Jan  2 00:00:00 edge sshd[7]: Accepted password for ana from 192.0.2.1 port 2222 ssh2"}` + "\n"
-	const count = 600
-	batch, err := store.DecodeValidatedBatch([]byte(strings.Repeat(record, count)))
+	const ssh = `{"ts":"2026-01-02T00:00:00Z","line":"Jan  2 00:00:00 edge sshd[7]: Accepted password for ana from 2001:0DB8::1 port 2222 ssh2"}` + "\r\n"
+	const audit = ` {"line":"type=USER_CMD msg=audit(1767312000:7): auid=1001 cmd=\"echo job7\" addr=2001:0DB8::2 res=success","ts":"2026-01-02T00:00:00Z"}` + "\n\n"
+	const count = 1000
+	payload := []byte(strings.Repeat(ssh+audit, count/2))
+	batch, err := store.DecodeValidatedBatch(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -896,6 +898,61 @@ func TestDeferredIndexesKeepDurablePublicationTogether(t *testing.T) {
 		t.Fatalf("after commit: prior ordinal=%d, ordinal=%d, event frames=%d, live=%+v (%d, %v)",
 			before.NextOrdinal(), after.NextOrdinal(), frames, rows, n, err)
 	}
+	if after.lease.frames[0].search == nil {
+		t.Fatal("deferred append omitted the raw search summary")
+	}
+	want := batch.Rows()
+	check := func(c *Capture) {
+		t.Helper()
+		if c.FrameCount() != 1 || c.NextOrdinal() != count {
+			t.Fatalf("captured %d frames through ordinal %d", c.FrameCount(), c.NextOrdinal())
+		}
+		raw := make([]byte, len(payload))
+		if n, err := c.ReadAt(raw, c.lease.frames[0].Start+frameHeader); err != nil || n != len(raw) || !bytes.Equal(raw, payload) {
+			t.Fatalf("captured WAL payload: read %d bytes, error %v", n, err)
+		}
+		start, end := want[0].TS, want[0].TS.Add(time.Second)
+		for parity, filter := range []ingest.OCSFFilter{
+			{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "ana"}},
+			{EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity}, CommandLine: "echo job7"},
+		} {
+			key := filter.TailIndexKey()
+			seen := 0
+			err := c.EventCandidateRuns(t.Context(), start, end, key, nil, func(run ingest.EventRun) error {
+				cursor, err := run.Candidates(t.Context(), key, start, end, nil)
+				if err != nil {
+					return err
+				}
+				for {
+					p, ok, err := cursor.Next()
+					if err != nil || !ok {
+						return err
+					}
+					ordinal := 2*seen + parity
+					row, err := run.Load(p, nil)
+					if err != nil {
+						return err
+					}
+					if ordinal >= len(want) || p.Ordinal != uint64(ordinal) || row != want[ordinal] {
+						return fmt.Errorf("unexpected posting at %d: %+v, row %+v", ordinal, p, row)
+					}
+					seen++
+				}
+			})
+			if err != nil || seen != count/2 {
+				t.Fatalf("filter %+v returned %d rows: %v", filter, seen, err)
+			}
+		}
+	}
+	check(after)
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	if err := reopened.EnableEventSearch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(mustCapture(t, reopened))
 }
 
 func TestEventSpoolWritesPreparedFramesInOneChunk(t *testing.T) {

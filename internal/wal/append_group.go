@@ -228,7 +228,9 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 // Build the remaining indexes after group admission and join all workers
 // before their prepared batches are released.
 func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
-	parallel := len(group) > 1 && runtime.GOMAXPROCS(0) > 1
+	multiCPU := runtime.GOMAXPROCS(0) > 1
+	parallelGroup := multiCPU && len(group) > 1
+	parallelBatch := multiCPU && len(group) == 1
 	var workers sync.WaitGroup
 	var failures [maxGroup]error
 	for i, req := range group {
@@ -239,9 +241,9 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 		// validated its raw rows before a mapping or tail replacement.
 		req.options.search, req.options.events, req.options.projector = opts.search, opts.events, opts.projector
 		build := func() {
-			failures[i] = req.prepareIndexes()
+			failures[i] = req.prepareIndexes(parallelBatch)
 		}
-		if parallel {
+		if parallelGroup {
 			workers.Go(build)
 		} else {
 			build()

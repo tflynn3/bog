@@ -605,7 +605,7 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 	}
 	t.Logf("allocated %d bytes by class: %v", size, classes)
 	if opts.firstBinary != "" {
-		verifyPackedSegmentVersions(t, dir)
+		verifyPackedSegmentVersions(t, dir, []uint32{3, 6})
 	}
 	if opts.measureOnly {
 		return size
@@ -710,13 +710,13 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 	return size
 }
 
-func verifyPackedSegmentVersions(t *testing.T, dir string) {
+func verifyPackedSegmentVersions(t *testing.T, dir string, want []uint32) {
 	t.Helper()
 	names, err := filepath.Glob(filepath.Join(dir, "bog-segment-*"))
 	requireCheckpointOK(t, err)
 	var versions []uint32
 	for _, name := range names {
-		if strings.HasSuffix(name, ".events") || strings.HasSuffix(name, ".projected") {
+		if filepath.Ext(name) != "" {
 			continue
 		}
 		f, err := os.Open(name)
@@ -726,8 +726,8 @@ func verifyPackedSegmentVersions(t *testing.T, dir string) {
 		versions = append(versions, version)
 	}
 	slices.Sort(versions)
-	if !slices.Equal(versions, []uint32{3, 5}) {
-		t.Fatalf("mixed generation has block versions %v, want v3 and v5", versions)
+	if versions = slices.Compact(versions); !slices.Equal(versions, want) {
+		t.Fatalf("mixed generation has block versions %v, want %v", versions, want)
 	}
 }
 
@@ -805,7 +805,9 @@ func packedAllocation(t *testing.T, dir string) (int64, map[string]int64) {
 			class = "staging"
 		case entry.IsDir():
 			class = "directories"
-		case strings.HasSuffix(name, ".events"), strings.HasSuffix(name, ".projected"):
+		case strings.HasSuffix(name, ".raw-index"):
+			class = "raw indexes"
+		case strings.HasSuffix(name, ".events"), strings.HasSuffix(name, ".projected"), strings.HasSuffix(name, ".event-directory"):
 			class = "projections"
 		case name == "bog.checkpoint", strings.HasPrefix(name, "bog-checkpoint-"):
 			class = "manifest"

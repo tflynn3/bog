@@ -109,7 +109,11 @@ func (a *publicationAttempt) writeBlock(rows []BlockRow, replacing bool) (staged
 	}
 	var data []byte
 	if a.pub.packed {
-		data, err = a.packed.encode(a.ctx, rows, size, lo, hi)
+		version := uint32(groupedBlockVersion)
+		if a.pub.archivePacking {
+			version = archiveBlockVersion
+		}
+		data, err = a.packed.encodeVersion(a.ctx, rows, size, lo, hi, version)
 		if err != nil {
 			return stagedBlock{}, err
 		}

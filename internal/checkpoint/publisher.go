@@ -13,13 +13,14 @@ import (
 // one per directory, including during recovery. The WAL owner holds its
 // directory lock and keeps root and dir open through publication and recovery.
 type Publisher struct {
-	mu         sync.Mutex
-	root       *os.Root
-	dir        *os.File
-	stage      stagingAccount
-	dictionary bool
-	packed     bool
-	archives   bool
+	mu             sync.Mutex
+	root           *os.Root
+	dir            *os.File
+	stage          stagingAccount
+	dictionary     bool
+	packed         bool
+	archives       bool
+	archivePacking bool
 }
 
 func NewPublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
@@ -45,6 +46,14 @@ func NewPackedPublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher 
 func NewArchivePublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
 	p := NewPackedPublisher(root, dir, budget)
 	p.archives = true
+	return p
+}
+
+// NewSharedTemplateArchivePublisher enables v6 blocks for newly sealed
+// archives. Previously published blocks remain immutable.
+func NewSharedTemplateArchivePublisher(root *os.Root, dir *os.File, budget *Budget) *Publisher {
+	p := NewArchivePublisher(root, dir, budget)
+	p.archivePacking = true
 	return p
 }
 

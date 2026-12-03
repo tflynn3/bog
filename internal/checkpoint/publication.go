@@ -67,6 +67,7 @@ type publication struct {
 	stage                    *stagingAccount
 	dictionary               bool
 	packed                   bool
+	archivePacking           bool
 	selectionValidatesBlocks bool
 
 	segmentDirSync  func() error

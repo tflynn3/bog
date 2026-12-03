@@ -87,7 +87,7 @@ func openBlock(b []byte, scratch *BlockScratch) (BlockReader, error) {
 		}
 		r.start.offset = int64(dictionaryStart + n)
 		r.Info.DictionaryRows = r.Info.Rows
-	case packedBlockVersion, typedBlockVersion, groupedBlockVersion:
+	case packedBlockVersion, typedBlockVersion, groupedBlockVersion, archiveBlockVersion:
 		if len(b) < packedPrefix {
 			return BlockReader{}, errBlock
 		}

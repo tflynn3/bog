@@ -33,7 +33,7 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 		}
 		s, meta := &g.segments[i], m.Segments[i]
 		b := buf[:int(meta.Size)]
-		if err := builder.prepare(ctx, s, meta, b, true, searchBudget); err != nil {
+		if err := builder.prepareGenerationSegment(ctx, s, meta, b, searchBudget); err != nil {
 			return err
 		}
 		// The sidecar owns its encoded data by now. Drop references to

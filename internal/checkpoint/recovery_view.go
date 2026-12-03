@@ -396,7 +396,7 @@ func (p *Publisher) publishRecoveryView(ctx context.Context, view RecoveryView, 
 		CommittedOrdinal: point.CommittedOrdinal}
 	pub.stage = &p.stage
 	pub.selectionValidatesBlocks = prepared
-	pub.dictionary, pub.packed = p.dictionary, p.packed
+	pub.dictionary, pub.packed, pub.archivePacking = p.dictionary, p.packed, p.archivePacking
 	return pub.publishGeneration(ctx, m, &ordinal, func(visit func(uint64, []store.Row) error) error {
 		var consumed, remaining [32]byte
 		var err error

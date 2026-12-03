@@ -246,7 +246,7 @@ func TestPackedOversizedLiteralFallsBackToRaw(t *testing.T) {
 		t.Fatal(err)
 	}
 	var enc packedEncoder
-	data, err := enc.encode(t.Context(), rows, n, lo, hi)
+	data, err := enc.encodeVersion(t.Context(), rows, n, lo, hi, groupedBlockVersion)
 	if err != nil || data != nil {
 		t.Fatalf("expected raw fallback, got %d packed bytes and %v", len(data), err)
 	}
@@ -383,12 +383,12 @@ func TestPackedSplitPredictors(t *testing.T) {
 			for _, grouped := range []bool{false, true} {
 				var w typedRestartWriter
 				var plan typedBlockPlan
-				ids, templates, layout, _, err := typedDictionary(t.Context(), rows[:], grouped, &plan)
+				table, err := selectTypedTemplates(t.Context(), rows[:], grouped, false, &plan)
 				requirePublicationOK(t, err)
-				if _, n := w.encode(rows[:], 0, &plan, ids, templates, layout, nil, packedRestartBytes, grouped); n != count {
+				if _, n := w.encode(rows[:], 0, &plan, table, nil, packedRestartBytes, false); n != count {
 					t.Fatalf("encoded %d rows, want %d", n, count)
 				}
-				g := w.groups[layout[1]]
+				g := w.groups[table.groups[1]]
 				if g.wideSlots != tc.wide {
 					t.Fatalf("wide slots = %b, want %b", g.wideSlots, tc.wide)
 				}
@@ -424,7 +424,7 @@ func TestMixedBlockVersionsValidateGeneration(t *testing.T) {
 	var m Manifest
 	files := make(map[string][]byte)
 	var expected []BlockRow
-	for version := uint32(1); version <= groupedBlockVersion; version++ {
+	for version := uint32(1); version <= archiveBlockVersion; version++ {
 		const count = 48
 		prefix := strings.Repeat("café ", 10)
 		rows := make([]BlockRow, count)
@@ -444,7 +444,7 @@ func TestMixedBlockVersionsValidateGeneration(t *testing.T) {
 			requirePublicationOK(t, enc.write(t.Context(), rows, len(raw), stamp, stamp, b))
 		case packedBlockVersion:
 			b = legacyPackedFixture(t, rows, prefix, len(raw))
-		case typedBlockVersion, groupedBlockVersion:
+		case typedBlockVersion, groupedBlockVersion, archiveBlockVersion:
 			b = encodePackedTestVersion(t, rows, version)
 		}
 		if version != rawBlockVersion {

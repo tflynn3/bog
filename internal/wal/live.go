@@ -248,18 +248,23 @@ func (l *Log) publishLive(group []*appendRequest) {
 	if len(l.live) == 0 {
 		return
 	}
+	tracing := trace.IsEnabled()
 	first := l.committed.nextOrdinal
 	for _, req := range group {
 		first -= uint64(len(req.rows))
 	}
 	for _, req := range group {
+		end := first + uint64(len(req.rows))
+		if tracing && req.traceContext != nil {
+			trace.Logf(req.traceContext, "tail.commit-range", "from=%d through=%d", first, end)
+		}
 		size := req.liveBytes
 		for s := range l.live {
 			if s.err != nil || (!s.replay && s.overflow) {
 				continue
 			}
 			if size > maxLiveQueueBytes-s.queued-s.inFlight {
-				if !s.overflow && trace.IsEnabled() {
+				if !s.overflow && tracing {
 					trace.Logf(context.Background(), "wal.live-overflow", "first-missed=%d committed=%d queued=%d in-flight=%d incoming=%d",
 						first, l.committed.nextOrdinal, s.queued, s.inFlight, size)
 				}
@@ -284,9 +289,9 @@ func (l *Log) publishLive(group []*appendRequest) {
 				s.notify()
 			}
 		}
-		first += uint64(len(req.rows))
+		first = end
 	}
-	if trace.IsEnabled() {
+	if tracing {
 		for s := range l.live {
 			if s.err == nil && !s.overflow {
 				trace.Logf(context.Background(), "wal.live-queue", "queued=%d in-flight=%d", s.queued, s.inFlight)

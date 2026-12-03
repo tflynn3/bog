@@ -53,6 +53,9 @@ func (s *retainedLive) NextBatch(ctx context.Context, dst []store.Row) (int, err
 		if n != 0 {
 			s.next += uint64(n)
 			s.through = s.next
+			if trace.IsEnabled() {
+				trace.Logf(ctx, "tail.queue-range", "from=%d through=%d", s.next-uint64(n), s.next)
+			}
 			return n, nil
 		}
 		s.through = through
@@ -62,6 +65,9 @@ func (s *retainedLive) NextBatch(ctx context.Context, dst []store.Row) (int, err
 	}
 	n, err := s.replay(ctx, dst)
 	s.next += uint64(n)
+	if n != 0 && trace.IsEnabled() {
+		trace.Logf(ctx, "tail.replay-range", "from=%d through=%d", s.next-uint64(n), s.next)
+	}
 	if s.next == s.through {
 		s.walScratch = wal.LiveReplayScratch{}
 		s.historyScratch = history.WatchScanScratch{}

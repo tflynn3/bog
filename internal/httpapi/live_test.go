@@ -171,7 +171,7 @@ func TestAppendLiveRowRoundTrip(t *testing.T) {
 	var encoder liveRowEncoder
 	for _, line := range []string{
 		"",
-		"  <tag>&雪\r\n\t\u2028\x00  ",
+		"  <tag>&雪😀\r\n\t\b\f\u0085\u2028\u2029\x00  ",
 		strings.Repeat("a", liveBufferBytes) + " \"end\"",
 	} {
 		want := store.Row{TS: stamp, Line: line}
@@ -180,7 +180,8 @@ func TestAppendLiveRowRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, ok := strings.CutPrefix(string(got), "prefixdata: ")
-		if !ok || !strings.HasSuffix(data, "\n\n") || strings.Count(data, "\n") != 2 {
+		if !ok || !strings.HasSuffix(data, "\n\n") || strings.Count(data, "\n") != 2 ||
+			strings.ContainsAny(data, "\u0085\u2028\u2029") {
 			t.Fatal("invalid SSE frame")
 		}
 		var row store.Row

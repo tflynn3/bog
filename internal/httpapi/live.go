@@ -3,12 +3,14 @@ package httpapi
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json/jsontext"
+	"errors"
 	"io"
 	"net/http"
 	"runtime/trace"
 	"strconv"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"bog/internal/store"
 )
@@ -29,8 +31,6 @@ const (
 	// A quoted JSON string can expand to six bytes per input byte. The
 	// envelope includes an RFC3339 timestamp with nanoseconds and offset.
 	liveRecordOverhead = len(`data: {"ts":"","line":""}`) + len(time.RFC3339Nano) + 2
-	// Leave time for HTTP and storage to drain after a stalled write.
-	liveWriteTimeout = time.Second
 )
 
 // NewLiveHandler streams newly published rows as SSE messages. It flushes a
@@ -59,8 +59,8 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 			return
 		}
 
-		stream := http.NewResponseController(w)
-		if err := stream.SetWriteDeadline(time.Now().Add(liveWriteTimeout)); err != nil {
+		stream := newLiveResponse(w)
+		if err := stream.controller.SetWriteDeadline(time.Now().Add(liveWriteTimeout)); err != nil {
 			http.Error(w, "streaming unavailable", http.StatusInternalServerError)
 			return
 		}
@@ -74,6 +74,14 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Add("Vary", "Accept-Encoding")
+		if acceptsLiveGzip(r.Header) {
+			if err := stream.enableGzip(); err != nil {
+				http.Error(w, "streaming unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Encoding", "gzip")
+		}
 		// Standalone clients can use EventSource open. Only committed rows
 		// carry data fields on this stream.
 		ready := "event: ready\n\n"
@@ -81,20 +89,30 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 			// Project tail clients expect a JSON ready payload.
 			ready = "event: ready\ndata: {}\n\n"
 		}
-		writeLiveString(w, ready)
-		flushLive(stream)
-		clearLiveWriteDeadline(stream)
-
-		streamLiveRows(ctx, w, stream, sub)
+		if err := serveLiveRows(ctx, stream, sub, ready); err != nil {
+			trace.Log(ctx, "tail.closed", err.Error())
+			panic(http.ErrAbortHandler)
+		}
 	})
 }
 
 type liveDelivery struct {
 	wire, buffer []byte
+	rows         int
 	err          error
 }
 
-func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseController, sub LiveSubscription) {
+func serveLiveRows(ctx context.Context, stream *liveResponse, sub LiveSubscription, ready string) error {
+	if err := stream.deliver(ctx, []byte(ready)); err != nil {
+		return err
+	}
+	if err := streamLiveRows(ctx, stream, sub); err != nil {
+		return err
+	}
+	return stream.finish(ctx)
+}
+
+func streamLiveRows(ctx context.Context, stream *liveResponse, sub LiveSubscription) error {
 	ctx, cancel := context.WithCancel(ctx)
 	available := make(chan []byte, 2)
 	available <- nil
@@ -107,17 +125,32 @@ func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseContr
 		for range prepared {
 		}
 	}()
+	var delivered uint64
 	for batch := range prepared {
-		if ctx.Err() != nil {
-			return
+		if err := ctx.Err(); err != nil {
+			trace.Log(ctx, "tail.closed", err.Error())
+			return nil
 		}
 		if batch.err != nil {
-			panic(http.ErrAbortHandler)
+			if batch.err == io.EOF {
+				trace.Log(ctx, "tail.closed", batch.err.Error())
+				return nil
+			}
+			return batch.err
 		}
-		writeLiveBatch(ctx, w, stream, batch.wire)
-		clearLiveWriteDeadline(stream)
+		if err := stream.deliver(ctx, batch.wire); err != nil {
+			return err
+		}
+		delivered += uint64(batch.rows)
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "tail.delivered", "rows=%d bytes=%d total=%d", batch.rows, len(batch.wire), delivered)
+		}
 		available <- batch.buffer
 	}
+	if err := ctx.Err(); err != nil {
+		trace.Log(ctx, "tail.closed", err.Error())
+	}
+	return nil
 }
 
 // One producer owns the subscription cursor and its scratch. It takes a
@@ -138,9 +171,13 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 		}
 		if len(pending) == 0 {
 			n, err := sub.NextBatch(ctx, rows[:])
+			if err == nil && (n <= 0 || n > len(rows)) {
+				err = errors.New("invalid live source delivery size")
+			}
 			if err != nil {
-				if trace.IsEnabled() {
-					trace.Log(ctx, "tail.closed", err.Error())
+				select {
+				case prepared <- liveDelivery{err: err}:
+				case <-ctx.Done():
 				}
 				return
 			}
@@ -153,7 +190,7 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 		select {
 		case <-ctx.Done():
 			return
-		case prepared <- liveDelivery{wire: wire, buffer: buffer, err: err}:
+		case prepared <- liveDelivery{wire: wire, buffer: buffer, rows: n, err: err}:
 		}
 		if err != nil {
 			return
@@ -237,7 +274,6 @@ func (e *liveRowEncoder) appendTime(dst []byte, ts time.Time) ([]byte, error) {
 }
 
 func appendLiveText(dst []byte, text string) ([]byte, error) {
-	original, start := text, len(dst)
 	dst = append(dst, '"')
 	for len(text) != 0 {
 		n := livePlainPrefix(text)
@@ -246,18 +282,44 @@ func appendLiveText(dst []byte, text string) ([]byte, error) {
 		if len(text) == 0 {
 			break
 		}
-		if c := text[0]; c == '"' || c == '\\' {
-			dst = append(dst, '\\', c)
-			text = text[1:]
-		} else {
-			return jsontext.AppendQuote(dst[:start], original)
+		r, width := utf8.DecodeRuneInString(text)
+		switch r {
+		case '"', '\\':
+			dst = append(dst, '\\', byte(r))
+		case '\b':
+			dst = append(dst, `\b`...)
+		case '\f':
+			dst = append(dst, `\f`...)
+		case '\n':
+			dst = append(dst, `\n`...)
+		case '\r':
+			dst = append(dst, `\r`...)
+		case '\t':
+			dst = append(dst, `\t`...)
+		default:
+			if r == utf8.RuneError && width == 1 {
+				return nil, errors.New("invalid UTF-8 in live row")
+			}
+			// Escape Unicode so a text-mode client can split SSE lines
+			// without treating a character inside the JSON as a newline.
+			if r <= 0xffff {
+				dst = appendLiveCodeUnit(dst, r)
+			} else {
+				high, low := utf16.EncodeRune(r)
+				dst = appendLiveCodeUnit(appendLiveCodeUnit(dst, high), low)
+			}
 		}
+		text = text[width:]
 	}
 	return append(dst, '"'), nil
 }
 
-// Check ordinary ASCII eight bytes at a time. Control bytes and Unicode
-// go through the same JSON encoder used for every other SSE record.
+func appendLiveCodeUnit(dst []byte, r rune) []byte {
+	const hex = "0123456789abcdef"
+	return append(dst, '\\', 'u', hex[r>>12], hex[r>>8&15], hex[r>>4&15], hex[r&15])
+}
+
+// Check ordinary ASCII eight bytes at a time.
 func livePlainPrefix(s string) int {
 	const ones = 0x0101010101010101
 	const high = 0x8080808080808080
@@ -276,39 +338,4 @@ func livePlainPrefix(s string) int {
 		}
 	}
 	return i
-}
-
-func setLiveWriteDeadline(stream *http.ResponseController, deadline time.Time) {
-	if err := stream.SetWriteDeadline(deadline); err != nil {
-		panic(http.ErrAbortHandler)
-	}
-}
-
-func writeLiveString(w io.Writer, text string) {
-	if n, err := io.WriteString(w, text); err != nil || n != len(text) {
-		panic(http.ErrAbortHandler)
-	}
-}
-
-func writeLiveBatch(ctx context.Context, w io.Writer, stream *http.ResponseController, wire []byte) {
-	setLiveWriteDeadline(stream, time.Now().Add(liveWriteTimeout))
-	write := trace.StartRegion(ctx, "tail.write")
-	n, err := w.Write(wire)
-	write.End()
-	if err != nil || n != len(wire) {
-		panic(http.ErrAbortHandler)
-	}
-	defer trace.StartRegion(ctx, "tail.flush").End()
-	flushLive(stream)
-}
-
-func flushLive(stream *http.ResponseController) {
-	if err := stream.Flush(); err != nil {
-		panic(http.ErrAbortHandler)
-	}
-}
-
-func clearLiveWriteDeadline(stream *http.ResponseController) {
-	// An idle stream may outlive the server's ordinary WriteTimeout.
-	setLiveWriteDeadline(stream, time.Time{})
 }

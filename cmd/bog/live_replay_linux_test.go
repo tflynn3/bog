@@ -173,6 +173,7 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	appendRows([]store.Row{{TS: stamp, Line: "before subscribing"}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/tail", nil)
 	requireCheckpointOK(t, err)
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := server.Client().Do(req)
 	requireCheckpointOK(t, err)
 	var drain sync.WaitGroup
@@ -273,8 +274,26 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	// Select another generation while the first replay delivery is held.
 	// The backed-up queue overflows again and the second gap spans both
 	// the successor checkpoint and its remaining WAL suffix.
-	publish(2+waveRows+4*batchRows, firstGeneration)
+	secondCutoff := 2 + waveRows + 4*batchRows
+	publish(secondCutoff, firstGeneration)
+	secondGeneration := liveSealControl(t, ctx, client, http.MethodGet, "status", secondCutoff).Generation
 	close(resumeReplay)
+	// Cover the final durable head while the subscriber is still active,
+	// then wait for all predecessor pins to permit disk reclamation.
+	finalCutoff := 2 + len(backlog)
+	publish(finalCutoff, secondGeneration)
+	waitPackedCondition(t, ctx, func() bool {
+		owner.mu.Lock()
+		retired := len(owner.retired)
+		owner.mu.Unlock()
+		return retired == 0
+	})
+	_, wire := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+	var selected checkpointStatus
+	requireCheckpointOK(t, json.Unmarshal(wire, &selected))
+	if selected.Rows != uint64(finalCutoff) {
+		t.Fatalf("selected checkpoint %d, want durable head %d", selected.Rows, finalCutoff)
+	}
 	select {
 	case <-backlogRead:
 	case err := <-result:
@@ -334,6 +353,7 @@ func TestLiveTailStalledSocketReleasesListenerSlot(t *testing.T) {
 	t.Cleanup(transport.CloseIdleConnections)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/tail", nil)
 	requireCheckpointOK(t, err)
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := (&http.Client{Transport: transport}).Do(req)
 	requireCheckpointOK(t, err)
 	defer func() {

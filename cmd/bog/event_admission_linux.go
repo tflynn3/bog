@@ -18,11 +18,11 @@ var (
 )
 
 func (s *retained) OpenEventsWithScanReservation(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, reserve func(uint64) error) (httpapi.EventCapture, error) {
-	return openEventsWithScanReservation(ctx, work, reserve, s.EventAvailability, s.pin, s)
+	return openEventsWithScanReservation(ctx, req, work, reserve, s.EventAvailability, s.pin, s)
 }
 
 func (s *volumeSource) OpenEventsWithScanReservation(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, reserve func(uint64) error) (httpapi.EventCapture, error) {
-	return openEventsWithScanReservation(ctx, work, reserve, s.EventAvailability, s.pin, s.active)
+	return openEventsWithScanReservation(ctx, req, work, reserve, s.EventAvailability, s.pin, s.active)
 }
 
 // Both serving modes pass the storage source through the pattern runtime.
@@ -34,13 +34,15 @@ func (p *patternRuntime) OpenEventsWithScanReservation(ctx context.Context, req 
 	return source.OpenEventsWithScanReservation(ctx, req, work, reserve)
 }
 
-func openEventsWithScanReservation(ctx context.Context, work *store.QueryWork, reserve func(uint64) error,
+func openEventsWithScanReservation(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork, reserve func(uint64) error,
 	available func() error, pin func(context.Context) (*retainedView, error), owner *retained,
 ) (httpapi.EventCapture, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Compute the scan bound once from the exact pinned view.
+	// Admit the requested scan against the immutable sizes in the same
+	// generation and WAL suffix that it will read. Limited scans reserve
+	// one serial workspace and at most Limit exact-match locators.
 	capture, err := pinEventCapture(ctx, work, available, pin, owner)
 	if err != nil {
 		return nil, err
@@ -49,7 +51,7 @@ func openEventsWithScanReservation(ctx context.Context, work *store.QueryWork, r
 		return nil, errors.Join(err, capture.Close())
 	}
 	region := trace.StartRegion(ctx, "events scan reservation")
-	err = reserve(capture.view.eventScanBytes())
+	err = reserve(eventScanBytes(req, capture.view.eventScanScratch(req)))
 	region.End()
 	if err != nil {
 		return nil, errors.Join(err, capture.Close())

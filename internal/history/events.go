@@ -481,6 +481,54 @@ func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting
 	return store.Row{TS: row.Time, Line: string(data)}, nil
 }
 
+// EventCandidateScanBytes bounds the posting and raw read workspace for the
+// pinned range. Callers account for any selected locators they keep. Only an
+// exhaustive ordered merge keeps cursors for all eligible runs.
+func (r *Reader) EventCandidateScanBytes(start, end time.Time, keepRuns bool) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return eventCandidateScanBytes(r.gen, r.mapping, start, end, keepRuns)
+}
+
+// EventCandidateScanBytes estimates the same bound from the current
+// generation without acquiring a pin.
+func (c *Catalog) EventCandidateScanBytes(start, end time.Time, keepRuns bool) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return eventCandidateScanBytes(c.current, c.mapping, start, end, keepRuns)
+}
+
+func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end time.Time, keepRuns bool) uint64 {
+	// Shared posting and locator decoders, page offsets and states, and
+	// a raw codec with space for reloaded dictionaries and templates.
+	n := uint64(2*projectionDecodeScratchBytes + checkpoint.PackedScratchBytes + (512 << 10))
+	if g == nil || !start.Before(end) {
+		return n
+	}
+	var restarts uint64
+	var lineBytes, recordBytes int
+	for i := range g.segments {
+		s := &g.segments[i]
+		if s.hi.Before(start) || !s.lo.Before(end) {
+			continue
+		}
+		events := mapping.segment(s, i)
+		if events.count == 0 {
+			continue
+		}
+		restarts = max(restarts, s.block.RestartBytes())
+		lineBytes = max(lineBytes, s.maxLineBytes)
+		recordBytes = max(recordBytes, events.projection.maxRecordBytes)
+		if keepRuns {
+			// Cursor, closures and the short-window posting array.
+			n += 1152
+		}
+	}
+	// One raw line, including reconstruction and legacy projection copies,
+	// and one typed record, including temporary text-table read buffers.
+	return n + restarts + 4*uint64(lineBytes) + 3*uint64(recordBytes)
+}
+
 // EventCandidateRuns visits indexed segments overlapping the request. The
 // caller keeps the Reader pinned, consumes runs serially with the same work
 // meter, and closes scratch after the last use.

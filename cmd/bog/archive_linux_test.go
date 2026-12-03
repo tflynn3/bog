@@ -98,12 +98,33 @@ func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOn
 	for i := range rows {
 		rows[i] = archiveFixtureRow(i, rawOnly, i < 2 || i >= second)
 	}
+	typedMatches := func(includeNew, checkMisses bool) {
+		if rawOnly {
+			return
+		}
+		for fixture := range 2 {
+			params, field := archiveEventProbe(fixture)
+			want := []store.Row{rows[fixture]}
+			if includeNew {
+				want = append(want, rows[second+fixture])
+			}
+			_, result := query("/events", params, http.StatusOK)
+			requireEventRows(t, bytes.NewReader(result), want...)
+			if checkMisses {
+				params.Set(field, params.Get(field)+"x")
+				_, result = query("/events", params, http.StatusOK)
+				requireEventRows(t, bytes.NewReader(result))
+			}
+		}
+	}
 	p := boot()
 	archiveIngestWave(t, ctx, addr.String(), rows[:first], nil)
 	oldest := waitArchive(first)
 	rawMatches(rows[:2])
+	typedMatches(false, false)
 	archiveIngestWave(t, ctx, addr.String(), rows[first:second], func() {
 		rawMatches(rows[:2])
+		typedMatches(false, false)
 	})
 	rolled := waitArchive(second)
 	if rolled.ArchiveCount <= oldest.ArchiveCount || rolled.OldestArchiveID != oldest.OldestArchiveID {
@@ -125,22 +146,7 @@ func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOn
 			}
 			return
 		}
-		for _, filter := range []struct {
-			class, field, value string
-			fixture             int
-		}{
-			{"3002", "user.name", "rollprobe", 0},
-			{"1007", "process.cmd_line", "stat /var/lib/rollprobe", 1},
-		} {
-			params := url.Values{"class_uid": {filter.class}, "status_id": {"1"}, "limit": {"3"}, filter.field: {filter.value}}
-			_, result := query("/events", params, http.StatusOK)
-			requireEventRows(t, bytes.NewReader(result), rows[filter.fixture], rows[second+filter.fixture])
-			params.Set(filter.field, filter.value+"x")
-			_, result = query("/events", params, http.StatusOK)
-			if len(result) != 0 {
-				t.Fatalf("%s miss returned %q", filter.class, result)
-			}
-		}
+		typedMatches(true, true)
 	}
 	check()
 	if current := status(); current.ArchivedRows != uint64(second) {
@@ -187,6 +193,18 @@ func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOn
 			}
 		}
 	}
+}
+
+func archiveEventProbe(fixture int) (url.Values, string) {
+	params := url.Values{"status_id": {"1"}, "limit": {"3"}}
+	if fixture == 0 {
+		params.Set("class_uid", "3002")
+		params.Set("user.name", "rollprobe")
+		return params, "user.name"
+	}
+	params.Set("class_uid", "1007")
+	params.Set("process.cmd_line", "stat /var/lib/rollprobe")
+	return params, "process.cmd_line"
 }
 
 func archiveFixtureRow(i int, rawOnly, match bool) store.Row {

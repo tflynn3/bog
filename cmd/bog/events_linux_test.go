@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -795,6 +796,69 @@ func TestSelectiveEventsAcrossRestart(t *testing.T) {
 			t.Fatalf("events = %d %v %q", w.Code, w.Header(), w.Body)
 		}
 	})
+}
+
+func TestLimitedEventsSelectExactMatchesAcrossRuns(t *testing.T) {
+	s, h := eventServer(t, t.TempDir(), 8<<20)
+	at := eventEpoch.Add(time.Second)
+	audit := func(ts time.Time, serial, actor int, status string) store.Row {
+		return store.Row{TS: ts, Line: fmt.Sprintf(
+			"type=USER_CMD msg=audit(1767312000.001:%d): uid=0 auid=%d msg='cmd=\"stat /srv/probe\" addr=192.0.2.5 res=%s'",
+			serial, actor, status)}
+	}
+	appendRows := func(rows ...store.Row) {
+		t.Helper()
+		if w := eventRequest(t, h, http.MethodPost, "/ingest", rows...); w.Code != http.StatusNoContent {
+			t.Fatalf("ingest = %d %q", w.Code, w.Body)
+		}
+	}
+	archived := audit(at, 1, 42, "success")
+	batch := []store.Row{archived}
+	for i := range 32 {
+		batch = append(batch, audit(at.Add(-time.Millisecond), i+10, 43, "success"))
+	}
+	appendRows(batch...)
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(batch))}))
+
+	legacy := audit(at, 2, 42, "success")
+	appendRows(legacy, audit(at.Add(-time.Millisecond), 3, 42, "failed"))
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(batch) + 2)}))
+
+	earliest := audit(at.Add(-time.Millisecond), 4, 42, "success")
+	latest := audit(at, 5, 42, "success")
+	appendRows(latest, latest)
+	appendRows(earliest)
+	want := []store.Row{earliest, archived, legacy, latest, latest}
+	const path = "/events?start=2026-01-02T00:00:00Z&end=2026-01-02T00:00:02Z&class_uid=1007" +
+		"&status_id=1&actor.user.uid=42&src_endpoint.ip=192.0.2.5&process.cmd_line=stat+%2Fsrv%2Fprobe"
+	for _, limit := range []int{1, 2, 3, 5, 6} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			requireEvents(t, eventRequest(t, h, http.MethodGet, path+"&limit="+strconv.Itoa(limit)), want[:min(limit, len(want))]...)
+		})
+	}
+
+	req := httpapi.EventRequest{Start: eventEpoch, End: at.Add(time.Second), Limit: 3,
+		Filter: ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity, Status: ingest.Success},
+			ActorUID: "42", SourceIP: "192.0.2.5", CommandLine: "stat /srv/probe"}}
+	bound := func() uint64 {
+		t.Helper()
+		var bytes uint64
+		capture, err := s.OpenEventsWithScanReservation(t.Context(), req, nil, func(n uint64) error {
+			bytes = n
+			return nil
+		})
+		requireCheckpointOK(t, err)
+		requireCheckpointOK(t, capture.Close())
+		return bytes
+	}
+	before := bound()
+	for range 24 {
+		appendRows(latest)
+	}
+	if after := bound(); after != before {
+		t.Fatalf("limited scan reservation changed from %d to %d after adding same-sized WAL rows", before, after)
+	}
+	requireEvents(t, eventRequest(t, h, http.MethodGet, path+"&limit=3"), want[:3]...)
 }
 
 func TestEventsRetainedCutoverAndRepair(t *testing.T) {

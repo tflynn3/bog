@@ -39,12 +39,15 @@ func TestLiveTailCommand(t *testing.T) {
 	const seedRows = 500
 	seed := make([]store.Row, seedRows)
 	for i := range seed {
-		seed[i] = archiveFixtureRow(i, false, false)
+		seed[i] = archiveFixtureRow(i, false, i < 2)
 	}
 	client.expect(t, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(seed)), http.StatusNoContent)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
+	liveSealControl(t, ctx, client, http.MethodPost, "start", seedRows)
+	oldest := waitLiveArchive(t, ctx, client, seedRows)
+
 	readyDeadline := time.AfterFunc(2*time.Second, cancel)
 	defer readyDeadline.Stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.base+"/tail", nil)
@@ -72,19 +75,30 @@ func TestLiveTailCommand(t *testing.T) {
 		}
 		return line
 	}
-	if event, data, end := read(), read(), read(); event != "event: ready\n" || data != "data:\n" || end != "\n" {
-		t.Fatalf("ready frame: %q %q %q", event, data, end)
+	readEvent := func(want string) string {
+		t.Helper()
+		kind, dataLine := "message", read()
+		if named, ok := strings.CutPrefix(dataLine, "event: "); ok {
+			kind, dataLine = strings.TrimSuffix(named, "\n"), read()
+		}
+		data, ok := strings.CutPrefix(strings.TrimSuffix(dataLine, "\n"), "data:")
+		if end := read(); kind != want || !ok || end != "\n" {
+			t.Fatalf("live frame: type %q, data %q, end %q, want type %q", kind, dataLine, end, want)
+		}
+		return strings.TrimPrefix(data, " ")
+	}
+	if data := readEvent("ready"); data != "" {
+		t.Fatalf("standalone ready data = %q", data)
 	}
 	if !readyDeadline.Stop() {
 		t.Fatal("tail readiness exceeded two seconds")
 	}
 	readRow := func() store.Row {
 		t.Helper()
-		line := read()
-		data, ok := strings.CutPrefix(line, "data: ")
+		data := readEvent("message")
 		var row store.Row
-		if err := json.Unmarshal([]byte(data), &row); err != nil || !ok || row.TS.IsZero() || row.Line == "" || read() != "\n" {
-			t.Fatalf("invalid live row frame: %q (%v)", line, err)
+		if err := json.Unmarshal([]byte(data), &row); err != nil || row.TS.IsZero() || row.Line == "" {
+			t.Fatalf("invalid live row frame: %q (%v)", data, err)
 		}
 		return row
 	}
@@ -103,7 +117,7 @@ func TestLiveTailCommand(t *testing.T) {
 			t.Fatalf("live row %d: got %+v, want %+v", i, got, row)
 		}
 	}
-	testLiveTailDuringSeal(t, ctx, client, seedRows+len(want), readRow)
+	testLiveTailDuringSeal(t, ctx, client, seedRows+len(want), readRow, oldest, seed[:2])
 	if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
 		t.Fatalf("exit with live stream open: %v\n%s", err, p.logs.String())
 	}
@@ -112,7 +126,27 @@ func TestLiveTailCommand(t *testing.T) {
 	}
 }
 
-func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceClient, cutoff int, readRow func() store.Row) {
+func liveSealControl(t *testing.T, ctx context.Context, client serviceClient, method, action string, cutoff int) compactionStatus {
+	t.Helper()
+	path := "/_capacity/compaction?action=" + action + "&cutoff=" + strconv.Itoa(cutoff)
+	_, body := client.expectResponseContext(t, ctx, method, path, "", http.StatusOK)
+	var status compactionStatus
+	requireCheckpointOK(t, json.Unmarshal(body, &status))
+	return status
+}
+
+func waitLiveArchive(t *testing.T, ctx context.Context, client serviceClient, cutoff int) checkpointStatus {
+	t.Helper()
+	var status checkpointStatus
+	waitPackedCondition(t, ctx, func() bool {
+		h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+		status = decodeCheckpointStatus(t, h, body)
+		return status.ArchivedRows == uint64(cutoff) && status.ArchiveCount > 0
+	})
+	return status
+}
+
+func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceClient, cutoff int, readRow func() store.Row, oldest checkpointStatus, old []store.Row) {
 	t.Helper()
 	const writers, batchRows = 8, 16
 	var rows [writers * batchRows]store.Row
@@ -123,15 +157,21 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 	for i := range payloads {
 		payloads[i] = encodePackedJourneyBatch(rows[i*batchRows : (i+1)*batchRows])
 	}
-	control := func(method, action string) compactionStatus {
+	checkEvents := func(ctx context.Context, newer []store.Row) {
 		t.Helper()
-		path := "/_capacity/compaction?action=" + action + "&cutoff=" + strconv.Itoa(cutoff)
-		_, body := client.expectResponseContext(t, ctx, method, path, "", http.StatusOK)
-		var status compactionStatus
-		requireCheckpointOK(t, json.Unmarshal(body, &status))
-		return status
+		for i, row := range old {
+			params, _ := archiveEventProbe(i)
+			params.Set("start", packedJourneyStart.Format(time.RFC3339))
+			params.Set("end", packedJourneyStart.Add(24*time.Hour).Format(time.RFC3339))
+			want := []store.Row{row}
+			if len(newer) != 0 {
+				want = append(want, newer[i])
+			}
+			_, body := client.expectResponseContext(t, ctx, http.MethodGet, "/events?"+params.Encode(), "", http.StatusOK)
+			requireEventRows(t, bytes.NewReader(body), want...)
+		}
 	}
-	if status := control(http.MethodPost, "start"); status.State != "running" || status.CommittedRows != uint64(cutoff) {
+	if status := liveSealControl(t, ctx, client, http.MethodPost, "start", cutoff); status.State != "running" || status.CommittedRows != uint64(cutoff) {
 		t.Fatalf("could not start sealing at row %d: %+v", cutoff, status)
 	}
 
@@ -187,9 +227,10 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 			case <-ctx.Done():
 				t.Fatalf("waiting for concurrent ingest ACK: %v", ctx.Err())
 			}
-			if status := control(http.MethodGet, "status"); status.State != "running" || status.CommittedRows <= uint64(cutoff) {
+			if status := liveSealControl(t, ctx, client, http.MethodGet, "status", cutoff); status.State != "running" || status.CommittedRows <= uint64(cutoff) {
 				t.Fatalf("first concurrent live row did not arrive during sealing: %+v", status)
 			}
+			checkEvents(ctx, nil)
 		}
 	}
 	group.Wait()
@@ -199,15 +240,21 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 			t.Errorf("live row %d arrived at %v with ACK at %v, want delivery within one second of ACK", i, at, ack)
 		}
 	}
-	waitPackedCondition(t, ctx, func() bool {
-		h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
-		status := decodeCheckpointStatus(t, h, body)
-		return status.ArchivedRows == uint64(cutoff) && status.ArchiveCount > 0
-	})
-	last := archiveFixtureRow(cutoff+len(rows), false, false)
-	client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodePackedJourneyBatch([]store.Row{last})), http.StatusNoContent)
-	deadline := time.Now().Add(time.Second)
-	if got := readRow(); got != last || time.Now().After(deadline) {
-		t.Fatalf("live row after sealing = %+v, want %+v within one second of ACK", got, last)
+	rolled := waitLiveArchive(t, ctx, client, cutoff)
+	if rolled.ArchiveCount <= oldest.ArchiveCount || rolled.OldestArchiveID != oldest.OldestArchiveID {
+		t.Fatalf("sealing did not extend the archive catalog: before %+v, after %+v", oldest, rolled)
 	}
+	first := cutoff + len(rows)
+	first += first % 2 // The fixture alternates SSH and audit, starting with SSH.
+	newer := []store.Row{archiveFixtureRow(first, false, true), archiveFixtureRow(first+1, false, true)}
+	client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(newer)), http.StatusNoContent)
+	deadline := time.Now().Add(time.Second)
+	for _, row := range newer {
+		if got := readRow(); got != row || time.Now().After(deadline) {
+			t.Fatalf("live row after sealing = %+v, want %+v within one second of ACK", got, row)
+		}
+	}
+	searchCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	checkEvents(searchCtx, newer)
 }

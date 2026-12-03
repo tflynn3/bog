@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,46 @@ import (
 	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+func TestEventCandidateScanBytesReusesScratchAcrossSegments(t *testing.T) {
+	const segments = 16
+	runs := make([][]checkpoint.BlockRow, segments+1)
+	for i := range segments {
+		// These small blocks use legacy postings and have the same peak
+		// scratch requirement even when their time ranges all overlap.
+		runs[i] = []checkpoint.BlockRow{row(epoch, uint64(i), "Jan 2 00:00:00 app sshd[1]: Failed password for alice from 192.0.2.1 port 42 ssh2")}
+	}
+	later := epoch.Add(time.Second)
+	runs[segments] = []checkpoint.BlockRow{row(later, segments, "Jan 2 00:00:01 app sshd[1]: Failed password for "+
+		strings.Repeat("a", 8192)+" from 192.0.2.1 port 42 ssh2")}
+
+	bound := func(runs [][]checkpoint.BlockRow, end time.Time, keepRuns bool) uint64 {
+		t.Helper()
+		dir, _ := segmentFixture(t, runs)
+		cat := NewEventCatalog(nil)
+		cleanup(t, cat.Close)
+		_, err := cat.Replace(t.Context(), dir)
+		requireOK(t, err)
+		reader, err := cat.AcquireCurrent()
+		requireOK(t, err)
+		cleanup(t, reader.Close)
+		got := reader.EventCandidateScanBytes(epoch, end, keepRuns)
+		if live := cat.EventCandidateScanBytes(epoch, end, keepRuns); live != got {
+			t.Fatalf("catalog bound = %d, pinned bound = %d", live, got)
+		}
+		return got
+	}
+	one := bound(runs[:1], later, false)
+	if many := bound(runs, later, false); many != one {
+		t.Fatalf("limited scan bound grew from %d to %d with identical overlapping blocks", one, many)
+	}
+	if all := bound(runs, later, true); all <= one {
+		t.Fatalf("exhaustive ordered merge bound = %d, want more than serial scratch %d", all, one)
+	}
+	if large := bound(runs, later.Add(time.Nanosecond), false); large <= one {
+		t.Fatalf("including the large row reserved %d bytes, want more than %d", large, one)
+	}
+}
 
 func TestVisitProjectedEventsChargesEachPageOnce(t *testing.T) {
 	const rowsPerRun = projectedPageRows + 17

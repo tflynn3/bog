@@ -31,6 +31,10 @@ type EventPosition struct {
 	key        Position
 }
 
+// A projection codec can hold an encoded page, a decoded frame, a rebuilt
+// row page and one bounded Zstd workspace. The frame window is one page.
+const projectionDecodeScratchBytes = checkpoint.PackedScratchBytes + 3*projectedPageBytes
+
 // ProjectedScanBytes bounds scan-owned scratch. Output retained by the visitor
 // and the scratch for optional ReadProjectedLine calls are separate.
 func (r *Reader) ProjectedScanBytes() uint64 {
@@ -55,7 +59,7 @@ func projectedScanBytes(g *generation, mapping mappingEvents) uint64 {
 	for i := range g.segments {
 		size = max(size, mapping.segment(&g.segments[i], i).projection.maxRecordBytes)
 	}
-	return checkpoint.PackedScratchBytes + 2*projectedPageBytes + uint64(len(g.segments))*512 + 3*uint64(size)
+	return projectionDecodeScratchBytes + uint64(len(g.segments))*512 + 3*uint64(size)
 }
 
 // ScanProjectedEvents visits exact matches in timestamp and append order in

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"math"
 	"runtime/trace"
 	"time"
 
@@ -19,26 +20,43 @@ var (
 	_ httpapi.ProjectedEventCapture   = (*eventCapture)(nil)
 )
 
-// Event scans hold one candidate per overlapping run and retrieve one row at
-// a time. Include heap growth, run closures, per-record WAL JSON decoding,
-// retained postings (including short-window locators), raw restart scratch,
-// and response encoder scratch.
-// Typed field backing is charged alongside the raw line backing.
-func eventScanBound(projector *ingest.EventProjector, frames, segments, rowBytes, lineBytes int) uint64 {
-	return (1 << 20) + uint64(frames)*768 + uint64(segments)*1152 + uint64(rowBytes)*8 + uint64(lineBytes)*2 +
-		projector.ScanScratchBytes()
+// eventTailScratch includes one encoded WAL row, its JSON decoder and
+// projected values, and any local regexp evaluation. An exhaustive ordered
+// scan also retains posting cursors. A limited scan visits frames serially.
+func eventTailScratch(projector *ingest.EventProjector, frames, rowBytes, limit int) uint64 {
+	n := uint64(rowBytes)*8 + projector.ScanScratchBytes()
+	if limit <= 0 {
+		n += uint64(frames) * 768
+	}
+	return n
 }
 
-func (s *retained) EventScanBytes(httpapi.EventRequest) uint64 {
+func eventScanBytes(req httpapi.EventRequest, scratch uint64) uint64 {
+	// Includes one active run and the response encoder's chunk scratch.
+	// Encoded response records have their own independent admission.
+	n := (256 << 10) + scratch
+	if req.Limit > 0 {
+		// Allow for the locator and its pinned source closures. No raw
+		// lines, decoded projection strings or posting cursors are kept.
+		const matchBytes = 768
+		if uint64(req.Limit) > (math.MaxUint64-n)/matchBytes {
+			return math.MaxUint64
+		}
+		n += uint64(req.Limit) * matchBytes
+	}
+	return n
+}
+
+func (s *retained) EventScanBytes(req httpapi.EventRequest) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.eventScanBytesLocked()
+	return eventScanBytes(req, s.eventScanScratchLocked(req))
 }
 
-func (s *retained) eventScanBytesLocked() uint64 {
+func (s *retained) eventScanScratchLocked(req httpapi.EventRequest) uint64 {
 	frames, rowBytes := s.wal.EventScanStats()
-	return eventScanBound(s.projector, frames, s.current.EventSegments, rowBytes, s.current.MaxLineBytes) +
-		s.catalog.ProjectedScanBytes()
+	return eventTailScratch(s.projector, frames, rowBytes, req.Limit) +
+		s.catalog.EventCandidateScanBytes(req.Start, req.End, req.Limit <= 0)
 }
 
 func (s *retained) EventAvailability() error {
@@ -62,7 +80,7 @@ func openRetainedEvents(ctx context.Context, req httpapi.EventRequest, work *sto
 	if err != nil {
 		return nil, err
 	}
-	if capture.view.eventScanBytes() > req.ScanBytes {
+	if bound := eventScanBytes(req, capture.view.eventScanScratch(req)); bound == math.MaxUint64 || bound > req.ScanBytes {
 		return nil, errors.Join(httpapi.ErrQueryScanCapacityExhausted, capture.Close())
 	}
 	return capture, nil
@@ -89,12 +107,12 @@ func pinEventCapture(ctx context.Context, work *store.QueryWork, available func(
 	return &eventCapture{owner: owner, view: view}, nil
 }
 
-func (v *retainedView) eventScanBytes() uint64 {
+func (v *retainedView) eventScanScratch(req httpapi.EventRequest) uint64 {
 	frames, rowBytes := v.tail.EventScanStats()
-	g := v.reader.Generation()
-	n := eventScanBound(v.projector, frames, g.EventSegments, rowBytes, g.MaxLineBytes) + v.reader.ProjectedScanBytes()
+	n := eventTailScratch(v.projector, frames, rowBytes, req.Limit) +
+		v.reader.EventCandidateScanBytes(req.Start, req.End, req.Limit <= 0)
 	if v.original != nil {
-		n += v.original.eventScanBytes()
+		n += v.original.eventScanScratch(req)
 	}
 	return n
 }

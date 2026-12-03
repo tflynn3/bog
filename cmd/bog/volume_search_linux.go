@@ -148,7 +148,9 @@ func (s *volumeSource) EventScanBytes(req httpapi.EventRequest) uint64 {
 	// so both bounds observe the same mapping revision.
 	s.active.mu.Lock()
 	defer s.active.mu.Unlock()
-	return s.original.EventScanBytes(req) + s.active.eventScanBytesLocked()
+	s.original.mu.Lock()
+	defer s.original.mu.Unlock()
+	return eventScanBytes(req, s.original.eventScanScratchLocked(req)+s.active.eventScanScratchLocked(req))
 }
 
 func (s *volumeSource) OpenEvents(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork) (httpapi.EventCapture, error) {

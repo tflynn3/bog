@@ -58,6 +58,13 @@ var preparedPostingScratch = sync.Pool{
 	New: func() any { return new([maxPreparedPostings + ingest.MaxEventPostings]ingest.Posting) },
 }
 
+type postingOrderScratch struct {
+	offsets [1 << preparedPostingIndexBits]uint16
+	order   [maxPreparedPostings]uint64
+}
+
+var postingOrders = sync.Pool{New: func() any { return new(postingOrderScratch) }}
+
 func encodeFrameEventPostings(dst []byte, f *Frame, postings []ingest.Posting) error {
 	return encodeEventPostings(dst, f, postings, nil)
 }
@@ -71,12 +78,20 @@ func encodePreparedEventPostings(dst []byte, f *Frame, postings []ingest.Posting
 	// and ordinal. Put the high key bits in buckets and sort just the
 	// low bits and original index, without moving entire postings.
 	const indexBits = preparedPostingIndexBits
-	var offsets [1 << indexBits]uint16
-	var active [len(offsets) / 64]uint64
+	scratch := postingOrders.Get().(*postingOrderScratch)
+	defer postingOrders.Put(scratch)
+	offsets := &scratch.offsets
+	var active [len(scratch.offsets) / 64]uint64
 	for _, p := range postings {
 		bucket := p.Key >> (64 - indexBits)
+		word, bit := bucket/64, uint64(1)<<(bucket%64)
+		// Only these buckets will be read. Initialize them on first use
+		// so repeated preparations need no clearing pass over the scratch.
+		if active[word]&bit == 0 {
+			active[word] |= bit
+			offsets[bucket] = 0
+		}
 		offsets[bucket]++
-		active[bucket/64] |= uint64(1) << (bucket % 64)
 	}
 	var next uint16
 	for word, mask := range active {
@@ -86,7 +101,7 @@ func encodePreparedEventPostings(dst []byte, f *Frame, postings []ingest.Posting
 			mask &= mask - 1
 		}
 	}
-	var order [maxPreparedPostings]uint64
+	order := scratch.order[:len(postings)]
 	for i, p := range postings {
 		bucket := p.Key >> (64 - indexBits)
 		pos := offsets[bucket]
@@ -104,7 +119,7 @@ func encodePreparedEventPostings(dst []byte, f *Frame, postings []ingest.Posting
 			mask &= mask - 1
 		}
 	}
-	return encodeEventPostings(dst, f, postings, order[:len(postings)])
+	return encodeEventPostings(dst, f, postings, order)
 }
 
 // Short frames can store a posting's timestamp as nanoseconds from the

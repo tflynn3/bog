@@ -417,12 +417,13 @@ func testFullDiskOrdinaryMigration(t *testing.T, mount string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		due := checkpointDue(c, 8)
+		due := checkpointDue(c, 8, false)
+		grouped := checkpointDue(c, 8, true)
 		if err := c.Release(); err != nil {
 			t.Fatal(err)
 		}
-		if !due {
-			t.Fatal("ordinary WAL is below the migration threshold")
+		if !due || grouped {
+			t.Fatalf("small unordered WAL checkpoint thresholds: recovery=%t interactive=%t", due, grouped)
 		}
 	}) {
 		return

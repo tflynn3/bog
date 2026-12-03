@@ -244,10 +244,6 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 		} else {
 			*idle = idleObservation{}
 		}
-		s.progressMu.Lock()
-		close(s.progress)
-		s.progress = make(chan struct{})
-		s.progressMu.Unlock()
 		s.signalMaintenance()
 		return true
 	}
@@ -300,7 +296,11 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	unordered := !c.Ordered()
 	deferForBurst := active && !unordered && physical < wal.TailRebaseBytes &&
 		c.CommittedEnd()-covered < 2*checkpointBytes && frames < checkpointFrames
-	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered), deferForBurst)
+	// Small unordered tails are cheap to seek for interactive windows.
+	// Group those advances so packing and successor validation compete
+	// less often with the open query and its next ingest wave.
+	groupSmallAdvances := s.policy.archives && s.wal.RecentRawQuery()
+	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered, groupSmallAdvances), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold, pending)
 	if s.policy.archives && idle.deferBulk(now, threshold, bulk, physical, frames) {
 		due = false
@@ -375,9 +375,9 @@ func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldo
 
 // An unordered suffix can require a full re-scan for each certified page.
 // Move it into seekable history sooner to bound repeated WAL decoding.
-func checkpointDue(c *wal.Capture, covered int64) bool {
+func checkpointDue(c *wal.Capture, covered int64, groupSmallAdvances bool) bool {
 	byteLimit := int64(checkpointBytes)
-	if !c.Ordered() {
+	if !c.Ordered() && !groupSmallAdvances {
 		byteLimit = unorderedCheckpointBytes
 	}
 	return c.CommittedEnd()-covered >= byteLimit || c.FrameCount() >= checkpointFrames

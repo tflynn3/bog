@@ -18,7 +18,9 @@ const (
 	refillGrace    = 750 * time.Microsecond
 	refillWindow   = 6 * time.Millisecond
 	pacedWindow    = 2 * time.Millisecond
-	writerIdle     = 25 * time.Millisecond
+	// Preserve the observed cohort across gaps between paced writes. It is
+	// still cheap to dispatch an isolated writer when nobody is preparing.
+	writerIdle = 250 * time.Millisecond
 )
 
 type appendRequest struct {
@@ -334,6 +336,11 @@ func (l *Log) coalesce(timer **time.Timer) (digest groupDigest) {
 				digest = groupDigest{base: l.suffix, sum: sum}
 			}
 		}
+	}
+	if !bulk && goal >= 8 && l.admittedAppends() == len(l.queue) && time.Since(l.lastGroup) >= refillWindow {
+		// Recent cohort size is only a hint. On a new wave, spend the
+		// longer refill budget once peers actually enter preparation.
+		grace = groupWindow
 	}
 	start := time.Now()
 	if *timer == nil {

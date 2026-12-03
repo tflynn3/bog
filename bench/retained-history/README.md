@@ -205,3 +205,47 @@ The existing `retired_pins_after_exhaustion` field records that post-retirement
 sample. Drain polling has a bounded budget within the fixture deadline.
 The workload fails if the held sample is missing or zero, or if the drain
 budget ends without a zero. Other runtime metrics remain diagnostic.
+
+## Durable backfill developer checks
+
+The shipped standalone listener runs with OCSF enabled in these checks.
+They use a fresh data directory per run with the host's normal filesystem
+cache. Keep the in-process traces separate from the binary timing runs.
+
+```sh
+bog-linux run -- env BOG_BACKFILL_J1=1 go test ./cmd/bog \
+  -run '^TestStandaloneBackfillVisibility$' -count=1 -v
+bog-linux run -- env BOG_BACKFILL_LATENCY_CHECK=1 go test ./cmd/bog \
+  -run '^TestStandaloneBackfillVisibility$' -count=3 -v
+```
+
+The first command sends the 32-writer synthetic SSH, Common Log Format, Linux,
+and service workload. It checks the empty receipts, the exact raw and OCSF
+witnesses, every SSE row, checkpoint coverage, peak RSS, and allocated bytes
+at the 12-second deadline. The second command seeds retained history and
+checks recent and retained exact matches and complete SSE delivery during
+paced writes. It measures round trips from request dispatch through the full
+response and logs the matching search histograms from `/metrics`.
+
+Set `BOG_BACKFILL_BINARY` to a pinned Linux executable available to the
+runner to compare revisions. For an existing mixed Loghub fixture, set
+`BOG_BACKFILL_FIXTURE` to its NDJSON path and
+`BOG_BACKFILL_WRITERS` to its writer count, then run
+`TestStandaloneBackfillProfile`. The fixture must contain complete 1,000-row
+batches. Byte hashes in the logs identify the actual files and request
+payloads used for a run.
+
+To attribute group formation, write barriers, checkpoint work, pinned reads,
+and SSE delivery, collect an in-process trace.
+
+```sh
+bog-linux run -- bash -c 'set -euo pipefail
+  BOG_BACKFILL_J1=1 BOG_BACKFILL_TRACE=1 go test ./cmd/bog \
+    -run "^TestStandaloneBackfillVisibility$" -count=1 -v -trace backfill.trace
+  go tool trace -d=parsed backfill.trace | python3 bench/retained-history/trace-summary.py'
+```
+
+Trace-region sums can include concurrent work. The final-row SSE lag by batch
+is measured from the client receipt of the ingest response through the
+client receipt of the last SSE row, with arrivals before the receipt
+counted at zero.

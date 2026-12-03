@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -53,7 +54,9 @@ func openServingStorage(ctx context.Context, c config, verify func(*retained) er
 	if err != nil {
 		return nil, err
 	}
-	s.wal.PreferSerialCommitsDuringRawReads()
+	if runtime.GOMAXPROCS(0) == 1 {
+		s.wal.PreferSerialCommitsDuringRawReads()
+	}
 	return &servingStorage{active: s, activePath: path, source: s}, nil
 }
 

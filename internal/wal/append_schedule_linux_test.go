@@ -584,6 +584,32 @@ func TestCoalescingReturnsToSingleWriter(t *testing.T) {
 	})
 }
 
+func TestAppendRetainsPacedCohortAcrossShortIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Log{lastGroup: time.Now(), appendPeak: 32}
+		time.Sleep(100 * time.Millisecond)
+		if _, err := l.beginPreparation(nil, 32<<10); err != nil {
+			t.Fatal(err)
+		}
+		l.mu.Lock()
+		peak := l.appendPeak
+		l.preparing--
+		l.mu.Unlock()
+		if peak != 32 {
+			t.Fatalf("paced wave lost its cohort of 32, got %d", peak)
+		}
+		time.Sleep(writerIdle)
+		if _, err := l.beginPreparation(nil, 32<<10); err != nil {
+			t.Fatal(err)
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.appendPeak != 1 {
+			t.Fatalf("isolated append kept a stale cohort of %d", l.appendPeak)
+		}
+	})
+}
+
 func TestIngestPreparationTransfersWhenWALHasRoom(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := &Log{queue: make([]*appendRequest, maxGroup)}

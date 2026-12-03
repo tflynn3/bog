@@ -64,7 +64,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 		defer trace.StartRegion(ctx, "checkpoint.prepare-suffix").End()
 		return s.wal.PrepareCapturedReplacement(ctx, boundary, predecessor, view.tail, job.active)
 	}
-	overlap := (job.active || boundary.CommittedEnd-cutoff >= 8<<20) && runtime.GOMAXPROCS(0) >= 4
+	overlap := boundary.CommittedEnd-cutoff >= 8<<20 && runtime.GOMAXPROCS(0) >= 4
 	if overlap {
 		// Both workers read the same pinned recovery view and build private
 		// outputs. The tail can be verified while checkpoint blocks are packed.
@@ -104,7 +104,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 				CommittedEnd: view.tail.CommittedEnd(), CommittedOrdinal: view.tail.NextOrdinal(),
 			}
 			var selectErr error
-			selected, selectErr = s.prepareCheckpoint(ctx, ticket, generation, point, sequence, predecessor == "", selectAt, prepareTail, job.active || overlap)
+			selected, selectErr = s.prepareCheckpoint(ctx, ticket, generation, point, sequence, predecessor == "", selectAt, prepareTail)
 			if selected {
 				closeErr = selectErr
 				return nil
@@ -131,7 +131,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 }
 
 func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replacement, generation checkpoint.PreparedGeneration, point checkpoint.RecoveryPoint,
-	sequence uint64, first bool, selectAt time.Time, prepareTail func(context.Context) (*wal.PreparedReplacement, error), catchUp bool,
+	sequence uint64, first bool, selectAt time.Time, prepareTail func(context.Context) (*wal.PreparedReplacement, error),
 ) (selected bool, err error) {
 	err = ticket.WithPreparedSuccessor(ctx, s.dir, generation, func(pin func() error, install func() history.Generation) (err error) {
 		// Explicit observation schedules small replacements in a bounded
@@ -162,10 +162,8 @@ func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replac
 		if err := prepared.BindGeneration(hex.EncodeToString(point.Generation[:])); err != nil {
 			return err
 		}
-		if catchUp {
-			if err := prepared.CatchUp(ctx); err != nil {
-				return err
-			}
+		if err := prepared.CatchUp(ctx); err != nil {
+			return err
 		}
 		selected, err = s.selectCheckpoint(ctx, prepared, point, sequence, pin, install)
 		return err
@@ -217,6 +215,12 @@ func (s *retained) publishPreparedCheckpoint(ctx context.Context, prepared *wal.
 	s.retired = append(s.retired, old)
 	s.ordinal = sequence
 	s.running, s.failed = false, nil
+	// Capacity returns at selection. Let admitted writes retry immediately
+	// even if closing the preparation or reclaiming retired files takes time.
+	s.progressMu.Lock()
+	close(s.progress)
+	s.progress = make(chan struct{})
+	s.progressMu.Unlock()
 	if trace.IsEnabled() {
 		trace.Logf(ctx, "checkpoint.selected", "rows=%d retired_pins=%d", point.NextOrdinal, len(s.retired))
 	}

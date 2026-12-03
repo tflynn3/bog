@@ -413,7 +413,7 @@ func (s *retained) recoverOrdinary(ctx context.Context) (err error) {
 		}
 		return s.checkBoundary(previous.CoveredOffset, previous.NextOrdinal)
 	}
-	migrate := checkpointDue(c, 8) || previous != nil && previous.NextOrdinal != 0
+	migrate := checkpointDue(c, 8, false) || previous != nil && previous.NextOrdinal != 0
 	if migrate && previous != nil && end-previous.CoveredOffset <= wal.MaxTailBytes && c.FrameCount() <= wal.MaxLiveFrames {
 		var fs syscall.Statfs_t
 		if err := syscall.Fstatfs(int(s.dir.Fd()), &fs); err != nil {

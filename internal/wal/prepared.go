@@ -86,6 +86,12 @@ func (o prepareOptions) recentRawQuery() bool {
 	return last > 0 && time.Since(rawQueryEpoch)-time.Duration(last) < rawQueryGrace
 }
 
+// RecentRawQuery reports whether interactive raw scans have been admitted
+// within the interval used to limit optional append-index work.
+func (l *Log) RecentRawQuery() bool {
+	return (prepareOptions{lastRawQuery: &l.lastRawQuery}).recentRawQuery()
+}
+
 // Call under mu. The immutable projector can be used after releasing mu.
 func (l *Log) prepareOptions() prepareOptions {
 	var opts prepareOptions

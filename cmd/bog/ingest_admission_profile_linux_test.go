@@ -6,13 +6,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +60,12 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	}
 	var base string
 	var process *child
+	dir := privateDataDir(t)
+	digest := sha256.New()
+	for _, batch := range batches {
+		digest.Write(batch)
+	}
+	t.Logf("fixture SHA-256 %x, writers %d, durable, fresh store", digest.Sum(nil), writers)
 	if os.Getenv("BOG_BACKFILL_TRACE") == "1" {
 		base = traceBackfillListener(t)
 	} else {
@@ -64,7 +73,10 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		if binary == "" {
 			binary = buildVolumeTestBinary(t)
 		}
-		service, child := startMetricsServer(t, binary, privateDataDir(t), "-ocsf=true")
+		wire, err := exec.CommandContext(t.Context(), "sha256sum", binary).Output()
+		requireCheckpointOK(t, err)
+		t.Logf("binary %s", strings.TrimSpace(string(wire)))
+		service, child := startMetricsServer(t, binary, dir, "-ocsf=true")
 		base, process = service.base, child
 	}
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: writers}}
@@ -117,7 +129,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		}
 		status := decodeCheckpointStatus(t, response.Header, body)
 		if status.Rows == uint64(rows) {
-			t.Logf("checkpoint selected after %s, stored bytes %d", time.Since(start)-elapsed, status.StoredBytes)
+			t.Logf("checkpoint selected ordinal %d after %s, stored bytes %d", status.Rows, time.Since(start)-elapsed, status.StoredBytes)
 			if process != nil {
 				checkCheckpointProcessMemory(t, process)
 			}

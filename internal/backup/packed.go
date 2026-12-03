@@ -10,10 +10,11 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Independent reader for the v3 through v5 formats in checkpoint/BLOCK_FORMAT.md.
+// Independent reader for the v3 through v6 formats in checkpoint/BLOCK_FORMAT.md.
 const (
 	packedVersion        = 3
 	groupedPackedVersion = 5
+	archivePackedVersion = 6
 	packedPrefix         = blockHeader + 8
 	packedWindow         = 64 << 10
 	packedRestartLimit   = 32 << 10
@@ -46,7 +47,7 @@ func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) 
 		return packedBlock{}, corrupt("invalid packed template lengths")
 	}
 	version := little.Uint32(b[:4])
-	p := packedBlock{templates: []packedShape{{slots: 1}}, start: int64(start), typed: version >= typedPackedVersion, grouped: version == groupedPackedVersion}
+	p := packedBlock{templates: []packedShape{{slots: 1}}, start: int64(start), typed: version >= typedPackedVersion, grouped: version >= groupedPackedVersion}
 	if n == 0 {
 		return p, nil
 	}
@@ -79,20 +80,41 @@ func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) 
 	if len(plain) > 24<<10 {
 		return packedBlock{}, corrupt("packed template bytes exceed limit")
 	}
+	budget := 24 << 10
 	for len(plain) > 0 {
 		group := len(p.templates)
-		if version == groupedPackedVersion {
+		if version >= groupedPackedVersion {
 			parent, n := binary.Uvarint(plain)
 			if n <= 0 || parent == 0 || parent > uint64(group) {
 				return packedBlock{}, corrupt("invalid packed lane group")
 			}
 			group, plain = int(parent), plain[n:]
 		}
-		length, n := binary.Uvarint(plain)
-		if n <= 0 || length > uint64(len(plain)-n) || len(p.templates) > 512 {
-			return packedBlock{}, corrupt("invalid packed template length or count")
+		if len(p.templates) > 512 {
+			return packedBlock{}, corrupt("invalid packed template count")
 		}
-		shape := string(plain[n : uint64(n)+length])
+		var prefix string
+		if version == archivePackedVersion {
+			parent, used := binary.Uvarint(plain)
+			if used <= 0 || parent >= uint64(len(p.templates)) {
+				return packedBlock{}, corrupt("invalid archive template reference")
+			}
+			plain = plain[used:]
+			if parent != 0 {
+				shared, used := binary.Uvarint(plain)
+				if used <= 0 || shared == 0 || shared > uint64(len(p.templates[parent].text)) {
+					return packedBlock{}, corrupt("invalid archive template prefix")
+				}
+				prefix, plain = p.templates[parent].text[:shared], plain[used:]
+			}
+		}
+		tail, rest, ok := packedTake(plain)
+		if !ok || len(prefix)+len(tail) > budget {
+			return packedBlock{}, corrupt("invalid packed template length")
+		}
+		shape := prefix + string(tail)
+		budget -= len(shape)
+		plain = rest
 		slots := 0
 		for remaining := shape; ; slots++ {
 			at := strings.IndexByte(remaining, 0xff)
@@ -125,7 +147,6 @@ func readPackedBlock(b []byte, scratch *dictionaryScratch) (packedBlock, error) 
 			}
 		}
 		p.templates = append(p.templates, packedShape{shape, slots, group})
-		plain = plain[uint64(n)+length:]
 	}
 	return p, nil
 }

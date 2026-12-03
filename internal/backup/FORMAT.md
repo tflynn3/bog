@@ -170,3 +170,10 @@ it references, including any legacy prefix. Verification checks each
 archive's contiguous ordinal range in addition to the whole checkpoint
 boundary. Derived search indexes are rebuilt or loaded by the serving
 catalog after restore.
+
+A standalone archive may use a version 6 shared-template checkpoint
+block. The reference walk reconstructs the archive's template table
+before decoding its independent value pages. It accepts version 6 and
+earlier blocks in the same selector. Raw search summaries and typed
+projection caches are derived from verified blocks and remain outside
+the backup bundle.

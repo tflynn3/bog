@@ -16,7 +16,7 @@ type storagePolicy struct {
 
 func (p storagePolicy) publisher(root *os.Root, dir *os.File, budget *checkpoint.Budget) *checkpoint.Publisher {
 	if p.archives {
-		return checkpoint.NewArchivePublisher(root, dir, budget)
+		return checkpoint.NewSharedTemplateArchivePublisher(root, dir, budget)
 	}
 	return checkpoint.NewPackedPublisher(root, dir, budget)
 }

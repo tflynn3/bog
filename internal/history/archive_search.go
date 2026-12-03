@@ -152,7 +152,10 @@ func (s *segment) rawIndexMayContain(dir *os.File, grams []uint64, work *store.Q
 }
 
 func (b *segmentIndexBuilder) prepareRawIndex(s *segment) ([]byte, error) {
-	if !b.archiveIndexes || s.archiveRows == 0 || s.block.Info.DecodedSize < rawIndexMinBlock {
+	// Large warm v6 blocks share the generation’s in-memory search budget.
+	// Keep the separate disk bitmap for cold blocks and smaller archives.
+	if !b.archiveIndexes || s.archiveRows == 0 || s.block.Info.DecodedSize < rawIndexMinBlock ||
+		s.block.ArchivePacked() && b.requests && !s.cold && s.block.Info.DecodedSize >= 512<<10 {
 		return nil, nil
 	}
 	size := rawIndexBytes(s.block.Info.DecodedSize)

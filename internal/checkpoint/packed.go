@@ -47,7 +47,7 @@ func (c *packedReadColumns) reset(restart []byte, templates []packedTemplate, ve
 	c.literal = packedLane{}
 	clear(c.typed)
 	metaCount := 1
-	if version == groupedBlockVersion {
+	if version >= groupedBlockVersion {
 		metaCount = len(c.meta)
 	}
 	rest := restart
@@ -97,7 +97,7 @@ func (c *packedReadColumns) reset(restart []byte, templates []packedTemplate, ve
 				} else {
 					t := &templates[id]
 					offset := len(restart) - len(tail) - len(data)
-					if !c.typed[c.active].open(data, offset, j, t.shape[t.slots[j]+1], version == groupedBlockVersion) {
+					if !c.typed[c.active].open(data, offset, j, t.shape[t.slots[j]+1], version >= groupedBlockVersion) {
 						return errBlock
 					}
 				}
@@ -176,10 +176,11 @@ func openPacked(b []byte, version uint32, scratch *BlockScratch) ([]packedTempla
 	if len(data) > packedTemplateBytes {
 		return nil, nil, 0, errBlock
 	}
+	budget := packedTemplateBytes
 	for len(data) != 0 {
 		id := uint64(len(templates))
 		group := id
-		if version == groupedBlockVersion {
+		if version >= groupedBlockVersion {
 			var used int
 			group, used = binary.Uvarint(data)
 			if used <= 0 || group == 0 || group > id {
@@ -187,13 +188,24 @@ func openPacked(b []byte, version uint32, scratch *BlockScratch) ([]packedTempla
 			}
 			data = data[used:]
 		}
-		length, used := binary.Uvarint(data)
-		if used <= 0 || length > uint64(len(data)-used) || len(templates) > packedTemplateLimit {
+		if id > packedTemplateLimit {
 			return nil, nil, 0, errBlock
 		}
-		data = data[used:]
-		shape := string(data[:length])
-		data = data[length:]
+		var shape string
+		if version == archiveBlockVersion {
+			var ok bool
+			shape, data, ok = readArchiveTemplate(data, templates, budget)
+			if !ok {
+				return nil, nil, 0, errBlock
+			}
+			budget -= len(shape)
+		} else {
+			tail, rest, ok := takePackedBytes(data)
+			if !ok {
+				return nil, nil, 0, errBlock
+			}
+			shape, data = string(tail), rest
+		}
 		t, ok := parsePackedTemplate(shape, typed)
 		if !ok {
 			return nil, nil, 0, errBlock
@@ -306,7 +318,7 @@ func (c *BlockCursor) packedRow() (BlockRecord, error) {
 	var meta [4]uint64
 	for i := range meta {
 		lane := 0
-		if c.reader.version == groupedBlockVersion {
+		if c.reader.version >= groupedBlockVersion {
 			lane = i
 		}
 		p := c.columns.meta[lane]

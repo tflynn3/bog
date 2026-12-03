@@ -477,7 +477,7 @@ func verifyAppendSegments(ctx context.Context, segments []segment, metas []check
 			}
 			s := &segments[i]
 			b := data[:meta.Size]
-			if err := builder.prepare(ctx, s, meta, b, true, searchBudget); err != nil {
+			if err := builder.prepareGenerationSegment(ctx, s, meta, b, searchBudget); err != nil {
 				return err
 			}
 			builder.reset()

@@ -101,3 +101,41 @@ func TestOfflinePackedValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestOfflineArchiveSharedTemplateValidation(t *testing.T) {
+	prefix := []byte{'l', 'o', 'g', ' ', 0xff, 0}
+	dictionary := append([]byte{1, 0, byte(len(prefix))}, prefix...)
+	for _, tc := range []struct {
+		name  string
+		entry []byte
+		ok    bool
+	}{
+		{"shared prefix", []byte{1, 1, 4, 3, 0xff, 0, '!'}, true},
+		{"forward reference", []byte{1, 2, 4, 3, 0xff, 0, '!'}, false},
+		{"prefix outside parent", []byte{1, 1, 7, 0}, false},
+		{"incompatible slot kind", []byte{1, 1, 4, 2, 0xff, 32}, false},
+		{"invalid UTF-8", []byte{1, 1, 4, 3, 0xff, 0, 0xc0}, false},
+		{"truncated suffix", []byte{1, 1, 4, 3, 0xff, 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := append(bytes.Clone(dictionary), tc.entry...)
+			b := make([]byte, packedPrefix)
+			little.PutUint32(b[:4], archivePackedVersion)
+			little.PutUint16(b[48:50], uint16(len(table)))
+			little.PutUint16(b[50:52], uint16(len(table)))
+			b = append(b, table...)
+			var scratch dictionaryScratch
+			packed, err := readPackedBlock(b, &scratch)
+			if !tc.ok {
+				if err == nil {
+					t.Fatalf("accepted corrupt archive dictionary %+v", packed.templates)
+				}
+				return
+			}
+			must(t, err)
+			if got := packed.templates[2].text; got != "log \xff\x00!" {
+				t.Fatalf("reconstructed template = %q", got)
+			}
+		})
+	}
+}

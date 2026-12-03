@@ -78,8 +78,9 @@ func (p *typedBlockPlan) add(i int, candidate *packedCandidate, values []packedV
 }
 
 // typedShape recognizes canonical IPv4 and spans of decimal and hex digits.
-// Unsupported spellings can remain template text or use the literal lane.
-func typedShape(line string, shape []byte, values *[packedSlots]packedValue) ([]byte, int, bool) {
+// In archives, an eight-digit word keeps one slot type whether it has
+// hexadecimal letters or only digits. Unsupported spellings stay literal.
+func typedShape(line string, shape []byte, values *[packedSlots]packedValue, archive bool) ([]byte, int, bool) {
 	if len(line) > 1024 {
 		return nil, 0, false
 	}
@@ -105,7 +106,7 @@ func typedShape(line string, shape []byte, values *[packedSlots]packedValue) ([]
 				end++
 			}
 			width := end - i
-			if (width >= 8 && hasLetter || prefixed) && width <= 64 && (end == len(line) || !isASCIIWord(line[end])) {
+			if (width >= 8 && hasLetter || archive && width == 8 || prefixed) && width <= 64 && (end == len(line) || !isASCIIWord(line[end])) {
 				// Split longer identifiers into eight-digit words so an
 				// embedded 32-bit value can share another column.
 				for i < end {
@@ -211,17 +212,19 @@ func scanPackedHex(text string) packedValue {
 	return v
 }
 
-func (e *packedEncoder) encode(ctx context.Context, rows []BlockRow, size int, lo, hi time.Time) ([]byte, error) {
-	return e.encodeVersion(ctx, rows, size, lo, hi, groupedBlockVersion)
-}
-
 func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size int, lo, hi time.Time, version uint32) ([]byte, error) {
 	if len(rows) < 16 {
 		return nil, nil
 	}
 	e.plan.reset()
 	defer e.plan.reset()
-	ids, templates, groups, dict, err := typedDictionary(ctx, rows, version == groupedBlockVersion, &e.plan)
+	grouped := version >= groupedBlockVersion
+	archive := version == archiveBlockVersion
+	dictionary, err := selectTypedTemplates(ctx, rows, grouped, archive, &e.plan)
+	if err != nil {
+		return nil, err
+	}
+	dict, err := dictionary.encode(archive)
 	if err != nil {
 		return nil, err
 	}
@@ -244,19 +247,19 @@ func (e *packedEncoder) encodeVersion(ctx context.Context, rows []BlockRow, size
 			return nil, err
 		}
 		target := packedRestartBytes
-		if version == groupedBlockVersion {
+		if grouped {
 			// A bounded larger trial amortizes framing. Retry at the
 			// conservative limit if the encoded columns exceed 32 KiB.
 			target *= 4
 		}
-		chunk, count := e.writer.encode(rows[at:], at, &e.plan, ids, templates, groups, plain[:0], target, version == groupedBlockVersion)
-		if len(chunk) > packedRestartBytes && version == groupedBlockVersion {
+		chunk, count := e.writer.encode(rows[at:], at, &e.plan, dictionary, plain[:0], target, archive)
+		if len(chunk) > packedRestartBytes && grouped {
 			// Scale the estimate to the observed density, then guarantee
 			// progress with the worst-case budget if the trial still fails.
 			target = max(packedRestartBytes, target*packedRestartBytes/len(chunk)*9/10)
-			chunk, count = e.writer.encode(rows[at:], at, &e.plan, ids, templates, groups, chunk[:0], target, true)
+			chunk, count = e.writer.encode(rows[at:], at, &e.plan, dictionary, chunk[:0], target, archive)
 			if len(chunk) > packedRestartBytes {
-				chunk, count = e.writer.encode(rows[at:], at, &e.plan, ids, templates, groups, chunk[:0], packedRestartBytes, true)
+				chunk, count = e.writer.encode(rows[at:], at, &e.plan, dictionary, chunk[:0], packedRestartBytes, archive)
 			}
 		}
 		if count == 0 || len(chunk) > packedRestartBytes {
@@ -287,7 +290,16 @@ func (e *packedEncoder) compress(b []byte) []byte {
 	return b
 }
 
-func typedDictionary(ctx context.Context, rows []BlockRow, grouped bool, plan *typedBlockPlan) (map[string]*packedCandidate, []string, []uint16, []byte, error) {
+type typedTemplateSelection struct {
+	ids       map[string]*packedCandidate
+	templates []string
+	groups    []uint16
+	grouped   bool
+}
+
+// Select a bounded archive-wide table before encoding any value pages.
+// The restart writer consumes its IDs without making page-local template choices.
+func selectTypedTemplates(ctx context.Context, rows []BlockRow, grouped, archive bool, plan *typedBlockPlan) (typedTemplateSelection, error) {
 	ids := make(map[string]*packedCandidate)
 	var shape [2048]byte
 	var values [packedSlots]packedValue
@@ -295,10 +307,10 @@ func typedDictionary(ctx context.Context, rows []BlockRow, grouped bool, plan *t
 	for i, row := range rows {
 		if i%1024 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, nil, nil, err
+				return typedTemplateSelection{}, err
 			}
 		}
-		key, slots, ok := typedShape(row.Row.Line, shape[:0], &values)
+		key, slots, ok := typedShape(row.Row.Line, shape[:0], &values, archive)
 		var c *packedCandidate
 		if ok {
 			c = ids[string(key)]
@@ -321,13 +333,12 @@ func typedDictionary(ctx context.Context, rows []BlockRow, grouped bool, plan *t
 	slices.SortFunc(shapes, func(a, b string) int {
 		return cmp.Or(cmp.Compare(ids[b].count, ids[a].count), strings.Compare(a, b))
 	})
-	templates := []string{""}
-	groups := []uint16{0}
+	selection := typedTemplateSelection{ids: ids, templates: []string{""}, groups: []uint16{0}, grouped: grouped}
 	layouts := make(map[string]uint16)
-	var dictionary []byte
+	var dictionaryBytes int
 	var layoutScratch [2048]byte
 	for _, key := range shapes {
-		id := uint16(len(templates))
+		id := uint16(len(selection.templates))
 		group := id
 		var layout []byte
 		extra := 0
@@ -338,25 +349,45 @@ func typedDictionary(ctx context.Context, rows []BlockRow, grouped bool, plan *t
 			}
 			extra = uvarintBytes(uint64(group))
 		}
-		if len(dictionary)+uvarintBytes(uint64(len(key)))+len(key)+extra > packedTemplateBytes {
+		growth := uvarintBytes(uint64(len(key))) + len(key) + extra
+		if archive {
+			growth++ // Unshared entry adds a zero prefix reference.
+		}
+		if dictionaryBytes+growth > packedTemplateBytes {
 			continue
 		}
-		if grouped {
-			dictionary = binary.AppendUvarint(dictionary, uint64(group))
-			if group == id {
-				layouts[string(layout)] = id
-			}
+		dictionaryBytes += growth
+		if grouped && group == id {
+			layouts[string(layout)] = id
 		}
 		ids[key].id = int(id)
-		templates = append(templates, key)
-		groups = append(groups, group)
-		dictionary = binary.AppendUvarint(dictionary, uint64(len(key)))
-		dictionary = append(dictionary, key...)
-		if len(templates) > packedTemplateLimit {
+		selection.templates = append(selection.templates, key)
+		selection.groups = append(selection.groups, group)
+		if len(selection.templates) > packedTemplateLimit {
 			break
 		}
 	}
-	return ids, templates, groups, dictionary, nil
+	return selection, nil
+}
+
+func (s typedTemplateSelection) encode(archive bool) ([]byte, error) {
+	var dictionary []byte
+	for id := 1; id < len(s.templates); id++ {
+		shape := s.templates[id]
+		if s.grouped {
+			dictionary = binary.AppendUvarint(dictionary, uint64(s.groups[id]))
+		}
+		if archive {
+			dictionary = appendArchiveTemplate(dictionary, s, id)
+		} else {
+			dictionary = binary.AppendUvarint(dictionary, uint64(len(shape)))
+			dictionary = append(dictionary, shape...)
+		}
+	}
+	if len(dictionary) > packedTemplateBytes {
+		return nil, errBlock
+	}
+	return dictionary, nil
 }
 
 // Similar templates share value columns across changes in literal words.
@@ -405,7 +436,7 @@ type typedRestartWriter struct {
 	lane     []byte
 }
 
-func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBlockPlan, ids map[string]*packedCandidate, templates []string, layout []uint16, chunk []byte, target int, grouped bool) ([]byte, int) {
+func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBlockPlan, table typedTemplateSelection, chunk []byte, target int, archive bool) ([]byte, int) {
 	clear(w.groups[:])
 	w.values, w.meta = w.values[:0], w.meta[:0]
 	for i := range w.metadata {
@@ -427,9 +458,9 @@ func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBl
 				parsed = plan.values[p.start : p.start+p.count]
 			}
 		} else {
-			key, count, ok := typedShape(line, shape[:0], &values)
+			key, count, ok := typedShape(line, shape[:0], &values, archive)
 			if ok {
-				if c := ids[string(key)]; c != nil {
+				if c := table.ids[string(key)]; c != nil {
 					id, slots = c.id, count
 					parsed = values[:count]
 				}
@@ -449,7 +480,7 @@ func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBl
 			// value, and adds at most one byte of case bits per hex word.
 			growth += 9 * slots
 		}
-		g := &w.groups[layout[id]]
+		g := &w.groups[table.groups[id]]
 		first := g.first == 0 && slots > 0
 		if first {
 			if lanes+slots > packedLaneLimit {
@@ -461,7 +492,7 @@ func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBl
 			break
 		}
 		for i, v := range meta {
-			if grouped {
+			if table.grouped {
 				w.metadata[i] = binary.AppendUvarint(w.metadata[i], v)
 			} else {
 				w.meta = binary.AppendUvarint(w.meta, v)
@@ -491,7 +522,7 @@ func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBl
 		count++
 		sec, nano, ordinal = nextSec, nextNano, row.Ordinal
 	}
-	if grouped {
+	if table.grouped {
 		for _, column := range w.metadata {
 			chunk = appendPackedBytes(chunk, column)
 		}
@@ -516,10 +547,10 @@ func (w *typedRestartWriter) encode(rows []BlockRow, firstRow int, plan *typedBl
 			continue
 		}
 		var slot int
-		for i := 0; i < len(templates[id]); i++ {
-			if templates[id][i] == packedMarker {
+		for i := 0; i < len(table.templates[id]); i++ {
+			if table.templates[id][i] == packedMarker {
 				i++
-				w.lane = w.encodeLane(g, slot, templates[id][i], grouped)
+				w.lane = w.encodeLane(g, slot, table.templates[id][i], table.grouped)
 				chunk = appendPackedBytes(chunk, w.lane)
 				slot++
 			}

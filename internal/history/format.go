@@ -31,16 +31,17 @@ type seekPoint struct {
 }
 
 type segment struct {
-	name     string
-	digest   [sha256.Size]byte
-	stat     os.FileInfo
-	rawIndex os.FileInfo
-	lo, hi   time.Time // Inclusive verified timestamp bounds.
-	points   []seekPoint
-	search   []searchRange
-	block    checkpoint.BlockReader
-	events   segmentEvents
-	requests segmentRequests
+	name            string
+	digest          [sha256.Size]byte
+	stat            os.FileInfo
+	rawIndex        os.FileInfo
+	lo, hi          time.Time // Inclusive verified timestamp bounds.
+	points          []seekPoint
+	search          []searchRange
+	block           checkpoint.BlockReader
+	events          segmentEvents
+	archivePostings *archivePostingData
+	requests        segmentRequests
 
 	// Verified ordinal bounds also prune disjoint Watch delta scans.
 	first, last  uint64 // Inclusive ordinal bounds.
@@ -257,6 +258,11 @@ func validSegmentName(name string) bool {
 }
 
 func readExactAt(f *os.File, b []byte, off int64) error {
+	// A negative projection page locator identifies a derived posting page
+	// held by the pinned archive. Disk offsets are always nonnegative.
+	if off < 0 {
+		return readArchivePosting(f, b, off)
+	}
 	n, err := f.ReadAt(b, off)
 	if err == nil && n != len(b) {
 		return io.ErrUnexpectedEOF

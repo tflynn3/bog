@@ -360,7 +360,7 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 		end := dictionaryPrefix + n
 		result.dictionary = dictionaryBlock{bytes.Clone(b[dictionaryPrefix:end]), int64(end)}
 		c = dictionaryCursor{dictionaryBlock: result.dictionary, offset: int64(end)}
-	case packedVersion, typedPackedVersion, groupedPackedVersion:
+	case packedVersion, typedPackedVersion, groupedPackedVersion, archivePackedVersion:
 		if len(b) < packedPrefix || s.DecodedSize != int64(little.Uint32(b[44:48])) || s.DecodedSize <= s.Size {
 			return bounds{}, 0, corrupt("invalid packed decoded size for %s", s.Name)
 		}
@@ -392,7 +392,7 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 		var key Position
 		var line []byte
 		switch version {
-		case packedVersion, typedPackedVersion, groupedPackedVersion:
+		case packedVersion, typedPackedVersion, groupedPackedVersion, archivePackedVersion:
 			if packed.rows == 0 {
 				if err := packed.load(int64(len(b)), read, scratch); err != nil {
 					return bounds{}, 0, err
@@ -444,7 +444,7 @@ func validateBlock(ctx context.Context, b []byte, s segment, ordinals []byte, ne
 		decoded += rowHeader + int64(len(line))
 	}
 	exhausted := len(payload) == 0
-	if version == packedVersion || version == typedPackedVersion || version == groupedPackedVersion {
+	if version == packedVersion || version == typedPackedVersion || version == groupedPackedVersion || version == archivePackedVersion {
 		exhausted = packed.rows == 0 && packed.offset == int64(len(b))
 	} else if version == dictionaryVersion {
 		exhausted = c.rows == 0 && c.offset == int64(len(b))

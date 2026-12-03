@@ -195,3 +195,25 @@ and decoded size. Segment consumers also validate the encoded size and
 SHA-256 from the manifest, the reconstructed size for compressed formats, strict row order
 by timestamp and append ordinal, and exact ordinal coverage across the
 generation before exposing it.
+
+## Version 6, shared archive templates
+
+New standalone archives share one template table across their value pages.
+The table is selected from the bounded archive before page encoding begins.
+It uses v5's header, lane groups, and independent value pages. Each table
+entry stores the lane group, an earlier template ID or zero, a shared-prefix
+length for a nonzero reference, then the byte length and bytes of the
+remaining suffix. All four integer fields use unsigned varints. Template
+IDs start at one. A reference always points backward, and its prefix is
+copied from the reconstructed template. Both the encoded table after
+inflation and the total reconstructed template bytes are bounded to 24 KiB.
+The complete reconstructed template obeys the same slot and UTF-8 rules
+as v5.
+
+A page has no dependencies on earlier pages. Reader positions still name
+a page and the next row within it. The literal lane preserves lines with
+no selected template. The writer falls back to v1 if a row cannot fit an
+independent page or if the packed result would use as many bytes as v1.
+A selector can name both v6 archives and older block versions, including
+v5 standalone archives created by Bog 8.0. Backup exports those blocks
+unchanged and the offline reader validates each version independently.

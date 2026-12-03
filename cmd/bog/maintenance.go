@@ -46,8 +46,8 @@ type idleObservation struct {
 	activeReadSize int64
 }
 
-// Give active writers a bounded period to clear a burst before starting an
-// automatic checkpoint. Large tails and capacity pressure bypass the grace.
+// Give active writers a bounded period to clear an ordered burst before
+// starting an automatic checkpoint. Large tails bypass the grace.
 func (o *idleObservation) thresholdDue(now time.Time, threshold, deferForBurst bool) bool {
 	if !threshold {
 		o.thresholdSince = time.Time{}
@@ -73,14 +73,14 @@ func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold,
 	return threshold || now.Sub(o.since) >= maintenanceIdleInterval
 }
 
-func (o *idleObservation) activeBytes(now time.Time, covered, end, physical int64, frames int) int64 {
+func (o *idleObservation) activeBytes(now time.Time, covered, end, physical int64, frames int, unordered bool) int64 {
 	if physical < wal.TailRebaseBytes && frames < wal.MaxLiveFrames*3/4 &&
 		end-o.activeReadEnd < o.activeReadSize {
 		// A small advance mostly verifies surviving bytes. Wait until
 		// more bytes are new than were read on the last attempt.
 		return 0
 	}
-	return activeCheckpointBytes(end-covered, physical, frames, now.Sub(o.lastActive), o.activeCooldown)
+	return activeCheckpointBytes(end-covered, physical, frames, now.Sub(o.lastActive), o.activeCooldown, unordered)
 }
 
 func (s *retained) signalMaintenance() {
@@ -268,14 +268,15 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	// several ticks. A quiet head alone does not mean the intake is idle.
 	pending := s.wal.AppendPending()
 	active := pending || last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval
-	deferForBurst := active && physical < wal.TailRebaseBytes &&
+	unordered := !c.Ordered()
+	deferForBurst := active && !unordered && physical < wal.TailRebaseBytes &&
 		c.CommittedEnd()-covered < 2*checkpointBytes && frames < checkpointFrames
 	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold, pending)
 	var suffixRead int64
 	end := c.CommittedEnd()
 	if due && threshold && active {
-		size := idle.activeBytes(now, covered, end, physical, frames)
+		size := idle.activeBytes(now, covered, end, physical, frames, unordered)
 		due = size > 0
 		if due {
 			cutoff = c.CheckpointOrdinal(covered, covered+size)
@@ -297,7 +298,7 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal, suffixRead: suffixRead, observedEnd: end}
 }
 
-func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldown time.Duration) int64 {
+func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldown time.Duration, unordered bool) int64 {
 	if frames >= wal.MaxLiveFrames*3/4 {
 		return suffix
 	}
@@ -308,6 +309,12 @@ func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldo
 		return min(suffix, max(2<<20, suffix-wal.MaxTailBytes/2))
 	}
 	size := min(suffix, max(1<<20, min(2<<20, (suffix-2*checkpointBytes)/16)))
+	if unordered {
+		// A paginated query can rescan the unordered suffix for every page
+		// it certifies. Move a larger bounded prefix into seekable history
+		// on each admitted advance, reducing the suffix reread as well.
+		size = min(suffix, checkpointBytes)
+	}
 	if suffix-size > maintenanceActiveSuffixLimit {
 		// Defer low-yield rereads once the backlog warrants packing a
 		// substantial range at rebase or when intake is idle.

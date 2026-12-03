@@ -142,10 +142,57 @@ func TestActiveCheckpointBytes(t *testing.T) {
 		{"frame pressure bypasses pacing", 16 << 20, 16 << 20, wal.MaxLiveFrames * 3 / 4, 0, time.Second, 16 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := activeCheckpointBytes(tc.suffix, tc.physical, tc.frames, tc.since, tc.cooldown); got != tc.want {
+			if got := activeCheckpointBytes(tc.suffix, tc.physical, tc.frames, tc.since, tc.cooldown, false); got != tc.want {
 				t.Fatalf("active cutoff bytes = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestUnorderedActiveCheckpointBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		suffix  int64
+		elapsed time.Duration
+		want    int64
+	}{
+		{"modest backlog", 5 << 20, maintenanceActiveInterval, 5 << 20},
+		{"bounded advance", 24 << 20, maintenanceActiveInterval, checkpointBytes},
+		{"paced between advances", 24 << 20, maintenanceActiveInterval - time.Nanosecond, 0},
+		{"avoid rereading a large suffix", maintenanceActiveSuffixLimit + checkpointBytes + 1, time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := activeCheckpointBytes(tc.suffix, tc.suffix, 100, tc.elapsed, 0, true); got != tc.want {
+				t.Fatalf("unordered active cutoff bytes = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnorderedTailCheckpointsDuringIngest(t *testing.T) {
+	ctx := t.Context()
+	s, err := openRetained(privateDataDir(t))
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, s.close(context.Background())) })
+	line := strings.Repeat("x", 1<<20)
+	for i := range 5 {
+		rows := []store.Row{{TS: eventEpoch.Add(-time.Duration(i) * time.Second), Line: line}}
+		requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+	}
+	preparing := s.wal.TrackIngestPreparation()
+	defer preparing.Close()
+	var idle idleObservation
+	job := s.nextCompaction(ctx, false, &idle)
+	if job.cutoff != 5 {
+		t.Fatalf("checkpoint cutoff = %d, want all five committed frames", job.cutoff)
+	}
+	rows := []store.Row{{TS: eventEpoch, Line: "newly committed"}}
+	requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+	requireCheckpointOK(t, s.compact(ctx, job))
+	authority, err := s.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
+	if authority.NextOrdinal != 5 || authority.CommittedOrdinal != 6 {
+		t.Fatalf("authority = %+v, want five checkpointed rows and one committed suffix row", authority)
 	}
 }
 
@@ -171,7 +218,7 @@ func TestActiveCheckpointPacesRepeatedSuffixReads(t *testing.T) {
 		{"frame pressure", 55 << 20, 55 << 20, wal.MaxLiveFrames * 3 / 4, 47 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := idle.activeBytes(started.Add(time.Second), covered, tc.end, tc.physical, tc.frames); got != tc.want {
+			if got := idle.activeBytes(started.Add(time.Second), covered, tc.end, tc.physical, tc.frames, false); got != tc.want {
 				t.Fatalf("active cutoff bytes = %d, want %d", got, tc.want)
 			}
 		})

@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -8,7 +9,56 @@ import (
 	"testing"
 
 	"bog/internal/store"
+
+	"github.com/klauspost/compress/zstd"
 )
+
+func TestPackedRestartPipeline(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		archive bool
+	}{
+		{name: "grouped"},
+		{name: "archive", archive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rows := packedTestRows(6000)
+			size, _, _, err := blockBounds(rows)
+			requirePublicationOK(t, err)
+			z, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+			requirePublicationOK(t, err)
+			t.Cleanup(func() { requirePublicationOK(t, z.Close()) })
+			encoder := packedEncoder{z: z}
+			dictionary, err := selectTypedTemplates(t.Context(), rows, true, tc.archive, &encoder.plan)
+			requirePublicationOK(t, err)
+			want, err := encoder.encodeRestarts(t.Context(), nil, rows, size, dictionary, tc.archive, false)
+			requirePublicationOK(t, err)
+			if len(want) == 0 {
+				t.Fatal("fixture did not produce packed restarts")
+			}
+
+			// The second poll occurs after the first page was dispatched.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			polling := &packingPollContext{Context: ctx, cancel: cancel, cancelAt: 2}
+			if got, err := encoder.encodeRestarts(polling, nil, rows, size, dictionary, tc.archive, true); got != nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled encode returned %d bytes with error %v", len(got), err)
+			}
+			got, err := encoder.encodeRestarts(t.Context(), nil, rows, len(want), dictionary, tc.archive, true)
+			requirePublicationOK(t, err)
+			if got != nil {
+				t.Fatal("packed output equal to the raw size did not fall back")
+			}
+			got, err = encoder.encodeRestarts(t.Context(), nil, rows, size, dictionary, tc.archive, true)
+			requirePublicationOK(t, err)
+			if !bytes.Equal(got, want) {
+				t.Fatal("pipelined restart bytes differ after cancellation and fallback")
+			}
+		})
+	}
+}
 
 func TestPackMergeRows(t *testing.T) {
 	t.Parallel()

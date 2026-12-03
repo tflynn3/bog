@@ -48,7 +48,10 @@ func openRequestSearch(ctx context.Context, pin func(context.Context) (*retained
 
 func (c *requestSearchCapture) Close() error {
 	err := c.view.close()
-	c.owner.signalMaintenance()
+	c.owner.signalPinRelease()
+	if original := c.view.original; original != nil {
+		original.s.signalPinRelease()
+	}
 	return err
 }
 

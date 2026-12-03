@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math/bits"
+	"runtime/trace"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -48,15 +49,22 @@ func (loc requestLocator) time() time.Time {
 }
 
 type requestFrameBuilder struct {
-	entries    [requestEntriesPerFrame]requestLocator
-	records    store.ValidatedBatch
-	remaining  []byte
-	next, size int
-	count      int
+	entries      [requestEntriesPerFrame]requestLocator
+	records      store.ValidatedBatch
+	remaining    []byte
+	next, size   int
+	count, limit int
 }
 
 func newRequestFrameBuilder(payload []byte) requestFrameBuilder {
-	return requestFrameBuilder{remaining: payload, size: len(payload)}
+	// Stop at the first key that cannot fit in the available allowance.
+	// An empty frame still proves coverage. Publication reserves the
+	// actual count since appends and pinned-tail releases can race.
+	limit := 0
+	if requestFrameCount.Load() < requestFrameLimit {
+		limit = int(min(requestEntriesPerFrame, max(0, requestEntryLimit-requestEntryCount.Load())))
+	}
+	return requestFrameBuilder{remaining: payload, size: len(payload), limit: limit}
 }
 
 // Locate the original NDJSON only for rows that supply keys. The validated
@@ -64,7 +72,7 @@ func newRequestFrameBuilder(payload []byte) requestFrameBuilder {
 func (b *requestFrameBuilder) add(ordinal int, row store.Row) bool {
 	var loc requestLocator
 	return ingest.RequestKeys(row.Line, func(key uint64) bool {
-		if b.count == len(b.entries) {
+		if b.count == b.limit {
 			return false
 		}
 		if loc.size == 0 {
@@ -106,6 +114,7 @@ func (b *requestFrameBuilder) publish() *requestFrameIndex {
 	if b.count == 0 {
 		return emptyRequestFrame
 	}
+	defer trace.StartRegion(context.Background(), "wal.request-locators").End()
 	if requestFrameCount.Add(1) > requestFrameLimit {
 		requestFrameCount.Add(-1)
 		return nil

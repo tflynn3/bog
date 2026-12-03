@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"runtime/trace"
 	"time"
 
 	"bog/internal/ingest"
@@ -77,6 +78,12 @@ func (a *API) registerRequestSearch(mux, queries *http.ServeMux, admitted http.H
 var errRequestResponseFull = errors.New("request search response full")
 
 func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source RequestSearchSource) {
+	ctx := r.Context()
+	if trace.IsEnabled() {
+		var task *trace.Task
+		ctx, task = trace.NewTask(ctx, "request search")
+		defer task.End()
+	}
 	req, err := parseRequestSearch(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -99,10 +106,17 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 	defer scan.release()
 
 	var phases RequestSearchPhases
-	defer a.search.recordRequestPhases(&phases)
-	ctx := context.WithValue(r.Context(), requestSearchPhasesKey{}, &phases)
+	defer func() {
+		a.search.recordRequestPhases(&phases)
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "request.phases", "%+v", phases)
+		}
+	}()
+	ctx = context.WithValue(ctx, requestSearchPhasesKey{}, &phases)
 	started := time.Now()
+	region := trace.StartRegion(ctx, "request capture")
 	capture, err := source.OpenRequestSearch(ctx)
+	region.End()
 	phases.Capture = time.Since(started)
 	if err != nil {
 		writeQueryError(w, err)
@@ -126,6 +140,7 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 	defer response.release()
 	visited := 0
 	started = time.Now()
+	region = trace.StartRegion(ctx, "request scan")
 	err = capture.Scan(ctx, req, a.maxResponseBytes, work, func(row store.Row) error {
 		visited++
 		if visited > req.Limit {
@@ -140,6 +155,7 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 		}
 		return errRequestResponseFull
 	})
+	region.End()
 	phases.Scan = time.Since(started)
 	if err == nil || err == errRequestResponseFull {
 		err = response.reserveDelivery(work)
@@ -148,5 +164,12 @@ func (a *API) requestSearch(w http.ResponseWriter, r *http.Request, source Reque
 		writeQueryError(w, err)
 		return
 	}
-	response.write(w, "")
+	defer trace.StartRegion(ctx, "request delivery").End()
+	if response.write(w, "") {
+		// net/http may buffer small responses until the handler returns.
+		// Keep the capture and delivery charge through the socket write.
+		if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			trace.Log(ctx, "request.delivery-error", err.Error())
+		}
+	}
 }

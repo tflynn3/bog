@@ -303,7 +303,7 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 
 func writeGroupFrames(f file, group []*appendRequest) error {
 	defer trace.StartRegion(context.Background(), "wal.write").End()
-	if disk, ok := f.(*os.File); ok && len(group) >= 2 {
+	if disk, ok := f.(*os.File); ok {
 		// A group is at most 32 vectors. The owner serializes writes and
 		// keeps every frame alive until the syscall and commit complete.
 		var vectors [2 * maxGroup]syscall.Iovec

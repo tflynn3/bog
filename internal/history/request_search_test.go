@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func denseRequestRows() []checkpoint.BlockRow {
 
 func TestRequestSearchDenseCoverageThroughAppend(t *testing.T) {
 	ctx := t.Context()
-	baseEntries, baseCache := liveRequestEntries.Load(), liveCachedRequests.Load()
+	baseEntries := liveRequestEntries.Load()
 	rows := denseRequestRows()
 	path, manifest := segmentFixture(t, [][]checkpoint.BlockRow{rows})
 	var cat Catalog
@@ -47,8 +48,8 @@ func TestRequestSearchDenseCoverageThroughAppend(t *testing.T) {
 	if !index.covered || index.requestSegmentIndex == nil || len(index.entries) != len(rows)/2 {
 		t.Fatal("startup left the dense segment uncovered")
 	}
-	coveredEntries, coveredCache := liveRequestEntries.Load(), liveCachedRequests.Load()
-	check := func(reader *Reader, id string, want ...checkpoint.BlockRow) {
+	coveredEntries := liveRequestEntries.Load()
+	check := func(reader *Reader, id string, want ...checkpoint.BlockRow) RequestScanTiming {
 		t.Helper()
 		filter := ingest.RequestFilter{Service: "api", RequestID: id}
 		var got []checkpoint.BlockRow
@@ -61,6 +62,7 @@ func TestRequestSearchDenseCoverageThroughAppend(t *testing.T) {
 		if !slices.Equal(got, want) || timing.Uncovered != 0 {
 			t.Fatalf("request %q got %v with timing %+v, want %v with full coverage", id, got, timing, want)
 		}
+		return timing
 	}
 	check(old, "r-23998", rows[23998])
 	check(old, "missing")
@@ -68,11 +70,8 @@ func TestRequestSearchDenseCoverageThroughAppend(t *testing.T) {
 	// Simulate other owners filling the budget except for a small new
 	// segment. The predecessor remains available through its reader.
 	entryPressure := maxLiveRequestEntries - coveredEntries - 64
-	cachePressure := maxLiveCachedRequests - coveredCache - 64
 	liveRequestEntries.Add(entryPressure)
-	liveCachedRequests.Add(cachePressure)
 	defer liveRequestEntries.Add(-entryPressure)
-	defer liveCachedRequests.Add(-cachePressure)
 
 	added := row(epoch, uint64(len(rows)), "service=api request_id=r-0 stage=new")
 	data, err := checkpoint.EncodeBlock([]checkpoint.BlockRow{added})
@@ -96,8 +95,7 @@ func TestRequestSearchDenseCoverageThroughAppend(t *testing.T) {
 	if next, err := load(); next != nil || !errors.Is(err, ErrIntegrity) {
 		t.Fatalf("append with missing segment returned %v", err)
 	}
-	if index.refs.Load() != 1 || liveRequestEntries.Load() != coveredEntries+entryPressure ||
-		liveCachedRequests.Load() != coveredCache+cachePressure {
+	if index.refs.Load() != 1 || liveRequestEntries.Load() != coveredEntries+entryPressure {
 		t.Fatal("failed append changed predecessor references or charges")
 	}
 
@@ -130,17 +128,18 @@ func TestRequestSearchDenseCoverageThroughAppend(t *testing.T) {
 	}
 	check(old, "r-0", rows[0])
 	check(fresh, "r-0", rows[0], added)
-	check(fresh, "r-23998", rows[23998])
+	if timing := check(fresh, "r-23998", rows[23998]); timing.Decode != 0 {
+		t.Fatalf("successor decoded a warmed row in its inherited segment: %+v", timing)
+	}
 	check(fresh, "missing")
 	requireOK(t, cat.Close())
 	requireOK(t, old.Close())
-	if index.refs.Load() != 1 || liveRequestEntries.Load() != coveredEntries+entryPressure+int64(cap(newIndex.entries)) ||
-		liveCachedRequests.Load() != coveredCache+cachePressure+int64(cap(newIndex.cache)) {
+	if index.refs.Load() != 1 || liveRequestEntries.Load() != coveredEntries+entryPressure+int64(cap(newIndex.entries)) {
 		t.Fatal("retiring the predecessor changed the successor's request backing charge")
 	}
 	check(fresh, "r-0", rows[0], added)
 	requireOK(t, fresh.Close())
-	if liveRequestEntries.Load() != baseEntries+entryPressure || liveCachedRequests.Load() != baseCache+cachePressure {
+	if liveRequestEntries.Load() != baseEntries+entryPressure {
 		t.Fatal("final release leaked request backing capacity")
 	}
 }
@@ -160,8 +159,8 @@ func BenchmarkRetainedDenseRequestSearch(b *testing.B) {
 		name, id string
 		hits     int
 	}{
-		{"cached_hit", "r-0", 1},
-		{"indexed_hit", "r-23998", 1},
+		{"early_hit", "r-0", 1},
+		{"late_hit", "r-23998", 1},
 		{"miss", "missing", 0},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -183,15 +182,70 @@ func BenchmarkRetainedDenseRequestSearch(b *testing.B) {
 	}
 }
 
+func TestRequestSearchCacheByteBound(t *testing.T) {
+	var cache requestRowCache
+	hot := requestRowKey{segment: 1, offset: 4, skip: 2}
+	cold := requestRowKey{segment: 2, offset: 4, skip: 2}
+	hotRow := cachedRequestRow{ordinal: 7, row: store.Row{TS: epoch, Line: "service=api request_id=hot"}}
+	large := cachedRequestRow{row: store.Row{Line: strings.Repeat("x", maxCachedRequestLine)}}
+	cache.put(cold, large)
+	cache.put(hot, hotRow)
+	for i := range 2 * requestRowCacheBytes / len(large.row.Line) {
+		cache.put(requestRowKey{segment: 3, offset: uint32(i)}, large)
+		if got, ok := cache.get(hot); !ok || got != hotRow {
+			t.Fatalf("recent row = %+v, present=%t", got, ok)
+		}
+	}
+	if _, ok := cache.get(cold); ok {
+		t.Fatal("least recently used row survived byte pressure")
+	}
+	if cache.used > requestRowCacheBytes || cache.recent.Len() != len(cache.entries) {
+		t.Fatalf("cache has %d charged bytes and %d entries", cache.used, len(cache.entries))
+	}
+}
+
+func TestRequestSearchCacheConcurrentWarmup(t *testing.T) {
+	ctx := t.Context()
+	first := row(epoch, 0, "service=api request_id=trace first")
+	second := row(epoch, 1, "service=api request_id=trace second")
+	dir, _ := segmentFixture(t, [][]checkpoint.BlockRow{{first}, {second}})
+	var cat Catalog
+	cleanup(t, cat.Close)
+	_, err := cat.Replace(ctx, dir)
+	requireOK(t, err)
+	r, err := cat.AcquireCurrent()
+	requireOK(t, err)
+	cleanup(t, r.Close)
+	filter := ingest.RequestFilter{Service: "api", RequestID: "trace"}
+	var workers sync.WaitGroup
+	start := make(chan struct{})
+	for range 16 {
+		workers.Go(func() {
+			<-start
+			var got []checkpoint.BlockRow
+			err := r.ScanRequests(ctx, epoch, epoch.Add(time.Second), filter, filter.Key(), nil, RequestScanOptions{},
+				func(ordinal uint64, row store.Row) error {
+					got = append(got, checkpoint.BlockRow{Ordinal: ordinal, Row: row})
+					return nil
+				})
+			if err != nil || !slices.Equal(got, []checkpoint.BlockRow{first, second}) {
+				t.Errorf("scan = %v, %v", got, err)
+			}
+		})
+	}
+	close(start)
+	workers.Wait()
+}
+
 func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
-	baseline, cached := liveRequestEntries.Load(), liveCachedRequests.Load()
+	baseline := liveRequestEntries.Load()
 	ctx := t.Context()
 	early := epoch.Add(-time.Second)
 	covered := []checkpoint.BlockRow{
 		row(early, 0, "service=api request_id=id"),
 		row(epoch, 2, "service=api request_id=id request_id=id"),
 		row(epoch, 3, "service=api request_id=miss"),
-		row(epoch.Add(time.Millisecond), 4, "service=api request_id=id "+strings.Repeat("long", maxCachedRequestLine)),
+		row(epoch.Add(time.Millisecond), 4, "service=api request_id=id "+strings.Repeat("long", 128)),
 	}
 	uncovered := []checkpoint.BlockRow{
 		row(epoch, 1, "service=a service=b service=c service=d service=e service=f service=g service=h service=api request_id=id"),
@@ -205,7 +259,7 @@ func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
 	held, err := cat.AcquireCurrent()
 	requireOK(t, err)
 	cleanup(t, held.Close)
-	if len(held.gen.segments[0].requests.entries) != 4 || len(held.gen.segments[0].requests.cache) != 3 || !held.gen.segments[0].requests.covered ||
+	if len(held.gen.segments[0].requests.entries) != 4 || !held.gen.segments[0].requests.covered ||
 		held.gen.segments[1].requests.covered || held.gen.segments[1].requests.requestSegmentIndex != nil {
 		t.Fatal("unexpected indexed or uncovered segment metadata")
 	}
@@ -245,14 +299,11 @@ func TestRequestSearchSegmentCoverageAndPin(t *testing.T) {
 	if got := liveRequestEntries.Load(); got != baseline {
 		t.Fatalf("live request entries = %d, baseline %d", got, baseline)
 	}
-	if got := liveCachedRequests.Load(); got != cached {
-		t.Fatalf("live request cache slots = %d, baseline %d", got, cached)
-	}
 }
 
-func TestRequestSearchCacheSurvivesLocatorGrowth(t *testing.T) {
+func TestRequestSearchMixesCachedAndDecodedRows(t *testing.T) {
 	ctx := t.Context()
-	baseline, cached := liveRequestEntries.Load(), liveCachedRequests.Load()
+	baseline := liveRequestEntries.Load()
 	first := row(epoch, 0, "service=api request_id=trace early")
 	body := strings.Repeat("z", maxCachedRequestLine)
 	run := []checkpoint.BlockRow{first, row(epoch, 1, "service=api request_id=trace "+body)}
@@ -269,8 +320,8 @@ func TestRequestSearchCacheSurvivesLocatorGrowth(t *testing.T) {
 	cleanup(t, held.Close)
 
 	index := &held.gen.segments[0].requests
-	if !index.covered || len(index.cache) != 1 || index.cache[0].row != first.Row {
-		t.Fatalf("short row missing after locator growth: %+v", index.cache)
+	if !index.covered || len(index.entries) != len(run) {
+		t.Fatal("segment missing locator coverage")
 	}
 	filter := ingest.RequestFilter{Service: "api", RequestID: "trace"}
 	var timing RequestScanTiming
@@ -288,6 +339,11 @@ func TestRequestSearchCacheSurvivesLocatorGrowth(t *testing.T) {
 		seen = append(seen, ord)
 		return nil
 	}
+	requireOK(t, held.ScanRequests(ctx, epoch, epoch.Add(time.Second), filter, filter.Key(), nil, opts, visit))
+	if !slices.Equal(seen, []uint64{0}) || timing.Decode <= 0 {
+		t.Fatalf("cold scan saw %v with timing %+v", seen, timing)
+	}
+	seen, timing = nil, RequestScanTiming{}
 	requireOK(t, held.ScanRequests(ctx, epoch, epoch.Add(time.Second), filter, filter.Key(), nil, opts, visit))
 	if !slices.Equal(seen, []uint64{0}) || timing != (RequestScanTiming{}) {
 		t.Fatalf("cached limited scan saw %v with timing %+v", seen, timing)
@@ -316,8 +372,8 @@ func TestRequestSearchCacheSurvivesLocatorGrowth(t *testing.T) {
 	}
 	requireOK(t, held.Close())
 	requireOK(t, cat.Close())
-	if liveRequestEntries.Load() != baseline || liveCachedRequests.Load() != cached {
-		t.Fatal("request index or cache capacity leaked after release")
+	if liveRequestEntries.Load() != baseline {
+		t.Fatal("request index capacity leaked after release")
 	}
 }
 
@@ -381,8 +437,8 @@ func TestRequestSearchRejectsChangedCachedSource(t *testing.T) {
 			requireOK(t, err)
 			cleanup(t, r.Close)
 			s := &r.gen.segments[0]
-			if !s.requests.covered || len(s.requests.cache) != 1 {
-				t.Fatal("expected a cached match")
+			if !s.requests.covered || len(s.requests.entries) != 1 {
+				t.Fatal("expected a candidate")
 			}
 			filter := ingest.RequestFilter{Service: "api", RequestID: "cached"}
 			scan := func(visit func(uint64, store.Row) error) error {

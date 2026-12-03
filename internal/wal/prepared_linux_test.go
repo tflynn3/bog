@@ -240,7 +240,7 @@ func TestPreparedPostingLimitFallsBackToOwner(t *testing.T) {
 	}
 }
 
-func TestContendedPreparationUsesExactScanForLargeFrame(t *testing.T) {
+func TestContendedPreparationKeepsSeekWithoutLargeBitmap(t *testing.T) {
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	var payload []byte
@@ -271,11 +271,14 @@ func TestContendedPreparationUsesExactScanForLargeFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := mustCapture(t, l)
-	if checkErr != nil || uncontended.frame.search == nil || c.lease.frames[0].search != nil {
-		t.Fatalf("expected optional bitmap only for the uncontended batch: %v", checkErr)
+	contended := c.lease.frames[0].search
+	if checkErr != nil || uncontended.frame.search == nil || uncontended.frame.search.filter.BitmapBytes() == 0 ||
+		contended == nil || contended.filter.BitmapBytes() != 0 || len(contended.seek.points) == 0 {
+		t.Fatalf("expected a verified seek for the contended frame and a bitmap only for the uncontended batch: %v", checkErr)
 	}
 	var got []store.Row
-	err = c.ScanLiteral(t.Context(), start, start.Add(time.Second), "row-256", nil, nil, func(ordinal uint64, row store.Row) error {
+	last := start.Add(256 * time.Millisecond)
+	err = c.ScanLiteral(t.Context(), last, last.Add(time.Nanosecond), "row-256", nil, nil, func(ordinal uint64, row store.Row) error {
 		if ordinal != 256 {
 			t.Errorf("match ordinal = %d, want 256", ordinal)
 		}

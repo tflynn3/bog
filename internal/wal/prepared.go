@@ -226,7 +226,7 @@ func (batch *preparedBatch) buildIndexes() error {
 			f.search = reserveFrameSearch()
 		}
 		withGrams := f.search != nil
-		if f.Ordered && f.End >= deferredIndexFrameBytes {
+		if f.Ordered {
 			f.search = addLiteralFrameSeek(f.search, batch.records, batch.rows)
 		}
 		requests := newRequestFrameBuilder(batch.payload)

@@ -17,6 +17,7 @@ const (
 	groupWindow    = 400 * time.Microsecond
 	refillGrace    = 750 * time.Microsecond
 	refillWindow   = 6 * time.Millisecond
+	pacedWindow    = 2 * time.Millisecond
 	writerIdle     = 25 * time.Millisecond
 )
 
@@ -65,7 +66,11 @@ func (p *IngestPreparation) finish() bool {
 // AppendValidated transfers the tracked request to the WAL. A caller can
 // retry after a capacity refusal, which leaves the preparation consumed.
 func (p *IngestPreparation) AppendValidated(batch store.ValidatedBatch) error {
-	return p.log.appendValidated(batch, p)
+	return p.AppendValidatedContext(context.Background(), batch)
+}
+
+func (p *IngestPreparation) AppendValidatedContext(ctx context.Context, batch store.ValidatedBatch) error {
+	return p.log.appendValidated(ctx, batch, p)
 }
 
 // Append waits for admission and for its entire batch to become durable and visible.
@@ -83,12 +88,19 @@ func (l *Log) Append(payload []byte, rows []store.Row) error {
 
 // AppendValidated waits for durable publication of an already validated batch.
 func (l *Log) AppendValidated(batch store.ValidatedBatch) error {
-	return l.appendValidated(batch, nil)
+	return l.AppendValidatedContext(context.Background(), batch)
 }
 
-func (l *Log) appendValidated(batch store.ValidatedBatch, preparation *IngestPreparation) error {
+// AppendValidatedContext allows cancellation before the batch joins the
+// commit queue. Once enqueued, its caller waits for a definite result and
+// keeps the borrowed payload alive.
+func (l *Log) AppendValidatedContext(ctx context.Context, batch store.ValidatedBatch) error {
+	return l.appendValidated(ctx, batch, nil)
+}
+
+func (l *Log) appendValidated(ctx context.Context, batch store.ValidatedBatch, preparation *IngestPreparation) error {
 	payload, _ := batch.Borrow()
-	opts, err := l.beginPreparation(preparation, int64(len(payload))+frameHeader)
+	opts, err := l.beginPreparationContext(ctx, preparation, int64(len(payload))+frameHeader)
 	if err != nil {
 		return err
 	}
@@ -99,12 +111,16 @@ func (l *Log) appendValidated(batch store.ValidatedBatch, preparation *IngestPre
 		prepared, err = prepareBatchIndexes(prepared)
 	}
 	region.End()
-	return l.finishPreparationWithIndexes(prepared, err, deferIndexes)
+	return l.finishPreparationWithIndexes(ctx, prepared, err, deferIndexes)
 }
 
 // Reserve one slot before constructing artifacts. The owner has at most
 // maxGroup prepared or preparing requests behind a group of at most maxGroup.
 func (l *Log) beginPreparation(preparation *IngestPreparation, frameBytes int64) (prepareOptions, error) {
+	return l.beginPreparationContext(context.Background(), preparation, frameBytes)
+}
+
+func (l *Log) beginPreparationContext(ctx context.Context, preparation *IngestPreparation, frameBytes int64) (prepareOptions, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.initCond()
@@ -114,8 +130,19 @@ func (l *Log) beginPreparation(preparation *IngestPreparation, frameBytes int64)
 		// Retain the smaller preparation bound for their posting scratch.
 		limit /= 2
 	}
-	for l.preparing+len(l.queue) >= limit && l.admissionError() == nil {
+	var stop func() bool
+	for l.preparing+len(l.queue) >= limit && l.admissionError() == nil && ctx.Err() == nil {
+		if stop == nil && ctx.Done() != nil {
+			stop = context.AfterFunc(ctx, func() {
+				l.mu.Lock()
+				l.cond.Broadcast()
+				l.mu.Unlock()
+			})
+		}
 		l.cond.Wait()
+	}
+	if stop != nil {
+		stop()
 	}
 	// Keep the request counted while waiting for a slot, and transfer the
 	// count under the same lock so coalescing sees exactly one preparation.
@@ -123,6 +150,9 @@ func (l *Log) beginPreparation(preparation *IngestPreparation, frameBytes int64)
 		l.wakeGroup()
 	}
 	if err := l.admissionError(); err != nil {
+		return prepareOptions{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return prepareOptions{}, err
 	}
 	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= writerIdle {
@@ -134,14 +164,17 @@ func (l *Log) beginPreparation(preparation *IngestPreparation, frameBytes int64)
 }
 
 func (l *Log) finishPreparation(batch preparedBatch, err error) error {
-	return l.finishPreparationWithIndexes(batch, err, false)
+	return l.finishPreparationWithIndexes(context.Background(), batch, err, false)
 }
 
-func (l *Log) finishPreparationWithIndexes(batch preparedBatch, err error, deferIndexes bool) error {
+func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBatch, err error, deferIndexes bool) error {
 	l.mu.Lock()
 	l.preparing--
 	if err == nil {
 		err = l.admissionError()
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	if err != nil {
 		batch.release()
@@ -242,6 +275,9 @@ func (l *Log) run() {
 		}
 		l.committing = 0
 		l.lastGroup = outcome.At
+		if err == nil && len(group) >= 4 && group[0].frame.End >= bulkFrameBytes {
+			l.lastBulk = outcome.At
+		}
 		for _, req := range group {
 			req.release()
 			req.done <- err
@@ -267,13 +303,21 @@ func (l *Log) coalesce(timer **time.Timer) (digest groupDigest) {
 	}
 	grace, window := groupWindow, groupWindow
 	dispatchReady := maxGroup
-	if goal >= 4 && l.queue[0].frame.End >= bulkFrameBytes {
+	bulk := goal >= 4 && l.queue[0].frame.End >= bulkFrameBytes
+	if goal >= 8 && !bulk {
+		// A wave of small bodies can arrive across scheduler turns too.
+		// Group the wave so its first receipts do not trigger reads while
+		// a succession of tiny commits still occupies the writer.
+		grace, window = refillGrace, pacedWindow
+	}
+	if bulk {
 		grace, window = refillGrace, refillWindow
 		if goal > maxGroup/2 {
 			// Let a full group form during the short grace. Once at
-			// least half the writer slots are ready, commit that work
-			// instead of waiting the longer window for stragglers.
-			dispatchReady = maxGroup / 2
+			// least three quarters of the observed writers are ready,
+			// commit that work without waiting for stragglers. Smaller
+			// groups repeatedly pay the fixed selector and directory sync.
+			dispatchReady = (3*goal + 3) / 4
 		}
 		if l.suffix != nil {
 			// The published digest is immutable. A checkpoint may replace
@@ -395,6 +439,18 @@ func (l *Log) AppendPending() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.admittedAppends()+l.committing != 0
+}
+
+// IntakeActivity lets automatic maintenance distinguish a sustained bulk
+// refill from paced or sparse traffic. A quiet gap lets maintenance start
+// even if the same HTTP writers will send another wave later.
+func (l *Log) IntakeActivity(now time.Time) (pending, bulk bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	const refillHorizon = 2 * refillWindow
+	pending = l.admittedAppends()+l.committing != 0
+	bulk = now.Sub(l.lastBulk) < refillHorizon && l.appendPeak >= 4
+	return pending, bulk
 }
 
 func (l *Log) admittedAppends() int {

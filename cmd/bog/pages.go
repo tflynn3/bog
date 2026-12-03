@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"runtime/trace"
 	"strconv"
 	"strings"
 	"time"
@@ -58,29 +59,41 @@ func (v *retainedView) close() error {
 	return err
 }
 
-func (s *retained) pinLocked(ctx context.Context) (view *retainedView, err error) {
-	err = s.wal.WithCapture(ctx, func(tail *wal.Capture, a wal.Authority) error {
-		point := checkpoint.RecoveryPoint{
-			Generation: [32]byte(s.current.ID), CoveredOffset: s.current.Boundary.CoveredOffset,
-			NextOrdinal: s.current.Boundary.NextOrdinal, CommittedEnd: tail.CommittedEnd(),
-			CommittedOrdinal: tail.NextOrdinal(),
-		}
-		if a.Version != 0 {
-			selected, err := checkpointPoint(a)
-			point.SuffixSHA256 = selected.SuffixSHA256
-			if err != nil || selected != point {
-				return errors.Join(errors.New("retained capture authority changed"), err, tail.Release())
-			}
-		}
-		reader, err := s.catalog.AcquireCurrentUntil(ctx, time.Time{})
-		if err != nil {
-			return errors.Join(err, tail.Release())
-		}
-		view = &retainedView{recoveryView: recoveryView{s: s, input: tail, point: point, name: s.manifest},
-			tail: tail, reader: reader, projector: s.projector}
+// The caller holds s.mu across both pins, excluding activation. Release
+// the WAL mutex as soon as the boundary and matching inode are captured so
+// append publication can proceed during catalog admission.
+func (s *retained) pinLocked(ctx context.Context) (*retainedView, error) {
+	var tail *wal.Capture
+	var authority wal.Authority
+	walPin := trace.StartRegion(ctx, "query.wal-pin")
+	err := s.wal.WithCapture(ctx, func(c *wal.Capture, a wal.Authority) error {
+		tail, authority = c, a
 		return nil
 	})
-	return view, err
+	walPin.End()
+	if err != nil {
+		return nil, err
+	}
+	point := checkpoint.RecoveryPoint{
+		Generation: [32]byte(s.current.ID), CoveredOffset: s.current.Boundary.CoveredOffset,
+		NextOrdinal: s.current.Boundary.NextOrdinal, CommittedEnd: tail.CommittedEnd(),
+		CommittedOrdinal: tail.NextOrdinal(),
+	}
+	if authority.Version != 0 {
+		selected, err := checkpointPoint(authority)
+		point.SuffixSHA256 = selected.SuffixSHA256
+		if err != nil || selected != point {
+			return nil, errors.Join(errors.New("retained capture authority changed"), err, tail.Release())
+		}
+	}
+	historyPin := trace.StartRegion(ctx, "query.history-pin")
+	reader, err := s.catalog.AcquireCurrentUntil(ctx, time.Time{})
+	historyPin.End()
+	if err != nil {
+		return nil, errors.Join(err, tail.Release())
+	}
+	return &retainedView{recoveryView: recoveryView{s: s, input: tail, point: point, name: s.manifest},
+		tail: tail, reader: reader, projector: s.projector}, nil
 }
 
 func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {

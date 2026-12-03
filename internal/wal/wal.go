@@ -46,6 +46,7 @@ type Log struct {
 	appendPeak int
 	committing int
 	lastGroup  time.Time
+	lastBulk   time.Time // last successful commit of a bulk group
 	running    bool
 	f          file
 	s          *store.Store

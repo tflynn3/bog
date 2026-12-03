@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -451,7 +452,7 @@ func TestLargeBatchGroupWaitIsBounded(t *testing.T) {
 func TestBulkGroupDispatchesWithoutWaitingForSlowPeers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
-		l := &Log{queue: make([]*appendRequest, maxGroup/2), preparing: maxGroup / 2, appendPeak: maxGroup}
+		l := &Log{queue: make([]*appendRequest, 3*maxGroup/4), preparing: maxGroup / 4, appendPeak: maxGroup}
 		for i := range l.queue {
 			l.queue[i] = req
 		}
@@ -613,6 +614,33 @@ func TestIngestPreparationTransfersWhenWALHasRoom(t *testing.T) {
 		preparation.Close()
 		if l.receiving != 0 || l.preparing != 0 {
 			t.Fatalf("after rejection: receiving=%d preparing=%d", l.receiving, l.preparing)
+		}
+	})
+}
+
+func TestIngestPreparationCancellationWhileQueueIsFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Log{queue: make([]*appendRequest, maxGroup)}
+		p := l.TrackIngestPreparation()
+		defer p.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- p.AppendValidatedContext(ctx, store.ValidatedBatch{}) }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("append returned before cancellation: %v", err)
+		default:
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("append returned %v, want cancellation", err)
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.receiving != 0 || l.preparing != 0 || len(l.queue) != maxGroup {
+			t.Fatalf("cancelled admission changed the queue: receiving=%d preparing=%d queued=%d", l.receiving, l.preparing, len(l.queue))
 		}
 	})
 }

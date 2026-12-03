@@ -104,7 +104,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 				CommittedEnd: view.tail.CommittedEnd(), CommittedOrdinal: view.tail.NextOrdinal(),
 			}
 			var selectErr error
-			selected, selectErr = s.prepareCheckpoint(ctx, ticket, generation, point, sequence, predecessor == "", selectAt, prepareTail, overlap)
+			selected, selectErr = s.prepareCheckpoint(ctx, ticket, generation, point, sequence, predecessor == "", selectAt, prepareTail, job.active || overlap)
 			if selected {
 				closeErr = selectErr
 				return nil

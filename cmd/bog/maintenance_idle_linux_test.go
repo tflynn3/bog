@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"bog/internal/store"
+	"bog/internal/wal"
 )
 
 func TestIdleObservation(t *testing.T) {
@@ -47,6 +48,33 @@ func TestIdleObservation(t *testing.T) {
 		t.Fatal("pending append held back a threshold checkpoint")
 	}
 
+}
+
+func TestBulkCheckpointDeferral(t *testing.T) {
+	now := time.Unix(60, 0)
+	for _, tc := range []struct {
+		name            string
+		elapsed         time.Duration
+		threshold, bulk bool
+		physical        int64
+		frames          int
+	}{
+		{name: "gap between waves", threshold: true},
+		{name: "no eligible work", bulk: true},
+		{name: "maximum grace elapsed", elapsed: maintenanceBulkGrace, threshold: true, bulk: true},
+		{name: "physical pressure", threshold: true, bulk: true, physical: wal.TailRebaseBytes - wal.MaxTailBytes/8},
+		{name: "frame pressure", threshold: true, bulk: true, frames: 3 * wal.MaxLiveFrames / 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var idle idleObservation
+			if !idle.deferBulk(now, true, true, 20<<20, 100) {
+				t.Fatal("bulk burst did not defer the first checkpoint")
+			}
+			if idle.deferBulk(now.Add(tc.elapsed), tc.threshold, tc.bulk, tc.physical, tc.frames) {
+				t.Fatal("bulk burst deferred a due checkpoint past its budget")
+			}
+		})
+	}
 }
 
 func TestIdleCheckpointPinAndRestart(t *testing.T) {

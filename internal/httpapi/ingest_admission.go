@@ -242,6 +242,10 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if trace.IsEnabled() && canAppendValidated {
+		bounds := batch.Bounds()
+		trace.Logf(r.Context(), "ingest.batch", "rows=%d min=%s max=%s", batch.RecordCount(), bounds.MinTime, bounds.MaxTime)
+	}
 	if validatePolicy != nil {
 		if err := validatePolicy(r.Context(), rows); err != nil {
 			http.Error(w, "ingest policy unavailable", http.StatusServiceUnavailable)
@@ -267,7 +271,11 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		return
 	}
 	if err != nil {
-		trace.Log(r.Context(), "ingest.refused", "WAL unavailable")
+		stage := "WAL unavailable"
+		if isAppendCapacity(err) {
+			stage = "WAL tail capacity"
+		}
+		trace.Log(r.Context(), "ingest.refused", stage)
 		http.Error(w, "WAL unavailable", http.StatusServiceUnavailable)
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/trace"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -105,7 +106,9 @@ func (a *API) observeSearch(route searchRoute, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		response := searchResponseWriter{ResponseWriter: w}
+		dispatch := trace.StartRegion(r.Context(), "search.handler")
 		next.ServeHTTP(&response, r)
+		dispatch.End()
 		a.search.observe(route, response.result(), time.Since(start))
 	})
 }

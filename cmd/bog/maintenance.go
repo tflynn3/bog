@@ -30,6 +30,7 @@ const maintenanceIntakeInterval = 10 * time.Millisecond
 const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
 const maintenanceActiveInterval = 100 * time.Millisecond
+const maintenanceBulkGrace = 750 * time.Millisecond
 
 // Small advances reread the remaining suffix. Bound each reread and charge
 // its estimated cost to the cooldown before the next advance.
@@ -42,10 +43,25 @@ type idleObservation struct {
 	ordinal        uint64
 	since          time.Time
 	thresholdSince time.Time
+	bulkSince      time.Time
 	lastActive     time.Time
 	activeCooldown time.Duration
 	activeReadEnd  int64
 	activeReadSize int64
+}
+
+// Packing during a dense refill competes for CPU and can make a short
+// checkpoint reverify a long, fast-growing suffix. Wait for a gap or the
+// grace deadline, leaving space for new groups before the rebase watermark.
+func (o *idleObservation) deferBulk(now time.Time, threshold, bulk bool, physical int64, frames int) bool {
+	if !threshold || !bulk || physical >= wal.TailRebaseBytes-wal.MaxTailBytes/8 || frames >= wal.MaxLiveFrames*3/4 {
+		o.bulkSince = time.Time{}
+		return false
+	}
+	if o.bulkSince.IsZero() {
+		o.bulkSince = now
+	}
+	return now.Sub(o.bulkSince) < maintenanceBulkGrace
 }
 
 // Give active writers a bounded period to clear an ordered burst before
@@ -272,13 +288,23 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	last := s.wal.LastCommitOutcome()
 	// A long body read or sync can leave the committed head unchanged for
 	// several ticks. A quiet head alone does not mean the intake is idle.
-	pending := s.wal.AppendPending()
-	active := pending || last.State == wal.CommitDurable && now.Sub(last.At) < maintenanceInterval
+	pending, bulk := s.wal.IntakeActivity(now)
+	quietInterval := maintenanceInterval
+	if s.policy.archives {
+		// Once a bulk refill has drained, use the shorter intake tick to
+		// select the whole quiet head. A small "active" advance here would
+		// leave a large suffix to copy and immediately pack again.
+		quietInterval = maintenanceIntakeInterval
+	}
+	active := pending || last.State == wal.CommitDurable && now.Sub(last.At) < quietInterval
 	unordered := !c.Ordered()
 	deferForBurst := active && !unordered && physical < wal.TailRebaseBytes &&
 		c.CommittedEnd()-covered < 2*checkpointBytes && frames < checkpointFrames
 	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold, pending)
+	if s.policy.archives && idle.deferBulk(now, threshold, bulk, physical, frames) {
+		due = false
+	}
 	var suffixRead int64
 	end := c.CommittedEnd()
 	if due && threshold && active {

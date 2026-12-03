@@ -27,12 +27,12 @@ var _ store.ValidatedBatchAppender = (*retained)(nil)
 func (s *retained) PrepareIngest() (appendBatch func(context.Context, store.ValidatedBatch) error, release func()) {
 	preparation := s.wal.TrackIngestPreparation()
 	return func(ctx context.Context, batch store.ValidatedBatch) error {
-		return s.appendWithCapacityRetry(ctx, nil, func() error { return preparation.AppendValidated(batch) })
+		return s.appendWithCapacityRetry(ctx, nil, func() error { return preparation.AppendValidatedContext(ctx, batch) })
 	}, preparation.Close
 }
 
 func (s *retained) AppendValidatedContext(ctx context.Context, batch store.ValidatedBatch) error {
-	return s.appendWithCapacityRetry(ctx, nil, func() error { return s.wal.AppendValidated(batch) })
+	return s.appendWithCapacityRetry(ctx, nil, func() error { return s.wal.AppendValidatedContext(ctx, batch) })
 }
 
 func (s *retained) appendContext(ctx context.Context, payload []byte, rows []store.Row, capture *sync.RWMutex) error {

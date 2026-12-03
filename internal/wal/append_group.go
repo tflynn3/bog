@@ -142,13 +142,19 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 	overlapDigest := digest.sum != nil && digest.count < len(group) && len(group) > 1 &&
 		next-frames[digest.count].Start >= 1<<20
 	go func() {
-		err := l.writeGroupWAL(group, next-a.TailBase)
+		err := writeGroupFrames(l.f, group)
 		if walWritten != nil {
 			close(walWritten)
 		}
 		if err != nil {
 			synced <- walGroupIO{"wal_write", err}
 			return
+		}
+		if next-frames[0].Start >= 1<<20 {
+			if err := l.startGroupWriteback(next - a.TailBase); err != nil {
+				synced <- walGroupIO{"wal_write", err}
+				return
+			}
 		}
 		if recordWritten != nil && !overlapDigest {
 			<-recordWritten
@@ -183,7 +189,7 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 func (l *Log) commitSerialGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
 	frames []Frame, group []*appendRequest, next int64,
 ) (string, error) {
-	if err := l.writeGroupWAL(group, next-a.TailBase); err != nil {
+	if err := writeGroupFrames(l.f, group); err != nil {
 		return "wal_write", err
 	}
 	if err := prepareGroupIndexes(tail, events, frames, group); err != nil {
@@ -204,11 +210,11 @@ func (l *Log) commitSerialGroup(a *Authority, digest groupDigest, tail *captureF
 	return l.selectGroupRecord(record.name, record.target)
 }
 
-func (l *Log) writeGroupWAL(group []*appendRequest, end int64) error {
-	if err := writeGroupFrames(l.f, group); err != nil {
-		return err
-	}
-	if disk, ok := l.f.(*os.File); ok && l.root != nil && end-l.offset >= 256<<10 {
+// Kick large dirty extents after signaling that the data was written. The
+// staged selector can flush in parallel without waiting for writeback.
+// The later fdatasync supplies the WAL durability barrier.
+func (l *Log) startGroupWriteback(end int64) error {
+	if disk, ok := l.f.(*os.File); ok {
 		defer trace.StartRegion(context.Background(), "wal.writeback").End()
 		return startWALWriteback(disk, l.offset, end)
 	}
@@ -297,28 +303,34 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 // Build the remaining indexes after group admission and join all workers
 // before their prepared batches are released.
 func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
-	parallel := len(group) > 1 && runtime.GOMAXPROCS(0) > 1
+	processors := runtime.GOMAXPROCS(0)
+	if processors > 1 && group[0].frame.End < bulkFrameBytes && group[0].options.recentRawQuery() {
+		// A paced burst can finish while narrow readers are still being
+		// dispatched. Leave a processor for them during posting work.
+		processors--
+	}
+	width := min(processors, len(group))
 	var workers sync.WaitGroup
 	var failures [maxGroup]error
-	for i, req := range group {
-		if !req.needsIndexes {
-			continue
-		}
-		// Use the fence's active projector. A queued request may have
-		// validated its raw rows before a mapping or tail replacement.
-		req.options.search, req.options.events, req.options.projector = opts.search, opts.events, opts.projector
-		build := func() {
-			failures[i] = req.prepareIndexes()
-		}
-		if parallel {
-			workers.Go(build)
-		} else {
-			build()
-			if failures[i] != nil {
-				return failures[i]
+	build := func(first int) {
+		for i := first; i < len(group); i += width {
+			req := group[i]
+			if !req.needsIndexes {
+				continue
+			}
+			// A queued request may have validated its rows before a
+			// mapping or tail replacement. Use the fenced projector.
+			req.options.search, req.options.events, req.options.projector = opts.search, opts.events, opts.projector
+			if err := req.prepareIndexes(); err != nil {
+				failures[i] = err
+				return
 			}
 		}
 	}
+	for i := 1; i < width; i++ {
+		workers.Go(func() { build(i) })
+	}
+	build(0)
 	workers.Wait()
 	return errors.Join(failures[:len(group)]...)
 }

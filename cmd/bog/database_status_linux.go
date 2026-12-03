@@ -18,6 +18,7 @@ import (
 )
 
 const residentMemoryBudget = 256 << 20
+const standaloneResidentMemoryBudget = 64 << 20
 
 func newBrowserStatusProvider(ctx context.Context, snapshot func() (readiness.Snapshot, error), allocated func(context.Context) (uint64, error), rss func() (uint64, error), checkpoint func() checkpointStatus) httpapi.BrowserStatusProvider {
 	return browserStatusProvider(ctx, snapshot, allocated, rss, checkpoint, "")
@@ -55,7 +56,7 @@ func browserStatusProvider(ctx context.Context, snapshot func() (readiness.Snaps
 			return httpapi.BrowserStatus{}, err
 		}
 		status := httpapi.DatabaseStatus{
-			Health: "online", WriteStatus: httpapi.WriteNotReady, ResidentMemoryBudgetBytes: residentMemoryBudget,
+			Health: "online", WriteStatus: httpapi.WriteNotReady, ResidentMemoryBudgetBytes: standaloneResidentMemoryBudget,
 			EventSearchStatus: httpapi.EventSearchReady, DataDirectoryAllocatedBytes: readAllocation(requestCtx),
 			ActiveWriteDirectory: activePath,
 		}

@@ -46,7 +46,7 @@ func testBrowserHistorySearch(t *testing.T, binary, addr string) {
 	}
 	for id, want := range map[string]string{
 		"database-health": "Online", "write-status": "Ready", "checkpoint-compression-ratio": "No checkpoint yet",
-		"resident-memory-budget-bytes": "268435456", "data-directory-allocated-bytes": strconv.FormatUint(duAllocatedBytes(t, dir), 10),
+		"resident-memory-budget-bytes": "67108864", "data-directory-allocated-bytes": strconv.FormatUint(duAllocatedBytes(t, dir), 10),
 	} {
 		if got := browserStatusField(t, empty, id); got != want {
 			t.Errorf("empty page %s = %q, want %q", id, got, want)
@@ -197,7 +197,7 @@ func readDatabaseStatus(t *testing.T, client serviceClient) httpapi.DatabaseStat
 		t.Fatalf("decode /statusz: %v: %s", err, body)
 	}
 	if headers.Get("Cache-Control") != "no-store" || headers.Get("Content-Type") != "application/json" ||
-		status.Health != "online" || status.ResidentMemoryBudgetBytes != 268435456 {
+		status.Health != "online" || status.ResidentMemoryBudgetBytes != 67108864 {
 		t.Fatalf("GET /statusz = %s, headers = %v", body, headers)
 	}
 	return status

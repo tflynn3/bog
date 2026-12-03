@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -251,8 +252,16 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 		waitForCrashTestHealth(t, ctx, client, p, addr.Port)
 		return p
 	}
+	usingBaseline := opts.firstBinary != ""
 	status := func(ctx context.Context) checkpointStatus {
 		header, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+		if usingBaseline {
+			var status checkpointStatus
+			if err := json.Unmarshal(body, &status); err != nil {
+				t.Fatalf("decode baseline checkpoint status: %v", err)
+			}
+			return status
+		}
 		return decodeCheckpointStatus(t, header, body)
 	}
 
@@ -282,6 +291,7 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 	for _, bounds := range ranges {
 		if bounds[0] != 0 && opts.firstBinary != "" {
 			p.stop(t)
+			usingBaseline = false
 			restart, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			p = start(restart, executable)
 			cancel()

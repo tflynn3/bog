@@ -49,7 +49,7 @@ func TestCheckpointStatusWaitsForOrdinaryCapture(t *testing.T) {
 	requireCheckpointOK(t, s.reclaim(ctx))
 	m := selectedCheckpointManifest(t, s)
 	want := checkpointStatus{
-		Rows: 400, DictionaryRows: 400, PackedRows: 400,
+		Rows: 400, ArchivedRows: 400, DictionaryRows: 400, PackedRows: 400,
 		DecodedBytes: rawCheckpointBytes(t, rows, 0),
 		StoredBytes:  checkpointFileBytes(t, s, m),
 	}
@@ -144,7 +144,7 @@ func TestMixedCheckpointStartupAndBackup(t *testing.T) {
 			t.Fatalf("startup did not carry forward the raw segment: %+v", current.Segments)
 		}
 		expected := checkpointStatus{
-			Rows: 782, DictionaryRows: 780, PackedRows: 600, OrdinaryWALRetired: true,
+			Rows: 782, ArchivedRows: 782, DictionaryRows: 780, PackedRows: 600, OrdinaryWALRetired: true,
 			DecodedBytes: uint64(old.Segments[0].Size+middle.Segments[1].DecodedSize) + rawCheckpointBytes(t, newRows, 182),
 			StoredBytes:  checkpointFileBytes(t, s, current),
 		}
@@ -210,7 +210,7 @@ func decodeCheckpointStatus(t *testing.T, header http.Header, body []byte) check
 	// Check that zero totals are present as numeric fields at bootstrap.
 	var fields map[string]json.RawMessage
 	requireCheckpointOK(t, json.Unmarshal(body, &fields))
-	for _, name := range []string{"rows", "dictionary_rows", "packed_rows", "ordinary_wal_retired", "decoded_bytes", "stored_bytes", "uncompressed_bytes"} {
+	for _, name := range []string{"rows", "archived_rows", "dictionary_rows", "packed_rows", "ordinary_wal_retired", "decoded_bytes", "stored_bytes", "uncompressed_bytes"} {
 		if v := fields[name]; len(v) == 0 || bytes.Equal(v, []byte("null")) {
 			t.Fatalf("/checkpointz lacks %s: %s", name, body)
 		}

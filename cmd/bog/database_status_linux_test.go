@@ -161,7 +161,7 @@ func TestDatabaseStatusMeasurementErrors(t *testing.T) {
 	}
 	want := httpapi.DatabaseStatus{
 		Health: "online", WriteStatus: httpapi.WriteNotReady, EventSearchStatus: httpapi.EventSearchReady,
-		ResidentMemoryBudgetBytes: 268435456,
+		ResidentMemoryBudgetBytes: 67108864,
 	}
 	if got != want || w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("GET /statusz = %d %s %v", w.Code, w.Body, w.Header())

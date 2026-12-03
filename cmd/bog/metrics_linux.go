@@ -9,7 +9,7 @@ func metricsGaugeProvider(snapshot func() (readiness.Snapshot, error), rss func(
 	return func() httpapi.MetricsGauges {
 		current, fsErr := snapshot()
 		gauges := httpapi.MetricsGauges{
-			WriteReady: current.Ready, WriteDiskFull: current.DiskFull, MemoryBudgetBytes: residentMemoryBudget,
+			WriteReady: current.Ready, WriteDiskFull: current.DiskFull, MemoryBudgetBytes: standaloneResidentMemoryBudget,
 		}
 		if fsErr == nil {
 			gauges.FilesystemAvailableBytes = current.AvailableBytes

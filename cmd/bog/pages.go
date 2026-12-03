@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"runtime/trace"
 	"strconv"
 	"strings"
 	"time"
@@ -137,6 +138,8 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 	if err != nil {
 		return result, err
 	}
+	s.wal.ObserveRawQuery()
+	region := trace.StartRegion(ctx, "query.pin")
 	s.mu.Lock()
 	var v *retainedView
 	if req.Capture == "" {
@@ -150,6 +153,7 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 		}
 	}
 	s.mu.Unlock()
+	region.End()
 	if err != nil {
 		if errors.Is(err, checkpoint.ErrExhausted) {
 			err = errors.Join(httpapi.ErrQueryCaptureCapacityExhausted, err)
@@ -410,12 +414,15 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 	if !q.Start.Before(q.End) {
 		return httpapi.PageResult{}, nil
 	}
+	region := trace.StartRegion(ctx, "query.tail-scan")
 	tail, err := v.scanPageTail(ctx, req, after, work)
+	region.End()
 	if err != nil {
 		return httpapi.PageResult{}, err
 	}
 	query := history.Query{Start: q.Start, End: q.End, Contains: q.Contains, After: after}
 	return mergeLocalPage(req.Limit, req.LastPositionOnly, tail, work, func(visit func(checkpoint.BlockRow) error) error {
+		defer trace.StartRegion(ctx, "query.history-scan").End()
 		return v.scanPageHistory(ctx, query, visit, work, cache)
 	})
 }

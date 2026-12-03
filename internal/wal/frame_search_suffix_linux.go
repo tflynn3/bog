@@ -2,6 +2,8 @@ package wal
 
 import (
 	"bytes"
+	"context"
+	"runtime/trace"
 	"sync"
 	"time"
 
@@ -56,7 +58,7 @@ func (v *literalFrameVerifier) matches(f frameFingerprint, data []byte) bool {
 	return true
 }
 
-func (r *frameRowReader) scanLiteral(frame *Frame, start time.Time, work *store.QueryWork, visit func(uint64, store.Row) error) error {
+func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start time.Time, work *store.QueryWork, visit func(uint64, store.Row) error) error {
 	size := int(frame.End - frame.Start)
 	// Try a small suffix for large, ordered frames when the lower bound
 	// is near the end. Time proximity only predicts whether the probe
@@ -72,34 +74,60 @@ func (r *frameRowReader) scanLiteral(frame *Frame, start time.Time, work *store.
 	// and ordinal count to omit the prefix.
 	data := store.TakeBatchBuffer(size)
 	defer store.PutBatchBuffer(data)
-	if err := frame.readChecked(r.input, data, frame.fingerprint.matchesLiteralFrame); err != nil {
-		return err
-	}
-	payload := data[frameHeader:]
-	var storage [literalSuffixRows]store.Row
-	rows := storage[:0]
-	err := store.VisitDecodedRecords(literalFrameSuffix(payload), func(row store.Row, _ int, _ []byte) error {
-		rows = append(rows, row)
-		return nil
-	})
+	region := trace.StartRegion(ctx, "query.wal-verify")
+	err := frame.readChecked(r.input, data, frame.fingerprint.matchesLiteralFrame)
+	region.End()
 	if err != nil {
 		return err
 	}
-	if len(rows) != 0 && rows[0].TS.Before(start) {
-		// The first decoded row is strictly below the lower bound, so
-		// no omitted row qualifies. Count decoded rows to recover the
-		// original ordinals even when the payload contains blank lines.
-		first := frame.NextOrdinal - uint64(len(rows))
-		for i, row := range rows {
-			if err := visit(first+uint64(i), row); err != nil {
-				return err
-			}
+	payload := data[frameHeader:]
+	lo, end := max(0, len(payload)-literalSuffixBytes), len(payload)
+	if end > 0 && payload[end-1] == '\n' {
+		end--
+	}
+	var rows [literalSuffixRows]store.Row
+	count := 0
+	for range literalSuffixRows {
+		if end <= lo {
+			break
 		}
-		return nil
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		prev := bytes.LastIndexByte(payload[lo:end], '\n')
+		if prev < 0 && lo != 0 {
+			break // The first record in the byte window might be partial.
+		}
+		line := lo + prev + 1
+		var row store.Row
+		found := false
+		if err := store.VisitDecodedRecords(payload[line:end], func(decoded store.Row, _ int, _ []byte) error {
+			row, found = decoded, true
+			return nil
+		}); err != nil {
+			return err
+		}
+		end = line - 1
+		if !found {
+			continue // Blank physical lines have no ordinal.
+		}
+		if row.TS.Before(start) {
+			// A strictly earlier row proves coverage, including when
+			// the requested timestamp ties with several other rows.
+			for i := count - 1; i >= 0; i-- {
+				if err := visit(frame.NextOrdinal-1-uint64(i), rows[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		rows[count] = row
+		count++
 	}
 
-	// A dense cluster can begin before the probe, including a tie at
-	// start. Reuse the verified bytes and charge for the additional work.
+	// A dense tie or a long record can extend beyond the probe. Decode the
+	// same verified buffer in order and charge for the additional work.
+	defer trace.StartRegion(ctx, "query.wal-suffix-fallback").End()
 	if err := work.Charge(literalSuffixWork); err != nil {
 		return err
 	}
@@ -109,26 +137,4 @@ func (r *frameRowReader) scanLiteral(frame *Frame, start time.Time, work *store.
 		next++
 		return err
 	})
-}
-
-// literalFrameSuffix returns at most literalSuffixRows complete physical
-// records from the last literalSuffixBytes bytes of the payload.
-func literalFrameSuffix(payload []byte) []byte {
-	lo, end := max(0, len(payload)-literalSuffixBytes), len(payload)
-	if end > 0 && payload[end-1] == '\n' {
-		end--
-	}
-	start := len(payload)
-	for range literalSuffixRows {
-		i := bytes.LastIndexByte(payload[lo:end], '\n')
-		if i < 0 {
-			if lo == 0 {
-				return payload
-			}
-			break
-		}
-		end = lo + i
-		start = end + 1
-	}
-	return payload[start:]
 }

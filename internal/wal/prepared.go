@@ -1,11 +1,15 @@
 package wal
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"hash/maphash"
+	"runtime"
+	"runtime/trace"
+	"sync/atomic"
 	"time"
 
 	"bog/internal/ingest"
@@ -23,6 +27,23 @@ const (
 // summaries than validating rows. During concurrent ingest, favor smaller
 // summaries and use the existing exact, time-pruned scan for larger frames.
 const maxContendedGramRows = 256
+
+// A short grace period covers the gap between requests on a reader's
+// connection. Ingest without recent raw queries uses its normal scheduler.
+const rawQueryGrace = time.Second
+
+var rawQueryEpoch = time.Now()
+
+// ObserveRawQuery informs append preparation that a raw reader was admitted.
+// The timestamp only governs cooperative scheduling of derived index work.
+func (l *Log) ObserveRawQuery() {
+	now := time.Since(rawQueryEpoch).Nanoseconds()
+	for prev := l.lastRawQuery.Load(); now > prev; prev = l.lastRawQuery.Load() {
+		if l.lastRawQuery.CompareAndSwap(prev, now) {
+			return
+		}
+	}
+}
 
 var errPreparedPostingsLimit = errors.New("WAL prepared posting limit")
 
@@ -43,6 +64,7 @@ type prepareOptions struct {
 	search, events bool
 	contended      bool
 	projector      *ingest.EventProjector
+	lastRawQuery   *atomic.Int64
 }
 
 // Call under mu. The immutable projector can be used after releasing mu.
@@ -50,6 +72,7 @@ func (l *Log) prepareOptions() prepareOptions {
 	var opts prepareOptions
 	if tail := l.captures; tail != nil {
 		opts.search = tail.search != nil
+		opts.lastRawQuery = &l.lastRawQuery
 		opts.contended = l.appendPeak > 1
 		opts.events = tail.events != nil
 		opts.projector = l.projector
@@ -147,6 +170,7 @@ func prepareBatchIndexes(batch preparedBatch) (preparedBatch, error) {
 func (batch *preparedBatch) buildIndexes() error {
 	f := &batch.frame
 	if batch.options.events {
+		region := trace.StartRegion(context.Background(), "wal.prepare-events")
 		scratch := preparedPostingScratch.Get().(*[maxPreparedPostings + ingest.MaxEventPostings]ingest.Posting)
 		defer preparedPostingScratch.Put(scratch)
 		postings, rowBytes, err := collectFramePostings(nil, batch.options.projector, scratch[:0], batch.payload, batch, f.NextOrdinal, maxPreparedPostings)
@@ -154,6 +178,7 @@ func (batch *preparedBatch) buildIndexes() error {
 		case err == errPreparedPostingsLimit:
 			batch.options.events = false
 		case err != nil:
+			region.End()
 			return err
 		case len(postings) > 0:
 			buf := eventPostingBuffers.Get().(*eventPostingBuffer)
@@ -161,12 +186,15 @@ func (batch *preparedBatch) buildIndexes() error {
 			encoded := buf[:len(postings)*int(f.eventPostingSize())]
 			if err := encodePreparedEventPostings(encoded, f, postings); err != nil {
 				eventPostingBuffers.Put(buf)
+				region.End()
 				return err
 			}
 			batch.postings, f.eventRowBytes = encoded, rowBytes
 		}
+		region.End()
 	}
 	if batch.options.search {
+		defer trace.StartRegion(context.Background(), "wal.prepare-raw-search").End()
 		if !batch.options.contended || len(batch.rows) <= maxContendedGramRows {
 			f.search = reserveFrameSearch()
 		}
@@ -174,6 +202,13 @@ func (batch *preparedBatch) buildIndexes() error {
 		requests.records = batch.records
 		complete := true
 		var grams gramChunkCache
+		if activity := batch.options.lastRawQuery; activity != nil {
+			last := activity.Load()
+			if last > 0 && time.Since(rawQueryEpoch)-time.Duration(last) < rawQueryGrace {
+				// Limit scheduling handoffs even for a maximum-sized frame.
+				grams.yieldBytes = max(16<<10, len(batch.payload)/16)
+			}
+		}
 		for i, row := range batch.rows {
 			if f.search != nil {
 				grams.add(f.search, row.Line)
@@ -202,23 +237,34 @@ func (b *preparedBatch) release() {
 // Long runs of common text produce the same bitmap bits. Skip exact duplicate
 // chunks within a frame. Eight bytes of overlap cover every indexed window,
 // including those that cross a chunk boundary. Collisions only cost work.
-type gramChunkCache [512]string
+type gramChunkCache struct {
+	chunks     [512]string
+	bytes      int
+	yieldBytes int
+}
 
 var gramChunkSeed = maphash.MakeSeed()
 
 func (c *gramChunkCache) add(summary *frameSearchSummary, line string) {
 	const size, overlap = 32, 8
-	for len(line) > overlap {
+	// Preparing Bloom filters can occupy a processor for several
+	// milliseconds. Give runnable readers a turn before working through
+	// another slice of input, even when a single line is very large.
+	for {
 		chunk := line[:min(size, len(line))]
-		slot := maphash.String(gramChunkSeed, chunk) % uint64(len(c))
-		if c[slot] != chunk {
-			c[slot] = chunk
+		slot := maphash.String(gramChunkSeed, chunk) % uint64(len(c.chunks))
+		if c.chunks[slot] != chunk {
+			c.chunks[slot] = chunk
 			summary.addLine(chunk)
+			c.bytes += len(chunk)
+			if c.yieldBytes != 0 && c.bytes >= c.yieldBytes {
+				c.bytes = 0
+				runtime.Gosched()
+			}
 		}
 		if len(line) <= size {
 			return
 		}
 		line = line[size-overlap:]
 	}
-	summary.addLine(line)
 }

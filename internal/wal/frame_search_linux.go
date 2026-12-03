@@ -1,10 +1,10 @@
 package wal
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"math/bits"
+	"runtime/trace"
 	"sort"
 	"strings"
 	"time"
@@ -202,89 +202,18 @@ func (c *Capture) ScanLiteral(ctx context.Context, start, end time.Time, literal
 					return nil
 				}
 			}
+			if trace.IsEnabled() {
+				trace.Logf(ctx, "query.wal-frame", "%d", frame.End-frame.Start)
+			}
 			if err := work.Charge(uint64(frame.End-frame.Start+4095)/4096, frame.NextOrdinal-frame.FirstOrdinal); err != nil {
 				return err
 			}
-			// Time-only reads close to an ordered frame's end can find the
-			// lower bound by decoding from the last record backward. Use the
-			// average row spacing to predict a short probe.
-			const estimatedSuffixRows = 8
-			count := frame.NextOrdinal - frame.FirstOrdinal
-			if literal == "" && after == nil && frame.Ordered && frame.End-frame.Start >= 64<<10 &&
-				count > 2*literalSuffixRows && frame.MinTime.Before(start) &&
-				frame.MaxTime.Sub(start) <= frame.MaxTime.Sub(frame.MinTime)/time.Duration(count)*estimatedSuffixRows &&
-				work.CanCharge(literalSuffixWork) {
-				return reader.scanTimeFrameSuffix(frame, start, work, match)
-			}
-			return reader.scanLiteral(frame, start, work, match)
+			return reader.scanLiteral(ctx, frame, start, work, match)
 		})
 		if err != nil {
 			return err
 		}
 		return ctx.Err()
-	})
-}
-
-// scanTimeFrameSuffix verifies the entire captured extent before using the
-// recorded order and count. A timestamp strictly below start proves coverage,
-// even if a run of equal timestamps crosses the boundary of the probe.
-func (r *frameRowReader) scanTimeFrameSuffix(frame *Frame, start time.Time, work *store.QueryWork,
-	visit func(uint64, store.Row) error,
-) error {
-	data := store.TakeBatchBuffer(int(frame.End - frame.Start))
-	defer store.PutBatchBuffer(data)
-	if err := frame.readChecked(r.input, data, frame.fingerprint.matchesLiteralFrame); err != nil {
-		return err
-	}
-	payload := data[frameHeader:]
-	lo, end := max(0, len(payload)-literalSuffixBytes), len(payload)
-	if end > 0 && payload[end-1] == '\n' {
-		end--
-	}
-	var rows [literalSuffixRows]store.Row
-	count := 0
-	for range literalSuffixRows {
-		if end <= lo {
-			break
-		}
-		prev := bytes.LastIndexByte(payload[lo:end], '\n')
-		if prev < 0 && lo != 0 {
-			break // The first record in the byte window might be partial.
-		}
-		line := lo + prev + 1
-		var row store.Row
-		found := false
-		if err := store.VisitDecodedRecords(payload[line:end], func(decoded store.Row, _ int, _ []byte) error {
-			row, found = decoded, true
-			return nil
-		}); err != nil {
-			return err
-		}
-		end = line - 1
-		if !found {
-			continue // Blank physical lines have no ordinal.
-		}
-		if row.TS.Before(start) {
-			for i := count - 1; i >= 0; i-- {
-				if err := visit(frame.NextOrdinal-1-uint64(i), rows[i]); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		rows[count] = row
-		count++
-	}
-	// A dense tie or a long record can extend beyond the probe. Decode the
-	// verified buffer in order and charge for the work repeated by the probe.
-	if err := work.Charge(literalSuffixWork); err != nil {
-		return err
-	}
-	next := frame.FirstOrdinal
-	return store.VisitDecoded(payload, func(row store.Row) error {
-		err := visit(next, row)
-		next++
-		return err
 	})
 }
 

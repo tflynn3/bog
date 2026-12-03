@@ -173,10 +173,10 @@ func (b *queryResponse) reserveDelivery(work *store.QueryWork) error {
 	return work.Charge(queryDeliveryWork(b.size))
 }
 
-func (b *queryResponse) write(w http.ResponseWriter, token string) {
+func (b *queryResponse) write(w http.ResponseWriter, token string) bool {
 	setQueryPageHeaders(w.Header(), b.size, token)
 	w.WriteHeader(http.StatusOK)
-	b.writeBody(w)
+	return b.writeBody(w)
 }
 
 // ErrQueryHeadersUnsent may be wrapped by a ResponseWriter's FlushError
@@ -199,13 +199,14 @@ func (b *queryResponse) writeOpening(w http.ResponseWriter, token string, cursor
 	b.writeBody(w)
 }
 
-func (b *queryResponse) writeBody(w http.ResponseWriter) {
+func (b *queryResponse) writeBody(w http.ResponseWriter) bool {
 	for _, record := range b.rows {
 		if n, err := w.Write(record); err != nil || n != len(record) {
 			// The client can detect the interrupted body using Content-Length.
-			return
+			return false
 		}
 	}
+	return true
 }
 
 // escapeChunk returns the escaped payload without the quotes and newline

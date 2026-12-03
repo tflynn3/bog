@@ -120,6 +120,76 @@ func TestScanLiteralOrderedFrameSuffix(t *testing.T) {
 	}
 }
 
+func TestLiteralSuffixFallbackReusesVerifiedFrame(t *testing.T) {
+	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	rows := literalFrameTestRows(base)
+	start := rows[len(rows)-2].TS
+	first := len(rows) - 4*literalSuffixRows
+	for i := first; i < len(rows)-1; i++ {
+		rows[i].TS = start
+		rows[i].Line += " 雪\t0007 "
+	}
+	var payload bytes.Buffer
+	encoder := json.NewEncoder(&payload)
+	for _, row := range rows {
+		if err := encoder.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch, err := new(Log).prepareBatch(payload.Bytes(), rows, prepareOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer batch.release()
+	frame := batch.frame
+	data := append(batch.header[:frameHeader:frameHeader], payload.Bytes()...)
+
+	for _, tc := range []struct {
+		name   string
+		budget uint64
+	}{
+		{name: "verified exact fallback", budget: literalSuffixWork},
+		{name: "decline optional probe without fallback work", budget: literalSuffixWork - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := &suffixReadCounter{Reader: bytes.NewReader(data)}
+			reader := frameRowReader{input: input}
+			var got []store.Row
+			work := store.NewQueryWork(t.Context(), tc.budget)
+			err := reader.scanLiteral(t.Context(), &frame, start, work, func(ordinal uint64, row store.Row) error {
+				if row.TS.Equal(start) {
+					if ordinal != uint64(first+len(got)) {
+						t.Fatalf("ordinal %d after %d matches", ordinal, len(got))
+					}
+					got = append(got, row)
+				}
+				return nil
+			})
+			if err != nil || !slices.Equal(got, rows[first:len(rows)-1]) {
+				t.Fatalf("got %d matches and %v, want %d exact matches", len(got), err, len(rows)-first-1)
+			}
+			if input.total != len(data) || tc.budget == literalSuffixWork && input.calls != 1 {
+				t.Fatalf("read %d bytes in %d calls, frame has %d bytes", input.total, input.calls, len(data))
+			}
+			if tc.budget == literalSuffixWork && work.CanCharge(1) {
+				t.Fatal("did not charge the fallback work")
+			}
+		})
+	}
+}
+
+type suffixReadCounter struct {
+	*bytes.Reader
+	total, calls int
+}
+
+func (r *suffixReadCounter) ReadAt(dst []byte, off int64) (int, error) {
+	r.calls++
+	n, err := r.Reader.ReadAt(dst, off)
+	r.total += n
+	return n, err
+}
+
 func TestScanLiteralSuffixVerifiesOmittedPrefix(t *testing.T) {
 	log := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
@@ -256,7 +326,7 @@ func BenchmarkScanLiteralNarrowFrame(b *testing.B) {
 			return r.scan(&frame, visit)
 		}},
 		{"bounded suffix", func(r *frameRowReader, visit func(uint64, store.Row) error) error {
-			return r.scanLiteral(&frame, start, nil, visit)
+			return r.scanLiteral(context.Background(), &frame, start, nil, visit)
 		}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {

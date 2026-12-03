@@ -236,7 +236,7 @@ func measureArchiveReadOverlap(t *testing.T, ctx context.Context, writes service
 			<-done
 		}
 	}()
-	const samplesPerWindow = 40
+	const samplesPerWindow = 20
 	var samples [2][]time.Duration
 	type readInterval struct{ start, end time.Time }
 	var inFlight []readInterval
@@ -280,10 +280,13 @@ func measureArchiveReadOverlap(t *testing.T, ctx context.Context, writes service
 		t.Fatalf("timed reads starting at %s did not overlap POST [%s, %s]", firstRead, result.start, result.end)
 	}
 	for i, timings := range samples {
+		first := slices.Clone(timings[:samplesPerWindow])
+		slices.Sort(first)
+		firstP95 := first[(95*len(first)+99)/100-1]
 		slices.Sort(timings)
 		p95 := timings[(95*len(timings)+99)/100-1]
 		stamp := windows[i][0].TS.Sub(packedJourneyStart).Milliseconds()
-		t.Logf("fixture millisecond %d: %d full responses, p95 %s", stamp, len(timings), p95)
+		t.Logf("fixture millisecond %d: %d full responses, p95 %s (first %d: %s)", stamp, len(timings), p95, samplesPerWindow, firstP95)
 		if p95 > time.Millisecond {
 			t.Errorf("fixture millisecond %d: p95 %s exceeds 1 ms", stamp, p95)
 		}

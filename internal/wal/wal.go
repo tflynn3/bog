@@ -61,6 +61,7 @@ type Log struct {
 	root            *os.Root
 	dir             *os.File
 	syncDir         func() error
+	lastRawQuery    atomic.Int64 // monotonic activity hint for append preparation
 	lastOutcome     atomic.Pointer[CommitOutcome]
 	lastDiagnostic  time.Time
 	diagnosticDrops atomic.Uint64

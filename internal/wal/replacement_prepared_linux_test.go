@@ -505,7 +505,7 @@ func emptySuccessor(c *Capture) Authority {
 func TestGramChunkPreparationMatchesFullLines(t *testing.T) {
 	tier := store.RetainedByteGramsThroughNine
 	full, chunked := store.NewRetainedByteGramFilter(tier), &frameSearchSummary{filter: store.NewRetainedByteGramFilter(tier)}
-	var cache gramChunkCache
+	cache := gramChunkCache{yieldBytes: 32}
 	for _, line := range []string{
 		"short",
 		"abcdefghijklmnopqrstuvwxyzABCDEF",

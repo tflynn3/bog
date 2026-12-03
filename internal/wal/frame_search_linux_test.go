@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -387,45 +386,6 @@ func TestReadWholeFrameChecksMetadataBeforeGuard(t *testing.T) {
 	})
 	if !errors.Is(err, guardErr) || result.Payload() != nil {
 		t.Fatalf("guard error returned %d bytes: %v", len(result.Payload()), err)
-	}
-}
-
-func BenchmarkTimeFrameSuffix(b *testing.B) {
-	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	rows := literalFrameTestRows(base)
-	var payload bytes.Buffer
-	encoder := json.NewEncoder(&payload)
-	for i := range rows {
-		rows[i].TS = base.Add(time.Duration(i/3) * time.Millisecond)
-		if err := encoder.Encode(rows[i]); err != nil {
-			b.Fatal(err)
-		}
-	}
-	batch, err := new(Log).prepareBatch(payload.Bytes(), rows, prepareOptions{})
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer batch.release()
-	frame := batch.frame
-	data := append(batch.header[:frameHeader:frameHeader], payload.Bytes()...)
-	start := rows[len(rows)-2].TS
-	for _, tc := range []struct {
-		name string
-		scan func(*frameRowReader, *Frame, time.Time, *store.QueryWork, func(uint64, store.Row) error) error
-	}{
-		{"forward", (*frameRowReader).scanLiteral},
-		{"backward", (*frameRowReader).scanTimeFrameSuffix},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			reader := frameRowReader{input: bytes.NewReader(data)}
-			visit := func(uint64, store.Row) error { return nil }
-			for b.Loop() {
-				if err := tc.scan(&reader, &frame, start, nil, visit); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
 	}
 }
 

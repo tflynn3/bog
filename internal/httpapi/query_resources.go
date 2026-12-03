@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"runtime/trace"
 	"sync"
 
 	"bog/internal/store"
@@ -232,19 +233,25 @@ func (a *API) withPage(ctx context.Context, req PageRequest, work *store.QueryWo
 	}
 	source := a.captures.source
 	resources := a.initResources()
+	region := trace.StartRegion(ctx, "query.scan-bound")
 	var bound uint64
 	if bounded, ok := source.(PageSourceScanBound); ok {
 		bound = bounded.PageScanBytes(req)
 	} else if resources.requireScanBound {
+		region.End()
 		return ErrQueryScanCapacityExhausted
 	}
+	region.End()
 	// Existing NewWithPageSource callers without a bound retain their prior
 	// scan behavior. There is no safe estimate for arbitrary adapter buffers.
 	if bound == math.MaxUint64 {
 		return ErrQueryScanCapacityExhausted
 	}
 	scan := queryReservation{budget: &resources.scan}
-	if err := scan.grow(bound); err != nil {
+	region = trace.StartRegion(ctx, "query.scan-reserve")
+	err := scan.grow(bound)
+	region.End()
+	if err != nil {
 		return err
 	}
 	defer scan.release()

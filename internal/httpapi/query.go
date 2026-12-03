@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"runtime/trace"
 	"strings"
+	"time"
 
 	"bog/internal/store"
 )
@@ -97,6 +99,12 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params queryParams, work *store.QueryWork) {
+	if trace.IsEnabled() {
+		var task *trace.Task
+		ctx, task = trace.NewTask(ctx, "query.ordinary")
+		defer task.End()
+		trace.Logf(ctx, "query.window", "%s", params.filter.Start.Format(time.RFC3339Nano))
+	}
 	resources := a.initResources()
 	if err := resources.reserveSharedCapture(); err != nil {
 		writeQueryError(w, err)
@@ -114,6 +122,7 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 	for {
 		var more bool
 		err := a.withPage(ctx, req, work, func(result PageResult) error {
+			defer trace.StartRegion(ctx, "query.response-encode").End()
 			// Take ownership before inspecting rows or charging encoding work.
 			if req.Capture == "" {
 				req.Capture = result.Capture
@@ -169,7 +178,15 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 		writeQueryError(w, err)
 		return
 	}
-	response.write(w, "")
+	defer trace.StartRegion(ctx, "query.response-write").End()
+	if !response.write(w, "") {
+		return
+	}
+	// net/http can buffer small bodies until the handler returns. Deliver
+	// the complete body before releasing its capture and response charge.
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		trace.Log(ctx, "query.delivery-error", err.Error())
+	}
 }
 
 func (a *API) openQuery(w http.ResponseWriter, r *http.Request, params queryParams, work *store.QueryWork) {

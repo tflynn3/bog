@@ -51,6 +51,42 @@ func (w *openingWriter) Write(p []byte) (int, error) {
 	return w.ResponseRecorder.Write(p)
 }
 
+func TestOrdinaryQueryHoldsCaptureAndBytesThroughFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "delivered"},
+		{name: "transport failed", err: io.ErrClosedPipe},
+		{name: "writer without flush", err: http.ErrNotSupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newResourcePageSource()
+			source.transient = true
+			a := NewWithPageSourceAndQueryResources(source, nil, 512, 1, 32768,
+				QueryResourceLimits{512, fixtureScanBytes, 0})
+			closeRetirementTestAPI(t, a)
+			want := jsonRow(t, source.rows[0].Row)
+			w := &openingWriter{ResponseRecorder: httptest.NewRecorder()}
+			var flushed bool
+			w.flush = func() error {
+				flushed = true
+				assertRetainedPage(t, w.ResponseRecorder, want)
+				r := a.initResources()
+				if r.scan.used != 0 || r.response.used != uint64(len(want)) || source.pinned() != 1 {
+					t.Fatalf("during flush: scan=%d response=%d pins=%d", r.scan.used, r.response.used, source.pinned())
+				}
+				return tc.err
+			}
+			a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, queryBounds+"&limit=1", nil))
+			if !flushed || source.pinned() != 0 || source.releases.Load() != 1 || a.initResources().response.used != 0 {
+				t.Fatalf("after flush: flushed=%t pins=%d releases=%d response=%d",
+					flushed, source.pinned(), source.releases.Load(), a.initResources().response.used)
+			}
+		})
+	}
+}
+
 func TestOpeningCaptureDeliveryOutcome(t *testing.T) {
 	for _, backend := range queryBackends {
 		t.Run(backend.name, func(t *testing.T) {

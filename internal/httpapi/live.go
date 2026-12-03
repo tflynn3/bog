@@ -69,7 +69,13 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		writeLiveString(w, "event: ready\ndata: {}\n\n")
+		// An empty data field still dispatches the named EventSource event.
+		ready := "event: ready\ndata:\n\n"
+		if projectCursorScopeFor(r.Context()).project != "" {
+			// Preserve the existing handshake for project-scoped streams.
+			ready = "event: ready\ndata: {}\n\n"
+		}
+		writeLiveString(w, ready)
 		flushLive(stream)
 		clearLiveWriteDeadline(stream)
 

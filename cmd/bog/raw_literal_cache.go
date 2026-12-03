@@ -12,7 +12,7 @@ import (
 	"bog/internal/store"
 )
 
-// Each owner has a small LRU of exhaustive literal scans. These limits include
+// Each owner has a small LRU of exhaustive retained raw scans. These limits include
 // empty results and bound memory independently of the request's page size.
 const (
 	rawLiteralMaxKeyBytes   = 256
@@ -90,7 +90,9 @@ func (c *rawLiteralCache) finish(key rawLiteralKey, entry *rawLiteralEntry) {
 }
 
 func (v *retainedView) scanPageHistory(ctx context.Context, q history.Query, visit func(checkpoint.BlockRow) error, work *store.QueryWork, cache *rawLiteralCache) error {
-	if cache == nil || q.After != nil || q.Contains == "" || len(q.Contains) > rawLiteralMaxKeyBytes {
+	// An empty literal caches every retained row in the window under the
+	// same fill limits. The caller scans the captured WAL suffix separately.
+	if cache == nil || q.After != nil || len(q.Contains) > rawLiteralMaxKeyBytes {
 		return v.reader.ScanWithWork(ctx, q, visit, work)
 	}
 	generation := v.reader.Generation()

@@ -269,9 +269,14 @@ func measureArchiveReadOverlap(t *testing.T, ctx context.Context, writes service
 			}
 		}
 	}
-	if !slices.ContainsFunc(inFlight, func(read readInterval) bool {
-		return read.start.Before(result.end) && result.start.Before(read.end)
-	}) {
+	overlap := 0
+	for _, read := range inFlight {
+		if read.start.Before(result.end) && result.start.Before(read.end) {
+			overlap++
+		}
+	}
+	t.Logf("POST took %s and overlapped %d GETs", result.end.Sub(result.start), overlap)
+	if overlap == 0 {
 		t.Fatalf("timed reads starting at %s did not overlap POST [%s, %s]", firstRead, result.start, result.end)
 	}
 	for i, timings := range samples {

@@ -36,14 +36,17 @@ func TestRawLiteralWarmHTTPQueriesDuringIntake(t *testing.T) {
 	tie, end := start.Add(time.Second), start.Add(2*time.Second)
 	const hit, miss = "rid=α0001", "rid=α0002"
 	retainedRow := store.Row{TS: tie, Line: " retained " + hit + " "}
-	seed := []store.Row{retainedRow, {TS: tie, Line: "RID=α0002"}}
+	other := store.Row{TS: tie, Line: "RID=α0002"}
+	seed := []store.Row{retainedRow, other}
 	requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, seed), seed))
 	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(len(seed))}))
 
 	query := func(literal string, rows ...store.Row) {
 		t.Helper()
-		params := url.Values{"start": {start.Format(time.RFC3339Nano)}, "end": {end.Format(time.RFC3339Nano)},
-			"contains": {literal}, "limit": {"10"}}
+		params := url.Values{"start": {start.Format(time.RFC3339Nano)}, "end": {end.Format(time.RFC3339Nano)}, "limit": {"10"}}
+		if literal != "" {
+			params.Set("contains", literal)
+		}
 		out := httptest.NewRecorder()
 		api.ServeHTTP(out, httptest.NewRequestWithContext(ctx, http.MethodGet, "/query?"+params.Encode(), nil))
 		if want := encodeCheckpointBatch(t, rows); out.Code != http.StatusOK || !bytes.Equal(out.Body.Bytes(), want) {
@@ -93,10 +96,12 @@ func TestRawLiteralWarmHTTPQueriesDuringIntake(t *testing.T) {
 
 	query(hit, retainedRow)
 	query(miss)
+	query("", retainedRow, other)
 	outside := store.Row{TS: end, Line: hit + " " + miss}
 	withPostInFlight([]store.Row{outside}, func() {
 		query(hit, retainedRow)
 		query(miss)
+		query("", retainedRow, other)
 	})
 	early := store.Row{TS: start, Line: hit + " backfill"}
 	duplicate := store.Row{TS: tie, Line: " \"" + hit + "\" tail "}
@@ -104,10 +109,12 @@ func TestRawLiteralWarmHTTPQueriesDuringIntake(t *testing.T) {
 	withPostInFlight([]store.Row{duplicate, early, newMatch, duplicate}, func() {
 		query(hit, retainedRow)
 		query(miss)
+		query("", retainedRow, other)
 	})
 	withPostInFlight([]store.Row{outside}, func() {
 		query(hit, early, retainedRow, duplicate, duplicate)
 		query(miss, newMatch)
+		query("", early, retainedRow, other, duplicate, newMatch, duplicate)
 	})
 	if got := s.checkpointStatus().Rows; got != uint64(len(seed)) {
 		t.Fatalf("checkpoint contains %d rows, want %d", got, len(seed))
@@ -127,6 +134,18 @@ func openRawLiteralTestStorage(t *testing.T) *retained {
 }
 
 func TestRawLiteralCachePinnedGenerationAndLiveSuffix(t *testing.T) {
+	for _, tc := range []struct{ name, literal string }{
+		{name: "literal", literal: "café"},
+		{name: "time only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRawCachePinnedGenerationAndLiveSuffix(t, tc.literal)
+		})
+	}
+}
+
+func testRawCachePinnedGenerationAndLiveSuffix(t *testing.T, literal string) {
+	t.Helper()
 	ctx := t.Context()
 	s := openRawLiteralTestStorage(t)
 	start := packedJourneyStart
@@ -137,10 +156,11 @@ func TestRawLiteralCachePinnedGenerationAndLiveSuffix(t *testing.T) {
 		t.Helper()
 		requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, rows), rows))
 	}
-	appendRows(original, original, store.Row{TS: tie, Line: " CAFÉ "}, store.Row{TS: end, Line: "café outside"})
+	other := store.Row{TS: tie, Line: " CAFÉ "}
+	appendRows(original, original, other, store.Row{TS: end, Line: "café outside"})
 	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 4}))
 
-	filter := httpapi.PageFilter{Start: start, End: end, Contains: "café"}
+	filter := httpapi.PageFilter{Start: start, End: end, Contains: literal}
 	req := httpapi.PageRequest{Filter: filter, Limit: 10}
 	budget := uint64(1 << 20)
 	get := func(request httpapi.PageRequest) httpapi.PageResult {
@@ -165,7 +185,26 @@ func TestRawLiteralCachePinnedGenerationAndLiveSuffix(t *testing.T) {
 		return httpapi.PageRow{Row: row, Position: pagePosition(row.TS, n)}
 	}
 	wantRetained := []httpapi.PageRow{positioned(original, 0), positioned(original, 1)}
+	if literal == "" {
+		wantRetained = append(wantRetained, positioned(other, 2))
+	}
+	// With no suffix, this budget rejects a cold scan and accepts a complete
+	// warm scan of the same window. The page budget is independent of the key.
+	budget = 2 + 2*uint64(len(wantRetained))
+	cold, err := s.Page(ctx, req, store.NewQueryWork(ctx, budget))
+	if cold.Capture != "" {
+		requireCheckpointOK(t, s.Release(cold.Capture))
+	}
+	if !errors.Is(err, store.ErrQueryWorkExhausted) {
+		t.Fatalf("cold page returned %v, want work exhaustion", err)
+	}
+	if len(s.rawLiterals.entries) != 0 {
+		t.Fatal("failed cold scan populated the cache")
+	}
+	budget = 1 << 20
+	req.Limit = len(wantRetained)
 	check(get(req), false, wantRetained...)
+	req.Limit = 10
 	miss := req
 	miss.Filter.Contains = "Café"
 	check(get(miss), false)
@@ -174,7 +213,7 @@ func TestRawLiteralCachePinnedGenerationAndLiveSuffix(t *testing.T) {
 	}
 	// A warm page pays for acquire, lookup, and visiting and emitting its
 	// matches. These budgets cannot read the retained originals from disk.
-	budget = 6
+	budget = 2 + 2*uint64(len(wantRetained))
 	check(get(req), false, wantRetained...)
 	budget = 2
 	check(get(miss), false)
@@ -199,7 +238,8 @@ func TestRawLiteralCachePinnedGenerationAndLiveSuffix(t *testing.T) {
 		t.Fatal("equivalent time bounds created a separate cache entry")
 	}
 	req.Limit = 10
-	want := []httpapi.PageRow{positioned(backfill, 5), wantRetained[0], wantRetained[1], positioned(late, 4), positioned(late, 6)}
+	want := append([]httpapi.PageRow{positioned(backfill, 5)}, wantRetained...)
+	want = append(want, positioned(late, 4), positioned(late, 6))
 	check(get(req), false, want...)
 	check(get(snapshot), false, wantRetained...)
 	window := req
@@ -263,6 +303,8 @@ func TestRawLiteralCacheFillRequiresCompleteScan(t *testing.T) {
 		{name: "hit", literal: "one", wantEntries: 1},
 		{name: "miss", literal: "absent", wantEntries: 1},
 		{name: "lookahead", literal: "one", visitErr: io.EOF, wantErr: io.EOF},
+		{name: "time-only lookahead", visitErr: io.EOF, wantErr: io.EOF},
+		{name: "time-only over capacity"},
 		{name: "visitor failed", literal: "one", visitErr: failed, wantErr: failed},
 		{name: "canceled", literal: "one", cancelOnMatch: true, wantErr: context.Canceled},
 		{name: "work exhausted", literal: "one", budget: 1, wantErr: store.ErrQueryWorkExhausted},

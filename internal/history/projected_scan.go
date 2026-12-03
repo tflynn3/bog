@@ -106,38 +106,54 @@ func scanProjectedClassWindow(ctx context.Context, g *generation, mapping mappin
 	if err != nil || classRange.count != index.rows {
 		return false, err
 	}
-	id, err := p.firstRowAt(start, work)
+	first, err := p.findLocatorPage(work, func(page projectedPage) bool { return page.lastTime.Before(start) })
 	if err != nil {
 		return true, err
 	}
 	source := eventSegmentSource{seg: seg, dir: g.dir}
-	for ; id < index.rows && limit > 0; id++ {
-		if err := ctx.Err(); err != nil {
-			return true, err
-		}
-		if err := work.Charge(1); err != nil {
-			return true, err
-		}
-		row, err := p.row(id, false, false)
+	for i := first; i < index.pageCount(false) && limit > 0; i++ {
+		page, err := p.pageAt(i, false, work)
 		if err != nil {
 			return true, err
 		}
-		if !row.key.Time.Before(end) {
-			break
-		}
-		if row.key.Time.Before(start) || row.event.ClassUID != class {
-			continue
-		}
-		region := trace.StartRegion(ctx, "events raw line")
-		raw, err := scratch.raw.loadRange(source, row.posting(0, id), work)
-		region.End()
-		if err != nil {
+		if err := p.loadLocatorPage(page); err != nil {
 			return true, err
 		}
-		if err := visit(raw, row.event); err != nil {
-			return true, err
+		// Consume this page in order. Random-access lookups memoize
+		// every row's decoder state and offset for possible later seeks.
+		var state projectionState
+		in := projectInput{data: scratch.data, index: &index, work: work, read: index.readAt}
+		for j := 0; j < page.count && limit > 0; j++ {
+			if err := ctx.Err(); err != nil {
+				return true, err
+			}
+			if err := work.Charge(1); err != nil {
+				return true, err
+			}
+			row, err := state.decode(&in, seg, p.next)
+			if in.err != nil {
+				return true, in.err
+			}
+			if err != nil {
+				return true, err
+			}
+			if !row.key.Time.Before(end) {
+				return true, ctx.Err()
+			}
+			if row.key.Time.Before(start) || row.event.ClassUID != class {
+				continue
+			}
+			region := trace.StartRegion(ctx, "events raw line")
+			raw, err := scratch.raw.loadRange(source, row.posting(0, page.first+j), work)
+			region.End()
+			if err != nil {
+				return true, err
+			}
+			if err := visit(raw, row.event); err != nil {
+				return true, err
+			}
+			limit--
 		}
-		limit--
 	}
 	return true, ctx.Err()
 }

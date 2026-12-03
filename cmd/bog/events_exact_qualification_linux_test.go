@@ -63,7 +63,7 @@ func TestRetainedBulkEventWindow(t *testing.T) {
 	defer scratch.Release()
 	work := store.NewQueryWork(t.Context(), 8<<20)
 	var scanned []store.Row
-	handled, err := view.reader.ScanProjectedClassWindow(t.Context(), start, end, ingest.Authentication, 500, work, scratch,
+	handled, err := view.reader.ScanProjectedClassWindow(t.Context(), start, end, ingest.Authentication, len(want)+1, work, scratch,
 		func(raw store.Row, projected ingest.OCSFEvent) error {
 			if event, ok := ingest.ProjectEvent(raw.Line); !ok || event != projected {
 				return fmt.Errorf("projection differs from raw row %q", raw.Line)
@@ -90,6 +90,54 @@ func TestRetainedBulkEventWindow(t *testing.T) {
 			t.Parallel()
 			requireEvents(t, eventRequest(t, h, http.MethodGet, target), want...)
 		})
+	}
+}
+
+func BenchmarkRetainedBulkEventWindow(b *testing.B) {
+	s, err := openRetained(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() {
+		if err := s.close(context.Background()); err != nil {
+			b.Error(err)
+		}
+	})
+	seed := exactEventRows(0, 6400)
+	for i := 1; i < len(seed); i += 2 {
+		seed[i].Line = "service=jobs request_id=unprojected"
+	}
+	for batch := range slices.Chunk(seed, 500) {
+		if err := s.Append(encodePackedJourneyBatch(batch), batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := s.compact(b.Context(), compactionJob{cutoff: uint64(len(seed))}); err != nil {
+		b.Fatal(err)
+	}
+	view, err := s.pin(b.Context())
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() {
+		if err := view.closeOneShot(s); err != nil {
+			b.Error(err)
+		}
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		scratch := history.AcquireEventCandidateScratch()
+		work := store.NewQueryWork(b.Context(), 8<<20)
+		count := 0
+		handled, err := view.reader.ScanProjectedClassWindow(b.Context(), seed[120].TS, seed[1120].TS,
+			ingest.Authentication, 500, work, scratch, func(store.Row, ingest.OCSFEvent) error {
+				count++
+				return nil
+			})
+		scratch.Release()
+		if err != nil || !handled || count != 500 {
+			b.Fatalf("dense scan handled=%t, rows=%d: %v", handled, count, err)
+		}
 	}
 }
 

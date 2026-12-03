@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -24,8 +25,14 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 	const repoRoot = "../.."
 	build, cancelBuild := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancelBuild()
-	if err := exec.CommandContext(build, "git", "-C", repoRoot, "cat-file", "-e", baselineCommit+"^{commit}").Run(); err != nil {
-		t.Skipf("requires local v8.0 commit %s: %v", baselineCommit, err)
+	lookup := exec.CommandContext(build, "git", "-C", repoRoot, "cat-file", "--batch-check=%(objecttype)")
+	lookup.Stdin = strings.NewReader(baselineCommit + "^{commit}\n")
+	out, err := lookup.CombinedOutput()
+	if err != nil {
+		t.Fatalf("look up v8.0 sources: %v\n%s", err, out)
+	}
+	if strings.TrimSpace(string(out)) != "commit" {
+		t.Skipf("requires local v8.0 commit %s: %s", baselineCommit, out)
 	}
 	baselineDir := t.TempDir()
 	archive := filepath.Join(t.TempDir(), "v8.0.tar")
@@ -42,22 +49,13 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 	cancelBuild()
 
 	t.Setenv("BOG_CAPACITY_CONTROL", "")
-	ctx, cancel := context.WithTimeout(t.Context(), 110*time.Second)
-	defer cancel()
 	dir := privateDataDir(t)
 	addr, client := startupTestAddress(t)
 	client.http.Transport = &http.Transport{}
 	client.http.Timeout = 3 * time.Second
 	t.Cleanup(client.http.CloseIdleConnections)
-	start := func(executable string) *child {
-		boot, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		p := startChildWithReapTimeout(t, 2*time.Second, executable, dir, addr.String(), "", "-ocsf=false")
-		waitForCrashTestHealth(t, boot, client, p, addr.Port)
-		client.expectResponseContext(t, boot, http.MethodGet, "/ready", "", http.StatusOK)
-		return p
-	}
 	const waveRows = 48_000
+	const recoveredRows = 96_003
 	want := make([]store.Row, 2*waveRows, 2*waveRows+3)
 	for i := range want {
 		hash := sha256.Sum256(strconv.AppendInt(nil, int64(i), 10))
@@ -66,24 +64,36 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 			Line: fmt.Sprintf("worker batch=%d req=%x payload= café\t0X000a ", i, hash),
 		}
 	}
-	ingest := func(first, end int) {
+	ctx, cancel := context.WithTimeout(t.Context(), 110*time.Second)
+	defer cancel()
+	start := func(executable string) *child {
+		p := startChildWithReapTimeout(t, time.Second, executable, dir, addr.String(), "", "-ocsf=false")
+		waitArchiveStartup(t, ctx, client, p, addr.Port)
+		return p
+	}
+	ingest := func(first, end int) checkpointStatus {
 		covered, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		for i := first; i < end; i += 500 {
 			client.expectResponseContext(t, covered, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(want[i:i+500])), http.StatusNoContent)
 		}
-		waitPackedCondition(t, covered, func() bool {
-			h, b := client.expectResponseContext(t, covered, http.MethodGet, "/checkpointz", "", http.StatusOK)
-			status := decodeCheckpointStatus(t, h, b)
-			return status.Rows == uint64(end) && status.ArchiveCount > 0
-		})
+		return waitArchiveCoverage(t, covered, client, uint64(end))
 	}
 
 	p := start(old)
-	ingest(0, waveRows)
-	requireCheckpointOK(t, p.signalAndWait(t, syscall.SIGTERM, 4*time.Second))
+	first := ingest(0, waveRows)
+	verifyPackedSegmentVersions(t, dir, []uint32{5})
+	stopArchiveCheck(t, p)
+	client.http.CloseIdleConnections()
 	p = start(current)
-	ingest(waveRows, 2*waveRows)
+	if opened := archiveCheckStatus(t, ctx, client); opened.Rows != first.Rows || opened.ArchiveCount != first.ArchiveCount ||
+		opened.OldestArchiveID != first.OldestArchiveID || opened.StoredBytes != first.StoredBytes {
+		t.Fatalf("v8.0 checkpoint changed on upgrade: before %+v, after %+v", first, opened)
+	}
+	mixed := ingest(waveRows, 2*waveRows)
+	if mixed.OldestArchiveID != first.OldestArchiveID || mixed.ArchiveCount <= first.ArchiveCount {
+		t.Fatalf("upgrade did not extend the v8.0 archives: before %+v, after %+v", first, mixed)
+	}
 	verifyPackedSegmentVersions(t, dir, []uint32{5, 6})
 
 	stamp := packedJourneyStart.Add(time.Millisecond)
@@ -93,8 +103,8 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 	response, err := client.http.Do(request)
 	requireCheckpointOK(t, err)
 	if response.StatusCode != http.StatusNoContent {
-		response.Body.Close()
-		t.Fatalf("late ingest returned %d", response.StatusCode)
+		body := serviceResponse(t, response)
+		t.Fatalf("late ingest returned %d: %q", response.StatusCode, body)
 	}
 	err = p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
 	requireCheckpointOK(t, response.Body.Close())
@@ -106,20 +116,28 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 		t.Fatalf("expected SIGKILL: %v", exit)
 	}
 
+	client.http.CloseIdleConnections()
 	p = start(current)
+	restarted := archiveCheckStatus(t, ctx, client)
+	if restarted.OldestArchiveID != mixed.OldestArchiveID || restarted.ArchiveCount < mixed.ArchiveCount ||
+		(restarted.Rows != mixed.Rows && restarted.Rows != recoveredRows) {
+		t.Fatalf("restart lost the mixed archive generation: before %+v, after %+v", mixed, restarted)
+	}
 	want = append(want, late...)
 	slices.SortStableFunc(want, func(a, b store.Row) int { return a.TS.Compare(b.TS) })
-	params := url.Values{
+	bounds := url.Values{
 		"start": {packedJourneyStart.Format(time.RFC3339Nano)},
 		"end":   {packedJourneyStart.Add(96 * time.Second).Format(time.RFC3339Nano)},
-		"page":  {"1"}, "limit": {"1000"},
 	}
+	query := "/query?" + bounds.Encode() + "&limit=1000"
+	position := "&page=1"
+	cursors := make(map[string]struct{})
 	at := 0
 	for {
-		h, b := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+		h, b := client.expectResponseContext(t, ctx, http.MethodGet, query+position, "", http.StatusOK)
 		page, err := store.Decode(b)
 		requireCheckpointOK(t, err)
-		if len(page) == 0 || len(page) > len(want)-at {
+		if len(page) == 0 || len(page) > min(1000, len(want)-at) {
 			t.Fatalf("query page at %d has %d rows", at, len(page))
 		}
 		for i, row := range page {
@@ -132,17 +150,20 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 		if cursor == "" {
 			break
 		}
-		params.Del("page")
-		params.Set("cursor", cursor)
+		if _, seen := cursors[cursor]; seen {
+			t.Fatalf("repeated query cursor after %d rows", at)
+		}
+		cursors[cursor] = struct{}{}
+		position = "&cursor=" + url.QueryEscape(cursor)
 	}
-	if at != len(want) {
-		t.Fatalf("walked %d rows, want %d", at, len(want))
+	if at != recoveredRows {
+		t.Fatalf("walked %d rows, want %d", at, recoveredRows)
 	}
-	params.Del("cursor")
-	params.Set("class_uid", "3002")
-	_, body := client.expectResponseContext(t, ctx, http.MethodGet, "/events?"+params.Encode(), "", http.StatusForbidden)
+	t.Logf("recovered %d exact rows across %d pages", at, len(cursors)+1)
+	bounds.Set("class_uid", "3002")
+	_, body := client.expectResponseContext(t, ctx, http.MethodGet, "/events?"+bounds.Encode(), "", http.StatusForbidden)
 	if string(body) != "OCSF disabled\n" {
 		t.Fatalf("disabled events body = %q", body)
 	}
-	requireCheckpointOK(t, p.signalAndWait(t, syscall.SIGTERM, 4*time.Second))
+	stopArchiveCheck(t, p)
 }

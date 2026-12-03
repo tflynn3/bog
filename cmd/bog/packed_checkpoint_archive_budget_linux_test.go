@@ -4,11 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,7 +23,26 @@ import (
 	"bog/internal/store"
 )
 
-const archiveBudgetRows = 2_010_000
+const (
+	archiveBudgetRows   = 2_010_000
+	archiveBudgetMarker = " odd=Å\t0X00ff "
+)
+
+type archiveBudgetPrefix struct {
+	rows, referenceBytes, liveBytes int
+	zstdBytes                       int64
+}
+
+// The frozen source byte counts match regular files with one LF per row and
+// the tab spelled as backslash-t. The Zstd sizes use those files with 1.5.7
+// and -19 -T1. The live fixture sends and checks the literal tab.
+var archiveBudgetPrefixes = [...]archiveBudgetPrefix{
+	{2_002_000, 210_046_785, 210_046_534, 25_277_307},
+	{2_004_000, 210_256_268, 210_256_017, 25_302_480},
+	{2_006_000, 210_466_001, 210_465_750, 25_327_863},
+	{2_008_000, 210_675_362, 210_675_111, 25_353_217},
+	{2_010_000, 210_884_720, 210_884_468, 25_378_397},
+}
 
 func archiveBudgetRow(i int, systemRows *int) store.Row {
 	hash := func(n int) uint32 {
@@ -39,7 +62,7 @@ func archiveBudgetRow(i int, systemRows *int) store.Row {
 		line = fmt.Sprintf("Jan  2 00:01:%02d host%d %s: %s job %08x for /var/%s/unit%d; elapsed=%dms", sec, b%128, [...]string{"systemd", "kernel", "cron"}[c%3], [...]string{"Scheduled", "Finished", "Retrying"}[a%3], c, [...]string{"run", "cache"}[b%2], c%1024, b%4096)
 		(*systemRows)++
 		if *systemRows%997 == 0 {
-			line += " odd=Å\t0X00ff "
+			line += archiveBudgetMarker
 		}
 	default:
 		line = fmt.Sprintf("260102 0001%02d %d INFO dfs.DataNode: %s block blk_-%d src: /%s:%d dest: /10.0.%d.1:50010", sec, c%4096, [...]string{"Receiving", "Received", "Deleting"}[a%3], c, ip, 1024+b%60000, b%32)
@@ -47,17 +70,37 @@ func archiveBudgetRow(i int, systemRows *int) store.Row {
 	return store.Row{TS: packedJourneyStart.Add(time.Duration(i/3) * time.Millisecond), Line: line}
 }
 
+func TestArchiveBudgetFixtureSpelling(t *testing.T) {
+	const system = "Jan  2 00:01:00 host100 cron: Retrying job b6f60a98 for /var/run/unit664; elapsed=3556ms"
+	for _, tc := range []struct {
+		name       string
+		row, prior int
+		line       string
+	}{
+		{"unmarked system row", 40, 995, system},
+		{"marked system row", 40, 996, system + " odd=Å\t0X00ff "},
+		{"plain HTTP quotes", 60, 997, `10.4.0.214 - - [02/Jan/2026:00:01:00 +0000] "POST /admin/t243/obj6131?trace=044717f3 HTTP/1.1" 200 60975`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := archiveBudgetRow(tc.row, &tc.prior)
+			if row.Line != tc.line || row.TS != packedJourneyStart.Add(time.Duration(tc.row/3)*time.Millisecond) {
+				t.Fatalf("fixture row = (%s, %q), want %q at millisecond %d", row.TS, row.Line, tc.line, tc.row/3)
+			}
+			decoded, err := store.Decode(encodePackedJourneyBatch([]store.Row{row}))
+			requireCheckpointOK(t, err)
+			if !slices.Equal(decoded, []store.Row{row}) {
+				t.Fatalf("wire rows = %+v, want %+v", decoded, row)
+			}
+		})
+	}
+}
+
 func TestPackedCheckpointArchiveAllocation(t *testing.T) {
 	if os.Getenv("BOG_ARCHIVE_BUDGET_CHECK") != "1" {
 		t.Skip("set BOG_ARCHIVE_BUDGET_CHECK=1 for the full allocation fixture")
 	}
 	const seedRows = 2_000_000
-	// Use the first frozen Zstd size as a conservative bound for all five
-	// successively larger prefixes.
-	const maxAllocated = 25_277_234 * 9 / 10
 	executable := buildPackedBog(t, t.Context(), "../..")
-	ctx, cancel := context.WithTimeout(t.Context(), 110*time.Second)
-	defer cancel()
 	t.Setenv("BOG_CAPACITY_CONTROL", "")
 	dir := privateDataDir(t)
 	addr, reads := startupTestAddress(t)
@@ -68,19 +111,25 @@ func TestPackedCheckpointArchiveAllocation(t *testing.T) {
 		t.Cleanup(client.http.CloseIdleConnections)
 	}
 	launch := time.Now()
+	ctx, cancel := context.WithDeadline(t.Context(), launch.Add(110*time.Second))
+	defer cancel()
 	p := startChildWithReapTimeout(t, time.Second, executable, dir, addr.String(), "", "-ocsf=true")
-	boot, finish := context.WithTimeout(ctx, 8*time.Second)
-	waitForCrashTestHealth(t, boot, reads, p, addr.Port)
-	reads.expectResponseContext(t, boot, http.MethodGet, "/ready", "", http.StatusOK)
-	finish()
+	waitArchiveStartup(t, ctx, reads, p, addr.Port)
 
 	var rows [1000]store.Row
 	var firstWindow []store.Row
-	systemRows, inputBytes := 0, 0
+	var marked store.Row
+	systemRows, originalBytes, referenceBytes := 0, 0, 0
 	fill := func(first int) []store.Row {
 		for i := range rows {
 			rows[i] = archiveBudgetRow(first+i, &systemRows)
-			inputBytes += len(rows[i].Line) + 1
+			lineBytes := len(rows[i].Line) + 1
+			tabs := strings.Count(rows[i].Line, "\t")
+			originalBytes += lineBytes
+			referenceBytes += lineBytes + tabs
+			if tabs > 0 && marked.TS.IsZero() {
+				marked = rows[i]
+			}
 		}
 		return rows[:]
 	}
@@ -93,17 +142,14 @@ func TestPackedCheckpointArchiveAllocation(t *testing.T) {
 	}
 	t.Logf("seeded in %s", time.Since(launch))
 	coverage, endCoverage := context.WithDeadline(ctx, launch.Add(95*time.Second))
-	waitPackedCondition(t, coverage, func() bool {
-		h, b := reads.expectResponseContext(t, coverage, http.MethodGet, "/checkpointz", "", http.StatusOK)
-		status := decodeCheckpointStatus(t, h, b)
-		return status.Rows == seedRows && status.ArchiveCount > 0
-	})
+	defer endCoverage()
+	waitArchiveCoverage(t, coverage, reads, seedRows)
 	endCoverage()
 	t.Logf("covered in %s", time.Since(launch))
 
 	nextWrite := time.Now()
-	prefixBytes := [...]int{210_046_785, 210_256_268, 210_466_001, 210_675_362, 210_884_720}
-	for first := seedRows; first < archiveBudgetRows; first += 2 * len(rows) {
+	for _, prefix := range archiveBudgetPrefixes {
+		first := prefix.rows - 2*len(rows)
 		waitArchiveWrite(t, ctx, nextWrite)
 		odd := fill(first)
 		writes.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(odd)), http.StatusNoContent)
@@ -116,15 +162,13 @@ func TestPackedCheckpointArchiveAllocation(t *testing.T) {
 			}
 		}
 		next := string(encodePackedJourneyBatch(fill(first + len(rows))))
-		// The published prefix counts include one extra byte per marked row.
-		// Use an actual tab as specified, and account for that byte here.
-		if want := prefixBytes[(first-seedRows)/(2*len(rows))] - systemRows/997; inputBytes != want {
-			t.Fatalf("fixture prefix has %d bytes, want %d", inputBytes, want)
+		if originalBytes != prefix.liveBytes || referenceBytes != prefix.referenceBytes {
+			t.Fatalf("%d rows: original and reference prefixes have %d and %d bytes, want %d and %d",
+				prefix.rows, originalBytes, referenceBytes, prefix.liveBytes, prefix.referenceBytes)
 		}
 		windows := [2][]store.Row{firstWindow, liveWindow}
 		paths := [2]string{}
-		read := func(i int) (time.Time, time.Time) {
-			start := time.Now()
+		read := func(ctx context.Context, i int) time.Time {
 			_, body := reads.expectResponseContext(t, ctx, http.MethodGet, paths[i], "", http.StatusOK)
 			end := time.Now()
 			got, err := store.Decode(body)
@@ -132,7 +176,7 @@ func TestPackedCheckpointArchiveAllocation(t *testing.T) {
 			if !slices.Equal(got, windows[i]) {
 				t.Fatalf("window %d yielded %+v, want %+v", i, got, windows[i])
 			}
-			return start, end
+			return end
 		}
 		for i, w := range windows {
 			params := url.Values{
@@ -140,48 +184,51 @@ func TestPackedCheckpointArchiveAllocation(t *testing.T) {
 				"end":   {w[0].TS.Add(time.Millisecond).Format(time.RFC3339Nano)},
 			}
 			paths[i] = "/query?" + params.Encode()
-			read(i)
+			read(ctx, i)
 		}
 		waitArchiveWrite(t, ctx, nextWrite)
-		nextWrite = measureArchiveReadOverlap(t, ctx, writes, next, read).Add(250 * time.Millisecond)
-		output, err := exec.CommandContext(ctx, "du", "-s", "-B1", dir).Output()
-		requireCheckpointOK(t, err)
-		fields := strings.Fields(string(output))
-		if len(fields) < 2 {
-			t.Fatalf("unexpected du output %q", output)
-		}
-		allocated, err := strconv.ParseInt(fields[0], 10, 64)
-		requireCheckpointOK(t, err)
-		_, classes := packedAllocation(t, dir)
-		t.Logf("%d rows, %d allocated bytes by class %v", first+2*len(rows), allocated, classes)
-		if allocated > maxAllocated {
-			t.Errorf("allocated %d bytes, limit %d", allocated, maxAllocated)
-		}
+		nextWrite = measureArchiveReadOverlap(t, ctx, writes, next, windows, read).Add(250 * time.Millisecond)
+		checkArchiveAllocation(t, ctx, dir, prefix)
+		checkPackedVmHWM(t, p, 96<<10)
+	}
+	if marked.TS.IsZero() {
+		t.Fatal("fixture has no marked system row")
+	}
+	params := url.Values{
+		"start":    {marked.TS.Format(time.RFC3339Nano)},
+		"end":      {marked.TS.Add(time.Millisecond).Format(time.RFC3339Nano)},
+		"contains": {archiveBudgetMarker},
+	}
+	_, body := reads.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+	got, err := store.Decode(body)
+	requireCheckpointOK(t, err)
+	if !slices.Equal(got, []store.Row{marked}) {
+		t.Fatalf("archived marker query yielded %+v, want %+v", got, marked)
 	}
 	checkPackedVmHWM(t, p, 96<<10)
-	requireCheckpointOK(t, p.signalAndWait(t, syscall.SIGTERM, 4*time.Second))
+	stopArchiveCheck(t, p)
 }
 
 func measureArchiveReadOverlap(t *testing.T, ctx context.Context, writes serviceClient, payload string,
-	read func(int) (time.Time, time.Time),
+	windows [2][]store.Row, read func(context.Context, int) time.Time,
 ) time.Time {
 	t.Helper()
 	ctx, cancel := context.WithCancel(ctx)
 	type writeResult struct {
-		end time.Time
-		err error
+		start, end time.Time
+		err        error
 	}
-	started := make(chan time.Time, 1)
+	startPost := make(chan struct{})
 	done := make(chan writeResult, 1)
 	go func() {
-		started <- time.Now()
+		<-startPost
+		start := time.Now()
 		response, err := recoveryRequest(ctx, writes, http.MethodPost, "/ingest", "", payload)
 		if err == nil && response.status != http.StatusNoContent {
 			err = fmt.Errorf("even POST returned %d %q", response.status, response.body)
 		}
-		done <- writeResult{end: time.Now(), err: err}
+		done <- writeResult{start: start, end: time.Now(), err: err}
 	}()
-	postStart := <-started
 	var result writeResult
 	defer func() {
 		cancel()
@@ -191,19 +238,30 @@ func measureArchiveReadOverlap(t *testing.T, ctx context.Context, writes service
 	}()
 	const samplesPerWindow = 40
 	var samples [2][]time.Duration
-	var firstRead, lastRead time.Time
+	type readInterval struct{ start, end time.Time }
+	var inFlight []readInterval
+	var firstRead time.Time
 	for i := 0; ; i++ {
 		window := i % 2
-		start, end := read(window)
+		reused := false
+		requestCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			reused = info.Reused
+		}})
+		start := time.Now()
 		if i == 0 {
 			firstRead = start
+			close(startPost)
 		}
-		lastRead = end
+		end := read(requestCtx, window)
+		if !reused {
+			t.Fatal("timed GET did not reuse the warmed connection")
+		}
 		samples[window] = append(samples[window], end.Sub(start))
 		if window == 1 && len(samples[window]) >= samplesPerWindow && !result.end.IsZero() && result.end.Before(start) {
 			break
 		}
 		if result.end.IsZero() {
+			inFlight = append(inFlight, readInterval{start, end})
 			select {
 			case result = <-done:
 				requireCheckpointOK(t, result.err)
@@ -211,15 +269,18 @@ func measureArchiveReadOverlap(t *testing.T, ctx context.Context, writes service
 			}
 		}
 	}
-	if result.end.IsZero() || !firstRead.Before(result.end) || !result.end.Before(lastRead) {
-		t.Fatalf("timed reads [%s, %s] did not overlap and observe POST [%s, %s]", firstRead, lastRead, postStart, result.end)
+	if !slices.ContainsFunc(inFlight, func(read readInterval) bool {
+		return read.start.Before(result.end) && result.start.Before(read.end)
+	}) {
+		t.Fatalf("timed reads starting at %s did not overlap POST [%s, %s]", firstRead, result.start, result.end)
 	}
 	for i, timings := range samples {
 		slices.Sort(timings)
 		p95 := timings[(95*len(timings)+99)/100-1]
-		t.Logf("window %d p95 = %s", i, p95)
+		stamp := windows[i][0].TS.Sub(packedJourneyStart).Milliseconds()
+		t.Logf("fixture millisecond %d: %d full responses, p95 %s", stamp, len(timings), p95)
 		if p95 > time.Millisecond {
-			t.Errorf("window %d p95 exceeded 1 ms", i)
+			t.Errorf("fixture millisecond %d: p95 %s exceeds 1 ms", stamp, p95)
 		}
 	}
 	return result.end
@@ -233,5 +294,171 @@ func waitArchiveWrite(t *testing.T, ctx context.Context, at time.Time) {
 	case <-timer.C:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+func waitArchiveStartup(t *testing.T, ctx context.Context, client serviceClient, p *child, port int) {
+	t.Helper()
+	boot, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	waitForCrashTestHealth(t, boot, client, p, port)
+	client.expectResponseContext(t, boot, http.MethodGet, "/ready", "", http.StatusOK)
+}
+
+func archiveCheckStatus(t *testing.T, ctx context.Context, client serviceClient) checkpointStatus {
+	t.Helper()
+	h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+	return decodeCheckpointStatus(t, h, body)
+}
+
+func waitArchiveCoverage(t *testing.T, ctx context.Context, client serviceClient, rows uint64) checkpointStatus {
+	t.Helper()
+	var status checkpointStatus
+	waitPackedCondition(t, ctx, func() bool {
+		status = archiveCheckStatus(t, ctx, client)
+		return status.Rows == rows && status.ArchivedRows == rows && status.ArchiveCount > 0 && status.OldestArchiveID != ""
+	})
+	return status
+}
+
+func stopArchiveCheck(t *testing.T, p *child) {
+	t.Helper()
+	if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+		t.Fatalf("SIGTERM: %v: %s", err, p.logs.String())
+	}
+}
+
+func archiveAllocatedBytes(ctx context.Context, dir string) (int64, error) {
+	output, err := exec.CommandContext(ctx, "du", "-s", "-B1", "--", dir).CombinedOutput()
+	if err != nil {
+		return 0, fmt.Errorf("du: %w: %s", err, output)
+	}
+	count, path, ok := strings.Cut(string(output), "\t")
+	if !ok || path != dir+"\n" {
+		return 0, fmt.Errorf("unexpected du output %q", output)
+	}
+	return strconv.ParseInt(count, 10, 64)
+}
+
+func checkArchiveAllocation(t *testing.T, ctx context.Context, dir string, prefix archiveBudgetPrefix) {
+	t.Helper()
+	limit := prefix.zstdBytes * 9 / 10
+	var allocated, peak, total int64
+	var classes map[string]int64
+	var err error
+	// Maintenance can still move or remove files during the measurement.
+	// Take du first and keep its reading even if the breakdown needs a retry.
+	for range 4 {
+		allocated, err = archiveAllocatedBytes(ctx, dir)
+		requireCheckpointOK(t, err)
+		peak = max(peak, allocated)
+		total, classes, err = archiveAllocationBreakdown(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		requireCheckpointOK(t, err)
+		if allocated == total {
+			t.Logf("%d rows: du %d bytes, peak %d, Zstd %d, ceiling %d, allocation by file class %v",
+				prefix.rows, allocated, peak, prefix.zstdBytes, limit, classes)
+			if peak > limit {
+				t.Errorf("%d rows: allocated %d bytes, ceiling %d", prefix.rows, peak, limit)
+			}
+			return
+		}
+	}
+	t.Fatalf("%d rows: could not reconcile du (peak %d) with %d bytes by class %v: %v", prefix.rows, peak, total, classes, err)
+}
+
+func archiveAllocationBreakdown(dir string) (int64, map[string]int64, error) {
+	const stageDir = ".bog-checkpoint-stage"
+	stagePath := filepath.Join(dir, stageDir) + string(filepath.Separator)
+	type inode struct{ device, number uint64 }
+	seen := make(map[inode]struct{})
+	classes := map[string]int64{
+		"segments": 0, "projections": 0, "postings": 0, "raw indexes": 0,
+		"WAL": 0, "manifests": 0, "staging": 0, "directories": 0, "other": 0,
+	}
+	var total int64
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		if !entry.IsDir() && stat.Nlink > 1 {
+			id := inode{uint64(stat.Dev), stat.Ino}
+			if _, ok := seen[id]; ok {
+				return nil // du counts a staging link and its installed name once.
+			}
+			seen[id] = struct{}{}
+		}
+		name := entry.Name()
+		class := "other"
+		switch {
+		case entry.IsDir():
+			class = "directories"
+		case strings.HasPrefix(path, stagePath), strings.HasSuffix(name, ".tmp"),
+			strings.HasPrefix(name, ".bog-commit-"), strings.HasPrefix(name, ".bog-wal-init-"),
+			strings.HasPrefix(name, ".bog-history-pin-stage-"):
+			class = "staging"
+		case strings.HasSuffix(name, ".raw-index"):
+			class = "raw indexes"
+		case strings.HasSuffix(name, ".projected"):
+			class = "projections"
+		case strings.HasSuffix(name, ".events"), strings.HasSuffix(name, ".event-directory"):
+			class = "postings"
+		case name == "bog.checkpoint", strings.HasPrefix(name, "bog-checkpoint-"):
+			class = "manifests"
+		case strings.HasPrefix(name, "bog-segment-"):
+			class = "segments"
+		case strings.HasPrefix(name, "bog.wal"), strings.HasPrefix(name, "bog.authority"), name == "bog.commit":
+			class = "WAL"
+		}
+		bytes := stat.Blocks * 512
+		classes[class] += bytes
+		total += bytes
+		return nil
+	})
+	return total, classes, err
+}
+
+func TestArchiveAllocationBreakdown(t *testing.T) {
+	dir := t.TempDir()
+	requireCheckpointOK(t, os.Mkdir(filepath.Join(dir, ".bog-checkpoint-stage"), 0700))
+	want := make(map[string]int64)
+	for _, tc := range []struct{ name, class string }{
+		{".bog-checkpoint-stage/bog-segment-staged", "staging"},
+		{"bog-segment-current", "segments"},
+		{"bog-segment-pinned", "segments"},
+		{"bog-segment-current.projected", "projections"},
+		{"bog-segment-current.events", "postings"},
+		{"bog-segment-current.event-directory", "postings"},
+		{"bog-segment-current.raw-index", "raw indexes"},
+		{"bog-segment-current.raw-index.tmp", "staging"},
+		{"bog.wal.tail-current", "WAL"},
+		{"bog-checkpoint-current", "manifests"},
+		{".bog-history-pin-current", "other"},
+	} {
+		path := filepath.Join(dir, tc.name)
+		requireCheckpointOK(t, os.WriteFile(path, []byte(tc.name), 0600))
+		info, err := os.Stat(path)
+		requireCheckpointOK(t, err)
+		want[tc.class] += info.Sys().(*syscall.Stat_t).Blocks * 512
+	}
+	requireCheckpointOK(t, os.Link(filepath.Join(dir, ".bog-checkpoint-stage/bog-segment-staged"), filepath.Join(dir, "bog-segment-staged")))
+	total, classes, err := archiveAllocationBreakdown(dir)
+	requireCheckpointOK(t, err)
+	for class, bytes := range want {
+		if classes[class] != bytes {
+			t.Errorf("%s allocated %d bytes, want %d", class, classes[class], bytes)
+		}
+	}
+	allocated, err := archiveAllocatedBytes(t.Context(), dir)
+	requireCheckpointOK(t, err)
+	if allocated != total {
+		t.Fatalf("du reported %d bytes, breakdown totals %d (%v)", allocated, total, classes)
 	}
 }

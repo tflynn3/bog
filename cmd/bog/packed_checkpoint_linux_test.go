@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -17,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -44,6 +48,246 @@ func TestPackedCheckpointV3Upgrade(t *testing.T) {
 	runPackedCheckpointWalk(t, rows, packedWalkOptions{
 		firstBinary: baseline, witnesses: witnesses, backup: true, batchSize: 512, tail: []store.Row{late, late},
 	})
+}
+
+func TestPackedCheckpointV75UpgradeCrash(t *testing.T) {
+	const baselineCommit = "276bc9b1bd53949687565f004130e51c95028666"
+	build, cancelBuild := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancelBuild()
+	if err := exec.CommandContext(build, "git", "cat-file", "-e", baselineCommit+"^{commit}").Run(); err != nil {
+		t.Skipf("requires local v7.5.0 commit %s (fetch history before running)", baselineCommit)
+	}
+	baselineDir := t.TempDir()
+	archive := filepath.Join(t.TempDir(), "v7.5.0.tar")
+	const repoRoot = "../.."
+	if out, err := exec.CommandContext(build, "git", "-C", repoRoot, "archive", "--output="+archive, baselineCommit).CombinedOutput(); err != nil {
+		t.Fatalf("archive v7.5.0: %v\n%s", err, out)
+	}
+	if out, err := exec.CommandContext(build, "tar", "-xf", archive, "-C", baselineDir).CombinedOutput(); err != nil {
+		t.Fatalf("extract v7.5.0: %v\n%s", err, out)
+	}
+	baseline := buildPackedBog(t, build, baselineDir)
+	candidate := buildPackedBog(t, build, repoRoot)
+	cancelBuild()
+
+	const (
+		baselineRows = 48_000
+		selectedRows = 96_000
+		writers      = 8
+		batchSize    = 500
+	)
+	rows := make([]store.Row, selectedRows+writers*batchSize)
+	for i := range rows {
+		sum := sha256.Sum256(strconv.AppendInt(nil, int64(i), 10))
+		rows[i] = store.Row{
+			TS:   packedJourneyStart.Add(time.Duration(i) * time.Millisecond),
+			Line: fmt.Sprintf("service=api request_id=%x worker=%d code=%d", sum[:12], i%101, 200+i%5),
+		}
+	}
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	addr, client := startupTestAddress(t)
+	var clients [writers]serviceClient
+	for i := range clients {
+		clients[i] = newServiceClient(addr.String())
+		clients[i].http.Transport = &http.Transport{}
+		clients[i].http.Timeout = 4 * time.Second
+		t.Cleanup(clients[i].http.CloseIdleConnections)
+	}
+	dir := privateDataDir(t)
+	start := func(binary string) *child {
+		t.Helper()
+		boot, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "")
+		waitForCrashTestHealth(t, boot, client, p, addr.Port)
+		client.expectResponseContext(t, boot, http.MethodGet, "/ready", "", http.StatusOK)
+		return p
+	}
+	stop := func(p *child) {
+		t.Helper()
+		if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+			t.Fatalf("shutdown: %v: %s", err, p.logs.String())
+		}
+	}
+	submit := func(worker, first int) (int, error) {
+		payload := encodePackedJourneyBatch(rows[first : first+batchSize])
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.base+"/ingest", bytes.NewReader(payload))
+		if err != nil {
+			return 0, err
+		}
+		resp, err := clients[worker].http.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			return resp.StatusCode, fmt.Errorf("ingest rows starting at %d: %s %s", first, resp.Status, body)
+		}
+		return resp.StatusCode, nil
+	}
+	ingest := func(first, end, concurrency int) {
+		t.Helper()
+		var group sync.WaitGroup
+		var failures [writers]error
+		for worker := range concurrency {
+			group.Go(func() {
+				for i := first + worker*batchSize; i < end; i += concurrency * batchSize {
+					if _, err := submit(worker, i); err != nil {
+						failures[worker] = fmt.Errorf("batch at row %d: %w", i, err)
+						return
+					}
+				}
+			})
+		}
+		group.Wait()
+		requireCheckpointOK(t, errors.Join(failures[:]...))
+	}
+	waitSelected := func(want uint64, legacy bool) {
+		t.Helper()
+		waitPackedCondition(t, ctx, func() bool {
+			h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+			if legacy {
+				var status checkpointStatus
+				requireCheckpointOK(t, json.Unmarshal(body, &status))
+				return status.Rows == want
+			}
+			status := decodeCheckpointStatus(t, h, body)
+			return status.ArchivedRows == want && status.Rows == want
+		})
+	}
+
+	p := start(baseline)
+	ingest(0, baselineRows, 1)
+	waitSelected(baselineRows, true)
+	stop(p)
+
+	p = start(candidate)
+	params := url.Values{
+		"start": {packedJourneyStart.Format(time.RFC3339)},
+		"end":   {rows[1].TS.Format(time.RFC3339Nano)},
+		"limit": {"1000"},
+	}
+	_, body := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+	first, err := store.Decode(body)
+	requireCheckpointOK(t, err)
+	if !slices.Equal(first, rows[:1]) {
+		t.Fatalf("first row after in-place upgrade = %+v, want %+v", first, rows[0])
+	}
+	ingest(baselineRows, selectedRows, writers)
+	waitSelected(selectedRows, false)
+	t.Log("before SIGKILL")
+	checkPackedVmHWM(t, p, 65_536)
+
+	type result struct {
+		worker int
+		code   int
+		err    error
+	}
+	results := make(chan result, writers)
+	send := make(chan struct{})
+	for worker := range writers {
+		go func() {
+			<-send
+			code, err := submit(worker, selectedRows+worker*batchSize)
+			results <- result{worker, code, err}
+		}()
+	}
+	close(send)
+	var acknowledged [writers]bool
+	var failures, unknown []error
+	ackCount := 0
+	for range writers {
+		r := <-results
+		switch r.code {
+		case http.StatusNoContent:
+			if ackCount == 0 {
+				killErr := p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
+				var exit *exec.ExitError
+				if !errors.As(killErr, &exit) {
+					t.Fatalf("expected SIGKILL exit: %v: %s", killErr, p.logs.String())
+				}
+				if status, ok := exit.Sys().(syscall.WaitStatus); !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+					t.Fatalf("child exited without SIGKILL: %v", exit)
+				}
+			}
+			acknowledged[r.worker] = true
+			ackCount++
+		case 0:
+			// Without an HTTP response the commit outcome is unknown.
+			unknown = append(unknown, r.err)
+		default:
+			failures = append(failures, r.err)
+		}
+	}
+	requireCheckpointOK(t, errors.Join(failures...))
+	if ackCount == 0 {
+		t.Fatalf("no crash batch received 204: %v", errors.Join(unknown...))
+	}
+	for _, writer := range clients {
+		writer.http.CloseIdleConnections()
+	}
+
+	p = start(candidate)
+	params.Set("end", packedJourneyStart.Add(24*time.Hour).Format(time.RFC3339))
+	params.Set("page", "1")
+	prefix, previous := 0, -1
+	var recovered [writers]int
+	for {
+		h, body := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+		page, err := store.Decode(body)
+		requireCheckpointOK(t, err)
+		if len(page) == 0 {
+			t.Fatal("recovery cursor returned an empty page")
+		}
+		for _, row := range page {
+			i := int(row.TS.Sub(packedJourneyStart) / time.Millisecond)
+			if i <= previous || i >= len(rows) || row != rows[i] {
+				t.Fatalf("unexpected recovered row after fixture index %d: %+v", previous, row)
+			}
+			previous = i
+			if i < selectedRows {
+				if i != prefix {
+					t.Fatalf("missing acknowledged row %d before row %d", prefix, i)
+				}
+				prefix++
+			} else {
+				recovered[(i-selectedRows)/batchSize]++
+			}
+		}
+		next := h.Get("Bog-Next-Cursor")
+		if next == "" {
+			break
+		}
+		params.Del("page")
+		params.Set("cursor", next)
+	}
+	if prefix != selectedRows {
+		t.Fatalf("recovered %d of %d acknowledged checkpoint rows", prefix, selectedRows)
+	}
+	for worker, n := range recovered {
+		if n != batchSize && (acknowledged[worker] || n != 0) {
+			t.Fatalf("crash batch %d (acknowledged=%t) recovered %d of %d rows", worker, acknowledged[worker], n, batchSize)
+		}
+	}
+	t.Logf("recovered %d checkpoint rows and crash batch counts %v after %d acknowledgments", prefix, recovered, ackCount)
+	t.Log("after restart and cursor walk")
+	checkPackedVmHWM(t, p, 65_536)
+	stop(p)
+}
+
+func buildPackedBog(t *testing.T, ctx context.Context, dir string) string {
+	t.Helper()
+	executable := filepath.Join(t.TempDir(), "bog")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", executable, "./cmd/bog")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build bog: %v\n%s", err, out)
+	}
+	return executable
 }
 
 func packedUpgradeRows() ([]store.Row, []packedSSHWitness) {
@@ -251,8 +495,16 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 		waitForCrashTestHealth(t, ctx, client, p, addr.Port)
 		return p
 	}
+	usingBaseline := opts.firstBinary != ""
 	status := func(ctx context.Context) checkpointStatus {
 		header, body := client.expectResponseContext(t, ctx, http.MethodGet, "/checkpointz", "", http.StatusOK)
+		if usingBaseline {
+			var status checkpointStatus
+			if err := json.Unmarshal(body, &status); err != nil {
+				t.Fatalf("decode baseline checkpoint status: %v", err)
+			}
+			return status
+		}
 		return decodeCheckpointStatus(t, header, body)
 	}
 
@@ -282,6 +534,7 @@ func runPackedCheckpointWalk(t *testing.T, rows []store.Row, opts packedWalkOpti
 	for _, bounds := range ranges {
 		if bounds[0] != 0 && opts.firstBinary != "" {
 			p.stop(t)
+			usingBaseline = false
 			restart, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			p = start(restart, executable)
 			cancel()

@@ -7,6 +7,7 @@ import (
 
 type checkpointStatus struct {
 	Rows               uint64 `json:"rows"`
+	ArchivedRows       uint64 `json:"archived_rows"`
 	DictionaryRows     uint64 `json:"dictionary_rows"`
 	PackedRows         uint64 `json:"packed_rows"`
 	OrdinaryWALRetired bool   `json:"ordinary_wal_retired"`
@@ -19,6 +20,7 @@ func (s *retained) checkpointStatus() checkpointStatus {
 	defer s.mu.Unlock()
 	return checkpointStatus{
 		Rows:               s.current.Boundary.NextOrdinal,
+		ArchivedRows:       s.current.Boundary.NextOrdinal,
 		DictionaryRows:     s.current.DictionaryRows,
 		PackedRows:         s.current.PackedRows,
 		OrdinaryWALRetired: s.ordinaryWALRetired,

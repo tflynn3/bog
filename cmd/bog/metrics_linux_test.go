@@ -84,9 +84,9 @@ func testMetricsDiskFullAndRecovery(t *testing.T, binary string) {
 		} else if samples[name] <= 0 {
 			t.Fatalf("%s = %g, want positive headroom", name, samples[name])
 		}
-		requireMetric(t, samples, "bog_memory_budget_bytes", 268435456)
+		requireMetric(t, samples, "bog_memory_budget_bytes", 67108864)
 		rss := samples["bog_process_resident_memory_bytes"]
-		if rss <= 0 || rss > 268435456 {
+		if rss <= 0 || rss > 67108864 {
 			t.Fatalf("resident memory = %g, want a positive value within the budget", rss)
 		}
 	}

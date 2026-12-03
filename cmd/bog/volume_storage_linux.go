@@ -53,6 +53,7 @@ func openServingStorage(ctx context.Context, c config, verify func(*retained) er
 	if err != nil {
 		return nil, err
 	}
+	s.wal.PreferSerialCommitsDuringRawReads()
 	return &servingStorage{active: s, activePath: path, source: s}, nil
 }
 

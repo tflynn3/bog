@@ -26,12 +26,23 @@ type beforeSyncFile struct {
 func (f beforeSyncFile) Sync() error { return errors.Join(f.check(), f.file.Sync()) }
 
 func TestGroupWritesSelectorBeforeSync(t *testing.T) {
+	t.Run("concurrent syncs", func(t *testing.T) { testGroupWritesSelectorBeforeSync(t, false) })
+	t.Run("serial syncs during raw reads", func(t *testing.T) { testGroupWritesSelectorBeforeSync(t, true) })
+}
+
+func testGroupWritesSelectorBeforeSync(t *testing.T, serial bool) {
+	t.Helper()
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
 	batch, err := store.DecodeValidatedBatch([]byte(`{"ts":"2026-01-02T00:00:00Z","line":"in group"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if serial {
+		l.PreferSerialCommitsDuringRawReads()
+		l.ObserveRawQuery()
+	}
+	previousEnd := l.offset
 	previous := commitMarker(l.offset)
 	next := commitMarker(l.offset + frameHeader + int64(len(batch.Payload())))
 	syncs := 0
@@ -40,6 +51,17 @@ func TestGroupWritesSelectorBeforeSync(t *testing.T) {
 	defer func() { l.f = f }()
 	l.f = beforeSyncFile{f, func() error {
 		syncs++
+		view, err := l.Capture(t.Context())
+		if err != nil {
+			return err
+		}
+		end, rows := view.CommittedEnd(), view.NextOrdinal()
+		if err := view.Release(); err != nil {
+			return err
+		}
+		if end != previousEnd || rows != 0 {
+			return fmt.Errorf("capture during WAL sync saw end %d and %d rows, want %d and 0", end, rows, previousEnd)
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return err

@@ -37,8 +37,15 @@ const rawQueryGrace = time.Second
 
 var rawQueryEpoch = time.Now()
 
-// ObserveRawQuery informs append preparation that a raw reader was admitted.
-// The timestamp only governs preparation of optional raw-search summaries.
+// PreferSerialCommitsDuringRawReads enables one disk worker for a lone
+// append when the serving PageSource has recently observed a raw query.
+// The default and grouped append paths keep overlapping their disk syncs.
+func (l *Log) PreferSerialCommitsDuringRawReads() {
+	l.serialForRawReads.Store(true)
+}
+
+// ObserveRawQuery records admitted raw query activity for optional search
+// summary preparation and the standalone commit scheduling policy.
 func (l *Log) ObserveRawQuery() {
 	now := time.Since(rawQueryEpoch).Nanoseconds()
 	for prev := l.lastRawQuery.Load(); now > prev; prev = l.lastRawQuery.Load() {

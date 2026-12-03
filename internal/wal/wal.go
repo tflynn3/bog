@@ -58,14 +58,15 @@ type Log struct {
 	closeDone  bool
 	closeErr   error
 
-	root            *os.Root
-	dir             *os.File
-	syncDir         func() error
-	lastRawQuery    atomic.Int64 // monotonic activity hint for append preparation
-	lastOutcome     atomic.Pointer[CommitOutcome]
-	lastDiagnostic  time.Time
-	diagnosticDrops atomic.Uint64
-	diagnostics     *diagnosticDispatcher
+	root              *os.Root
+	dir               *os.File
+	syncDir           func() error
+	serialForRawReads atomic.Bool
+	lastRawQuery      atomic.Int64 // monotonic raw query activity
+	lastOutcome       atomic.Pointer[CommitOutcome]
+	lastDiagnostic    time.Time
+	diagnosticDrops   atomic.Uint64
+	diagnostics       *diagnosticDispatcher
 }
 
 func writeAll(w io.Writer, p []byte) error {

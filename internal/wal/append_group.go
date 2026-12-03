@@ -104,18 +104,29 @@ func (l *Log) appendGroup(group []*appendRequest) (_ string, err error) {
 func (l *Log) writeAndCommitGroup(a *Authority, digest hash.Cloner, tail *captureFile, events *eventTailWriter,
 	frames []Frame, group []*appendRequest, next int64,
 ) (string, error) {
+	var operation string
+	var err error
+	if l.root != nil && len(group) == 1 && l.serialForRawReads.Load() && group[0].options.recentRawQuery() {
+		operation, err = l.commitSerialGroup(a, digest, tail, events, frames, group, next)
+	} else {
+		operation, err = l.commitConcurrentGroup(a, digest, tail, events, frames, group, next)
+	}
+	if err != nil && !errors.Is(err, ErrUncertain) {
+		err = l.rollback(err)
+	}
+	return operation, err
+}
+
+func (l *Log) commitConcurrentGroup(a *Authority, digest hash.Cloner, tail *captureFile, events *eventTailWriter,
+	frames []Frame, group []*appendRequest, next int64,
+) (string, error) {
 	synced := make(chan walGroupIO, 1)
 	var walWritten, recordWritten chan struct{}
 	if l.root != nil {
 		walWritten, recordWritten = make(chan struct{}), make(chan struct{})
 	}
 	go func() {
-		err := writeGroupFrames(l.f, group)
-		if err == nil && l.root != nil && next-a.TailBase-l.offset >= 256<<10 {
-			if disk, ok := l.f.(*os.File); ok {
-				err = startWALWriteback(disk, l.offset, next-a.TailBase)
-			}
-		}
+		err := l.writeGroupWAL(group, next-a.TailBase)
 		if walWritten != nil {
 			close(walWritten)
 		}
@@ -135,18 +146,7 @@ func (l *Log) writeAndCommitGroup(a *Authority, digest hash.Cloner, tail *captur
 		// the WAL flushes. All three must succeed before selection.
 		staged = make(chan groupRecord, 1)
 		go func() {
-			if digest != nil {
-				region := trace.StartRegion(context.Background(), "wal.authority-digest")
-				for _, req := range group {
-					// The SHA-256 hash writes cannot fail. Hash in parallel
-					// with the raw write and the private posting spool.
-					digest.Write(req.header[:])
-					digest.Write(req.payload)
-				}
-				var sum [32]byte
-				a.SuffixSHA256 = hex.EncodeToString(digest.Sum(sum[:0]))
-				region.End()
-			}
+			hashGroup(a, digest, group)
 			staged <- l.stageGroupRecord(*a, next, recordWritten, walWritten)
 		}()
 	}
@@ -158,11 +158,58 @@ func (l *Log) writeAndCommitGroup(a *Authority, digest hash.Cloner, tail *captur
 		<-recordWritten
 	}
 	indexErr := prepareGroupIndexes(tail, events, frames, group)
-	operation, err := l.commitGroup(staged, synced, indexErr)
-	if err != nil && !errors.Is(err, ErrUncertain) {
-		err = l.rollback(err)
+	return l.commitGroup(staged, synced, indexErr)
+}
+
+// A single append during interactive reads uses one disk worker. Running the
+// WAL and selector syncs simultaneously can delay scheduling HTTP connections
+// while the runtime reclaims processors from the blocking filesystem calls.
+func (l *Log) commitSerialGroup(a *Authority, digest hash.Cloner, tail *captureFile, events *eventTailWriter,
+	frames []Frame, group []*appendRequest, next int64,
+) (string, error) {
+	if err := l.writeGroupWAL(group, next-a.TailBase); err != nil {
+		return "wal_write", err
 	}
-	return operation, err
+	if err := prepareGroupIndexes(tail, events, frames, group); err != nil {
+		return "event_index", err
+	}
+	hashGroup(a, digest, group)
+	record, staged := l.prepareGroupRecord(*a, next)
+	if record.err != nil {
+		return record.operation, record.err
+	}
+	if err := l.syncGroupWAL(); err != nil {
+		return "wal_sync", errors.Join(err, staged.Close(), l.removeStage(record.name))
+	}
+	record = l.syncGroupRecord(record, staged)
+	if record.err != nil {
+		return record.operation, record.err
+	}
+	return l.selectGroupRecord(record.name, record.target)
+}
+
+func (l *Log) writeGroupWAL(group []*appendRequest, end int64) error {
+	if err := writeGroupFrames(l.f, group); err != nil {
+		return err
+	}
+	if disk, ok := l.f.(*os.File); ok && l.root != nil && end-l.offset >= 256<<10 {
+		return startWALWriteback(disk, l.offset, end)
+	}
+	return nil
+}
+
+func hashGroup(a *Authority, digest hash.Cloner, group []*appendRequest) {
+	if digest == nil {
+		return
+	}
+	defer trace.StartRegion(context.Background(), "wal.authority-digest").End()
+	for _, req := range group {
+		// SHA-256 Write cannot fail.
+		digest.Write(req.header[:])
+		digest.Write(req.payload)
+	}
+	var sum [32]byte
+	a.SuffixSHA256 = hex.EncodeToString(digest.Sum(sum[:0]))
 }
 
 type walGroupIO struct {
@@ -339,6 +386,19 @@ func (l *Log) syncGroupWAL() error {
 }
 
 func (l *Log) stageGroupRecord(a Authority, offset int64, written chan<- struct{}, walWritten <-chan struct{}) groupRecord {
+	record, f := l.prepareGroupRecord(a, offset)
+	close(written)
+	if record.err != nil {
+		return record
+	}
+	// Finish both writes before either sync begins so the filesystem
+	// can make them durable in one journal transaction. The staged
+	// record remains private until both syncs succeed.
+	<-walWritten
+	return l.syncGroupRecord(record, f)
+}
+
+func (l *Log) prepareGroupRecord(a Authority, offset int64) (groupRecord, *os.File) {
 	target := markerName
 	marker := commitMarker(offset)
 	data := marker[:]
@@ -346,25 +406,19 @@ func (l *Log) stageGroupRecord(a Authority, offset int64, written chan<- struct{
 		var err error
 		data, err = encodeAuthority(a)
 		if err != nil {
-			close(written)
-			return groupRecord{walGroupIO: walGroupIO{"authority_preparation", err}}
+			return groupRecord{walGroupIO: walGroupIO{"authority_preparation", err}}, nil
 		}
 		target = AuthorityName
 	}
-	region := trace.StartRegion(context.Background(), "wal.authority-stage")
+	defer trace.StartRegion(context.Background(), "wal.authority-stage").End()
 	name, f, err := l.prepareStaged(markerStagePrefix, data)
-	region.End()
-	close(written)
-	if err == nil {
-		// Finish both writes before either sync begins so the filesystem
-		// can make them durable in one journal transaction. The staged
-		// record remains private until both syncs succeed.
-		<-walWritten
-		region := trace.StartRegion(context.Background(), "wal.authority-sync")
-		name, err = l.syncStaged(name, f)
-		region.End()
-	}
-	return groupRecord{name, target, walGroupIO{"marker_preparation", err}}
+	return groupRecord{name, target, walGroupIO{"marker_preparation", err}}, f
+}
+
+func (l *Log) syncGroupRecord(record groupRecord, f *os.File) groupRecord {
+	defer trace.StartRegion(context.Background(), "wal.authority-sync").End()
+	record.name, record.err = l.syncStaged(record.name, f)
+	return record
 }
 
 // Recovery ignores the staged name. Rename only after both syncs complete,
@@ -393,9 +447,12 @@ func (l *Log) commitGroup(staged <-chan groupRecord, synced <-chan walGroupIO, i
 	if record.err != nil {
 		return record.operation, record.err
 	}
-	region := trace.StartRegion(context.Background(), "wal.authority-select")
-	defer region.End()
-	return l.installCommitRecord(record.name, record.target)
+	return l.selectGroupRecord(record.name, record.target)
+}
+
+func (l *Log) selectGroupRecord(name, target string) (string, error) {
+	defer trace.StartRegion(context.Background(), "wal.authority-select").End()
+	return l.installCommitRecord(name, target)
 }
 
 func (l *Log) rollback(cause error) error {

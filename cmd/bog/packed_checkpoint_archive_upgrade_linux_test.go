@@ -97,6 +97,17 @@ func TestPackedCheckpointV80ArchiveUpgradeCrash(t *testing.T) {
 	verifyPackedSegmentVersions(t, dir, []uint32{5, 6})
 
 	stamp := packedJourneyStart.Add(time.Millisecond)
+	// Exercise the standalone commit path used when a raw reader is active.
+	warm := url.Values{
+		"start": {stamp.Format(time.RFC3339Nano)},
+		"end":   {stamp.Add(time.Millisecond).Format(time.RFC3339Nano)},
+	}
+	_, priorBody := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+warm.Encode(), "", http.StatusOK)
+	prior, err := store.Decode(priorBody)
+	requireCheckpointOK(t, err)
+	if !slices.Equal(prior, want[1:2]) {
+		t.Fatalf("warm upgrade query = %+v, want %+v", prior, want[1:2])
+	}
 	late := []store.Row{{TS: stamp, Line: "  雪\t0007 "}, {TS: stamp, Line: "  雪\t0007 "}, {TS: stamp, Line: "雪 \"07\""}}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.base+"/ingest", bytes.NewReader(encodePackedJourneyBatch(late)))
 	requireCheckpointOK(t, err)

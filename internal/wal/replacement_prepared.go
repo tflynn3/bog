@@ -61,6 +61,7 @@ type PreparedReplacement struct {
 	writeback   int64
 	noWriteback bool
 	guard       string
+	marker      string // Synced private selector for p.a's current boundary.
 	installed   bool
 	uncertain   bool
 	selected    bool
@@ -380,6 +381,9 @@ func (r *Replacement) SelectPrepared(ctx context.Context, p *PreparedReplacement
 		return RetiredTail{}, ErrReplacementStale
 	}
 	if p.a.CommittedEnd < c.CommittedEnd() {
+		if err := p.discardMarker(); err != nil {
+			return RetiredTail{}, err
+		}
 		if err := p.extend(ctx, c, c.CommittedEnd(), c.NextOrdinal()); err != nil {
 			return RetiredTail{}, err
 		}
@@ -400,7 +404,7 @@ func (r *Replacement) SelectPrepared(ctx context.Context, p *PreparedReplacement
 			return RetiredTail{}, errors.New("selected WAL tail changed identity")
 		}
 	}
-	if err := l.installTailAuthority(ctx, p.a, p.guard, prepare); err != nil {
+	if err := p.installAuthority(ctx, prepare); err != nil {
 		if errors.Is(err, ErrUncertain) {
 			p.uncertain = true
 			l.Fence(err)
@@ -422,6 +426,38 @@ func (r *Replacement) SelectPrepared(ctx context.Context, p *PreparedReplacement
 	return l.publishTail(p.a, p.writer, p.reader, p.sum, p.frames, p.bounds)
 }
 
+func (p *PreparedReplacement) installAuthority(ctx context.Context, prepare func() error) error {
+	if p.marker == "" {
+		return p.log.installTailAuthority(ctx, p.a, p.guard, prepare)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return err
+		}
+	}
+	// A staged selector is available only for an already activated owner.
+	// Recheck the boundary under the fence before selecting it, as above.
+	if _, err := p.log.installCommitRecord(p.marker, AuthorityName); err != nil {
+		return err
+	}
+	p.marker = ""
+	return nil
+}
+
+func (p *PreparedReplacement) discardMarker() error {
+	if p.marker == "" {
+		return nil
+	}
+	if err := p.log.removeStage(p.marker); err != nil {
+		return err
+	}
+	p.marker = ""
+	return nil
+}
+
 // CatchUp stages a newer committed boundary without holding the writer fence.
 func (p *PreparedReplacement) CatchUp(ctx context.Context) (err error) {
 	if p.log == nil || p.selected {
@@ -432,18 +468,37 @@ func (p *PreparedReplacement) CatchUp(ctx context.Context) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Release()) }()
-	if c.CommittedEnd() == p.a.CommittedEnd && c.NextOrdinal() == p.a.CommittedOrdinal {
-		return ctx.Err()
+	if c.CommittedEnd() != p.a.CommittedEnd || c.NextOrdinal() != p.a.CommittedOrdinal {
+		if err := p.discardMarker(); err != nil {
+			return err
+		}
+		if err := p.extend(ctx, c, c.CommittedEnd(), c.NextOrdinal()); err != nil {
+			p.selected = true // A failed copy cannot be resumed.
+			return err
+		}
+		if err := p.sync(ctx); err != nil {
+			p.selected = true
+			return err
+		}
 	}
-	if err := p.extend(ctx, c, c.CommittedEnd(), c.NextOrdinal()); err != nil {
-		p.selected = true // A failed copy cannot be resumed.
+	return p.stageMarker(ctx)
+}
+
+func (p *PreparedReplacement) stageMarker(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := p.sync(ctx); err != nil {
-		p.selected = true
+	if p.a.Generation == "" || p.guard != "" || p.marker != "" || p.log.AppendPending() {
+		return nil
+	}
+	defer trace.StartRegion(ctx, "checkpoint.stage-selector").End()
+	p.a.SuffixSHA256 = hex.EncodeToString(p.sum.Sum(nil))
+	wire, err := encodeAuthority(p.a)
+	if err != nil {
 		return err
 	}
-	return nil
+	p.marker, err = p.log.writeStaged(markerStagePrefix, wire)
+	return err
 }
 
 func (p *PreparedReplacement) captureDelta(bounded bool) (*Capture, error) {
@@ -496,6 +551,9 @@ func (p *PreparedReplacement) Close() (err error) {
 			}
 			err = errors.Join(err, l.dir.Sync())
 		}
+	}
+	if !p.uncertain && p.marker != "" {
+		err = errors.Join(err, l.removeStage(p.marker))
 	}
 	return errors.Join(err, p.source.Release())
 }

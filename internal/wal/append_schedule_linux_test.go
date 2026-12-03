@@ -319,6 +319,36 @@ func TestBulkGroupUsesWireAndDecodedLimits(t *testing.T) {
 	}
 }
 
+func TestCommitGroupPreservesFittingPrefix(t *testing.T) {
+	queue := make([]*appendRequest, 4)
+	for i, size := range []int64{128 << 10, 128 << 10, 256 << 10, 32 << 10} {
+		queue[i] = &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: size}}}
+	}
+	for _, tc := range []struct {
+		name   string
+		bytes  int64
+		frames int
+		want   int
+	}{
+		{"whole group", 600 << 10, 4, 4},
+		{"physical byte limit", 256 << 10, 4, 2},
+		{"frame limit", 600 << 10, 3, 3},
+		{"consecutive oversized heads", 64 << 10, 4, 3},
+		{"full frame ledger", 600 << 10, 0, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, base := range []int64{0, 1 << 20} {
+				l := &Log{authority: Authority{TailBase: base},
+					offset: MaxTailBytes + max(0, int64(len(magic))-base) - tc.bytes,
+					frames: make([]Frame, MaxLiveFrames-tc.frames)}
+				if got := l.commitGroupCount(queue); got != tc.want {
+					t.Fatalf("tail base %d: dispatch %d frames, want %d", base, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestCoalescingCollectsPeersWithoutIOFence(t *testing.T) {
 	for _, tc := range []struct {
 		name string

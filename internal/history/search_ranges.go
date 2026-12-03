@@ -217,19 +217,18 @@ type rawPageSource struct {
 	pages []rawPage
 }
 
-// Verify complete coverage and strict segment order before visiting any rows.
-// Even a short window uses the ordered merge if blocks can contain ties or
-// backfill relative to one another.
+// Verify complete coverage before visiting any rows. Unfiltered windows
+// have a fixed page cap, so overlapping segments can use a bounded merge.
 func (g *generation) selectRawPages(ctx context.Context, lower Position, strict bool, end time.Time,
 	literal string, work *store.QueryWork, sources []rawPageSource,
-) (n int, covered bool, err error) {
+) (n int, covered, overlaps bool, err error) {
 	if g.info.ArchiveCount == 0 {
 		trace.Log(ctx, "query.raw-page", "no archive")
-		return 0, false, nil
+		return 0, false, false, nil
 	}
 	if literal != "" && len(literal) < rawIndexWindow {
 		trace.Log(ctx, "query.raw-page", "short literal")
-		return 0, false, nil
+		return 0, false, false, nil
 	}
 	remaining := math.MaxInt
 	if literal == "" {
@@ -237,10 +236,10 @@ func (g *generation) selectRawPages(ctx context.Context, lower Position, strict 
 	}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
-			return 0, true, err
+			return 0, true, false, err
 		}
 		if err := work.Charge(1); err != nil {
-			return 0, true, err
+			return 0, true, false, err
 		}
 		s := &g.segments[i]
 		if s.hi.Before(lower.Time) || !s.lo.Before(end) {
@@ -248,19 +247,22 @@ func (g *generation) selectRawPages(ctx context.Context, lower Position, strict 
 		}
 		if n == len(sources) || len(s.search) == 0 || len(s.search[0].pages) == 0 {
 			trace.Log(ctx, "query.raw-page", "incomplete coverage")
-			return 0, false, nil
+			return 0, false, false, nil
 		}
 		if n > 0 && !sources[n-1].seg.hi.Before(s.lo) {
-			trace.Log(ctx, "query.raw-page", "overlapping segments")
-			return 0, false, nil
+			if literal != "" {
+				trace.Log(ctx, "query.raw-page", "overlapping segments")
+				return 0, false, false, nil
+			}
+			overlaps = true
 		}
 		pages, wide, err := rawPagesInRange(s.search[0].pages, lower, strict, end, remaining, work)
 		if err != nil {
-			return 0, true, err
+			return 0, true, false, err
 		}
 		if wide {
 			trace.Log(ctx, "query.raw-page", "wide window")
-			return 0, false, nil
+			return 0, false, false, nil
 		}
 		remaining -= len(pages)
 		sources[n] = rawPageSource{s, pages}
@@ -271,5 +273,5 @@ func (g *generation) selectRawPages(ctx context.Context, lower Position, strict 
 	} else {
 		trace.Log(ctx, "query.raw-page", "covered")
 	}
-	return n, true, ctx.Err()
+	return n, true, overlaps, ctx.Err()
 }

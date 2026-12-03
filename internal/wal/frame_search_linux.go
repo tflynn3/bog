@@ -187,7 +187,7 @@ func (c *Capture) ScanLiteral(ctx context.Context, start, end time.Time, literal
 				after != nil && frame.MaxTime.Equal(after.Time) && frame.NextOrdinal-1 <= after.Ordinal {
 				return nil
 			}
-			if frame.search != nil && probeCount != 0 {
+			if frame.search != nil && frame.search.filter.BitmapBytes() != 0 && probeCount != 0 {
 				if probes.Count() == 0 {
 					if err := work.Charge(probeCount); err != nil {
 						return err

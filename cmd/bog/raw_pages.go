@@ -96,7 +96,9 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 	if !req.Snapshot && req.Capture == "" && after == nil && v.s != nil {
 		cache = &v.s.rawLiterals
 	}
-	if req.EncodedBytes >= 64<<10 && req.Capture == "" && after == nil && !req.Snapshot && req.Filter.Contains == "" {
+	// A wire-frame probe only pays when a whole frame can fit. Tiny
+	// windows normally return a row or two through the verified scan.
+	if req.Limit >= 16 && req.EncodedBytes >= 64<<10 && req.Capture == "" && after == nil && !req.Snapshot && req.Filter.Contains == "" {
 		frameBytes, _ := v.tail.ScanBounds()
 		if frameBytes >= 64<<10 && work.CanCharge(4*uint64(frameBytes)+64<<10) {
 			region := trace.StartRegion(ctx, "query.tail-wire")

@@ -77,6 +77,7 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 		if !errors.Is(err, wal.ErrCapacity) || !s.auto || s.stopping.Load() {
 			return err
 		}
+		trace.Log(ctx, "ingest.admission", "WAL tail capacity")
 		// Capacity refusal precedes all WAL writes. Let an admitted batch
 		// wait briefly for checkpoint selection to free tail capacity.
 		s.signalMaintenance()

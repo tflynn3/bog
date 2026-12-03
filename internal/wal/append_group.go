@@ -17,6 +17,8 @@ import (
 	"unsafe"
 )
 
+const groupWritebackBytes = 256 << 10
+
 // A coalescing group can hash an immutable queue prefix before it acquires
 // the fence. Its plan is usable only while the same digest is authoritative.
 type groupDigest struct {
@@ -29,6 +31,7 @@ type groupDigest struct {
 // see only the previous committed boundary.
 type groupWrite struct {
 	fenced bool
+	chunks int
 	count  int
 	bytes  int64
 	err    error
@@ -37,15 +40,23 @@ type groupWrite struct {
 func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
 	defer trace.StartRegion(context.Background(), "wal.write-during-refill").End()
 	l.reserveAppendExtent(group)
-	w.err = writeGroupFrames(l.f, group)
+	w.err = writeGroupFrames(l.f, group[w.count:])
 	if w.err != nil {
 		return
 	}
-	for _, req := range group {
+	start := l.offset + w.bytes
+	for _, req := range group[w.count:] {
 		w.bytes += req.frame.End
 	}
 	w.count = len(group)
-	w.err = l.startGroupWriteback(l.offset, l.offset+w.bytes)
+	w.chunks++
+	// The next run can still append to the last page. Leave that page
+	// dirty so it doesn't have to be written twice or stall the refill.
+	pageSize := int64(os.Getpagesize())
+	start -= start % pageSize
+	end := l.offset + w.bytes
+	end -= end % pageSize
+	w.err = l.startGroupWriteback(start, end)
 }
 
 // planGroup checks admission against the selected WAL while ioMu excludes
@@ -75,21 +86,28 @@ func (l *Log) planGroup(group []*appendRequest, frames []Frame) (captureBoundary
 }
 
 // The scheduler holds mu. Try the writer fence without blocking checkpoint
-// activation, which takes the same locks in the opposite order.
+// activation, which takes the same locks in the opposite order. Feed at most
+// two runs to writeback during refill, so slow senders cannot turn every
+// arriving frame into a separate write and writeback syscall.
 func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*appendRequest {
-	if write == nil || write.fenced || l.root == nil || l.s != nil || len(ready) < 4 {
+	if write == nil || write.chunks == 2 || l.root == nil || l.s != nil || len(ready) < 2 {
 		return nil
 	}
 	group := ready[:appendGroupCount(ready)]
+	if len(group) <= write.count {
+		return nil
+	}
 	var bytes int64
-	for _, req := range group {
+	for _, req := range group[write.count:] {
 		bytes += req.frame.End
 	}
-	if bytes < 512<<10 || !l.ioMu.TryLock() {
+	if bytes < groupWritebackBytes || !write.fenced && !l.ioMu.TryLock() {
 		return nil
 	}
 	if _, ok := l.planGroup(group, nil); !ok {
-		l.ioMu.Unlock()
+		if !write.fenced {
+			l.ioMu.Unlock()
+		}
 		return nil
 	}
 	write.fenced = true
@@ -225,7 +243,10 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 			synced <- walGroupIO{"wal_write", err}
 			return
 		}
-		if next-frames[0].Start-write.bytes >= 1<<20 {
+		// Start writeback even when only one bulk frame remains. It can
+		// progress while the staged selector syncs. The final fdatasync
+		// still covers the complete WAL.
+		if next-frames[0].Start-write.bytes >= bulkFrameBytes {
 			if err := l.startGroupWriteback(l.offset+write.bytes, next-a.TailBase); err != nil {
 				synced <- walGroupIO{"wal_write", err}
 				return
@@ -333,8 +354,15 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 	if events != nil {
 		opts.projector = events.projector
 	}
-	if err := buildGroupIndexes(group, opts); err != nil {
-		return err
+	buildGroupIndexes(group, opts)
+	var indexErr error
+	for _, req := range group {
+		if req.indexErr != nil {
+			indexErr = errors.Join(indexErr, req.indexErr)
+		}
+	}
+	if indexErr != nil {
+		return indexErr
 	}
 	var pending [maxGroup][]byte
 	count := 0
@@ -378,31 +406,32 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 	return nil
 }
 
-// Build the remaining indexes after group admission and join all workers
-// before their prepared batches are released.
-func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
+// Build private indexes without assigning physical positions. Join all
+// workers before publishing, retrying or releasing any of their requests.
+func buildGroupIndexes(group []*appendRequest, opts prepareOptions) {
+	var requests [maxGroup]*appendRequest
+	pending := requests[:0]
+	for _, req := range group {
+		if req.needsIndexes {
+			pending = append(pending, req)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
 	processors := runtime.GOMAXPROCS(0)
 	if processors > 1 && group[0].frame.End < bulkFrameBytes && group[0].options.recentRawQuery() {
 		// A paced burst can finish while narrow readers are still being
 		// dispatched. Leave a processor for them during posting work.
 		processors--
 	}
-	width := min(processors, len(group))
+	width := min(processors, len(pending))
 	var workers sync.WaitGroup
-	var failures [maxGroup]error
 	build := func(first int) {
-		for i := first; i < len(group); i += width {
-			req := group[i]
-			if !req.needsIndexes {
-				continue
-			}
-			// A queued request may have validated its rows before a
-			// mapping or tail replacement. Use the fenced projector.
+		for i := first; i < len(pending); i += width {
+			req := pending[i]
 			req.options.search, req.options.events, req.options.projector = opts.search, opts.events, opts.projector
-			if err := req.prepareIndexes(); err != nil {
-				failures[i] = err
-				return
-			}
+			req.prepareIndexes()
 		}
 	}
 	for i := 1; i < width; i++ {
@@ -410,7 +439,6 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 	}
 	build(0)
 	workers.Wait()
-	return errors.Join(failures[:len(group)]...)
 }
 
 func writeGroupFrames(f file, group []*appendRequest) error {

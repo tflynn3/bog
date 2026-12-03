@@ -95,7 +95,8 @@ func (v *retainedView) scanPageHistory(ctx context.Context, q history.Query, vis
 		return v.reader.ScanWithWork(ctx, q, visit, work)
 	}
 	generation := v.reader.Generation()
-	if generation.Drained == nil || [32]byte(generation.ID) != v.point.Generation ||
+	// Before the first checkpoint, scans have no retained rows to cache.
+	if generation.Drained == nil || generation.Boundary.NextOrdinal == 0 || [32]byte(generation.ID) != v.point.Generation ||
 		generation.Boundary.CoveredOffset != v.point.CoveredOffset || generation.Boundary.NextOrdinal != v.point.NextOrdinal {
 		return v.reader.ScanWithWork(ctx, q, visit, work)
 	}

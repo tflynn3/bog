@@ -71,6 +71,11 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		t.Logf("binary %s", strings.TrimSpace(string(wire)))
 		service, child := startMetricsServer(t, binary, privateDataDir(t), "-ocsf=true")
 		base, process = service.base, child
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("listener log:\n%s", child.logs.String())
+			}
+		})
 	}
 	var group, ready sync.WaitGroup
 	ready.Add(writers)

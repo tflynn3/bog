@@ -302,9 +302,10 @@ func (c *Capture) Scan(start, end time.Time, allow func(Frame) (bool, error), vi
 }
 
 type frameRowReader struct {
-	input   io.ReaderAt
-	header  [frameHeader]byte
-	payload []byte
+	input    io.ReaderAt
+	header   [frameHeader]byte
+	payload  []byte
+	verified []byte
 }
 
 func (r *frameRowReader) scan(frame *Frame, visit func(uint64, store.Row) error) error {

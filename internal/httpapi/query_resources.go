@@ -71,9 +71,7 @@ func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes,
 	if len(shared) > 0 {
 		project := shared[0]
 		a.captures.resources = project.queries
-		a.slots = project.ingestSlots
-		a.ingestBytes = &project.ingestBytes
-		a.fatal = project.uncertainAppend
+		a.useProjectIngestAdmission(project)
 		mux, queries := http.NewServeMux(), http.NewServeMux()
 		admitted := queryAdmissionWithSlots(project.querySlots, queries)
 		a.registerInvestigationRoutes(mux, queries, admitted)
@@ -93,7 +91,7 @@ func NewWithPageSourceAndQueryResources(source PageSource, w appender, maxBytes,
 	}
 	a.captures.resources = newQueryResources(limits)
 	a.captures.resources.requireScanBound = true
-	a.ingestBytes = &queryByteBudget{limit: 12 << 20, err: errors.New("ingest capacity exhausted")}
+	a.ingestBytes = compatibilityIngestBudget()
 	a.routes = a.handler(concurrency)
 	return a
 }

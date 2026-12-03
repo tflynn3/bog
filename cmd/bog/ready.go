@@ -11,6 +11,13 @@ import (
 	"bog/internal/readiness"
 )
 
+const (
+	standaloneIngestRequests = 32
+	// Fit all 32 writers at the 256 KiB pool size, including decode
+	// reservations. Larger batches share the same aggregate ceiling.
+	standaloneIngestBytes = 96 << 20
+)
+
 func capacityEnabled(listener net.Listener) bool {
 	addr, ok := listener.Addr().(*net.TCPAddr)
 	return os.Getenv("BOG_CAPACITY_CONTROL") == "1" && ok && addr.IP.To4() != nil && addr.IP.IsLoopback()
@@ -37,6 +44,7 @@ func newStorageHandlerForSource(ctx context.Context, c config, storage *servingS
 	handler := readiness.NewHandlerForDirectory(ctx, probe, s, func(appender readiness.Appender) http.Handler {
 		api = httpapi.NewWithPageSourceAndQueryResources(source, appender, c.maxResponseBytes, c.queryConcurrency, c.queryWorkBudget,
 			httpapi.QueryResourceLimits{ResponseBytes: 32 << 20, ScanBytes: aggregateScanBytes, Captures: 64})
+		api.ConfigureStandaloneIngest(httpapi.StandaloneIngestLimits{Requests: standaloneIngestRequests, Bytes: standaloneIngestBytes})
 		return mux
 	})
 	snapshot := func() (readiness.Snapshot, error) {

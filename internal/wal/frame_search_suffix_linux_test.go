@@ -1,0 +1,215 @@
+package wal
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"bog/internal/store"
+)
+
+func TestScanLiteralOrderedFrameSuffix(t *testing.T) {
+	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	start, end := base.Add(998*time.Millisecond), base.Add(999*time.Millisecond)
+	const raw = " 雪\t0007 \"quoted\" "
+	for _, tc := range []struct {
+		name string
+		edit func([]store.Row)
+	}{
+		{name: "exact suffix"},
+		{name: "tie extends into prefix", edit: func(rows []store.Row) {
+			for i := 900; i < 999; i++ {
+				rows[i].TS = start
+			}
+		}},
+		{name: "large last record", edit: func(rows []store.Row) {
+			rows[999].Line = strings.Repeat("x", literalSuffixBytes)
+		}},
+		{name: "out of order", edit: func(rows []store.Row) {
+			rows[0].TS = start
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			log := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+			appendFrameSearchRows(t, log, store.Row{TS: base, Line: "preceding frame"})
+			rows := literalFrameTestRows(base)
+			rows[996] = store.Row{TS: start, Line: raw}
+			rows[997] = rows[996]
+			rows[998] = store.Row{TS: start, Line: "雪 unrelated"}
+			if tc.edit != nil {
+				tc.edit(rows)
+			}
+			var payload []byte
+			for i, row := range rows {
+				if i == 997 {
+					// A blank record, alternate field order and offset,
+					// with final newline omitted below.
+					zone := time.FixedZone("offset", 3600)
+					payload = fmt.Appendf(payload, "\t \r\n{\"line\":\" \\u96ea\\t0007 \\\"quoted\\\" \",\"ts\":%q}\n", row.TS.In(zone).Format(time.RFC3339Nano))
+					continue
+				}
+				record, err := json.Marshal(row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload = append(append(payload, record...), '\n')
+			}
+			if err := log.Append(payload[:len(payload)-1], rows); err != nil {
+				t.Fatal(err)
+			}
+
+			check := func(capture *Capture) {
+				t.Helper()
+				type match struct {
+					ordinal uint64
+					row     store.Row
+				}
+				for _, q := range []struct {
+					literal string
+					after   *store.TailPosition
+				}{
+					{},
+					{literal: "0007"},
+					{literal: "0007", after: &store.TailPosition{Time: start, Ordinal: 997}},
+				} {
+					var got, want []match
+					for i, row := range rows {
+						ordinal := uint64(i + 1)
+						if !row.TS.Before(start) && row.TS.Before(end) && strings.Contains(row.Line, q.literal) &&
+							(q.after == nil || ordinal > q.after.Ordinal) {
+							want = append(want, match{ordinal, row})
+						}
+					}
+					work := store.NewQueryWork(t.Context(), 1<<20)
+					err := capture.ScanLiteral(t.Context(), start, end, q.literal, q.after, work, func(ordinal uint64, row store.Row) error {
+						got = append(got, match{ordinal, row})
+						return nil
+					})
+					if err != nil || !slices.Equal(got, want) {
+						t.Fatalf("literal %q after %+v: got %v, %v, want %v", q.literal, q.after, got, err, want)
+					}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				visits := 0
+				err := capture.ScanLiteral(ctx, start, end, "", nil, nil, func(uint64, store.Row) error {
+					visits++
+					cancel()
+					return nil
+				})
+				if !errors.Is(err, context.Canceled) || visits != 1 {
+					t.Fatalf("canceled scan visited %d rows, err=%v", visits, err)
+				}
+			}
+			check(mustCapture(t, log))
+			closeLog(t, log)
+			reopened := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+			check(mustCapture(t, reopened))
+		})
+	}
+}
+
+func TestScanLiteralSuffixVerifiesOmittedPrefix(t *testing.T) {
+	log := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	appendFrameSearchRows(t, log, literalFrameTestRows(base)...)
+	capture := mustCapture(t, log)
+	frame := capture.lease.frames[0]
+	data := make([]byte, frame.End-frame.Start)
+	if _, err := io.ReadFull(io.NewSectionReader(capture, frame.Start, int64(len(data))), data); err != nil {
+		t.Fatal(err)
+	}
+	// Replace a byte outside the probe and recompute both disk checksums.
+	at := bytes.Index(data[frameHeader:], []byte("fixture"))
+	if at < 0 {
+		t.Fatal("missing fixture line")
+	}
+	data[frameHeader+at] = 'F'
+	binary.LittleEndian.PutUint32(data[8:], crc32.Checksum(data[frameHeader:], table))
+	binary.LittleEndian.PutUint32(data[12:], crc32.Checksum(data[:12], table))
+	if n, err := log.f.(*os.File).WriteAt(data, frame.Start); err != nil || n != len(data) {
+		t.Fatalf("rewriting frame: wrote %d of %d bytes: %v", n, len(data), err)
+	}
+	start := base.Add(998 * time.Millisecond)
+	err := capture.ScanLiteral(t.Context(), start, start.Add(time.Millisecond), "", nil, nil, func(uint64, store.Row) error {
+		t.Fatal("scan visited a row from a changed committed frame")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "differs from committed frame") {
+		t.Fatalf("scan error = %v, want fingerprint mismatch", err)
+	}
+}
+
+func literalFrameTestRows(base time.Time) []store.Row {
+	rows := make([]store.Row, 1000)
+	line := strings.Repeat("fixture ", 16)
+	for i := range rows {
+		rows[i] = store.Row{TS: base.Add(time.Duration(i) * time.Millisecond), Line: line}
+	}
+	return rows
+}
+
+func BenchmarkScanLiteralNarrowFrame(b *testing.B) {
+	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	rows := literalFrameTestRows(base)
+	var payload []byte
+	for _, row := range rows {
+		record, err := json.Marshal(row)
+		if err != nil {
+			b.Fatal(err)
+		}
+		payload = append(append(payload, record...), '\n')
+	}
+	batch, err := new(Log).prepareBatch(payload, rows, prepareOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer batch.release()
+	frame := batch.frame
+	data := append(batch.header[:frameHeader:frameHeader], payload...)
+	start := rows[len(rows)-2].TS
+	end := start.Add(time.Millisecond)
+	for _, tc := range []struct {
+		name string
+		scan func(*frameRowReader, func(uint64, store.Row) error) error
+	}{
+		{"full frame", func(r *frameRowReader, visit func(uint64, store.Row) error) error {
+			return r.scan(&frame, visit)
+		}},
+		{"bounded suffix", func(r *frameRowReader, visit func(uint64, store.Row) error) error {
+			return r.scanLiteral(&frame, start, nil, visit)
+		}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			input := bytes.NewReader(data)
+			matches := 0
+			for b.Loop() {
+				reader := frameRowReader{input: input}
+				err := tc.scan(&reader, func(_ uint64, row store.Row) error {
+					if !row.TS.Before(start) && row.TS.Before(end) {
+						matches++
+					}
+					return nil
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			if matches != b.N {
+				b.Fatalf("visited %d matches for %d scans", matches, b.N)
+			}
+		})
+	}
+}

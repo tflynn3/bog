@@ -179,7 +179,7 @@ func (c *Capture) ScanLiteral(ctx context.Context, start, end time.Time, literal
 			if err := work.Charge(uint64(frame.End-frame.Start+4095)/4096, frame.NextOrdinal-frame.FirstOrdinal); err != nil {
 				return err
 			}
-			return reader.scan(frame, match)
+			return reader.scanLiteral(frame, start, work, match)
 		})
 		if err != nil {
 			return err

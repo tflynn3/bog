@@ -69,7 +69,8 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		writeLiveString(w, "event: ready\ndata: {}\n\n")
+		// An empty data field still dispatches the named EventSource event.
+		writeLiveString(w, "event: ready\ndata:\n\n")
 		flushLive(stream)
 		clearLiveWriteDeadline(stream)
 

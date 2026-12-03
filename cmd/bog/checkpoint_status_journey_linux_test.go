@@ -625,7 +625,7 @@ func TestSustainedCheckpointThroughput(t *testing.T) {
 			t.Fatalf("tail: %d %v; close: %v", res.StatusCode, res.Header, res.Body.Close())
 		}
 		reader := bufio.NewReader(res.Body)
-		for _, want := range []string{"event: ready\n", "data: {}\n", "\n"} {
+		for _, want := range []string{"event: ready\n", "data:\n", "\n"} {
 			ready, err := reader.ReadString('\n')
 			if err != nil || ready != want {
 				t.Fatalf("tail ready = %q %v; close: %v", ready, err, res.Body.Close())

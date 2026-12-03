@@ -380,7 +380,7 @@ func TestProjectServingRestart(t *testing.T) {
 		t.Fatalf("live response = %d %v", tail.StatusCode, tail.Header)
 	}
 	stream := bufio.NewReader(tail.Body)
-	for _, want := range []string{"event: ready\n", "data: {}\n", "\n"} {
+	for _, want := range []string{"event: ready\n", "data:\n", "\n"} {
 		if got, err := stream.ReadString('\n'); err != nil || got != want {
 			t.Fatalf("live handshake: got %q, want %q (%v)", got, want, err)
 		}

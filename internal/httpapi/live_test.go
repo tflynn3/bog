@@ -105,6 +105,66 @@ func TestLiveHandlerFlushesReadyAndDrainedBatch(t *testing.T) {
 	}
 }
 
+type blockedLiveWriter struct {
+	*testLiveWriter
+	ctx     context.Context
+	entered chan struct{}
+}
+
+func (w *blockedLiveWriter) Write(p []byte) (int, error) {
+	if w.flushes == 1 {
+		close(w.entered)
+		<-w.ctx.Done()
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+type singleLiveSource struct{ testLiveSource }
+
+func (s *singleLiveSource) NextBatch(ctx context.Context, dst []store.Row) (int, error) {
+	return s.testLiveSource.NextBatch(ctx, dst[:1])
+}
+
+func TestLiveHandlerStagesOneDeliveryWhileSocketIsBlocked(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	source := &singleLiveSource{testLiveSource{make(chan store.Row), make(chan struct{})}}
+	writer := &blockedLiveWriter{
+		testLiveWriter: &testLiveWriter{ResponseRecorder: httptest.NewRecorder(), cancel: func() {}},
+		ctx:            ctx, entered: make(chan struct{}),
+	}
+	handler := NewLiveHandler(ctx, func() (LiveSubscription, error) { return source, nil })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(writer, httptest.NewRequestWithContext(ctx, http.MethodGet, "/tail", nil))
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	send := func(line string) {
+		t.Helper()
+		select {
+		case source.rows <- store.Row{TS: stamp, Line: line}:
+		case <-ctx.Done():
+			t.Fatalf("waiting for producer to take %q: %v", line, ctx.Err())
+		}
+	}
+	send("first")
+	waitForAdmission(t, writer.entered, "first delivery to reach the socket")
+	send("second")
+	select {
+	case source.rows <- store.Row{TS: stamp, Line: "third"}:
+		t.Fatal("producer drained beyond the one delivery available for staging")
+	case <-time.After(25 * time.Millisecond):
+	}
+	// Cancellation must join preparation and release the subscription
+	// even when the next complete delivery cannot reach the socket.
+	cancel()
+	waitForAdmission(t, source.closed, "stalled stream to release its subscription")
+}
+
 func TestAppendLiveRowRoundTrip(t *testing.T) {
 	zone := time.FixedZone("test offset", 1*60*60+30*60)
 	stamp := time.Date(2026, 1, 2, 3, 4, 5, 6, zone)

@@ -105,7 +105,10 @@ func (s *retainedLive) replay(ctx context.Context, dst []store.Row) (int, error)
 func (s *retainedLive) scanReplayWAL(ctx context.Context, tail *wal.Capture, dst []store.Row) (n int, err error) {
 	defer trace.StartRegion(ctx, "tail.replay-wal-pin").End()
 	defer func() {
-		err = errors.Join(err, tail.Release())
+		release := trace.StartRegion(ctx, "tail.replay-wal-release")
+		releaseErr := tail.Release()
+		release.End()
+		err = errors.Join(err, releaseErr)
 		if err != nil {
 			clear(dst[:n])
 			n = 0
@@ -133,7 +136,10 @@ func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
 	}
 	pin := trace.StartRegion(ctx, "tail.replay-checkpoint-pin")
 	defer func() {
-		err = errors.Join(err, reader.Close())
+		release := trace.StartRegion(ctx, "tail.replay-checkpoint-release")
+		releaseErr := reader.Close()
+		release.End()
+		err = errors.Join(err, releaseErr)
 		if err != nil {
 			clear(s.staged)
 			s.staged = nil

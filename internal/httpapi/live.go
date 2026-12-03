@@ -44,6 +44,11 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		}
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
+		if trace.IsEnabled() {
+			var task *trace.Task
+			ctx, task = trace.NewTask(ctx, "live tail")
+			defer task.End()
+		}
 		stop := context.AfterFunc(lifetime, cancel)
 		defer stop()
 		if lifetime.Err() != nil {
@@ -80,10 +85,58 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 		flushLive(stream)
 		clearLiveWriteDeadline(stream)
 
-		output := make([]byte, 0, liveBufferBytes)
-		var rows [liveBatchRows]store.Row
-		var encoder liveRowEncoder
-		for {
+		streamLiveRows(ctx, w, stream, sub)
+	})
+}
+
+type liveDelivery struct {
+	wire, buffer []byte
+	err          error
+}
+
+func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseController, sub LiveSubscription) {
+	ctx, cancel := context.WithCancel(ctx)
+	available := make(chan []byte, 2)
+	available <- nil
+	available <- nil
+	prepared := make(chan liveDelivery, 1)
+	go prepareLiveRows(ctx, sub, available, prepared)
+	defer func() {
+		cancel()
+		// Join the producer before the handler closes the subscription.
+		for range prepared {
+		}
+	}()
+	for batch := range prepared {
+		if ctx.Err() != nil {
+			return
+		}
+		if batch.err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		writeLiveBatch(ctx, w, stream, batch.wire)
+		clearLiveWriteDeadline(stream)
+		available <- batch.buffer
+	}
+}
+
+// One producer owns the subscription cursor and its scratch. It takes a
+// buffer before reading storage, so a blocked socket can leave at most one
+// other delivery staged. NextBatch releases all pins before encoding, and
+// the writer returns a buffer only after its complete frames are flushed.
+func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan []byte, prepared chan<- liveDelivery) {
+	defer close(prepared)
+	var rows [liveBatchRows]store.Row
+	var pending []store.Row
+	var encoder liveRowEncoder
+	for {
+		var buffer []byte
+		select {
+		case <-ctx.Done():
+			return
+		case buffer = <-available:
+		}
+		if len(pending) == 0 {
 			n, err := sub.NextBatch(ctx, rows[:])
 			if err != nil {
 				if trace.IsEnabled() {
@@ -91,21 +144,23 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 				}
 				return
 			}
-			for pending := rows[:n]; len(pending) != 0; {
-				wire, encoded, err := encoder.appendBatch(ctx, output, pending)
-				if ctx.Err() != nil {
-					return
-				}
-				if err != nil {
-					panic(http.ErrAbortHandler)
-				}
-				writeLiveBatch(ctx, w, stream, wire)
-				pending = pending[encoded:]
-			}
-			clear(rows[:n])
-			clearLiveWriteDeadline(stream)
+			pending = rows[:n]
 		}
-	})
+		if buffer == nil {
+			buffer = make([]byte, 0, liveBufferBytes)
+		}
+		wire, n, err := encoder.appendBatch(ctx, buffer, pending)
+		select {
+		case <-ctx.Done():
+			return
+		case prepared <- liveDelivery{wire: wire, buffer: buffer, err: err}:
+		}
+		if err != nil {
+			return
+		}
+		clear(pending[:n])
+		pending = pending[n:]
+	}
 }
 
 // Successive rows often share a UTC second. Cache its formatted date and
@@ -237,10 +292,13 @@ func writeLiveString(w io.Writer, text string) {
 
 func writeLiveBatch(ctx context.Context, w io.Writer, stream *http.ResponseController, wire []byte) {
 	setLiveWriteDeadline(stream, time.Now().Add(liveWriteTimeout))
-	defer trace.StartRegion(ctx, "tail.flush").End()
-	if n, err := w.Write(wire); err != nil || n != len(wire) {
+	write := trace.StartRegion(ctx, "tail.write")
+	n, err := w.Write(wire)
+	write.End()
+	if err != nil || n != len(wire) {
 		panic(http.ErrAbortHandler)
 	}
+	defer trace.StartRegion(ctx, "tail.flush").End()
 	flushLive(stream)
 }
 

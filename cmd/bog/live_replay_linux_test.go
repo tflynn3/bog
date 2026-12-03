@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,12 +155,11 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	replaying, resumeReplay := make(chan struct{}), make(chan struct{})
 	disconnected := make(chan struct{})
-	var pins atomic.Uint64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/tail" {
 			defer close(disconnected)
 			w = &livePauseWriter{ResponseWriter: w, ctx: r.Context(), paused: paused, resume: resume,
-				replaying: replaying, resumeReplay: resumeReplay, pins: &pins, budget: owner.budget}
+				replaying: replaying, resumeReplay: resumeReplay}
 		}
 		handler.ServeHTTP(w, r)
 	}))
@@ -263,6 +262,11 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	// The next delivery may be preparing concurrently. Its pin and the
+	// current delivery's pin must both drain while the socket remains held.
+	waitPackedCondition(t, ctx, func() bool {
+		return owner.budget.Usage().InUse[checkpoint.LiveCaptures] == 0
+	})
 	for batch := range slices.Chunk(backlog[waveRows:], batchRows) {
 		appendRows(batch)
 	}
@@ -285,9 +289,6 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if used := pins.Load(); used != 0 {
-		t.Fatalf("tail retained %d capture pins into delivery", used)
-	}
 	cancel()
 	select {
 	case <-disconnected:
@@ -305,6 +306,74 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 		}
 		t.Fatalf("fifth subscriber received %v, want capacity refusal", err)
 	}
+}
+
+func TestLiveTailStalledSocketReleasesListenerSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	owner, handler := eventServer(t, privateDataDir(t), 1<<30)
+	finished := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tail" {
+			defer close(finished)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	var dialer net.Dialer
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+			return nil, errors.Join(err, conn.Close())
+		}
+		return conn, nil
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/tail", nil)
+	requireCheckpointOK(t, err)
+	resp, err := (&http.Client{Transport: transport}).Do(req)
+	requireCheckpointOK(t, err)
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tail returned %s", resp.Status)
+	}
+	reader := bufio.NewReader(resp.Body)
+	for _, want := range []string{"event: ready\n", "\n"} {
+		got, err := reader.ReadString('\n')
+		if err != nil || got != want {
+			t.Fatalf("ready = %q (%v), want %q", got, err, want)
+		}
+	}
+	for range 3 {
+		sub, err := owner.wal.SubscribeLiveWithReplay()
+		requireCheckpointOK(t, err)
+		t.Cleanup(sub.Close)
+	}
+
+	client := newServiceClient(server.Listener.Addr().String())
+	rows := []store.Row{{TS: packedJourneyStart, Line: strings.Repeat("x", 3<<20)}}
+	batch := string(encodePackedJourneyBatch(rows))
+	for range 3 {
+		client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", batch, http.StatusNoContent)
+	}
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled tail did not release its subscription before client disconnect")
+	}
+	if pins := owner.budget.Usage().InUse[checkpoint.LiveCaptures]; pins != 0 {
+		t.Fatalf("stalled stream left %d checkpoint captures", pins)
+	}
+	sub, err := owner.wal.SubscribeLiveWithReplay()
+	requireCheckpointOK(t, err)
+	sub.Close()
 }
 
 func readLiveReplayRow(reader *bufio.Reader) (row store.Row, err error) {
@@ -331,8 +400,6 @@ type livePauseWriter struct {
 	resume       <-chan struct{}
 	replaying    chan<- struct{}
 	resumeReplay <-chan struct{}
-	pins         *atomic.Uint64
-	budget       *checkpoint.Budget
 	clears       int
 }
 
@@ -374,8 +441,6 @@ func (w *livePauseWriter) SetWriteDeadline(deadline time.Time) error {
 				return w.ctx.Err()
 			}
 		}
-	} else if w.clears >= 2 && w.pins != nil {
-		w.pins.Store(max(w.pins.Load(), w.budget.Usage().InUse[checkpoint.LiveCaptures]))
 	}
 	return nil
 }

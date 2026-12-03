@@ -13,6 +13,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime/trace"
 	"slices"
 	"strconv"
@@ -26,12 +27,29 @@ import (
 )
 
 func TestStandaloneBackfillVisibility(t *testing.T) {
-	const writers, batchRows, seedRows = 32, 256, 32_000
+	const writers, seedRows = 32, 32_000
+	batchRows := 256
 	rounds, sampleEvery := 4, 2
+	pacing := 100 * time.Millisecond
 	if os.Getenv("BOG_BACKFILL_LATENCY_CHECK") == "1" {
 		rounds, sampleEvery = 20, 4
 	}
-	const pacing = 100 * time.Millisecond
+	var mixed []string
+	if dir := os.Getenv("BOG_BACKFILL_LOGHUB"); dir != "" {
+		for _, name := range []string{"OpenSSH_2k.log", "Apache_2k.log", "Linux_2k.log", "HDFS_2k.log"} {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			requireCheckpointOK(t, err)
+			for line := range strings.SplitSeq(string(data), "\n") {
+				if line != "" {
+					mixed = append(mixed, line)
+				}
+			}
+		}
+		if len(mixed) == 0 {
+			t.Fatal("empty Loghub fixture")
+		}
+		batchRows, rounds, sampleEvery, pacing = 1000, 32, 8, 0
+	}
 	t.Setenv("BOG_CAPACITY_CONTROL", "")
 	var client serviceClient
 	var child *child
@@ -93,6 +111,9 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		batch := rows[b*batchRows : (b+1)*batchRows]
 		for i := range batch {
 			batch[i], _ = backfillVisibilityRow(seedRows+b*batchRows+i, b%writers == writers-1)
+			if len(mixed) != 0 && i != 0 {
+				batch[i].Line = mixed[(b*batchRows+i)%len(mixed)]
+			}
 		}
 		payloads[b] = encodeCheckpointBatch(t, batch)
 	}
@@ -112,19 +133,28 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		t.Fatalf("tail did not become ready: %s %q, scan: %v; close: %v", res.Status, scan.Text(), scan.Err(), res.Body.Close())
 	}
 	arrivals := make([]time.Time, len(rows))
-	tailComplete, tailDone := make(chan struct{}), make(chan error, 1)
+	tailComplete, tailDone := make(chan struct{}), make(chan struct{})
+	var tailErr error
+	witness := store.Row{TS: eventEpoch, Line: "after full backfill tail delivery"}
 	go func() {
-		tailDone <- func() (err error) {
+		defer close(tailDone)
+		tailErr = func() (err error) {
 			defer func() { err = errors.Join(err, res.Body.Close()) }()
-			received := 0
+			received, previous := 0, -1
 			for scan.Scan() {
 				data, ok := bytes.CutPrefix(scan.Bytes(), []byte("data: "))
 				if !ok {
-					continue
+					return fmt.Errorf("unexpected SSE frame %q", scan.Bytes())
 				}
 				var row store.Row
 				if err := json.Unmarshal(data, &row); err != nil {
 					return err
+				}
+				if !scan.Scan() || len(scan.Bytes()) != 0 {
+					return fmt.Errorf("incomplete SSE frame at ordinal %d: %v", seedRows+received, scan.Err())
+				}
+				if received == len(rows) && row == witness {
+					return nil
 				}
 				base := eventEpoch
 				if row.TS.Before(eventEpoch) {
@@ -134,27 +164,38 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 				if i < 0 || i >= len(rows) || !row.TS.Equal(rows[i].TS) || row.Line != rows[i].Line || !arrivals[i].IsZero() {
 					return fmt.Errorf("unexpected or duplicate tail row %+v", row)
 				}
+				offset := received % batchRows
+				if i%batchRows != offset || offset != 0 && i != previous+1 {
+					return fmt.Errorf("tail interleaved append batches at ordinal %d: row %d followed %d", seedRows+received, i, previous)
+				}
+				previous = i
 				arrivals[i] = time.Now()
+				if trace.IsEnabled() && (i%batchRows == 0 || i%batchRows == batchRows-1) {
+					trace.Logf(ctx, "backfill.client-tail", "batch=%d row=%d ordinal=%d", i/batchRows, i%batchRows, seedRows+received)
+				}
 				received++
 				if received == len(rows) {
 					close(tailComplete)
 				}
 			}
-			if received != len(rows) {
-				return fmt.Errorf("tail delivered %d of %d rows: %w", received, len(rows), scan.Err())
+			if err := scan.Err(); err != nil {
+				return fmt.Errorf("tail ended after %d of %d rows: %w", received, len(rows), err)
 			}
-			if tailCtx.Err() != nil && errors.Is(scan.Err(), context.Canceled) {
-				return nil
-			}
-			return scan.Err()
+			return fmt.Errorf("tail ended after %d of %d rows without its final witness", received, len(rows))
 		}()
 	}()
 	defer func() {
 		stopTail()
-		requireCheckpointOK(t, <-tailDone)
+		<-tailDone
+		if tailErr != nil && !t.Failed() {
+			t.Error(tailErr)
+		}
 	}()
 
-	type observation struct{ dispatch, firstByte, full time.Duration }
+	type observation struct {
+		dispatch, firstByte, full time.Duration
+		completed                 time.Time
+	}
 	var rawRecent, eventRecent, rawRetained, eventRetained []observation
 	var sampleMu sync.Mutex
 	acks := make([]time.Time, len(payloads))
@@ -177,7 +218,9 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 					for _, route := range []string{"/query", "/events"} {
 						_, user := backfillVisibilityRow(point.index, false)
 						samples := point.raw
+						params.Set("contains", user)
 						if route == "/events" {
+							params.Del("contains")
 							params.Set("class_uid", "3002")
 							params.Set("user.name", user)
 							params.Set("status_id", "1")
@@ -191,8 +234,11 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 							GotFirstResponseByte: func() { first.Store(int64(time.Since(start))) },
 						})
 						body, err := request(traced, http.MethodGet, route+"?"+params.Encode(), nil, http.StatusOK)
-						task.End()
 						now := time.Now()
+						if trace.IsEnabled() {
+							trace.Logf(queryCtx, "backfill.client-search", "batch=%d route=%s row=%d", b, route, point.index)
+						}
+						task.End()
 						if err != nil {
 							t.Errorf("batch %d %s: %v", b, route, err)
 							continue
@@ -202,6 +248,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 							Class  int `json:"class_uid"`
 							Status int `json:"status_id"`
 							User   map[string]string
+							Source struct{ IP string } `json:"src_endpoint"`
 						}
 						var result struct {
 							store.Row
@@ -212,7 +259,9 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 							continue
 						}
 						if route == "/events" {
-							if err := json.Unmarshal(result.Event, &event); err != nil || event.Class != 3002 || event.Status != 1 || event.User["name"] != user {
+							_, addr, ok := strings.Cut(point.row.Line, " from ")
+							ip, _, _ := strings.Cut(addr, " ")
+							if err := json.Unmarshal(result.Event, &event); err != nil || !ok || event.Class != 3002 || event.Status != 1 || event.User["name"] != user || event.Source.IP != ip {
 								t.Errorf("batch %d: wrong event %s (%v)", b, result.Event, err)
 								continue
 							}
@@ -222,7 +271,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 						}
 						sampleMu.Lock()
 						dispatch := wrote.Load()
-						*samples = append(*samples, observation{time.Duration(dispatch), time.Duration(max(0, first.Load()-dispatch)), now.Sub(start)})
+						*samples = append(*samples, observation{time.Duration(dispatch), time.Duration(max(0, first.Load()-dispatch)), now.Sub(start), now})
 						sampleMu.Unlock()
 					}
 				}
@@ -241,10 +290,13 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 					return
 				}
 				acks[b] = time.Now()
+				if trace.IsEnabled() {
+					trace.Logf(ctx, "backfill.client-ack", "batch=%d", b)
+				}
 				if j%sampleEvery == 0 {
 					probes <- b
 				}
-				if j+1 != rounds {
+				if j+1 != rounds && pacing != 0 {
 					timer := time.NewTimer(time.Until(start.Add(pacing)))
 					select {
 					case <-ctx.Done():
@@ -256,6 +308,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 			}
 		})
 	}
+	started := time.Now()
 	close(begin)
 	intake.Wait()
 	last := time.Time{}
@@ -266,6 +319,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	}
 	close(probes)
 	readers.Wait()
+	t.Logf("%d rows acknowledged in %s (%.0f rows/s)", len(rows), last.Sub(started), float64(len(rows))/last.Sub(started).Seconds())
 	if t.Failed() {
 		return
 	}
@@ -273,15 +327,29 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	defer timer.Stop()
 	select {
 	case <-tailComplete:
+	case <-tailDone:
+		t.Fatalf("tail stopped before catching up: %v", tailErr)
 	case <-timer.C:
 		t.Fatal("tail did not deliver every row within three seconds of the last receipt")
+	}
+	_, err = request(ctx, http.MethodPost, "/ingest", encodeCheckpointBatch(t, []store.Row{witness}), http.StatusNoContent)
+	requireCheckpointOK(t, err)
+	select {
+	case <-tailDone:
+		requireCheckpointOK(t, tailErr)
+	case <-timer.C:
+		t.Fatal("tail did not deliver the first row appended after catch-up")
 	}
 	late := 0
 	for i, at := range arrivals {
 		if at.Sub(acks[i/batchRows]) > time.Second {
 			late++
+			if i < writers*batchRows {
+				t.Fatalf("first-wave tail row %d arrived %v after acknowledgment", i, at.Sub(acks[i/batchRows]))
+			}
 		}
 	}
+	t.Logf("tail delivered %d of %d rows within one second of acknowledgment", len(rows)-late, len(rows))
 	if late*100 > len(rows) {
 		t.Errorf("tail delivered %d of %d rows late", late, len(rows))
 	}
@@ -315,6 +383,9 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		if want := writers * ((rounds + sampleEvery - 1) / sampleEvery); len(surface.samples) != want {
 			t.Fatalf("%s returned %d exact results, want %d", surface.name, len(surface.samples), want)
 		}
+		if !slices.ContainsFunc(surface.samples, func(o observation) bool { return o.completed.Before(last) }) {
+			t.Errorf("%s returned no complete results during intake", surface.name)
+		}
 		full := p95(surface.samples, func(o observation) time.Duration { return o.full })
 		t.Logf("%s p95: dispatch %v, request to first byte %v, full %v", surface.name,
 			p95(surface.samples, func(o observation) time.Duration { return o.dispatch }),
@@ -322,6 +393,20 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		if rounds == 20 && surface.target > 0 && full > surface.target {
 			t.Errorf("%s p95 %v exceeds %v", surface.name, full, surface.target)
 		}
+	}
+	if len(mixed) != 0 {
+		checkpointCtx, cancel := context.WithDeadline(ctx, last.Add(12*time.Second))
+		defer cancel()
+		var status checkpointStatus
+		want := uint64(seedRows + len(rows) + 1)
+		waitPackedCondition(t, checkpointCtx, func() bool {
+			body, err := request(checkpointCtx, http.MethodGet, "/checkpointz", nil, http.StatusOK)
+			requireCheckpointOK(t, err)
+			requireCheckpointOK(t, json.Unmarshal(body, &status))
+			return status.Rows == want
+		})
+		t.Logf("checkpoint covered %d rows by %s after the final intake acknowledgment (%d segment bytes)",
+			status.Rows, time.Since(last), status.StoredBytes)
 	}
 }
 

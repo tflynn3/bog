@@ -47,3 +47,22 @@ and examples are in the [exporter](../../cmd/bog-export/README.md) and
 [verifier](../../cmd/bog-verify/README.md) guides. The exporter walks a live
 query snapshot; the verifier reads an immutable backup and can compare it
 with a separately restored server.
+
+## Choosing an operator command
+
+| Task | Command | Result and boundary |
+| --- | --- | --- |
+| Export a live raw search | `bog-export` | Walks one server snapshot into NDJSON; check the exit status before treating output as complete. |
+| Verify a bundle offline | `bog-verify verify` | Checks an immutable backup and reports its recovery point. |
+| Compare a restored server | `bog-verify compare` | Compares the backup with a separately restored, write-paused server over a selected query range. |
+| Rehearse restart parity | `bog-verify drill` | Compares before and after an operator-controlled restart of the restored server. |
+
+For example, after building the tools and starting the quickstart server:
+
+```sh
+./bog-export -url http://127.0.0.1:8080 \
+  -start 2025-01-01T00:00:00Z -end 2025-01-02T00:00:00Z \
+  -contains hello > rows.ndjson
+```
+
+A nonzero exit can leave partial output. The [exporter guide](../../cmd/bog-export/README.md) covers resumable exports and their output reconciliation requirements; the [verifier guide](../../cmd/bog-verify/README.md) covers comparison, drill, and exit statuses.

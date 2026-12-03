@@ -53,3 +53,13 @@ publication and after restart. The release commit records that a 50 GB run
 remained unqualified, so do not treat that scale as a verified capacity
 guarantee. Monitor your own workload and treat admission or work-budget
 failures as incomplete searches, not evidence of absent records.
+
+## Release stewardship
+
+When upgrading or sizing through v8.1.0, check the actual workload rather than
+assuming a fixed compression ratio or search latency. Packed checkpoints keep
+original lines available for raw search and recovery, while event sidecars are
+derived and may need rebuilding. Search and ingestion continue across retained
+history and committed writes subject to admission and work budgets. Follow the
+[packed checkpoint guide](packed-checkpoints.md) for counters and the
+[storage guide](storage-operations.md) for disk headroom and recovery.

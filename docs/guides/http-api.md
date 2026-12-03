@@ -42,6 +42,17 @@ Scrape with `curl http://127.0.0.1:8080/metrics` for current gauges and search d
 
 For inferred recurring log shapes and typed field filters, use `GET /patterns` and `GET /patterns/rows`. See [pattern search](pattern-search.md) for requests, result coverage, and limits.
 
+## Choose a search
+
+| Need | Route | Completeness |
+| --- | --- | --- |
+| Find an exact literal in original lines | `/query` | Use `page=1` and follow cursors to exhaustion for a complete snapshot walk. |
+| Trace a service and request ID on the same line | `/query/requests` | One bounded prefix; narrow the time range or use raw pagination for a complete walk. |
+| Filter supported projected events | `/events` | One bounded response; unsupported lines remain in raw search. |
+| Explore recurring shapes | `/patterns` and `/patterns/rows` | See [pattern search](pattern-search.md) for coverage and limits. |
+
+Each search includes retained history and committed writes in its captured view. A fresh search can include later writes or backfills; an admission or work-budget failure does not establish absence.
+
 ## Live and operational routes
 
 These examples use the standalone listener. See [shared mode](shared-mode.md) for project-prefixed routes and authentication.

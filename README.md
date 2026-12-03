@@ -2,7 +2,7 @@
 
 ## Overview
 
-Bog is a Linux log database with an HTTP API and embedded browser UI. It stores original log lines durably and makes newly acknowledged and retained history searchable. Standalone mode needs a trusted network or an authenticated access layer; [shared mode](docs/guides/shared-mode.md) adds accounts and project permissions.
+Bog is a Linux log database with an HTTP API and embedded browser UI. This guide describes the behavior shipped through v8.1.0. It stores original log lines durably and makes newly acknowledged and retained history searchable. Standalone mode needs a trusted network or an authenticated access layer; [shared mode](docs/guides/shared-mode.md) adds accounts and project permissions.
 
 ## Highlights
 
@@ -30,7 +30,7 @@ printf '%s\n' '{"ts":"2025-01-01T00:00:00.123456789Z","line":"hello"}' | curl -i
 curl 'http://127.0.0.1:8080/query?start=2025-01-01T00:00:00Z&end=2025-01-02T00:00:00Z&contains=hello&limit=10'
 ```
 
-A `204` acknowledges the batch after durable commit. Query bounds include `start` and exclude `end`. Open <http://127.0.0.1:8080/> for the UI; stop Bog with Ctrl-C.
+The query returns the original line as NDJSON. A `204` acknowledges the batch after durable commit; if the response is lost, retrying can duplicate it. Query bounds include `start` and exclude `end`. Open <http://127.0.0.1:8080/> for the UI; stop Bog with Ctrl-C.
 
 ## CLI Flags
 
@@ -61,11 +61,11 @@ Build the operator commands with `go build ./cmd/bog-export` and `go build ./cmd
 | `GET /query` | Search raw lines; optional snapshot pagination |
 | `GET /query/requests` | Search by exact service and request ID |
 | `GET /events` | Search supported OCSF classes and fields |
-| `GET /patterns`, `/patterns/rows` | Explore inferred patterns and fields |
+| `GET /patterns`, `GET /patterns/rows` | Explore inferred patterns and fields |
 | `GET /tail` | Stream newly committed rows |
 | `GET /healthz`, `/ready`, `/statusz`, `/checkpointz`, `/metrics` | Check liveness, readiness and operational status |
 
-The [HTTP API guide](docs/guides/http-api.md) explains validation, pagination, event filters, and response codes. The table describes standalone routes; shared project routes and monitoring differ. See [shared mode](docs/guides/shared-mode.md). A successful empty search describes only its requested range and snapshot; an error is not a miss.
+The [HTTP API guide](docs/guides/http-api.md) explains validation, pagination, event filters, and response codes. For a complete raw result, use a paginated snapshot or the exporter; a single bounded response can be a prefix. The table describes standalone routes; shared project routes and monitoring differ. See [shared mode](docs/guides/shared-mode.md). A successful empty search describes only its requested range and snapshot; an error is not a miss.
 
 ## Browser UI
 
@@ -73,7 +73,7 @@ Open `/` to search, tail, and investigate logs. The [incident timeline](docs/gui
 
 ## Storage & Recovery
 
-Bog uses a service-owned local filesystem and a durable WAL. Checkpoints preserve original lines; searches include the committed suffix. Follow the [storage operations guide](docs/guides/storage-operations.md) for prerequisites and disk-full recovery, [local volumes](docs/guides/local-volumes.md) for expansion, and [backup and restore](docs/guides/backup-restore.md) for recovery. Standalone live backup refuses a multi-volume database; shared backups cover both members.
+Bog uses a service-owned local filesystem and a durable WAL. Checkpoints preserve original lines; searches include the committed suffix. Follow the [storage operations guide](docs/guides/storage-operations.md) for prerequisites and disk-full recovery, [local volumes](docs/guides/local-volumes.md) for expansion, and [backup and restore](docs/guides/backup-restore.md) for recovery. Standalone live backup refuses a multi-volume database; shared backups cover both members. Packed storage is workload-dependent: size the full database, including WAL, indexes, and maintenance space, rather than assuming a compression ratio.
 
 ## Documentation Index
 

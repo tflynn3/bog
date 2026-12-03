@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -95,7 +97,7 @@ func TestRawSearchPages(t *testing.T) {
 					want = append(want, row)
 				}
 			}
-			pages, err := rawPagesInRange(seg.search[0].pages, tc.lower.Time, tc.end, nil)
+			pages, err := rawPagesInRange(seg.search[0].pages, tc.lower, tc.strict, tc.end, nil)
 			requireRawPageOK(t, err)
 			probes := searchProbes{short: store.PrepareRetainedByteGramProbes(nil, tc.literal)}
 			signature := rawPageQueryGrams(tc.literal)
@@ -123,6 +125,81 @@ func TestRawSearchPages(t *testing.T) {
 			err = scan(store.NewQueryWork(t.Context(), used-1), func(checkpoint.BlockRow) error { return nil })
 			if !errors.Is(err, store.ErrQueryWorkExhausted) {
 				t.Fatalf("scan below measured budget = %v", err)
+			}
+		})
+	}
+}
+
+func TestRawPagePostingsSelectRowsWithoutInflation(t *testing.T) {
+	seg, _ := rawPageFixture(t)
+	p := seg.search[0].pages[0]
+	if got, want := p.postings.candidates(rawPageRowMask(p.rows), rawPageQueryGrams(rawPageTestLiteral)), uint32(1)<<(rawPageRows-1); got != want {
+		t.Fatalf("postings selected %032b, want %032b", got, want)
+	}
+	// The range summary sees the literal in another page. The current
+	// page's postings must rule it out without touching the invalid frame.
+	literal := strings.ToUpper(rawPageTestLiteral)
+	probes := searchProbes{short: store.PrepareRetainedByteGramProbes(nil, literal)}
+	possible, err := seg.search[0].mayContain(probes, nil)
+	requireRawPageOK(t, err)
+	if !possible {
+		t.Fatal("range summary did not admit the literal from the neighboring page")
+	}
+	p.data = []byte{1}
+	scratch := new(rawPageScratch)
+	defer func() {
+		if scratch.decoder != nil {
+			scratch.decoder.Close()
+		}
+	}()
+	err = scanRawPages(t.Context(), seg, []rawPage{p}, scratch, Position{Time: epoch}, false,
+		epoch.Add(time.Second), []byte(literal), probes, rawPageQueryGrams(literal), nil,
+		func(checkpoint.BlockRow) error {
+			t.Fatal("postings let an absent literal reach the visitor")
+			return nil
+		})
+	requireRawPageOK(t, err)
+	if scratch.decoder != nil {
+		t.Fatal("the raw page was inflated")
+	}
+}
+
+func TestRawPageSeekSkipsTiedPagesByOrdinal(t *testing.T) {
+	const budget = 96 << 10
+	b := rawPageBuilder{left: budget}
+	defer func() {
+		if b.encoder != nil {
+			requireRawPageOK(t, b.encoder.Close())
+		}
+	}()
+	ranges := []searchRange{{filter: store.NewRetainedByteGramFilter(store.RetainedByteGramsThroughNine)}}
+	for i := range 3 * rawPageRows {
+		requireRawPageOK(t, b.add(0, Position{Time: epoch, Ordinal: uint64(2 * i)}, []byte(" tied café record ")))
+	}
+	requireRawPageOK(t, b.finish(ranges, budget))
+	pages := ranges[0].pages
+	if len(pages) != 3 {
+		t.Fatalf("got %d pages, want 3", len(pages))
+	}
+	for _, tc := range []struct {
+		name   string
+		lower  Position
+		strict bool
+		end    time.Time
+		first  int
+		count  int
+	}{
+		{"inclusive tie", pages[0].hi, false, epoch.Add(time.Second), 0, 3},
+		{"exclusive tie", pages[0].hi, true, epoch.Add(time.Second), 1, 2},
+		{"ordinal gap", Position{epoch, pages[1].hi.Ordinal + 1}, false, epoch.Add(time.Second), 2, 1},
+		{"past the last page", pages[2].hi, true, epoch.Add(time.Second), 3, 0},
+		{"exclusive end", Position{Time: epoch.Add(-time.Second)}, false, epoch, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rawPagesInRange(pages, tc.lower, tc.strict, tc.end, store.NewQueryWork(t.Context(), 8))
+			requireRawPageOK(t, err)
+			if len(got) != tc.count || len(got) != 0 && &got[0] != &pages[tc.first] {
+				t.Fatalf("seek from %+v, strict=%t, got %d pages, want %d from page %d", tc.lower, tc.strict, len(got), tc.count, tc.first)
 			}
 		})
 	}
@@ -181,6 +258,30 @@ func TestRawSearchPagesDeclineUnsuitableScans(t *testing.T) {
 				t.Fatalf("fast path used = %t, error = %v, want fallback", used, err)
 			}
 		})
+	}
+}
+
+func TestRawSearchPagesCheckSegmentIdentity(t *testing.T) {
+	seg, rows := rawPageFixture(t)
+	seg.name, seg.lo, seg.hi = "segment", rows[0].Row.TS, rows[len(rows)-1].Row.TS
+	dir, err := os.Open(t.TempDir())
+	requireRawPageOK(t, err)
+	t.Cleanup(func() { requireRawPageOK(t, dir.Close()) })
+	path := filepath.Join(dir.Name(), seg.name)
+	requireRawPageOK(t, os.WriteFile(path, []byte("verified"), 0600))
+	seg.stat, err = os.Stat(path)
+	requireRawPageOK(t, err)
+	requireRawPageOK(t, os.Rename(path, path+".old"))
+	requireRawPageOK(t, os.WriteFile(path, []byte("replaced"), 0600))
+
+	g := generation{dir: dir, segments: []segment{*seg}, info: Generation{ArchiveCount: 1}}
+	used, err := g.tryRawPages(t.Context(), Position{Time: epoch}, false, epoch.Add(time.Millisecond), "", nil,
+		func(checkpoint.BlockRow) error {
+			t.Fatal("raw page from a replaced segment reached the visitor")
+			return nil
+		})
+	if !used || !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("fast path used = %t, error = %v, want segment integrity error", used, err)
 	}
 }
 
@@ -259,7 +360,7 @@ func TestRawSearchPageSeekChargesOnlySelectedRows(t *testing.T) {
 	want := rows[len(rows)-1]
 	// This budget pays for page decoding, one binary seek, and one row.
 	// It cannot walk the page's other records.
-	budget := uint64(1 + (len(p.data)+p.size+15)/16 + bits.Len(uint(len(p.grams))) + 1 + len(want.Row.Line))
+	budget := uint64(1 + (len(p.data)+p.size+15)/16 + bits.Len(uint(p.rows)) + 1 + len(want.Row.Line))
 	scratch := new(rawPageScratch)
 	defer func() {
 		if scratch.decoder != nil {
@@ -280,19 +381,24 @@ func TestRawSearchPageSeekChargesOnlySelectedRows(t *testing.T) {
 
 func BenchmarkRawSearchPages(b *testing.B) {
 	seg, rows := rawPageFixture(b)
-	for _, literal := range []string{"", rawPageTestLiteral, "café Worker RETRY"} {
-		name := literal
-		lower, end := Position{Time: epoch}, epoch.Add(time.Second)
-		if literal == "" {
-			name = "four rows across pages"
-			lower.Time = rows[rawPageRows-2].Row.TS
-			end = rows[rawPageRows+2].Row.TS
-		}
-		b.Run(name, func(b *testing.B) {
-			pages, err := rawPagesInRange(seg.search[0].pages, lower.Time, end, nil)
+	boundary := rows[rawPageRows-1]
+	windowEnd := rows[rawPageRows+2].Row.TS
+	for _, tc := range []struct {
+		name, literal string
+		lower         Position
+		strict        bool
+		end           time.Time
+	}{
+		{"four rows across pages", "", Position{Time: rows[rawPageRows-2].Row.TS}, false, windowEnd},
+		{"resume after tied page", "", Position{boundary.Row.TS, boundary.Ordinal}, true, windowEnd},
+		{rawPageTestLiteral, rawPageTestLiteral, Position{Time: epoch}, false, epoch.Add(time.Second)},
+		{"café Worker RETRY", "café Worker RETRY", Position{Time: epoch}, false, epoch.Add(time.Second)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			pages, err := rawPagesInRange(seg.search[0].pages, tc.lower, tc.strict, tc.end, nil)
 			requireRawPageOK(b, err)
-			probes := searchProbes{short: store.PrepareRetainedByteGramProbes(nil, literal)}
-			signature := rawPageQueryGrams(literal)
+			probes := searchProbes{short: store.PrepareRetainedByteGramProbes(nil, tc.literal)}
+			signature := rawPageQueryGrams(tc.literal)
 			scratch := new(rawPageScratch)
 			defer func() {
 				if scratch.decoder != nil {
@@ -302,7 +408,7 @@ func BenchmarkRawSearchPages(b *testing.B) {
 			ctx := b.Context()
 			b.ReportAllocs()
 			for b.Loop() {
-				err := scanRawPages(ctx, seg, pages, scratch, lower, false, end, []byte(literal), probes, signature, nil,
+				err := scanRawPages(ctx, seg, pages, scratch, tc.lower, tc.strict, tc.end, []byte(tc.literal), probes, signature, nil,
 					func(checkpoint.BlockRow) error { return nil })
 				requireRawPageOK(b, err)
 			}

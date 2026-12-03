@@ -990,6 +990,8 @@ func TestRetainedArchiveShortWindowWithBackfill(t *testing.T) {
 
 	req.Limit, req.Snapshot = 10, false
 	requireCheckpointOK(t, s.Release(query(req, false, duplicate, duplicate, backfill).Capture))
+	req.Filter.Contains = ""
+	requireCheckpointOK(t, s.Release(query(req, false, neighbor, duplicate, duplicate, backfill, lowercase).Capture))
 	req.Filter.Contains = "café Worker Retry"
 	requireCheckpointOK(t, s.Release(query(req, false).Capture))
 }

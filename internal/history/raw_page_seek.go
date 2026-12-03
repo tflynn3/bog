@@ -54,7 +54,7 @@ func (r rawPageRecords) bounds(p *rawPage, lower Position, strict bool, end time
 			return !key.less(lower)
 		})
 	}
-	if !p.hi.Before(end) {
+	if !p.hi.Time.Before(end) {
 		if err := work.Charge(uint64(bits.Len(uint(hi - lo)))); err != nil {
 			return 0, 0, err
 		}
@@ -63,4 +63,4 @@ func (r rawPageRecords) bounds(p *rawPage, lower Position, strict bool, end time
 	return lo, hi, nil
 }
 
-func rawPageRowMask(n int) uint64 { return uint64(1)<<n - 1 }
+func rawPageRowMask(n int) uint32 { return uint32(1)<<n - 1 }

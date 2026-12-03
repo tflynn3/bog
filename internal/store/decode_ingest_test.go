@@ -40,6 +40,36 @@ func TestDecodeSpacedIngest(t *testing.T) {
 	}
 }
 
+func TestDecodeIngestCachedUTCTimestamp(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		valid               bool
+	}{
+		{"same second", "2026-01-02T00:00:00Z", "2026-01-02T00:00:00.999999999Z", true},
+		{"last usable fraction", "9999-12-31T23:59:59Z", "9999-12-31T23:59:59.999999998Z", true},
+		{"reserved endpoint", "9999-12-31T23:59:59Z", "9999-12-31T23:59:59.999999999Z", false},
+		{"escape", "2026-01-02T00:00:00Z", `2026-01-02T00:00:00.1\u005a`, true},
+		{"control byte", "2026-01-02T00:00:00Z", "2026-01-02T00:00:00.1\tZ", false},
+		{"nondigit", "2026-01-02T00:00:00Z", "2026-01-02T00:00:00.1QZ", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const rowEnd = `","line":"original"}` + "\n"
+			input := []byte(wireTimestamp + tc.first + rowEnd + wireTimestamp + tc.second + rowEnd)
+			got, err := DecodeIngest(input)
+			want, referenceErr := DecodeIngest([]byte(wireTimestamp + tc.second + rowEnd))
+			if !tc.valid {
+				if err == nil || referenceErr == nil || !strings.HasPrefix(err.Error(), "line 2:") {
+					t.Fatalf("batch error = %v, isolated error = %v", err, referenceErr)
+				}
+				return
+			}
+			if err != nil || referenceErr != nil || len(got) != 2 || len(want) != 1 || got[1] != want[0] {
+				t.Fatalf("batch = %v (%v), isolated = %v (%v)", got, err, want, referenceErr)
+			}
+		})
+	}
+}
+
 func TestDecodeIngestSurrogateCompatibility(t *testing.T) {
 	for _, tc := range []struct {
 		name, value, line string

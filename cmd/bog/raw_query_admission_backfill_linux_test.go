@@ -13,8 +13,10 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"runtime/trace"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,7 +33,13 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	}
 	const pacing = 100 * time.Millisecond
 	t.Setenv("BOG_CAPACITY_CONTROL", "")
-	client, child := startMetricsServer(t, buildVolumeTestBinary(t), privateDataDir(t), "-ocsf=true")
+	var client serviceClient
+	var child *child
+	if os.Getenv("BOG_BACKFILL_TRACE") == "1" {
+		client.base = traceBackfillListener(t)
+	} else {
+		client, child = startMetricsServer(t, buildVolumeTestBinary(t), privateDataDir(t), "-ocsf=true")
+	}
 	client.http = &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: writers + 4}}
 	t.Cleanup(client.http.CloseIdleConnections)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
@@ -63,8 +71,21 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		_, err := request(ctx, http.MethodPost, "/ingest", encodeCheckpointBatch(t, batch), http.StatusNoContent)
 		requireCheckpointOK(t, err)
 	}
-	if got := waitForCrashCheckpoint(t, ctx, client, child, seedRows); got != seedRows {
-		t.Fatalf("checkpoint covers %d rows, want %d", got, seedRows)
+	if child != nil {
+		if got := waitForCrashCheckpoint(t, ctx, client, child, seedRows); got != seedRows {
+			t.Fatalf("checkpoint covers %d rows, want %d", got, seedRows)
+		}
+	} else {
+		for {
+			body, err := request(ctx, http.MethodGet, "/checkpointz", nil, http.StatusOK)
+			requireCheckpointOK(t, err)
+			var status checkpointStatus
+			requireCheckpointOK(t, json.Unmarshal(body, &status))
+			if status.Rows == seedRows {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 	rows := make([]store.Row, writers*rounds*batchRows)
 	payloads := make([][]byte, writers*rounds)
@@ -164,11 +185,13 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 						}
 						start := time.Now()
 						var wrote, first atomic.Int64
-						traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+						queryCtx, task := trace.NewTask(ctx, "backfill client "+route)
+						traced := httptrace.WithClientTrace(queryCtx, &httptrace.ClientTrace{
 							WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(int64(time.Since(start))) },
 							GotFirstResponseByte: func() { first.Store(int64(time.Since(start))) },
 						})
 						body, err := request(traced, http.MethodGet, route+"?"+params.Encode(), nil, http.StatusOK)
+						task.End()
 						now := time.Now()
 						if err != nil {
 							t.Errorf("batch %d %s: %v", b, route, err)
@@ -261,6 +284,17 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	}
 	if late*100 > len(rows) {
 		t.Errorf("tail delivered %d of %d rows late", late, len(rows))
+	}
+	if rounds == 20 {
+		body, err := request(ctx, http.MethodGet, "/metrics", nil, http.StatusOK)
+		requireCheckpointOK(t, err)
+		for line := range strings.SplitSeq(string(body), "\n") {
+			if strings.HasPrefix(line, "bog_search_duration_seconds_bucket{") &&
+				strings.Contains(line, `result="match"`) &&
+				(strings.Contains(line, `le="0.001"`) || strings.Contains(line, `le="0.01"`)) {
+				t.Log(line)
+			}
+		}
 	}
 	p95 := func(samples []observation, phase func(observation) time.Duration) time.Duration {
 		values := make([]time.Duration, len(samples))

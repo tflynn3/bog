@@ -49,6 +49,7 @@ type Log struct {
 	lastBulk   time.Time // last successful commit of a bulk group
 	running    bool
 	f          file
+	extent     appendExtent // protected by ioMu
 	s          *store.Store
 	offset     int64
 	committed  captureBoundary // protected by mu after recovery

@@ -43,6 +43,58 @@ func TestStandaloneIngestCharge(t *testing.T) {
 	}
 }
 
+func TestStandaloneIngestByteHandoff(t *testing.T) {
+	for _, cancelHead := range []bool{false, true} {
+		name := "release to oldest waiter"
+		if cancelHead {
+			name = "cancel head unblocks next waiter"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &ingestByteAdmission{limit: 10}
+				if !b.reserve(t.Context(), 8, true) {
+					t.Fatal("initial reservation refused")
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				first, second := make(chan bool, 1), make(chan bool, 1)
+				go func() { first <- b.reserve(ctx, 9, true) }()
+				synctest.Wait()
+				go func() { second <- b.reserve(t.Context(), 2, true) }()
+				synctest.Wait()
+				select {
+				case <-second:
+					t.Fatal("new request bypassed the waiting reservation")
+				default:
+				}
+				if b.reserve(t.Context(), 1, false) {
+					t.Fatal("unknown length bypassed the waiting reservation")
+				}
+				if cancelHead {
+					cancel()
+					if <-first || !<-second {
+						t.Fatal("cancellation failed to transfer the available bytes")
+					}
+					b.release(10)
+				} else {
+					b.release(8)
+					if !<-first {
+						t.Fatal("first waiter did not receive released capacity")
+					}
+					b.release(9)
+					if !<-second {
+						t.Fatal("second waiter did not receive released capacity")
+					}
+					b.release(2)
+				}
+				if b.used != 0 || b.waiters.Len() != 0 {
+					t.Fatalf("leaked reservation: bytes=%d, waiters=%d", b.used, b.waiters.Len())
+				}
+			})
+		})
+	}
+}
+
 func TestStandaloneIngestWaitsForAppendReservation(t *testing.T) {
 	payload := admissionBatch + strings.Repeat("\n", 128<<10)
 	charge := standaloneIngestCharge(len(payload)+1, true)

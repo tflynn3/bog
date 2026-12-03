@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"io"
@@ -54,10 +55,16 @@ func (a *API) ConfigureStandaloneIngest(limits StandaloneIngestLimits) {
 }
 
 type ingestByteAdmission struct {
-	mu       sync.Mutex
-	limit    uint64
-	used     uint64
-	released chan struct{}
+	mu      sync.Mutex
+	limit   uint64
+	used    uint64
+	waiters list.List // *ingestByteWaiter, in arrival order
+}
+
+type ingestByteWaiter struct {
+	charge  uint64
+	ready   chan struct{}
+	granted bool
 }
 
 const ingestByteWait = time.Second
@@ -70,41 +77,59 @@ func (b *ingestByteAdmission) reserve(ctx context.Context, charge uint64, knownL
 		return false
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if charge > b.limit-b.used {
-		if !knownLength {
-			return false
-		}
-		wait, cancel := context.WithTimeout(ctx, ingestByteWait)
-		defer cancel()
-		for charge > b.limit-b.used {
-			if b.released == nil {
-				b.released = make(chan struct{})
-			}
-			released := b.released
-			b.mu.Unlock()
-			select {
-			case <-released:
-			case <-wait.Done():
-			}
-			b.mu.Lock()
-			if wait.Err() != nil {
-				return false
-			}
-		}
+	if b.waiters.Len() == 0 && charge <= b.limit-b.used {
+		b.used += charge
+		b.mu.Unlock()
+		return true
 	}
-	b.used += charge
-	return true
+	if !knownLength {
+		b.mu.Unlock()
+		return false
+	}
+	wait, cancel := context.WithTimeout(ctx, ingestByteWait)
+	defer cancel()
+	w := &ingestByteWaiter{charge: charge, ready: make(chan struct{})}
+	entry := b.waiters.PushBack(w)
+	b.mu.Unlock()
+
+	select {
+	case <-w.ready:
+	case <-wait.Done():
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if w.granted && wait.Err() == nil {
+		return true
+	}
+	if w.granted {
+		b.used -= charge
+	} else {
+		b.waiters.Remove(entry)
+	}
+	b.grantWaiters()
+	return false
 }
 
 func (b *ingestByteAdmission) release(charge uint64) {
 	b.mu.Lock()
 	b.used -= charge
-	if b.released != nil {
-		close(b.released)
-		b.released = nil
-	}
+	b.grantWaiters()
 	b.mu.Unlock()
+}
+
+// Transfer the reservation before waking its new owner. A fast refill
+// cannot repeatedly steal released bytes from other admitted requests.
+func (b *ingestByteAdmission) grantWaiters() {
+	for entry := b.waiters.Front(); entry != nil; entry = b.waiters.Front() {
+		w := entry.Value.(*ingestByteWaiter)
+		if w.charge > b.limit-b.used {
+			return
+		}
+		b.waiters.Remove(entry)
+		b.used += w.charge
+		w.granted = true
+		close(w.ready)
+	}
 }
 
 func standaloneIngestCharge(limit int, pooled bool) uint64 {

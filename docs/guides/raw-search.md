@@ -59,6 +59,15 @@ history and the committed WAL, including after restart and under a fixed work
 budget. Selectivity depends on the actual data; even eight-byte fragments can
 be common, so pruning does not guarantee that a longer literal fits a budget.
 
+## Narrow an incident window
+
+Use the smallest useful `[start,end)` interval when investigating a known
+time. Retained searches can seek into raw pages and prune literal candidates,
+including for short windows, while committed WAL rows remain searchable. These
+optimizations do not change matching or ordering: exact checks use the original
+line, and equal timestamps retain append order. A fresh query can see writes
+or backfills acknowledged after an earlier query.
+
 ## Search across checkpoints and recent writes
 
 Bog validates checkpointed segments and builds in-memory filters for ranges

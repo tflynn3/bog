@@ -56,10 +56,14 @@ failures as incomplete searches, not evidence of absent records.
 
 ## Release stewardship
 
-When upgrading or sizing through v8.1.0, check the actual workload rather than
+When upgrading or sizing through v8.2.0, check the actual workload rather than
 assuming a fixed compression ratio or search latency. Packed checkpoints keep
 original lines available for raw search and recovery, while event sidecars are
 derived and may need rebuilding. Search and ingestion continue across retained
-history and committed writes subject to admission and work budgets. Follow the
+history and committed writes subject to admission and work budgets. For rare
+text or a short incident window, start with a selective literal and a narrow
+time range; v8.2.0 improves retained raw-page seeking and candidate pruning.
+Exact matching still checks original lines, and performance depends on the
+workload. Follow the
 [packed checkpoint guide](packed-checkpoints.md) for counters and the
 [storage guide](storage-operations.md) for disk headroom and recovery.

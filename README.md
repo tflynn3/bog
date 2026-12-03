@@ -2,12 +2,12 @@
 
 ## Overview
 
-Bog is a Linux log database with an HTTP API and embedded browser UI. This guide describes the behavior shipped through v8.1.0. It stores original log lines durably and makes newly acknowledged and retained history searchable. Standalone mode needs a trusted network or an authenticated access layer; [shared mode](docs/guides/shared-mode.md) adds accounts and project permissions.
+Bog is a Linux log database with an HTTP API and embedded browser UI. This guide describes the behavior shipped through v8.2.0. It stores original log lines durably and makes newly acknowledged and retained history searchable. Standalone mode needs a trusted network or an authenticated access layer; [shared mode](docs/guides/shared-mode.md) adds accounts and project permissions.
 
 ## Highlights
 
 - Ingest NDJSON or follow application files and the Linux journal. A successful ingest acknowledges a whole durable batch; a lost response leaves its outcome unknown.
-- Search raw literals, exact service and request IDs, inferred patterns and fields, or supported OCSF events across committed WAL and retained checkpoints.
+- Search raw literals, exact service and request IDs, inferred patterns and fields, or supported OCSF events across committed WAL and retained checkpoints. Narrow time windows and selective literals can reduce search work while writes continue.
 - Investigate entries and context on a timeline, including new and rising patterns across shared projects.
 - Preserve raw lines in packed checkpoints; optional event projections and indexes can be rebuilt from authoritative data. Retained searches cover archived history and the committed write-ahead log.
 - Operate with readiness and status endpoints, backups, export, and verification tools.
@@ -69,7 +69,7 @@ The [HTTP API guide](docs/guides/http-api.md) explains validation, pagination, e
 
 ## Browser UI
 
-Open `/` to search, tail, and investigate logs. The [incident timeline](docs/guides/incident-timeline.md) shows matches with context and supports investigation across authorized projects. Shared installations require authentication and appropriate project grants.
+Open `/` to search original lines and projected events, tail new writes, and investigate logs. The [incident timeline](docs/guides/incident-timeline.md) shows matches with context and supports investigation across authorized projects. Shared installations require authentication and appropriate project grants.
 
 ## Storage & Recovery
 

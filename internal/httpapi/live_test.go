@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -422,4 +423,156 @@ func TestLiveHandlerStalledWrite(t *testing.T) {
 		t.Fatalf("drain stalled stream: %v", err)
 	}
 	waitForAdmission(t, source.closed, "stalled write to close live subscription")
+}
+
+func TestLiveHandlerContinuesWhileSocketMakesProgress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	source := &testLiveSource{make(chan store.Row, 1), make(chan struct{})}
+	server := httptest.NewUnstartedServer(NewLiveHandler(ctx, func() (LiveSubscription, error) { return source, nil }))
+	sendBuffer := make(chan error, 1)
+	server.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+		sendBuffer <- conn.(*net.TCPConn).SetWriteBuffer(4096)
+		return ctx
+	}
+	server.Start()
+	defer server.Close()
+
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case err := <-sendBuffer:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := conn.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+		t.Fatal(err)
+	}
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "GET /tail HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		if err := resp.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	reader := bufio.NewReader(resp.Body)
+	for _, want := range []string{"event: ready\n", "\n"} {
+		if line, err := reader.ReadString('\n'); err != nil || line != want {
+			t.Fatalf("ready: got %q, want %q (%v)", line, want, err)
+		}
+	}
+
+	// The small socket buffers force the server to wait for the reader.
+	// This frame takes longer than a write deadline to drain in full.
+	stamp := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	row := store.Row{TS: stamp, Line: strings.Repeat("x", 448<<10)}
+	source.rows <- row
+	wire := make([]byte, len(`data: {"ts":"2026-01-02T00:00:00Z","line":""}`)+len(row.Line)+2)
+	for chunk := range slices.Chunk(wire, 32<<10) {
+		time.Sleep(110 * time.Millisecond)
+		if _, err := io.ReadFull(reader, chunk); err != nil {
+			t.Fatalf("stream ended while the reader was making progress: %v", err)
+		}
+	}
+	data, ok := strings.CutPrefix(string(wire), "data: ")
+	var got store.Row
+	if err := json.Unmarshal([]byte(data), &got); err != nil || !ok || got != row || !strings.HasSuffix(data, "\n\n") {
+		t.Fatalf("inexact SSE frame: got %d line bytes, want %d (%v)", len(got.Line), len(row.Line), err)
+	}
+	cancel()
+	waitForAdmission(t, source.closed, "progressing stream to release its subscription")
+}
+
+type liveWriteProbe struct {
+	*httptest.ResponseRecorder
+	afterFlush                      func()
+	writeErr, flushErr, deadlineErr error
+	shortWrite                      bool
+	deadlines, writes, flushes      int
+}
+
+func (p *liveWriteProbe) SetWriteDeadline(time.Time) error {
+	p.deadlines++
+	if p.deadlines == 2 {
+		return p.deadlineErr
+	}
+	return nil
+}
+
+func (p *liveWriteProbe) Write(b []byte) (int, error) {
+	p.writes++
+	if p.writes == 2 {
+		if p.writeErr != nil {
+			return 0, p.writeErr
+		}
+		if p.shortWrite {
+			return len(b) - 1, nil
+		}
+	}
+	return len(b), nil
+}
+
+func (p *liveWriteProbe) FlushError() error {
+	p.flushes++
+	if p.flushes == 2 {
+		return p.flushErr
+	}
+	if p.afterFlush != nil {
+		p.afterFlush()
+	}
+	return nil
+}
+
+func TestLiveWriteBatchStopsAtLastFlushedChunk(t *testing.T) {
+	failed := errors.New("test transport failed")
+	wire := make([]byte, 2*liveWriteBytes+1)
+	for _, tc := range []struct {
+		name                       string
+		probe                      liveWriteProbe
+		wantErr                    error
+		flushed, deadlines, writes int
+	}{
+		{name: "complete", flushed: len(wire), deadlines: 3, writes: 3},
+		{name: "deadline", probe: liveWriteProbe{deadlineErr: failed}, wantErr: failed, flushed: liveWriteBytes, deadlines: 2, writes: 1},
+		{name: "write", probe: liveWriteProbe{writeErr: failed}, wantErr: failed, flushed: liveWriteBytes, deadlines: 2, writes: 2},
+		{name: "short write", probe: liveWriteProbe{shortWrite: true}, wantErr: io.ErrShortWrite, flushed: liveWriteBytes, deadlines: 2, writes: 2},
+		{name: "flush", probe: liveWriteProbe{flushErr: failed}, wantErr: failed, flushed: liveWriteBytes, deadlines: 2, writes: 2},
+		{name: "cancel", wantErr: context.Canceled, flushed: liveWriteBytes, deadlines: 1, writes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			probe := tc.probe
+			probe.ResponseRecorder = httptest.NewRecorder()
+			if tc.wantErr == context.Canceled {
+				probe.afterFlush = cancel
+			}
+			flushed, err := writeLiveBatch(ctx, &probe, http.NewResponseController(&probe), wire)
+			if !errors.Is(err, tc.wantErr) || flushed != tc.flushed || probe.deadlines != tc.deadlines || probe.writes != tc.writes {
+				t.Fatalf("flushed=%d deadlines=%d writes=%d error=%v, want %d %d %d %v",
+					flushed, probe.deadlines, probe.writes, err, tc.flushed, tc.deadlines, tc.writes, tc.wantErr)
+			}
+		})
+	}
 }

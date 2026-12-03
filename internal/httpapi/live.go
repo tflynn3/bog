@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"io"
 	"net/http"
 	"runtime/trace"
+	"slices"
 	"strconv"
 	"time"
 
@@ -24,8 +26,11 @@ type LiveSubscription interface {
 
 const (
 	liveBatchRows = 4096
-	// A typical full drain fits in one write and flush even with SSE framing.
+	// A typical full drain fits into one buffer even with SSE framing.
 	liveBufferBytes = 512 << 10
+	// Renew the socket deadline after each flushed piece of a delivery.
+	// One prepared delivery can take several writes on a small TCP window.
+	liveWriteBytes = 64 << 10
 	// A quoted JSON string can expand to six bytes per input byte. The
 	// envelope includes an RFC3339 timestamp with nanoseconds and offset.
 	liveRecordOverhead = len(`data: {"ts":"","line":""}`) + len(time.RFC3339Nano) + 2
@@ -91,6 +96,7 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 
 type liveDelivery struct {
 	wire, buffer []byte
+	rows         int
 	err          error
 }
 
@@ -107,6 +113,7 @@ func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseContr
 		for range prepared {
 		}
 	}()
+	var flushedRows int
 	for batch := range prepared {
 		if ctx.Err() != nil {
 			return
@@ -114,7 +121,16 @@ func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseContr
 		if batch.err != nil {
 			panic(http.ErrAbortHandler)
 		}
-		writeLiveBatch(ctx, w, stream, batch.wire)
+		flushed, err := writeLiveBatch(ctx, w, stream, batch.wire)
+		if err != nil {
+			if trace.IsEnabled() {
+				rows := flushedRows + bytes.Count(batch.wire[:flushed], []byte("\n\n"))
+				trace.Logf(ctx, "tail.transport-stop", "flushed-rows=%d delivery-bytes=%d/%d error=%v",
+					rows, flushed, len(batch.wire), err)
+			}
+			panic(http.ErrAbortHandler)
+		}
+		flushedRows += batch.rows
 		clearLiveWriteDeadline(stream)
 		available <- batch.buffer
 	}
@@ -153,7 +169,7 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 		select {
 		case <-ctx.Done():
 			return
-		case prepared <- liveDelivery{wire: wire, buffer: buffer, err: err}:
+		case prepared <- liveDelivery{wire: wire, buffer: buffer, rows: n, err: err}:
 		}
 		if err != nil {
 			return
@@ -290,16 +306,35 @@ func writeLiveString(w io.Writer, text string) {
 	}
 }
 
-func writeLiveBatch(ctx context.Context, w io.Writer, stream *http.ResponseController, wire []byte) {
-	setLiveWriteDeadline(stream, time.Now().Add(liveWriteTimeout))
-	write := trace.StartRegion(ctx, "tail.write")
-	n, err := w.Write(wire)
-	write.End()
-	if err != nil || n != len(wire) {
-		panic(http.ErrAbortHandler)
+// The timeout applies to progress on the socket. The SSE message boundaries
+// come from the encoded stream and can span several writes.
+func writeLiveBatch(ctx context.Context, w io.Writer, stream *http.ResponseController, wire []byte) (int, error) {
+	flushed := 0
+	for chunk := range slices.Chunk(wire, liveWriteBytes) {
+		if err := ctx.Err(); err != nil {
+			return flushed, err
+		}
+		if err := stream.SetWriteDeadline(time.Now().Add(liveWriteTimeout)); err != nil {
+			return flushed, err
+		}
+		write := trace.StartRegion(ctx, "tail.write")
+		n, err := w.Write(chunk)
+		write.End()
+		if err != nil {
+			return flushed, err
+		}
+		if n != len(chunk) {
+			return flushed, io.ErrShortWrite
+		}
+		flush := trace.StartRegion(ctx, "tail.flush")
+		err = stream.Flush()
+		flush.End()
+		if err != nil {
+			return flushed, err
+		}
+		flushed += n
 	}
-	defer trace.StartRegion(ctx, "tail.flush").End()
-	flushLive(stream)
+	return flushed, nil
 }
 
 func flushLive(stream *http.ResponseController) {

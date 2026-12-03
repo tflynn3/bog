@@ -3,6 +3,7 @@ package history
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 	"testing"
@@ -153,6 +154,127 @@ func TestRawSearchPagesDiscardIncompleteCoverage(t *testing.T) {
 				t.Fatal("incomplete pages installed")
 			}
 		})
+	}
+}
+
+func TestRawSearchPagesDeclineUnsuitableScans(t *testing.T) {
+	first, rows := rawPageFixture(t)
+	first.lo, first.hi = rows[0].Row.TS, rows[len(rows)-1].Row.TS
+	next := *first
+	for _, tc := range []struct {
+		name     string
+		segments []segment
+		literal  string
+	}{
+		{"uncovered segment", []segment{*first, {lo: first.hi.Add(time.Nanosecond), hi: first.hi.Add(time.Millisecond)}}, rawPageTestLiteral},
+		{"tied segments", []segment{*first, next}, rawPageTestLiteral},
+		{"short literal", []segment{*first}, "café"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := generation{segments: tc.segments, info: Generation{ArchiveCount: uint64(len(tc.segments))}}
+			used, err := g.tryRawPages(t.Context(), Position{Time: epoch}, false, epoch.Add(time.Second), tc.literal, nil,
+				func(checkpoint.BlockRow) error {
+					t.Fatal("incomplete page plan visited a row before falling back")
+					return nil
+				})
+			if err != nil || used {
+				t.Fatalf("fast path used = %t, error = %v, want fallback", used, err)
+			}
+		})
+	}
+}
+
+func TestRawSearchPageSeekWideTimestamps(t *testing.T) {
+	for _, year := range []int{1, 2026, 9998} {
+		t.Run(fmt.Sprint(year), func(t *testing.T) {
+			t.Parallel()
+			at := time.Date(year, 1, 1, 0, 0, 0, 999999999, time.UTC)
+			tie := at.Add(time.Nanosecond)
+			later := tie.Add(time.Nanosecond)
+			rows := []checkpoint.BlockRow{
+				row(at, 9, ""),
+				row(tie, 0, " exact café "),
+				row(tie, 3, " exact café "),
+				row(tie, 4, ""),
+				row(later, 1, "exclusive"),
+			}
+			builder := rawPageBuilder{left: 16 << 10}
+			defer func() {
+				if builder.encoder != nil {
+					requireRawPageOK(t, builder.encoder.Close())
+				}
+			}()
+			for _, row := range rows {
+				requireRawPageOK(t, builder.add(0, Position{row.Row.TS, row.Ordinal}, []byte(row.Row.Line)))
+			}
+			requireRawPageOK(t, builder.flush())
+			scratch := new(rawPageScratch)
+			defer func() {
+				if scratch.decoder != nil {
+					scratch.decoder.Close()
+				}
+			}()
+			var held []checkpoint.BlockRow
+			scan := func(lower Position, strict bool, end time.Time) []checkpoint.BlockRow {
+				t.Helper()
+				var got []checkpoint.BlockRow
+				requireRawPageOK(t, scanRawPages(t.Context(), &segment{}, builder.pages, scratch, lower, strict,
+					end, nil, searchProbes{}, 0, nil, func(row checkpoint.BlockRow) error {
+						got = append(got, row)
+						return nil
+					}))
+				return got
+			}
+			for _, tc := range []struct {
+				lower  Position
+				strict bool
+				end    time.Time
+				want   []checkpoint.BlockRow
+			}{
+				{Position{at, 0}, false, later, rows[:4]},
+				{Position{tie, 0}, false, later, rows[1:4]},
+				{Position{tie, 0}, true, later, rows[2:4]},
+				{Position{tie, 2}, true, later, rows[2:4]},
+				{Position{tie, 4}, true, later, nil},
+			} {
+				got := scan(tc.lower, tc.strict, tc.end)
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("seek from %+v, strict=%t: got %v, want %v", tc.lower, tc.strict, got, tc.want)
+				}
+				if tc.lower.Time == at {
+					held = got
+				}
+			}
+			if !slices.Equal(held, rows[:4]) {
+				t.Fatalf("decoder reuse changed visited rows: %v", held)
+			}
+		})
+	}
+}
+
+func TestRawSearchPageSeekChargesOnlySelectedRows(t *testing.T) {
+	seg, rows := rawPageFixture(t)
+	pages := seg.search[0].pages
+	p := &pages[len(pages)-1]
+	want := rows[len(rows)-1]
+	// This budget pays for page decoding, one binary seek, and one row.
+	// It cannot walk the page's other records.
+	budget := uint64(1 + (len(p.data)+p.size+15)/16 + bits.Len(uint(len(p.grams))) + 1 + len(want.Row.Line))
+	scratch := new(rawPageScratch)
+	defer func() {
+		if scratch.decoder != nil {
+			scratch.decoder.Close()
+		}
+	}()
+	var got []checkpoint.BlockRow
+	requireRawPageOK(t, scanRawPages(t.Context(), seg, pages[len(pages)-1:], scratch,
+		Position{want.Row.TS, want.Ordinal - 1}, true, want.Row.TS.Add(time.Nanosecond), nil, searchProbes{}, 0,
+		store.NewQueryWork(t.Context(), budget), func(row checkpoint.BlockRow) error {
+			got = append(got, row)
+			return nil
+		}))
+	if !slices.Equal(got, []checkpoint.BlockRow{want}) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
 

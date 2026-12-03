@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math/bits"
+	"runtime/trace"
 	"sort"
 	"time"
 
@@ -38,12 +39,14 @@ type rawPage struct {
 // These pages are derived in memory and belong to the immutable search ranges.
 type rawPageBuilder struct {
 	pages   []rawPage
-	rows    [rawPageRows]checkpoint.BlockRow
+	records [rawPageRows * rawPageRecordBytes]byte
 	grams   [rawPageRows]uint64
-	n, size int
+	lo, hi  time.Time
+	n       int
 	rangeID int
 	left    int
 	encoder *zstd.Encoder
+	plain   []byte
 	encoded []byte
 }
 
@@ -51,21 +54,27 @@ func (b *rawPageBuilder) add(rangeID int, key Position, line []byte) error {
 	if b.left == 0 {
 		return nil
 	}
-	// The raw encoder adds 24 bytes per row and a bounded envelope.
-	rowBytes := len(line) + 24
-	if rowBytes > rawPageBytes-64 {
+	rowBytes := len(line) + rawPageRecordBytes
+	if rowBytes > rawPageBytes {
 		b.pages, b.left = nil, 0
 		return nil
 	}
-	if b.n != 0 && (b.n == rawPageRows || b.size+rowBytes > rawPageBytes-64 || rangeID != b.rangeID) {
+	if b.n != 0 && (b.n == rawPageRows || len(b.plain)+b.n*rawPageRecordBytes+rowBytes > rawPageBytes || rangeID != b.rangeID) {
 		if err := b.flush(); err != nil || b.left == 0 {
 			return err
 		}
 	}
-	b.rows[b.n] = checkpoint.BlockRow{Row: store.Row{TS: key.Time, Line: string(line)}, Ordinal: key.Ordinal}
+	if b.n == 0 {
+		b.lo = key.Time
+		if b.plain == nil {
+			b.plain = make([]byte, 0, rawPageBytes)
+		}
+	}
+	b.hi = key.Time
+	b.plain = append(b.plain, line...)
+	putRawPageRecord(b.records[b.n*rawPageRecordBytes:], key, len(b.plain))
 	b.grams[b.n] = rawRowGrams(line)
 	b.n++
-	b.size += rowBytes
 	b.rangeID = rangeID
 	return nil
 }
@@ -96,17 +105,14 @@ func (b *rawPageBuilder) flush() error {
 	if b.left == 0 || b.n == 0 {
 		return nil
 	}
-	rows := b.rows[:b.n]
-	raw, err := checkpoint.EncodeBlock(rows)
-	if err != nil {
-		return err
-	}
+	raw := append(b.plain, b.records[:b.n*rawPageRecordBytes]...)
 	if b.encoder == nil {
-		b.encoder, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(rawPageBytes),
+		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(rawPageBytes),
 			zstd.WithLowerEncoderMem(true), zstd.WithEncoderCRC(false), zstd.WithEncoderLevel(zstd.SpeedFastest))
 		if err != nil {
 			return err
 		}
+		b.encoder = encoder
 	}
 	b.encoded = b.encoder.EncodeAll(raw, b.encoded[:0])
 	data := raw
@@ -120,11 +126,11 @@ func (b *rawPageBuilder) flush() error {
 		b.pages, b.left = nil, 0
 		return nil
 	}
-	b.pages = append(b.pages, rawPage{lo: rows[0].Row.TS, hi: rows[b.n-1].Row.TS,
+	b.pages = append(b.pages, rawPage{lo: b.lo, hi: b.hi,
 		size: len(raw), rangeID: b.rangeID, data: bytes.Clone(data), grams: append([]uint64(nil), b.grams[:b.n]...)})
 	b.left -= cost
-	clear(rows)
-	b.n, b.size = 0, 0
+	b.plain = b.plain[:0]
+	b.n = 0
 	return nil
 }
 
@@ -199,7 +205,12 @@ func rawPagesInRange(pages []rawPage, start, end time.Time, work *store.QueryWor
 func (g *generation) tryRawPages(ctx context.Context, lower Position, strict bool, end time.Time,
 	literal string, work *store.QueryWork, visit func(checkpoint.BlockRow) error,
 ) (bool, error) {
-	if g.info.ArchiveCount == 0 || literal != "" && len(literal) < rawIndexWindow {
+	if g.info.ArchiveCount == 0 {
+		trace.Log(ctx, "query.raw-page", "no archive")
+		return false, nil
+	}
+	if literal != "" && len(literal) < rawIndexWindow {
+		trace.Log(ctx, "query.raw-page", "short literal")
 		return false, nil
 	}
 	type source struct {
@@ -219,8 +230,12 @@ func (g *generation) tryRawPages(ctx context.Context, lower Position, strict boo
 		if s.hi.Before(lower.Time) || !s.lo.Before(end) {
 			continue
 		}
-		if n == len(sources) || len(s.search) == 0 || len(s.search[0].pages) == 0 ||
-			n > 0 && !sources[n-1].seg.hi.Before(s.lo) {
+		if n == len(sources) || len(s.search) == 0 || len(s.search[0].pages) == 0 {
+			trace.Log(ctx, "query.raw-page", "incomplete coverage")
+			return false, nil
+		}
+		if n > 0 && !sources[n-1].seg.hi.Before(s.lo) {
+			trace.Log(ctx, "query.raw-page", "overlapping segments")
 			return false, nil
 		}
 		pages, err := rawPagesInRange(s.search[0].pages, lower.Time, end, work)
@@ -229,14 +244,17 @@ func (g *generation) tryRawPages(ctx context.Context, lower Position, strict boo
 		}
 		pageCount += len(pages)
 		if literal == "" && pageCount > rawWindowPages {
+			trace.Log(ctx, "query.raw-page", "wide window")
 			return false, nil
 		}
 		sources[n] = source{s, pages}
 		n++
 	}
 	if n == 0 {
+		trace.Log(ctx, "query.raw-page", "outside archive")
 		return true, ctx.Err()
 	}
+	trace.Log(ctx, "query.raw-page", "covered")
 	var scratch *rawPageScratch
 	select {
 	case scratch = <-rawPageDecoders:
@@ -280,6 +298,10 @@ func scanRawPages(ctx context.Context, seg *segment, pages []rawPage, scratch *r
 	needle []byte, probes searchProbes, signature uint64, work *store.QueryWork, visit func(checkpoint.BlockRow) error,
 ) error {
 	rangeID := -1
+	var decoded, visited, candidates int
+	if trace.IsEnabled() {
+		defer func() { trace.Logf(ctx, "query.raw-scan", "%d %d %d", decoded, visited, candidates) }()
+	}
 	for i := 0; i < len(pages); {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -300,7 +322,7 @@ func scanRawPages(ctx context.Context, seg *segment, pages []rawPage, scratch *r
 			}
 		}
 		i++
-		mask := ^uint64(0)
+		mask := rawPageRowMask(len(p.grams))
 		if len(needle) != 0 {
 			if err := work.Charge(uint64(len(p.grams))); err != nil {
 				return err
@@ -315,35 +337,41 @@ func scanRawPages(ctx context.Context, seg *segment, pages []rawPage, scratch *r
 				continue
 			}
 		}
-		if err := work.Charge(uint64((len(p.data)+p.size+15)/16), uint64(len(p.grams))); err != nil {
+		if err := work.Charge(uint64((len(p.data) + p.size + 15) / 16)); err != nil {
 			return err
 		}
 		data, err := scratch.decode(p)
 		if err != nil {
 			return segmentError(seg.name, err)
 		}
-		block, err := checkpoint.OpenBlock(data)
-		if err != nil {
-			return segmentError(seg.name, err)
-		}
-		j := uint(0)
-		err = block.Walk(ctx, data, nil, func(_ checkpoint.BlockPosition, record checkpoint.BlockRecord, line []byte) error {
-			matched := mask&(uint64(1)<<j) != 0
-			j++
-			key := Position{Time: record.Time, Ordinal: record.Ordinal}
-			if !matched || key.less(lower) || strict && key.Ordinal == lower.Ordinal && key.Time.Equal(lower.Time) || !key.Time.Before(end) {
-				return nil
-			}
-			if err := work.Charge(uint64(len(line))); err != nil {
-				return err
-			}
-			if bytes.Contains(line, needle) {
-				return visit(checkpoint.BlockRow{Row: store.Row{TS: key.Time, Line: string(line)}, Ordinal: key.Ordinal})
-			}
-			return nil
-		})
+		decoded++
+		records := rawPageRecords(data[len(data)-len(p.grams)*rawPageRecordBytes:])
+		lo, hi, err := records.bounds(p, lower, strict, end, work)
 		if err != nil {
 			return err
+		}
+		mask &= rawPageRowMask(hi) &^ rawPageRowMask(lo)
+		for mask != 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			j := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			line := records.line(data, j)
+			if err := work.Charge(1, uint64(len(line))); err != nil {
+				return err
+			}
+			visited++
+			if len(needle) != 0 {
+				candidates++
+				if !bytes.Contains(line, needle) {
+					continue
+				}
+			}
+			key := records.key(j)
+			if err := visit(checkpoint.BlockRow{Row: store.Row{TS: key.Time, Line: string(line)}, Ordinal: key.Ordinal}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

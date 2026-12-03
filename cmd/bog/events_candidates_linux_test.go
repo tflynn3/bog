@@ -207,9 +207,14 @@ func TestLimitedEventMatchesReuseValidatedValues(t *testing.T) {
 		{"short retained projection", 4, true, "stat /café", 1, 1},
 		{"oversized WAL row", 4, false, strings.Repeat("x", 300), 2, 0},
 		{"oversized retained projection", 4, true, strings.Repeat("x", 300), 1, 2},
-		{"bulk limit", 500, true, "id", 1, 2},
+		{"bulk WAL row", 500, false, "id", 1, 0},
+		{"bulk retained projection", 500, true, "id", 1, 1},
+		{"bulk retained at text bound", 500, true, strings.Repeat("x", eventMatchTextBytes-len("2001:db8::7")), 1, 1},
+		{"bulk retained past text bound", 500, true, strings.Repeat("x", eventMatchTextBytes-len("2001:db8::7")+1), 1, 2},
+		{"bulk oversized WAL row", 500, false, strings.Repeat("x", 300), 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			row := store.Row{TS: eventEpoch, Line: fmt.Sprintf("type=USER_CMD cmd=%q addr=2001:0DB8::7 res=success", tc.command)}
 			filter := ingest.OCSFFilter{
 				EventFilter: ingest.EventFilter{ClassUID: ingest.ProcessActivity, Status: ingest.Success},
@@ -242,13 +247,13 @@ func TestLimitedEventMatchesReuseValidatedValues(t *testing.T) {
 			work := store.NewQueryWork(ctx, 1<<20)
 			cursor, err := run.Candidates(ctx, key, req.Start, req.End, work)
 			requireCheckpointOK(t, err)
-			var matches eventMatches
+			matches := eventMatches{items: make(eventMatchHeap, 0, req.Limit)}
 			requireCheckpointOK(t, matches.collect(ctx, req, work, cursor, &retainedView{}))
-			if len(matches) != 1 {
-				t.Fatalf("collect kept %d matches", len(matches))
+			if len(matches.items) != 1 {
+				t.Fatalf("collect kept %d matches", len(matches.items))
 			}
 			delivered := 0
-			requireCheckpointOK(t, matches.deliver(ctx, filter, work, func(match httpapi.EventRow) error {
+			requireCheckpointOK(t, matches.items.deliver(ctx, filter, work, func(match httpapi.EventRow) error {
 				delivered++
 				if match.Raw != row || !filter.Matches(match.Event) {
 					return fmt.Errorf("unexpected match %+v", match)
@@ -259,6 +264,58 @@ func TestLimitedEventMatchesReuseValidatedValues(t *testing.T) {
 				t.Fatalf("delivered %d matches with %d loads and %d projections, want 1 match, %d loads and %d projections",
 					delivered, loads, projects, tc.loads, tc.projects)
 			}
+		})
+	}
+}
+
+func TestBulkEventCandidatesMergePackedAndWAL(t *testing.T) {
+	s, h := eventServer(t, t.TempDir(), 8<<20)
+	row := func(ms, id int, command string) store.Row {
+		return store.Row{
+			TS: eventEpoch.Add(time.Duration(ms) * time.Millisecond),
+			Line: fmt.Sprintf("type=USER_CMD msg=audit(9.1:%d): auid=42 cmd=%q addr=2001:0DB8::7 res=success",
+				id, command),
+		}
+	}
+	post := func(rows []store.Row) {
+		t.Helper()
+		if w := eventRequest(t, h, http.MethodPost, "/ingest", rows...); w.Code != http.StatusNoContent {
+			t.Fatalf("ingest = %d %q", w.Code, w.Body)
+		}
+	}
+	longCommand := strings.Repeat("é", 160)
+	seed := make([]store.Row, 1400)
+	for i := range seed {
+		ms := i
+		if i > 491 {
+			ms += 508
+		}
+		seed[i] = row(ms, i, "id")
+	}
+	seed[400] = row(400, 400, longCommand)
+	post(seed)
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(seed))}))
+	if s.current.PackedRows == 0 {
+		t.Fatal("expected a packed checkpoint")
+	}
+
+	duplicate := row(100, 1400, "stat /café")
+	live := []store.Row{duplicate, duplicate, row(100, 1402, longCommand)}
+	for i := range 520 {
+		live = append(live, row(700, 1403+i, "id"))
+	}
+	post(live)
+
+	// The WAL fills the heap first. Earlier retained rows replace its
+	// latest entries, including around equal timestamps and oversized values.
+	want := append(slices.Clone(seed[1:492]), live...)
+	slices.SortStableFunc(want, func(a, b store.Row) int { return a.TS.Compare(b.TS) })
+	const query = "/events?start=2026-01-02T00:00:00.001Z&end=2026-01-02T00:00:01Z" +
+		"&class_uid=1007&actor.user.uid=42&status_id=1&limit=500"
+	for i := range 2 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			requireEvents(t, eventRequest(t, h, http.MethodGet, query), want[:500]...)
 		})
 	}
 }

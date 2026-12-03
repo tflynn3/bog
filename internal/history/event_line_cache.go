@@ -14,6 +14,7 @@ type eventLineReader struct {
 	block    checkpoint.BlockReader
 	cursor   checkpoint.BlockCursor
 	scratch  *checkpoint.BlockScratch
+	line     [256]byte
 	digest   [sha256.Size]byte
 	reusable bool
 }
@@ -64,7 +65,7 @@ func (r *eventLineReader) load(s eventSegmentSource, p ingest.Posting, work *sto
 		r.block, r.digest = s.seg.block, s.seg.digest
 		r.cursor = r.block.Cursor(&r.source, r.block.PositionAt(p.Offset, p.Aux))
 	}
-	row, err = readEventLine(s.seg.name, &r.cursor, p, work, r.scratch)
+	row, err = readEventLine(s.seg.name, &r.cursor, p, work, r.scratch, r.line[:])
 	r.reusable = err == nil && s.seg.block.Info.DictionaryRows != 0
 	return row, err
 }

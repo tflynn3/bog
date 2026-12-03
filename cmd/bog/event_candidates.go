@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"runtime/trace"
 	"slices"
+	"strings"
 
 	"bog/internal/history"
 	"bog/internal/httpapi"
@@ -38,13 +39,13 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		return c.view.eventCursors(ctx, req, work, scratch, visit)
 	}
 	if req.Limit > 0 {
-		matches := make(eventMatches, 0, req.Limit)
+		matches := eventMatches{items: make(eventMatchHeap, 0, req.Limit)}
 		if err := scanRuns(func(cursor ingest.EventCursor, view *retainedView) error {
 			return matches.collect(ctx, req, work, cursor, view)
 		}); err != nil {
 			return err
 		}
-		return matches.deliver(ctx, req.Filter, work, visit)
+		return matches.items.deliver(ctx, req.Filter, work, visit)
 	}
 
 	var runs eventHeap
@@ -97,15 +98,15 @@ func (v *retainedView) eventCursors(ctx context.Context, req httpapi.EventReques
 	return v.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
 }
 
-// An event match keeps its position and source within the capture. Small
-// limits can also retain decoded values within the per-match reservation.
+// An event match keeps its position and source within the capture. It can
+// also retain short decoded values within the per-match reservation.
 type eventMatch struct {
 	posting   ingest.Posting
 	offset    uint64
 	load      func(ingest.Posting, *store.QueryWork) (store.Row, error)
 	project   func(ingest.Posting, *store.QueryWork) (ingest.OCSFEvent, error)
 	projector *ingest.EventProjector
-	values    *httpapi.EventRow
+	values    httpapi.EventRow
 }
 
 func compareEventMatches(a, b eventMatch) int {
@@ -118,16 +119,18 @@ func compareEventPositions(a ingest.Posting, aOffset uint64, b ingest.Posting, b
 	return ingest.ComparePostings(a, b)
 }
 
-// The root is the latest selected match. Every posting run is chronological
-// for its chosen key, so nothing after a posting that loses to the root can
-// enter the result. This holds for overlapping runs and backdated appends.
-type eventMatches []eventMatch
+type eventMatches struct {
+	items     eventMatchHeap
+	heapReady bool
+}
 
-func (h eventMatches) Len() int           { return len(h) }
-func (h eventMatches) Less(i, j int) bool { return compareEventMatches(h[i], h[j]) > 0 }
-func (h eventMatches) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *eventMatches) Push(v any)        { *h = append(*h, v.(eventMatch)) }
-func (h *eventMatches) Pop() any {
+type eventMatchHeap []eventMatch
+
+func (h eventMatchHeap) Len() int           { return len(h) }
+func (h eventMatchHeap) Less(i, j int) bool { return compareEventMatches(h[i], h[j]) > 0 }
+func (h eventMatchHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *eventMatchHeap) Push(v any)        { *h = append(*h, v.(eventMatch)) }
+func (h *eventMatchHeap) Pop() any {
 	last := len(*h) - 1
 	v := (*h)[last]
 	(*h)[last] = eventMatch{}
@@ -144,8 +147,20 @@ func (h *eventMatches) collect(ctx context.Context, req httpapi.EventRequest, wo
 		if err := work.Charge(1); err != nil {
 			return err
 		}
-		if len(*h) == req.Limit && compareEventPositions(p, view.offset, (*h)[0].posting, (*h)[0].offset) >= 0 {
-			return nil
+		full := len(h.items) == req.Limit
+		if full {
+			// Build the heap only if another candidate can compete for
+			// a slot. Previous insertion charges cover this linear build.
+			// Once a posting loses to the latest selected row, the rest
+			// of this ordered run cannot enter the result.
+			if !h.heapReady {
+				heap.Init(&h.items)
+				h.heapReady = true
+			}
+			root := &h.items[0]
+			if compareEventPositions(p, view.offset, root.posting, root.offset) >= 0 {
+				return nil
+			}
 		}
 		match := eventMatch{posting: p, offset: view.offset, load: cursor.Run.Load, project: cursor.Run.Project, projector: view.projector}
 		row, event, projected, err := match.value(ctx, work)
@@ -155,29 +170,35 @@ func (h *eventMatches) collect(ctx context.Context, req httpapi.EventRequest, wo
 		if !projected || !req.Filter.Matches(event) {
 			continue
 		}
-		if err := work.Charge(2 * uint64(bits.Len(uint(len(*h)+1)))); err != nil {
+		if err := work.Charge(2 * uint64(bits.Len(uint(len(h.items)+1)))); err != nil {
 			return err
 		}
-		match.keepValues(req.Limit, row, event)
-		if len(*h) < req.Limit {
-			heap.Push(h, match)
+		slot := len(h.items)
+		if full {
+			slot = 0
+			h.items[slot] = match
 		} else {
-			(*h)[0] = match
-			heap.Fix(h, 0)
+			h.items = append(h.items, match)
+		}
+		if err := h.items[slot].keepValues(row, event, work); err != nil {
+			return err
+		}
+		if full {
+			heap.Fix(&h.items, 0)
 		}
 	}
 }
 
-func (h eventMatches) deliver(ctx context.Context, filter ingest.OCSFFilter, work *store.QueryWork, visit func(httpapi.EventRow) error) error {
+func (h eventMatchHeap) deliver(ctx context.Context, filter ingest.OCSFFilter, work *store.QueryWork, visit func(httpapi.EventRow) error) error {
 	if err := work.Charge(uint64(len(h)) * (1 + 4*uint64(bits.Len(uint(len(h)))))); err != nil {
 		return err
 	}
 	slices.SortFunc(h, compareEventMatches)
-	for _, match := range h {
+	for i := range h {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		row, ok, err := match.row(ctx, filter, work)
+		row, ok, err := h[i].row(ctx, filter, work)
 		if err != nil {
 			return err
 		}
@@ -246,22 +267,37 @@ type eventCandidate struct {
 	projector *ingest.EventProjector
 }
 
-func (m *eventMatch) keepValues(limit int, row store.Row, event ingest.OCSFEvent) {
-	// The limited path reserves 768 bytes per match. Leave room for the
-	// heap entry, source closures, and decoded structs.
-	const maxText = 256
-	if limit > 16 || len(row.Line)+len(event.User)+len(event.SourceIP)+len(event.Method)+
-		len(event.Path)+len(event.ActorUID)+len(event.UserUID)+len(event.CommandLine) > maxText {
-		return
+func (m *eventMatch) keepValues(row store.Row, event ingest.OCSFEvent, work *store.QueryWork) error {
+	fields := [...]*string{&row.Line, &event.User, &event.SourceIP, &event.Method,
+		&event.Path, &event.ActorUID, &event.UserUID, &event.CommandLine}
+	var textBytes int
+	for _, field := range fields {
+		textBytes += len(*field)
 	}
-	// Retained projections own their decoded strings. WAL substrings can
-	// only refer to the raw line retained alongside the event.
-	m.values = &httpapi.EventRow{Raw: row, Event: event}
+	if textBytes > eventMatchTextBytes {
+		return nil
+	}
+	// Pack kept text into one allocation. This bounds backing even
+	// when fields are substrings of WAL decoder buffers or mappings.
+	if err := work.Charge(uint64(textBytes)); err != nil {
+		return err
+	}
+	var text strings.Builder
+	text.Grow(textBytes)
+	for _, field := range fields {
+		if *field != "" {
+			start := text.Len()
+			text.WriteString(*field)
+			*field = text.String()[start:]
+		}
+	}
+	m.values = httpapi.EventRow{Raw: row, Event: event}
+	return nil
 }
 
-func (m eventMatch) row(ctx context.Context, filter ingest.OCSFFilter, work *store.QueryWork) (httpapi.EventRow, bool, error) {
-	if m.values != nil {
-		value := *m.values
+func (m *eventMatch) row(ctx context.Context, filter ingest.OCSFFilter, work *store.QueryWork) (httpapi.EventRow, bool, error) {
+	if m.values.Event.ClassUID != 0 {
+		value := m.values
 		if m.project != nil {
 			row, err := m.rawLine(ctx, work)
 			value.Raw = row
@@ -279,7 +315,7 @@ func (m eventMatch) row(ctx context.Context, filter ingest.OCSFFilter, work *sto
 	return httpapi.EventRow{Raw: row, Event: event}, err == nil, err
 }
 
-func (m eventMatch) value(ctx context.Context, work *store.QueryWork) (store.Row, ingest.OCSFEvent, bool, error) {
+func (m *eventMatch) value(ctx context.Context, work *store.QueryWork) (store.Row, ingest.OCSFEvent, bool, error) {
 	if m.project != nil {
 		event, err := m.project(m.posting, work)
 		return store.Row{}, event, err == nil, err
@@ -292,7 +328,7 @@ func (m eventMatch) value(ctx context.Context, work *store.QueryWork) (store.Row
 	return row, event, ok, err
 }
 
-func (m eventMatch) rawLine(ctx context.Context, work *store.QueryWork) (store.Row, error) {
+func (m *eventMatch) rawLine(ctx context.Context, work *store.QueryWork) (store.Row, error) {
 	defer trace.StartRegion(ctx, "events raw line").End()
 	return m.load(m.posting, work)
 }

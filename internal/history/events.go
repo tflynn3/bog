@@ -437,18 +437,19 @@ func pruneIndexes(ctx context.Context, dir, source *os.File, events, archives bo
 }
 
 type eventSegmentSource struct {
-	seg    *segment
-	dir    *os.File
-	events segmentEvents
+	seg       *segment
+	dir       *os.File
+	indexDir  *os.File
+	indexStat os.FileInfo
 }
 
 func (s eventSegmentSource) ReadAt(b []byte, off int64) (n int, err error) {
-	f, stat, err := openRegular(s.events.dir, s.seg.name+eventIndexSuffix)
+	f, stat, err := openRegular(s.indexDir, s.seg.name+eventIndexSuffix)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	if !sameSegment(s.events.stat, stat) {
+	if !sameSegment(s.indexStat, stat) {
 		return 0, corrupt(s.seg.name, "event index changed after acquisition")
 	}
 	return f.ReadAt(b, off)
@@ -457,10 +458,10 @@ func (s eventSegmentSource) ReadAt(b []byte, off int64) (n int, err error) {
 func (s eventSegmentSource) load(p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
 	source := segmentSource{seg: s.seg, dir: s.dir}
 	cur := s.seg.block.Cursor(&source, s.seg.block.PositionAt(p.Offset, p.Aux))
-	return readEventLine(s.seg.name, &cur, p, work, scratch)
+	return readEventLine(s.seg.name, &cur, p, work, scratch, nil)
 }
 
-func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch) (store.Row, error) {
+func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting, work *store.QueryWork, scratch *checkpoint.BlockScratch, buffer []byte) (store.Row, error) {
 	if err := work.Charge(1); err != nil {
 		return store.Row{}, err
 	}
@@ -474,7 +475,10 @@ func readEventLine(segment string, cur *checkpoint.BlockCursor, p ingest.Posting
 	if err := work.Charge(uint64(row.LineBytes)); err != nil {
 		return store.Row{}, err
 	}
-	data := make([]byte, row.LineBytes)
+	if len(buffer) < row.LineBytes {
+		buffer = make([]byte, row.LineBytes)
+	}
+	data := buffer[:row.LineBytes]
 	if err := cur.ReadLine(data); err != nil {
 		return store.Row{}, err
 	}
@@ -585,7 +589,11 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 			continue
 		}
 		source := eventSegmentSource{seg: s, dir: g.dir}
-		run := ingest.EventRun{Reader: eventSegmentSource{seg: s, events: events}, Base: int64(eventHeaderSize), Count: events.count}
+		run := ingest.EventRun{
+			Reader: eventSegmentSource{seg: s, indexDir: events.dir, indexStat: events.stat},
+			Base:   int64(eventHeaderSize),
+			Count:  events.count,
+		}
 		run.Load = func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
 			return scratch.raw.loadExact(source, p, work)
 		}

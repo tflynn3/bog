@@ -31,18 +31,25 @@ func eventTailScratch(projector *ingest.EventProjector, frames, rowBytes, limit 
 	return n
 }
 
+const (
+	eventMatchBytes     = 768
+	eventMatchTextBytes = 256
+)
+
 func eventScanBytes(req httpapi.EventRequest, scratch uint64) uint64 {
 	// Includes one active run and the response encoder's chunk scratch.
 	// Encoded response records have their own independent admission.
 	n := (256 << 10) + scratch
 	if req.Limit > 0 {
-		// Allow for the locator and its pinned source closures. No raw
-		// lines, decoded projection strings or posting cursors are kept.
-		const matchBytes = 768
-		if uint64(req.Limit) > (math.MaxUint64-n)/matchBytes {
+		// The locator and inline EventRow use 256 bytes on 64-bit
+		// targets. The raw and projection closures fit in 128 bytes,
+		// leaving room for the short text allocation and heap rounding.
+		// Serial scratch covers the decoded candidate. Its short copy
+		// is made after clearing the displaced slot.
+		if uint64(req.Limit) > (math.MaxUint64-n)/eventMatchBytes {
 			return math.MaxUint64
 		}
-		n += uint64(req.Limit) * matchBytes
+		n += uint64(req.Limit) * eventMatchBytes
 	}
 	return n
 }

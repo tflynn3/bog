@@ -187,9 +187,6 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 		}
 	}
 	overlapping := acks.Load()
-	stopWriter()
-	writerGroup.Wait()
-	requireCheckpointOK(t, writerErr)
 	if overlapping == 0 {
 		t.Fatal("no durable write completed during exact searches")
 	}
@@ -203,6 +200,9 @@ func qualifyExactEventHTTP(t *testing.T, binary string) exactEventRun {
 		}
 		checkExactEventResponse(t, get(q, "bulk"), want, i*1000)
 	}
+	stopWriter()
+	writerGroup.Wait()
+	requireCheckpointOK(t, writerErr)
 	if err := child.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
 		t.Fatalf("shutdown: %v: %s", err, child.logs.String())
 	}

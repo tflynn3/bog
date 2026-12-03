@@ -929,3 +929,67 @@ func testCommittedWALCodeWork(t *testing.T, batch, commonWidth int, hit, miss st
 			tc.literal, candidates, view.tail.FrameCount(), used, commonWidth)
 	}
 }
+
+func TestRetainedArchiveShortWindowWithBackfill(t *testing.T) {
+	ctx := t.Context()
+	s := openRawLiteralTestStorage(t)
+	const literal = "café Worker retry"
+	const total, batch = 8192, 512
+	stamp := nineBytePruningTimestamp
+	windowStart, windowEnd := stamp(62), stamp(65)
+	duplicate := store.Row{TS: stamp(63), Line: " " + literal + " "}
+	outside := store.Row{TS: windowEnd, Line: literal + " exclusive"}
+	for first := 0; first < total; first += batch {
+		rows := make([]store.Row, batch)
+		for i := range rows {
+			id := first + i
+			rows[i] = store.Row{TS: stamp(id), Line: fmt.Sprintf("worker=%d status=idle peer=10.0.0.%d", id%32, id%255)}
+			switch id {
+			case 63, 64:
+				rows[i] = duplicate
+			case 65:
+				rows[i] = outside
+			}
+		}
+		requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, rows), rows))
+	}
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: total}))
+	if g := s.current; g.ArchiveCount == 0 || g.PackedRows != total {
+		t.Fatalf("expected a packed archive, got %+v", g)
+	}
+
+	query := func(req httpapi.PageRequest, more bool, want ...store.Row) httpapi.PageResult {
+		t.Helper()
+		req.ScanBytes = s.PageScanBytes(req)
+		got, err := s.Page(ctx, req, store.NewQueryWork(ctx, 64<<10))
+		requireCheckpointOK(t, err)
+		if got.More != more || len(got.Rows) != len(want) {
+			t.Fatalf("page = %+v, want %d rows, more=%t", got, len(want), more)
+		}
+		for i, row := range got.Rows {
+			if !row.Row.TS.Equal(want[i].TS) || row.Row.Line != want[i].Line {
+				t.Fatalf("row %d = %+v, want %+v", i, row.Row, want[i])
+			}
+		}
+		return got
+	}
+	filter := httpapi.PageFilter{Start: windowStart, End: windowEnd}
+	req := httpapi.PageRequest{Filter: filter, Limit: 10, LastPositionOnly: true}
+	neighbor := store.Row{TS: stamp(62), Line: "worker=30 status=idle peer=10.0.0.62"}
+	requireCheckpointOK(t, s.Release(query(req, false, neighbor, duplicate, duplicate).Capture))
+
+	backfill := store.Row{TS: duplicate.TS, Line: "acknowledged " + literal}
+	lowercase := store.Row{TS: duplicate.TS, Line: strings.ToLower(literal)}
+	req.Filter.Contains, req.Limit, req.Snapshot = literal, 1, true
+	first := query(req, true, duplicate)
+	requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, []store.Row{backfill, lowercase}), []store.Row{backfill, lowercase}))
+	resume := req
+	resume.Capture, resume.After = first.Capture, first.Rows[0].Position
+	query(resume, false, duplicate)
+	requireCheckpointOK(t, s.Release(first.Capture))
+
+	req.Limit, req.Snapshot = 10, false
+	requireCheckpointOK(t, s.Release(query(req, false, duplicate, duplicate, backfill).Capture))
+	req.Filter.Contains = "café Worker Retry"
+	requireCheckpointOK(t, s.Release(query(req, false).Capture))
+}

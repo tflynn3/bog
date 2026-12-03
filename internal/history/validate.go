@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -95,7 +96,7 @@ func (s *segment) openVerifiedBlock(dir *os.File, meta checkpoint.Segment, b []b
 	return nil
 }
 
-func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte, buildEvents bool, searchBudget int, rawIndex []byte) error {
+func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte, buildEvents bool, searchBudget int, rawIndex []byte) (err error) {
 	block := &s.block
 	count := block.Info.Rows
 	points := maxSeekPoints
@@ -107,6 +108,15 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	s.points = make([]seekPoint, 0, (count+step-1)/step)
 	s.first = b.nextOrdinal
 	search := newSearchRangeBuilder(block.Info, searchBudget)
+	var pages rawPageBuilder
+	if block.ArchivePacked() && search.target != 0 {
+		pages.left = rawPageBudgetFactor * searchBudget
+		defer func() {
+			if pages.encoder != nil {
+				err = errors.Join(err, pages.encoder.Close())
+			}
+		}()
+	}
 	s.requests.covered = b.requests
 	b.reset()
 	var prev Position
@@ -116,7 +126,7 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 		watch = newWatchRangeBuilder(block.Info)
 	}
 	i := 0
-	err := block.Walk(ctx, data, &b.scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
+	err = block.Walk(ctx, data, &b.scratch, func(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) error {
 		key := Position{row.Time, row.Ordinal}
 		if key.Ordinal >= b.nextOrdinal || (i != 0 && !prev.less(key)) ||
 			s.archiveRows != 0 && (key.Ordinal < s.archiveFirst || key.Ordinal-s.archiveFirst >= uint64(s.archiveRows)) {
@@ -139,6 +149,9 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 			s.points = append(s.points, seekPoint{key: key, position: pos})
 		}
 		search.add(key, pos, line)
+		if err := pages.add(len(search.ranges)-1, key, line); err != nil {
+			return err
+		}
 		if rawIndex != nil {
 			addArchiveGrams(rawIndex[rawIndexHeader:len(rawIndex)-sha256.Size], line)
 		}
@@ -163,6 +176,9 @@ func (b *segmentIndexBuilder) index(ctx context.Context, s *segment, data []byte
 	}
 	s.lo, s.hi = block.Info.MinTime, block.Info.MaxTime
 	s.search = search.ranges
+	if err := pages.finish(s.search, rawPageBudgetFactor*searchBudget); err != nil {
+		return segmentError(s.name, err)
+	}
 	s.requests.finish()
 	s.watch = watch.ranges
 	// For other loads only increasing runs prove local uniqueness here.

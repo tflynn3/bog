@@ -173,6 +173,10 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		return nil
 	}
 
+	if used, err := g.tryRawPages(ctx, lower, strict, end, q.Contains, work, visit); used {
+		return err
+	}
+
 	var h scanHeap
 	var archived archiveScanCursor
 	bounded := g.boundedArchiveScan()

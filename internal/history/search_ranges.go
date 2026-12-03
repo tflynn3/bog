@@ -21,6 +21,7 @@ type searchRange struct {
 	seekPoint
 	filter store.RetainedByteGramFilter
 	long   *store.LongByteGramFilter
+	pages  []rawPage // Complete verified page cache, stored on the first range only.
 }
 
 type searchProbes struct {

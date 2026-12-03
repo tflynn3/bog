@@ -221,8 +221,10 @@ func (batch *preparedBatch) buildIndexes() error {
 		// Large, deferred indexes run on the durable writer's path. Even
 		// with cooperative yields, building a gram filter can keep a query
 		// connection waiting to run. Use time pruning and exact WAL scans
-		// for these frames. Request locators and OCSF postings are independent.
-		contended := batch.options.contended || recentReader && f.End >= interactiveGramFrameBytes
+		// for these frames. Bulk event batches also avoid the expensive optional
+		// gram summary: their private OCSF postings and request locators remain
+		// available, and raw queries can still scan the time-pruned frame.
+		contended := batch.options.contended || batch.options.events && len(batch.rows) > maxContendedGramRows || recentReader && f.End >= interactiveGramFrameBytes
 		if !contended || len(batch.rows) <= maxContendedGramRows {
 			f.search = reserveFrameSearch()
 		}

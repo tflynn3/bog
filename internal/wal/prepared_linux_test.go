@@ -296,7 +296,7 @@ func TestValidatedAppendWithRecentRawReader(t *testing.T) {
 		small      bool
 		wantBitmap bool
 	}{
-		{name: "writer alone", wantBitmap: true},
+		{name: "bulk event writer"},
 		{name: "recent reader", active: true},
 		{name: "recent reader with small batch", active: true, small: true, wantBitmap: true},
 	} {

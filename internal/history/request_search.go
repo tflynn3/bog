@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	maxSegmentRequestEntries = 8192
 	maxLiveRequestEntries    = (2 << 20) / 16
+	maxSegmentRequestEntries = maxLiveRequestEntries / 4
 	maxCachedRequestLine     = 128
 	maxSegmentCachedRequests = 128
 	// Each slot owns at most a 128-byte string and 64 bytes of row metadata.
@@ -44,12 +44,19 @@ type cachedRequest struct {
 	row          store.Row
 }
 
-// This disposable index belongs to the generation's verified block. Coverage
-// is all or nothing per segment, including when staging runs out of allowance.
+// Coverage is all or nothing per segment, including when staging runs out of
+// allowance. A covered segment without request keys needs no backing.
 type segmentRequests struct {
+	*requestSegmentIndex
+	covered bool
+}
+
+// The verified locators and cached rows become immutable before publication.
+// All generations that inherit the segment share one charge for their backing.
+type requestSegmentIndex struct {
+	refs    atomic.Int64
 	entries []requestEntry
 	cache   []cachedRequest // In block order, with one entry per cached row.
-	covered bool
 }
 
 func (s *segmentRequests) add(pos checkpoint.BlockPosition, row checkpoint.BlockRecord, line []byte) {
@@ -57,34 +64,56 @@ func (s *segmentRequests) add(pos checkpoint.BlockPosition, row checkpoint.Block
 		return
 	}
 	offset, skip := pos.Coordinates()
-	first := len(s.entries)
+	hasKey := false
 	s.covered = ingest.RequestKeys(string(line), func(key uint64) bool {
-		if len(s.entries) == cap(s.entries) {
-			size := max(16, 2*cap(s.entries))
-			if size > maxSegmentRequestEntries {
-				return false
-			}
-			if liveRequestEntries.Add(int64(size)) > maxLiveRequestEntries {
-				liveRequestEntries.Add(-int64(size))
-				return false
-			}
-			next := make([]requestEntry, len(s.entries), size)
-			copy(next, s.entries)
-			// Locator growth leaves the verified row cache intact.
-			liveRequestEntries.Add(-int64(cap(s.entries)))
-			s.entries = next
+		if !s.addEntry(requestEntry{key, offset, skip}) {
+			return false
 		}
-		s.entries = append(s.entries, requestEntry{key, offset, skip})
+		hasKey = true
 		return true
 	})
 	if !s.covered {
 		s.release()
-	} else if len(s.entries) > first && len(line) <= maxCachedRequestLine {
+	} else if hasKey && len(line) <= maxCachedRequestLine {
 		s.cacheRow(offset, skip, row, line)
 	}
 }
 
-func (s *segmentRequests) cacheRow(offset, skip uint32, row checkpoint.BlockRecord, line []byte) {
+func (s *segmentRequests) addEntry(entry requestEntry) bool {
+	var entries []requestEntry
+	if s.requestSegmentIndex != nil {
+		entries = s.entries
+	}
+	if len(entries) == cap(entries) {
+		capacity := cap(entries)
+		if capacity >= maxSegmentRequestEntries {
+			return false
+		}
+		// Grow large lists in smaller steps so the allowance covers more
+		// dense segments and the old and new slices fit during growth.
+		growth := capacity
+		if capacity >= 1024 {
+			growth = capacity / 4
+		}
+		size := min(maxSegmentRequestEntries, max(16, capacity+growth))
+		if liveRequestEntries.Add(int64(size)) > maxLiveRequestEntries {
+			liveRequestEntries.Add(-int64(size))
+			return false
+		}
+		next := make([]requestEntry, len(entries), size)
+		copy(next, entries)
+		liveRequestEntries.Add(-int64(capacity))
+		entries = next
+		if s.requestSegmentIndex == nil {
+			s.requestSegmentIndex = new(requestSegmentIndex)
+			s.refs.Store(1)
+		}
+	}
+	s.entries = append(entries, entry)
+	return true
+}
+
+func (s *requestSegmentIndex) cacheRow(offset, skip uint32, row checkpoint.BlockRecord, line []byte) {
 	if len(s.cache) == cap(s.cache) {
 		size := max(4, 2*cap(s.cache))
 		if size > maxSegmentCachedRequests {
@@ -103,6 +132,9 @@ func (s *segmentRequests) cacheRow(offset, skip uint32, row checkpoint.BlockReco
 }
 
 func (s *segmentRequests) finish() {
+	if s.requestSegmentIndex == nil {
+		return
+	}
 	slices.SortFunc(s.entries, func(a, b requestEntry) int {
 		return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.offset, b.offset), cmp.Compare(a.skip, b.skip))
 	})
@@ -110,10 +142,12 @@ func (s *segmentRequests) finish() {
 }
 
 func (s *segmentRequests) release() {
-	liveRequestEntries.Add(-int64(cap(s.entries)))
-	s.entries = nil
-	liveCachedRequests.Add(-int64(cap(s.cache)))
-	s.cache = nil
+	index := s.requestSegmentIndex
+	s.requestSegmentIndex = nil
+	if index != nil && index.refs.Add(-1) == 0 {
+		liveRequestEntries.Add(-int64(cap(index.entries)))
+		liveCachedRequests.Add(-int64(cap(index.cache)))
+	}
 }
 
 func (g *generation) releaseRequestIndexes() {
@@ -190,6 +224,9 @@ func (r *Reader) ScanRequests(ctx context.Context, start, end time.Time, filter 
 			}
 			var candidates []requestEntry
 			if s.requests.covered {
+				if s.requests.requestSegmentIndex == nil {
+					continue
+				}
 				entries := s.requests.entries
 				if err := work.Charge(uint64(bits.Len(uint(len(entries))) + 1)); err != nil {
 					return err

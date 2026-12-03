@@ -527,18 +527,10 @@ func verifyAppendSegments(ctx context.Context, segments []segment, metas []check
 	return ctx.Err()
 }
 
-// Each generation keeps its own allowance for the immutable backing. If
-// overlapping pins exhaust the optional allowance, exact request scans work.
+// The caller holds its predecessor generation through this handoff.
 func shareSegmentRequests(s segmentRequests) segmentRequests {
-	n := int64(cap(s.entries))
-	if liveRequestEntries.Add(n) > maxLiveRequestEntries {
-		liveRequestEntries.Add(-n)
-		return segmentRequests{}
-	}
-	n = int64(cap(s.cache))
-	if liveCachedRequests.Add(n) > maxLiveCachedRequests {
-		liveCachedRequests.Add(-n)
-		s.cache = nil
+	if s.requestSegmentIndex != nil {
+		s.refs.Add(1)
 	}
 	return s
 }

@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -149,6 +151,8 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 		rows[i] = archiveFixtureRow(cutoff+i, false, false)
 	}
 	for i := range payloads {
+		first := i * batchRows
+		rows[first].Line = eventTestRow(i, liveWitnessPath(i)).Line
 		payloads[i] = encodePackedJourneyBatch(rows[i*batchRows : (i+1)*batchRows])
 	}
 	checkEvents := func(ctx context.Context, newer []store.Row) {
@@ -171,8 +175,7 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 
 	var group sync.WaitGroup
 	var acks [writers]time.Time
-	var firstACK sync.Once
-	acknowledged := make(chan struct{})
+	acknowledged := make(chan int, writers)
 	ingestCtx, stopIngest := context.WithCancel(ctx)
 	defer func() {
 		stopIngest()
@@ -197,7 +200,7 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 				return
 			}
 			acks[i] = ack
-			firstACK.Do(func() { close(acknowledged) })
+			acknowledged <- i
 		})
 	}
 	var arrivals [len(rows)]time.Time
@@ -217,7 +220,8 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 		arrivals[i] = at
 		if count == 0 {
 			select {
-			case <-acknowledged:
+			case writer := <-acknowledged:
+				checkLiveSearchWitness(t, ctx, client, rows[writer*batchRows], writer, acks[writer])
 			case <-ctx.Done():
 				t.Fatalf("waiting for concurrent ingest ACK: %v", ctx.Err())
 			}
@@ -228,12 +232,15 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 		}
 	}
 	group.Wait()
+	var maxLag time.Duration
 	for i, at := range arrivals {
 		ack := acks[i/batchRows]
+		maxLag = max(maxLag, at.Sub(ack))
 		if ack.IsZero() || at.After(ack.Add(time.Second)) {
 			t.Errorf("live row %d arrived at %v with ACK at %v, want delivery within one second of ACK", i, at, ack)
 		}
 	}
+	t.Logf("tail maximum delivery lag after acknowledgement during sealing: %s", maxLag)
 	rolled := waitLiveArchive(t, ctx, client, cutoff)
 	if rolled.ArchiveCount <= oldest.ArchiveCount || rolled.OldestArchiveID != oldest.OldestArchiveID {
 		t.Fatalf("sealing did not extend the archive catalog: before %+v, after %+v", oldest, rolled)
@@ -251,4 +258,32 @@ func testLiveTailDuringSeal(t *testing.T, ctx context.Context, client serviceCli
 	searchCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	checkEvents(searchCtx, newer)
+}
+
+func liveWitnessPath(writer int) string {
+	return fmt.Sprintf("/live-witness-%02d", writer)
+}
+
+func checkLiveSearchWitness(t *testing.T, ctx context.Context, client serviceClient, row store.Row, writer int, ack time.Time) {
+	t.Helper()
+	ctx, cancel := context.WithDeadline(ctx, ack.Add(time.Second))
+	defer cancel()
+	path := liveWitnessPath(writer)
+	params := url.Values{
+		"start": {packedJourneyStart.Format(time.RFC3339)},
+		"end":   {packedJourneyStart.Add(24 * time.Hour).Format(time.RFC3339)},
+		"limit": {"10"},
+	}
+	params.Set("contains", " "+path+" HTTP/1.1")
+	_, raw := client.expectResponseContext(t, ctx, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+	rawAt := time.Now()
+	requireRawEventRows(t, bytes.NewReader(raw), []store.Row{row})
+
+	params.Del("contains")
+	params.Set("class_uid", "4002")
+	params.Set("http_request.url.path", path)
+	_, events := client.expectResponseContext(t, ctx, http.MethodGet, "/events?"+params.Encode(), "", http.StatusOK)
+	eventAt := time.Now()
+	requireEventRows(t, bytes.NewReader(events), row)
+	t.Logf("first acknowledged backfill witness visible on raw in %s and OCSF in %s", rawAt.Sub(ack), eventAt.Sub(ack))
 }

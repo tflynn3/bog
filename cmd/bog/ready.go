@@ -60,7 +60,7 @@ func newStorageHandlerForSource(ctx context.Context, c config, storage *servingS
 	mux.Handle("/{$}", api.BrowserHandler(status))
 	mux.Handle("/statusz", httpapi.NewDatabaseStatusHandler(status, fileFollowErrors))
 	mux.HandleFunc("/metrics", api.MetricsHandler(metricsGaugeProvider(handler.Snapshot, processRSS)))
-	mux.Handle("/tail", liveHandler(ctx, s.wal))
+	mux.Handle("/tail", retainedLiveHandler(ctx, s))
 	mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
 	if c.upgrade.backupDir != "" {
 		export := s.exportBackup

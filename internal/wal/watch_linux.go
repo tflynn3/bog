@@ -25,7 +25,38 @@ func (c *Capture) watchFrameRange(from, through uint64, work *store.QueryWork) (
 // ScanWatchDelta binary-seeks to the first unconsumed frame. At a partial
 // frame boundary it skips consumed physical lines before JSON decoding.
 func (c *Capture) ScanWatchDelta(ctx context.Context, start, end time.Time, from, through uint64, work *store.QueryWork, visit func(uint64, store.Row) error) error {
-	if from >= through || !start.Before(end) {
+	if !start.Before(end) {
+		return work.Charge()
+	}
+	return c.scanWatchFrames(ctx, from, through, work, func(f Frame) bool {
+		return !f.MaxTime.Before(start) && f.MinTime.Before(end)
+	}, func(ordinal uint64, row store.Row) error {
+		if row.TS.Before(start) || !row.TS.Before(end) {
+			return nil
+		}
+		return visit(ordinal, row)
+	})
+}
+
+var errStopOrdinalScan = errors.New("WAL ordinal scan stopped")
+
+// ScanAppendOrdinals visits the captured WAL rows in append order. The
+// visitor can finish early after filling its bounded output.
+func (c *Capture) ScanAppendOrdinals(ctx context.Context, from, through uint64, visit func(uint64, store.Row) (bool, error)) error {
+	return c.scanWatchFrames(ctx, from, through, nil, nil, func(ordinal uint64, row store.Row) error {
+		more, err := visit(ordinal, row)
+		if err == nil && !more {
+			return errStopOrdinalScan
+		}
+		return err
+	})
+}
+
+func (c *Capture) scanWatchFrames(ctx context.Context, from, through uint64, work *store.QueryWork, needed func(Frame) bool, visit func(uint64, store.Row) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if from >= through {
 		return work.Charge()
 	}
 	frames, err := c.watchFrameRange(from, through, work)
@@ -38,15 +69,12 @@ func (c *Capture) ScanWatchDelta(ctx context.Context, start, end time.Time, from
 			if err := work.Charge(1); err != nil {
 				return err
 			}
-			if f.MaxTime.Before(start) || !f.MinTime.Before(end) {
+			if needed != nil && !needed(f) {
 				continue
 			}
-			if err := reader.scan(ctx, f, from, through, func(ordinal uint64, row store.Row) error {
-				if row.TS.Before(start) || !row.TS.Before(end) {
-					return nil
-				}
-				return visit(ordinal, row)
-			}); err != nil {
+			if err := reader.scan(ctx, f, from, through, visit); err == errStopOrdinalScan {
+				return ctx.Err()
+			} else if err != nil {
 				return err
 			}
 		}

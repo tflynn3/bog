@@ -17,15 +17,16 @@ func literal(s string) eventPart { return eventPart{text: s} }
 func quoted(s string) eventPart  { return eventPart{text: s, escape: true} }
 
 func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
-	stamp, err := row.Raw.TS.MarshalJSON()
+	stamp, err := row.Raw.TS.AppendText(append(b.stamp[:0], '"'))
 	if err != nil {
 		return err
 	}
+	stamp = append(stamp, '"')
 
 	e := row.Event
 	var eventParts [24]eventPart
 	parts := append(eventParts[:0],
-		literal(queryRecordPrefix), literal(string(stamp)), literal(`,"line":`), quoted(row.Raw.Line),
+		literal(`,"line":`), quoted(row.Raw.Line),
 		literal(`,"event":{"class_uid":`), literal(strconv.Itoa(e.ClassUID)),
 	)
 	if e.SourceIP != "" {
@@ -67,7 +68,7 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 	}
 	parts = append(parts, literal("}}\n"))
 
-	size := 0
+	size := len(queryRecordPrefix) + len(stamp)
 	for i := range parts {
 		part := &parts[i]
 		if !part.escape {
@@ -109,6 +110,8 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 		return err
 	}
 	record := make([]byte, 0, size)
+	record = append(record, queryRecordPrefix...)
+	record = append(record, stamp...)
 	for _, part := range parts {
 		if !part.escape {
 			record = append(record, part.text...)

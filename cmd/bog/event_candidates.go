@@ -6,7 +6,7 @@ import (
 	"errors"
 	"math/bits"
 	"runtime/trace"
-	"slices"
+	"sort"
 	"strings"
 
 	"bog/internal/history"
@@ -39,7 +39,8 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		return c.view.eventCursors(ctx, req, work, scratch, visit)
 	}
 	if req.Limit > 0 {
-		matches := eventMatches{items: make(eventMatchHeap, 0, req.Limit)}
+		matches := eventMatches{items: acquireEventMatches(req.Limit)}
+		defer func() { releaseEventMatches(matches.items) }()
 		if err := scanRuns(func(cursor ingest.EventCursor, view *retainedView) error {
 			return matches.collect(ctx, req, work, cursor, view)
 		}); err != nil {
@@ -92,7 +93,10 @@ func (v *retainedView) eventCursors(ctx context.Context, req httpapi.EventReques
 	}
 	key := filter.IndexKey()
 	add := func(run ingest.EventRun) error { return scan(key, run) }
-	if filter.ClassUID == ingest.HTTPActivity && filter.Path != "" && filter.SourceIP == "" {
+	classRange := req.Limit > 0 && (filter.ClassUID == ingest.ProcessActivity ||
+		filter.ClassUID == ingest.Authentication && filter.Status == 0)
+	httpPath := filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
+	if filter.SourceIP == "" && (classRange || httpPath) {
 		return v.reader.EventQueryRuns(ctx, req.Start, req.End, key, filter.EventFilter, work, scratch, add)
 	}
 	return v.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
@@ -109,7 +113,7 @@ type eventMatch struct {
 	values    httpapi.EventRow
 }
 
-func compareEventMatches(a, b eventMatch) int {
+func compareEventMatches(a, b *eventMatch) int {
 	return compareEventPositions(a.posting, a.offset, b.posting, b.offset)
 }
 
@@ -126,8 +130,42 @@ type eventMatches struct {
 
 type eventMatchHeap []eventMatch
 
+// Bulk queries reuse two bounded heaps. Clearing the populated slots
+// releases the locators, pinned readers and retained match values.
+const (
+	eventMatchPoolMin = 128
+	eventMatchPoolMax = 1000
+)
+
+var eventMatchPool = make(chan eventMatchHeap, 2)
+
+func acquireEventMatches(limit int) eventMatchHeap {
+	if limit < eventMatchPoolMin || limit > eventMatchPoolMax {
+		return make(eventMatchHeap, 0, limit)
+	}
+	select {
+	case items := <-eventMatchPool:
+		if cap(items) == limit {
+			return items
+		}
+	default:
+	}
+	return make(eventMatchHeap, 0, limit)
+}
+
+func releaseEventMatches(items eventMatchHeap) {
+	if cap(items) < eventMatchPoolMin || cap(items) > eventMatchPoolMax {
+		return
+	}
+	clear(items)
+	select {
+	case eventMatchPool <- items[:0]:
+	default:
+	}
+}
+
 func (h eventMatchHeap) Len() int           { return len(h) }
-func (h eventMatchHeap) Less(i, j int) bool { return compareEventMatches(h[i], h[j]) > 0 }
+func (h eventMatchHeap) Less(i, j int) bool { return compareEventMatches(&h[i], &h[j]) > 0 }
 func (h eventMatchHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 func (h *eventMatchHeap) Push(v any)        { *h = append(*h, v.(eventMatch)) }
 func (h *eventMatchHeap) Pop() any {
@@ -193,7 +231,10 @@ func (h eventMatchHeap) deliver(ctx context.Context, filter ingest.OCSFFilter, w
 	if err := work.Charge(uint64(len(h)) * (1 + 4*uint64(bits.Len(uint(len(h)))))); err != nil {
 		return err
 	}
-	slices.SortFunc(h, compareEventMatches)
+	ascending := sort.Reverse(h)
+	if !sort.IsSorted(ascending) {
+		sort.Sort(ascending)
+	}
 	for i := range h {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -281,6 +322,12 @@ func (m *eventMatch) keepValues(row store.Row, event ingest.OCSFEvent, work *sto
 	// when fields are substrings of WAL decoder buffers or mappings.
 	if err := work.Charge(uint64(textBytes)); err != nil {
 		return err
+	}
+	if m.project != nil {
+		// Retained sidecar projections return independently owned
+		// strings, including fields decoded from the shared text table.
+		m.values = httpapi.EventRow{Event: event}
+		return nil
 	}
 	var text strings.Builder
 	text.Grow(textBytes)

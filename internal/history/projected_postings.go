@@ -74,7 +74,16 @@ type EventCandidateScratch struct {
 	offsets                 [projectedPageRows]int
 	located                 int
 	data                    []byte
+	resolved                resolvedEventProjection
 	raw                     eventLineReader
+}
+
+// A candidate's inline projection can also supply the typed predicate
+// check. Keep only the last value, since runs can be interleaved.
+type resolvedEventProjection struct {
+	index   *projectedIndex
+	posting ingest.Posting
+	event   ingest.OCSFEvent
 }
 
 // AcquireEventCandidateScratch borrows a workspace for one scan. Call Release
@@ -92,6 +101,7 @@ func (s *EventCandidateScratch) Release() {
 	// Cached locator data has no reference to the view or its mapping.
 	// The next scan rechecks the sidecar before reusing it.
 	s.postIndex, s.locatorIndex = nil, nil
+	s.resolved = resolvedEventProjection{}
 	s.raw.release()
 	select {
 	case eventCandidateScratchPool <- s:
@@ -111,11 +121,12 @@ func (s *EventCandidateScratch) Close() {
 }
 
 type projectedPostings struct {
-	index   *projectedIndex
-	segment *segment
-	scratch *EventCandidateScratch
-	work    *store.QueryWork
-	next    uint64
+	index     *projectedIndex
+	segment   *segment
+	scratch   *EventCandidateScratch
+	work      *store.QueryWork
+	next      uint64
+	scanRange bool // Bulk key ranges bypass the shared exact lookup cache.
 }
 
 const eventTimeCandidates = 8
@@ -350,19 +361,28 @@ func (p projectedPostings) posting(at int, key uint64, keyed bool) (ingest.Posti
 }
 
 func (p projectedPostings) resolvePosting(ref projectedPosting, exact bool) (ingest.Posting, error) {
+	exact = exact && !p.scanRange
 	var row projectedRow
 	var cached bool
 	var err error
 	if exact {
 		row, cached, err = p.cachedProjection(ref.row, p.work)
 	}
+	inline := p.scanRange && p.index.textCount() == 0
+	if inline {
+		p.scratch.resolved = resolvedEventProjection{}
+	}
 	if err == nil && !cached {
-		row, err = p.row(ref.row, true, false)
+		row, err = p.row(ref.row, !inline, false)
 	}
 	if err != nil {
 		return ingest.Posting{}, err
 	}
-	return row.posting(ref.key, ref.row), nil
+	posting := row.posting(ref.key, ref.row)
+	if inline {
+		p.scratch.resolved = resolvedEventProjection{p.index, posting, row.event}
+	}
+	return posting, nil
 }
 
 func (r projectedRow) posting(key uint64, id int) ingest.Posting {
@@ -382,6 +402,12 @@ func (p projectedPostings) projectExact(post ingest.Posting, work *store.QueryWo
 func (p projectedPostings) projectPosting(post ingest.Posting, work *store.QueryWork, exact bool) (ingest.OCSFEvent, error) {
 	if err := work.Charge(1); err != nil {
 		return ingest.OCSFEvent{}, err
+	}
+	if p.scanRange {
+		if resolved := &p.scratch.resolved; resolved.index == p.index && resolved.posting == post {
+			return resolved.event, nil
+		}
+		exact = false
 	}
 	id := int(post.Check)
 	if exact {

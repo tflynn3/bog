@@ -425,7 +425,7 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 }
 
 func mergeLocalPage(limit int, lastPositionOnly bool, tail tailPrefix, work *store.QueryWork, scanHistory func(func(checkpoint.BlockRow) error) error) (httpapi.PageResult, error) {
-	result := httpapi.PageResult{Rows: make([]httpapi.PageRow, 0, limit)}
+	var result httpapi.PageResult
 	var positions pagePositions
 	var lastOrdinal uint64
 	bytes, i := 0, 0
@@ -441,6 +441,14 @@ func mergeLocalPage(limit int, lastPositionOnly bool, tail tailPrefix, work *sto
 			lastOrdinal = row.Ordinal
 		} else {
 			position = positions.add(row.Row.TS, row.Ordinal, limit-len(result.Rows))
+		}
+		if len(result.Rows) == cap(result.Rows) {
+			// Cap geometric growth at the requested limit. The old and new
+			// backing arrays coexist during the copy and are covered by scanBound.
+			capacity := min(limit, max(8, 2*cap(result.Rows)))
+			rows := make([]httpapi.PageRow, len(result.Rows), capacity)
+			copy(rows, result.Rows)
+			result.Rows = rows
 		}
 		result.Rows = append(result.Rows, httpapi.PageRow{Row: row.Row, Position: position})
 		bytes += len(row.Row.Line)

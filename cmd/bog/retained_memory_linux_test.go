@@ -81,6 +81,36 @@ func TestRetainedPagePositionAllocations(t *testing.T) {
 	}
 }
 
+func TestRetainedLocalPageBacking(t *testing.T) {
+	const limit = 500 // The default HTTP query limit.
+	for _, count := range []int{0, 3, limit, limit + 1} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			work := store.NewQueryWork(t.Context(), 1<<20)
+			page, err := mergeLocalPage(limit, false, tailPrefix{}, work, func(visit func(checkpoint.BlockRow) error) error {
+				for i := 0; i < count; i++ {
+					row := checkpoint.BlockRow{Row: store.Row{TS: packedJourneyStart, Line: strconv.Itoa(i)}, Ordinal: uint64(i)}
+					if err := visit(row); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			requireCheckpointOK(t, err)
+			if len(page.Rows) != min(count, limit) || page.More != (count > limit) || cap(page.Rows) > limit {
+				t.Fatalf("rows %d capacity %d more %t", len(page.Rows), cap(page.Rows), page.More)
+			}
+			if count <= 3 && cap(page.Rows) > 8 {
+				t.Fatalf("sparse page retained capacity %d", cap(page.Rows))
+			}
+			for i, row := range page.Rows {
+				if row.Row.Line != strconv.Itoa(i) || row.Position != pagePosition(packedJourneyStart, uint64(i)) {
+					t.Fatalf("row %d = %+v", i, row)
+				}
+			}
+		})
+	}
+}
+
 func TestRetainedEventPublicationAllocations(t *testing.T) {
 	const (
 		total        = 12_000

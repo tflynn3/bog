@@ -398,6 +398,75 @@ func TestBulkEventResponseCoalescesCompleteRecords(t *testing.T) {
 	}
 }
 
+func BenchmarkBulkEventResponseEncoding(b *testing.B) {
+	rows := make([]EventRow, 500)
+	ts := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for i := range rows {
+		user := "u" + strconv.Itoa(i)
+		rows[i] = EventRow{
+			Raw: store.Row{TS: ts.Add(time.Duration(i) * time.Millisecond),
+				Line: "Jan 2 00:00:00 edge sshd[42]: Accepted password for " + user + " from 192.0.2.7 port 4242 ssh2"},
+			Event: ingest.OCSFEvent{Event: ingest.Event{ClassUID: ingest.Authentication, User: user,
+				SourceIP: "192.0.2.7", Status: ingest.Success}},
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		work := store.NewQueryWork(b.Context(), DefaultQueryWorkBudget)
+		budget := queryByteBudget{limit: 1 << 20}
+		response := queryResponse{maxBytes: 1 << 20, reserved: queryReservation{budget: &budget},
+			eventChunk: make([]byte, 0, eventResponseChunkBytes)}
+		for _, row := range rows {
+			if err := response.appendEvent(row, work); err != nil {
+				b.Fatal(err)
+			}
+		}
+		response.flushEventChunk()
+		response.release()
+	}
+}
+
+func TestEventResponseHoldsCaptureThroughFlush(t *testing.T) {
+	for _, flushErr := range []error{nil, io.ErrClosedPipe} {
+		t.Run(fmt.Sprint(flushErr), func(t *testing.T) {
+			source := &testEventSource{legacyPageSource: &legacyPageSource{store: &store.Store{}}}
+			source.scan = func(_ *store.QueryWork, visit func(EventRow) error) error {
+				return visit(EventRow{
+					Raw: store.Row{TS: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), Line: "raw event"},
+					Event: ingest.OCSFEvent{Event: ingest.Event{
+						ClassUID: ingest.Authentication, User: "user", Status: ingest.Success,
+					}},
+				})
+			}
+			a := NewWithPageSourceAndQueryResources(source, nil, 4096, 1, 4096, DefaultQueryResourceLimits())
+			closeRetirementTestAPI(t, a)
+			flushed := false
+			writer := &flushEventWriter{
+				ResponseRecorder: httptest.NewRecorder(),
+				flush: func() error {
+					flushed = true
+					if source.closed != 0 || len(a.captures.live) != 1 || a.initResources().response.used == 0 {
+						t.Error("capture or response bytes released before flush")
+					}
+					return flushErr
+				},
+			}
+			a.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, testAuthenticationURL, nil))
+			if !flushed || writer.Code != http.StatusOK || source.closed != 1 ||
+				len(a.captures.live) != 0 || a.initResources().response.used != 0 {
+				t.Fatalf("after response: flushed=%t status=%d close calls=%d", flushed, writer.Code, source.closed)
+			}
+		})
+	}
+}
+
+type flushEventWriter struct {
+	*httptest.ResponseRecorder
+	flush func() error
+}
+
+func (w *flushEventWriter) FlushError() error { return w.flush() }
+
 func TestEventResponseReleasesCaptureAfterInterruptedDelivery(t *testing.T) {
 	for _, writeErr := range []error{io.ErrClosedPipe, nil} {
 		name := "short write"

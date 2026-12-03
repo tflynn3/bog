@@ -37,10 +37,23 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 	stamp = append(stamp, '"')
 
 	e := row.Event
+	var class string
+	switch e.ClassUID {
+	case ingest.ProcessActivity:
+		class = "1007"
+	case ingest.AccountChange:
+		class = "3001"
+	case ingest.Authentication:
+		class = "3002"
+	case ingest.HTTPActivity:
+		class = "4002"
+	default:
+		return errPageSourceContract
+	}
 	var eventParts [24]eventPart
 	parts := append(eventParts[:0],
 		literal(`,"line":`), quoted(row.Raw.Line),
-		literal(`,"event":{"class_uid":`), literal(strconv.Itoa(e.ClassUID)),
+		literal(`,"event":{"class_uid":`), literal(class),
 	)
 	if e.SourceIP != "" {
 		parts = append(parts, literal(`,"src_endpoint":{"ip":`), quoted(e.SourceIP), literal(`}`))
@@ -76,8 +89,6 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 		parts = append(parts, literal(`,"http_request":{"http_method":`), quoted(e.Method),
 			literal(`,"url":{"path":`), quoted(e.Path),
 			literal(`}},"http_response":{"code":`), literal(strconv.Itoa(e.Code)), literal(`}`))
-	default:
-		return errPageSourceContract
 	}
 	parts = append(parts, literal("}}\n"))
 
@@ -142,23 +153,20 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 		record = append(record, '"')
 		value := part.text
 		if part.plain {
-			if err := work.Charge(); err != nil {
-				return err
-			}
 			record = append(record, value...)
-			value = ""
-		}
-		for len(value) != 0 {
-			if err := work.Charge(); err != nil {
-				return err
+		} else {
+			for len(value) != 0 {
+				if err := work.Charge(); err != nil {
+					return err
+				}
+				n := queryChunkEnd(value)
+				payload, err := b.escapeChunk(value[:n])
+				if err != nil {
+					return err
+				}
+				record = append(record, payload...)
+				value = value[n:]
 			}
-			n := queryChunkEnd(value)
-			payload, err := b.escapeChunk(value[:n])
-			if err != nil {
-				return err
-			}
-			record = append(record, payload...)
-			value = value[n:]
 		}
 		record = append(record, '"')
 	}
@@ -174,10 +182,19 @@ func (b *queryResponse) appendEvent(row EventRow, work *store.QueryWork) error {
 // Plain ASCII needs no transformation under the query encoder's JSON,
 // HTML and JavaScript escaping rules. Other strings use the same encoder
 // as raw responses, including its handling of malformed UTF-8.
+var plainEventASCII = func() (plain [256]bool) {
+	for c := ' '; c < 0x7f; c++ {
+		plain[c] = true
+	}
+	for _, c := range `"\<>&` {
+		plain[c] = false
+	}
+	return plain
+}()
+
 func plainEventText(s string) bool {
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < ' ' || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+		if !plainEventASCII[s[i]] {
 			return false
 		}
 	}

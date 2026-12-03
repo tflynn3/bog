@@ -39,11 +39,30 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		return c.view.eventCursors(ctx, req, work, scratch, visit)
 	}
 	if req.Limit > 0 {
-		matches := eventMatches{items: acquireEventMatches(req.Limit)}
+		var matches eventMatches
 		defer func() { releaseEventMatches(matches.items) }()
-		if err := scanRuns(func(cursor ingest.EventCursor, view *retainedView) error {
+		collect := func(cursor ingest.EventCursor, view *retainedView) error {
 			return matches.collect(ctx, req, work, cursor, view)
-		}); err != nil {
+		}
+		if c.view.original == nil && bulkEventClassOnly(req) {
+			if err := c.view.tailEventCursors(ctx, req, work, collect); err != nil {
+				return err
+			}
+			if len(matches.items) == 0 {
+				region := trace.StartRegion(ctx, "events retained class window")
+				handled, err := c.view.reader.ScanProjectedClassWindow(ctx, req.Start, req.End, req.Filter.ClassUID,
+					req.Limit, work, scratch, func(raw store.Row, event ingest.OCSFEvent) error {
+						return visit(httpapi.EventRow{Raw: raw, Event: event})
+					})
+				region.End()
+				if handled || err != nil {
+					return err
+				}
+			}
+			if err := c.view.retainedEventCursors(ctx, req, work, scratch, collect); err != nil {
+				return err
+			}
+		} else if err := scanRuns(collect); err != nil {
 			return err
 		}
 		return matches.items.deliver(ctx, req.Filter, work, visit)
@@ -62,37 +81,46 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 	return runs.deliver(ctx, req, work, visit)
 }
 
+func bulkEventClassOnly(req httpapi.EventRequest) bool {
+	class := req.Filter.ClassUID
+	return req.Limit >= eventMatchPoolMin && (class == ingest.Authentication || class == ingest.ProcessActivity) &&
+		req.Filter == (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: class}})
+}
+
 func (v *retainedView) eventCursors(ctx context.Context, req httpapi.EventRequest,
 	work *store.QueryWork, scratch *history.EventCandidateScratch, visit func(ingest.EventCursor, *retainedView) error,
 ) error {
 	defer trace.StartRegion(ctx, "events candidate planning").End()
-	scan := func(indexKey uint64, run ingest.EventRun) error {
-		cursor, err := run.Candidates(ctx, indexKey, req.Start, req.End, work)
-		if err != nil {
-			return err
-		}
-		return visit(cursor, v)
-	}
-	region := trace.StartRegion(ctx, "events WAL planning")
-	tailKey := req.Filter.TailIndexKey()
-	err := v.tail.EventCandidateRuns(ctx, req.Start, req.End, tailKey, work, func(run ingest.EventRun) error {
-		return scan(tailKey, run)
-	})
-	region.End()
-	if err != nil {
+	if err := v.tailEventCursors(ctx, req, work, visit); err != nil {
 		return err
 	}
+	return v.retainedEventCursors(ctx, req, work, scratch, visit)
+}
+
+func (v *retainedView) tailEventCursors(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork,
+	visit func(ingest.EventCursor, *retainedView) error,
+) error {
+	defer trace.StartRegion(ctx, "events WAL planning").End()
+	key := req.Filter.TailIndexKey()
+	return v.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, func(run ingest.EventRun) error {
+		return v.visitEventRun(ctx, req, work, key, run, visit)
+	})
+}
+
+func (v *retainedView) retainedEventCursors(ctx context.Context, req httpapi.EventRequest,
+	work *store.QueryWork, scratch *history.EventCandidateScratch, visit func(ingest.EventCursor, *retainedView) error,
+) error {
 	defer trace.StartRegion(ctx, "events retained planning").End()
 	filter := req.Filter
 	if filter.SourceIP == "" {
 		if key, ok := filter.ExactFieldKey(); ok {
 			return v.reader.ExactFieldEventRuns(ctx, req.Start, req.End, key, work, scratch, func(run ingest.EventRun) error {
-				return scan(key, run)
+				return v.visitEventRun(ctx, req, work, key, run, visit)
 			})
 		}
 	}
 	key := filter.IndexKey()
-	add := func(run ingest.EventRun) error { return scan(key, run) }
+	add := func(run ingest.EventRun) error { return v.visitEventRun(ctx, req, work, key, run, visit) }
 	classRange := req.Limit > 0 && (filter.ClassUID == ingest.ProcessActivity ||
 		filter.ClassUID == ingest.Authentication && filter.Status == 0)
 	httpPath := filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
@@ -100,6 +128,16 @@ func (v *retainedView) eventCursors(ctx context.Context, req httpapi.EventReques
 		return v.reader.EventQueryRuns(ctx, req.Start, req.End, key, filter.EventFilter, work, scratch, add)
 	}
 	return v.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
+}
+
+func (v *retainedView) visitEventRun(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork,
+	key uint64, run ingest.EventRun, visit func(ingest.EventCursor, *retainedView) error,
+) error {
+	cursor, err := run.Candidates(ctx, key, req.Start, req.End, work)
+	if err != nil {
+		return err
+	}
+	return visit(cursor, v)
 }
 
 // An event match keeps its position and source within the capture. It can
@@ -210,6 +248,9 @@ func (h *eventMatches) collect(ctx context.Context, req httpapi.EventRequest, wo
 		}
 		if err := work.Charge(2 * uint64(bits.Len(uint(len(h.items)+1)))); err != nil {
 			return err
+		}
+		if h.items == nil {
+			h.items = acquireEventMatches(req.Limit)
 		}
 		slot := len(h.items)
 		if full {

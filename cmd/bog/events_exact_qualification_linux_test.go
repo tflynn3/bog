@@ -20,8 +20,78 @@ import (
 	"testing"
 	"time"
 
+	"bog/internal/history"
+	"bog/internal/ingest"
 	"bog/internal/store"
 )
+
+func TestRetainedBulkEventWindow(t *testing.T) {
+	s, h := eventServer(t, t.TempDir(), 8<<20)
+	authRow := func(ms, id int) store.Row {
+		return store.Row{
+			TS: eventEpoch.Add(time.Duration(ms) * time.Millisecond),
+			Line: fmt.Sprintf("Jan 2 00:00:00 edge sshd[%d]: Accepted password for u%d from 192.0.2.%d port 4242 ssh2",
+				id+1, id, id%250+1),
+		}
+	}
+	seed := make([]store.Row, 6400)
+	for i := range seed {
+		seed[i] = authRow(i/4, i)
+		if i%2 != 0 {
+			seed[i].Line = fmt.Sprintf("service=jobs request_id=%016x action=retry queue=%d duration_us=1234", i, i%64)
+		}
+	}
+	post := func(rows []store.Row) {
+		t.Helper()
+		for batch := range slices.Chunk(rows, 500) {
+			if w := eventRequest(t, h, http.MethodPost, "/ingest", batch...); w.Code != http.StatusNoContent {
+				t.Fatalf("ingest = %d %q", w.Code, w.Body)
+			}
+		}
+	}
+	post(seed)
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(seed))}))
+	start, end := seed[120].TS, seed[1120].TS
+	want := make([]store.Row, 0, 500)
+	for i := 120; i < 1120; i += 2 {
+		want = append(want, seed[i])
+	}
+	view, err := s.pin(t.Context())
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, view.closeOneShot(s)) })
+	scratch := history.AcquireEventCandidateScratch()
+	defer scratch.Release()
+	work := store.NewQueryWork(t.Context(), 8<<20)
+	var scanned []store.Row
+	handled, err := view.reader.ScanProjectedClassWindow(t.Context(), start, end, ingest.Authentication, 500, work, scratch,
+		func(raw store.Row, projected ingest.OCSFEvent) error {
+			if event, ok := ingest.ProjectEvent(raw.Line); !ok || event != projected {
+				return fmt.Errorf("projection differs from raw row %q", raw.Line)
+			}
+			scanned = append(scanned, raw)
+			return nil
+		})
+	requireCheckpointOK(t, err)
+	if !handled || !slices.Equal(scanned, want) {
+		t.Fatalf("dense scan handled=%t, read %d rows, want %d ordered rows", handled, len(scanned), len(want))
+	}
+	target := "/events?" + url.Values{
+		"class_uid": {"3002"}, "start": {start.Format(time.RFC3339Nano)}, "end": {end.Format(time.RFC3339Nano)}, "limit": {"500"},
+	}.Encode()
+	requireEvents(t, eventRequest(t, h, http.MethodGet, target), want...)
+
+	// Overlap retained timestamps with a committed backfill, including a
+	// tie at start and an event at the exclusive end.
+	backfill := authRow(30, 6400)
+	post([]store.Row{backfill, authRow(280, 6401)})
+	want = slices.Insert(want, 2, backfill)[:500]
+	for _, name := range []string{"first reader", "second reader"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			requireEvents(t, eventRequest(t, h, http.MethodGet, target), want...)
+		})
+	}
+}
 
 func TestExactEventHTTPQualification(t *testing.T) {
 	baseline := os.Getenv("BOG_EXACT_EVENT_BASELINE")

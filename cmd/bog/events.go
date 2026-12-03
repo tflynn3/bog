@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"bog/internal/checkpoint"
+	"bog/internal/history"
 	"bog/internal/httpapi"
 	"bog/internal/ingest"
 	"bog/internal/store"
@@ -41,6 +42,7 @@ func eventScanBytes(req httpapi.EventRequest, scratch uint64) uint64 {
 	// Encoded response records have their own independent admission.
 	n := (256 << 10) + scratch
 	if req.Limit > 0 {
+		n += history.EventRangeReadBytes
 		// The locator and inline EventRow use 256 bytes on 64-bit
 		// targets. The raw and projection closures fit in 128 bytes,
 		// leaving room for the short text allocation and heap rounding.
@@ -130,10 +132,14 @@ type eventCapture struct {
 }
 
 func (c *eventCapture) Close() error {
-	err := c.view.close()
+	return c.view.closeOneShot(c.owner)
+}
+
+func (v *retainedView) closeOneShot(owner *retained) error {
+	err := v.close()
 	// Release both members before either maintenance worker can reclaim.
-	c.owner.signalPinRelease()
-	if original := c.view.original; original != nil {
+	owner.signalPinRelease()
+	if original := v.original; original != nil {
 		original.s.signalPinRelease()
 	}
 	return err

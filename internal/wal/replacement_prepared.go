@@ -438,13 +438,13 @@ func (p *PreparedReplacement) installAuthority(ctx context.Context, prepare func
 			return err
 		}
 	}
-	// A staged selector is available only for an already activated owner.
-	// Recheck the boundary under the fence before selecting it, as above.
+	// Recheck the boundary under the fence before selecting a staged
+	// selector. The first publication installs its guard afterward.
 	if _, err := p.log.installCommitRecord(p.marker, AuthorityName); err != nil {
 		return err
 	}
 	p.marker = ""
-	return nil
+	return p.log.installAuthorityGuard(p.guard)
 }
 
 func (p *PreparedReplacement) discardMarker() error {
@@ -488,7 +488,7 @@ func (p *PreparedReplacement) stageMarker(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if p.a.Generation == "" || p.guard != "" || p.marker != "" || p.log.AppendPending() {
+	if p.a.Generation == "" || p.marker != "" || p.log.AppendPending() {
 		return nil
 	}
 	defer trace.StartRegion(ctx, "checkpoint.stage-selector").End()
@@ -519,6 +519,13 @@ func (p *PreparedReplacement) captureDelta(bounded bool) (*Capture, error) {
 		limit := int64(replacementDeltaBytes)
 		if p.writer == nil {
 			limit = replacementReuseDeltaBytes
+		}
+		if p.marker != "" {
+			// The ready selector can usually be installed directly. If
+			// a new burst invalidated it, keep the expensive copy and
+			// resync outside the fence. CatchUp can then select against
+			// a newer boundary using the normal delta budget if busy.
+			limit = replacementCopyBytes
 		}
 		if bytes > limit || frames > replacementDeltaFrames {
 			return nil, fmt.Errorf("%w: %d bytes in %d frames", ErrReplacementDelta, bytes, frames)

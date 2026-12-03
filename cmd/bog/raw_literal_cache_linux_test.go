@@ -151,6 +151,17 @@ func testRawCachePinnedGenerationAndLiveSuffix(t *testing.T, literal string) {
 	ctx := t.Context()
 	s := openRawLiteralTestStorage(t)
 	start := packedJourneyStart
+	empty, err := s.pin(ctx)
+	requireCheckpointOK(t, err)
+	var emptyCache rawLiteralCache
+	q := history.Query{Start: start, End: start.Add(time.Second)}
+	err = empty.scanPageHistory(ctx, q, func(checkpoint.BlockRow) error {
+		return errors.New("empty generation returned a row")
+	}, nil, &emptyCache)
+	requireCheckpointOK(t, errors.Join(err, empty.close()))
+	if len(emptyCache.entries) != 0 || len(emptyCache.filling) != 0 {
+		t.Fatal("empty generation populated the retained cache")
+	}
 	tie := start.Add(time.Second)
 	end := start.Add(2 * time.Second)
 	original := store.Row{TS: tie, Line: " café \"request\" "}

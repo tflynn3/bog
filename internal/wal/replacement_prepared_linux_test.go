@@ -388,8 +388,15 @@ func TestPreparedReplacementStagesLargeByteDeltaWithoutFence(t *testing.T) {
 }
 
 func TestPreparedReplacementStagesSelectorWithoutChangingAuthority(t *testing.T) {
-	for _, late := range []bool{false, true} {
-		t.Run(fmt.Sprintf("late append=%t", late), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, late string
+		catchUp    bool
+	}{
+		{name: "unchanged"},
+		{name: "small late append", late: "acknowledged after staging"},
+		{name: "large late append", late: strings.Repeat("x", replacementCopyBytes), catchUp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
 			l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
@@ -450,8 +457,19 @@ func TestPreparedReplacementStagesSelectorWithoutChangingAuthority(t *testing.T)
 			if a, err := l.ReadAuthority(); err != nil || a != old {
 				t.Fatalf("staging changed the predecessor: %+v, %v", a, err)
 			}
-			if late {
-				appendBatch("acknowledged after staging")
+			if tc.late != "" {
+				appendBatch(tc.late)
+			}
+			if tc.catchUp {
+				if err := selectTail(p); !errors.Is(err, ErrReplacementDelta) {
+					t.Fatalf("selection with a large late delta = %v", err)
+				}
+				if p.marker == "" || p.a.CommittedEnd != staged.CommittedEnd {
+					t.Fatal("selection refusal changed private preparation")
+				}
+				if err := p.CatchUp(ctx); err != nil {
+					t.Fatal(err)
+				}
 			}
 			before := mustCapture(t, l)
 			syncDir := l.syncDir
@@ -553,10 +571,29 @@ func TestPreparedReplacementGuardStaysPrivateUntilSelection(t *testing.T) {
 			if _, err := os.Stat(guard); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("guard became authoritative during preparation: %v", err)
 			}
+			ctx := t.Context()
+			fence := l.BeginReplacement()
+			err = p.CatchUp(ctx)
+			fence.Close()
+			if err != nil || p.marker == "" {
+				t.Fatalf("first authority stage = %q, %v", p.marker, err)
+			}
+			stagedAuthority := filepath.Join(dir, p.marker)
+			if _, err := os.Stat(filepath.Join(dir, AuthorityName)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("authority became visible during preparation: %v", err)
+			}
 			if install {
+				syncDir := l.syncDir
+				l.syncDir = func() error {
+					if _, err := os.Stat(guard); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("guard visible before first authority directory sync: %v", err)
+					}
+					return syncDir()
+				}
 				r := l.BeginReplacement()
-				_, err := r.SelectPrepared(t.Context(), p, nil, nil)
+				_, err := r.SelectPrepared(ctx, p, nil, nil)
 				r.Close()
+				l.syncDir = syncDir
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -569,6 +606,9 @@ func TestPreparedReplacementGuardStaysPrivateUntilSelection(t *testing.T) {
 			}
 			if _, err := os.Stat(stagedGuard); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("staged guard survived close: %v", err)
+			}
+			if _, err := os.Stat(stagedAuthority); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("staged authority survived close: %v", err)
 			}
 			if !install {
 				if _, err := os.Stat(guard); !errors.Is(err, os.ErrNotExist) {

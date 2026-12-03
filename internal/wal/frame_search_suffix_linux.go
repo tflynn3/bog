@@ -85,8 +85,11 @@ func (r *frameRowReader) scanLiteral(ctx context.Context, frame *Frame, start, e
 
 	// Bind the entire read to the captured frame before using its order
 	// and ordinal count to omit the prefix.
-	data := store.TakeBatchBuffer(size)
-	defer store.PutBatchBuffer(data)
+	if cap(r.verified) < size {
+		store.PutBatchBuffer(r.verified)
+		r.verified = store.TakeBatchBuffer(size)
+	}
+	data := r.verified[:size]
 	region := trace.StartRegion(ctx, "query.wal-verify")
 	err := frame.readChecked(r.input, data, frame.fingerprint.matchesLiteralFrame)
 	region.End()

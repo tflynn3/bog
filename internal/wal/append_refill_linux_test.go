@@ -20,9 +20,98 @@ type pausedRefillFile struct {
 	beforeWrite func()
 }
 
+func TestWideRefillGivesAdmittedPeersOneLastTurn(t *testing.T) {
+	for _, complete := range []bool{true, false} {
+		name := "stalled peers"
+		if complete {
+			name = "peers join"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const cohort, threshold = 32, 24
+				var group [cohort]*appendRequest
+				for i := range group {
+					group[i] = &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+				}
+				l := &Log{queue: group[:20], receiving: 12, appendPeak: cohort}
+				dispatched := make(chan int, 1)
+				started := time.Now()
+				go func() {
+					l.mu.Lock()
+					defer l.mu.Unlock()
+					var timer *time.Timer
+					l.coalesce(&timer, &groupWrite{})
+					dispatched <- len(l.queue)
+				}()
+				time.Sleep(refillGrace + time.Nanosecond)
+				l.mu.Lock()
+				l.queue, l.receiving = group[:threshold], cohort-threshold
+				l.wakeGroup()
+				l.mu.Unlock()
+				synctest.Wait()
+				select {
+				case got := <-dispatched:
+					t.Fatalf("dispatched %d frames immediately at the partial threshold", got)
+				default:
+				}
+				want := threshold
+				if complete {
+					time.Sleep(refillGrace / 2)
+					l.mu.Lock()
+					l.queue, l.receiving = group[:], 0
+					l.wakeGroup()
+					l.mu.Unlock()
+					want = cohort
+				}
+				if got := <-dispatched; got != want {
+					t.Fatalf("dispatched %d frames, want %d", got, want)
+				}
+				if elapsed := time.Since(started); elapsed > 2*refillGrace+time.Nanosecond {
+					t.Fatalf("refill occupied %v after reaching the partial threshold", elapsed)
+				}
+			})
+		})
+	}
+}
+
 func (f pausedRefillFile) Write(data []byte) (int, error) {
 	f.beforeWrite()
 	return f.file.Write(data)
+}
+
+func TestMediumRefillUsesOneWriteWhenPeersAreReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const cohort = 8
+		l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+		group := makeBulkGroup(t, l, cohort)
+		for _, req := range group {
+			defer req.release()
+		}
+		l.queue, l.preparing, l.appendPeak = group[:cohort/2], cohort/2, cohort
+		refilled := make(chan bool, 1)
+		go func() {
+			var write groupWrite
+			var timer *time.Timer
+			l.mu.Lock()
+			l.coalesce(&timer, &write)
+			l.mu.Unlock()
+			if write.fenced {
+				write.joinRefill()
+				l.ioMu.Unlock()
+				write.fence.End()
+			}
+			refilled <- write.fenced
+		}()
+		synctest.Wait()
+		time.Sleep(refillGrace / 2)
+		l.mu.Lock()
+		l.queue, l.preparing = group, 0
+		l.wakeGroup()
+		l.mu.Unlock()
+		if <-refilled {
+			t.Fatal("the medium group started a prefix write before its initial grace elapsed")
+		}
+	})
 }
 
 func TestRefillDispatchesWhilePrefixWrites(t *testing.T) {

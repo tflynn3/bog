@@ -23,14 +23,10 @@ type LiveSubscription interface {
 
 const liveBatchRows = 4096
 
-const (
-	// A fast socket can slow down during a write, before the transport can
-	// react. Renew the deadline after at most this much ordinary replay.
-	liveReplayBufferBytes = 32 << 10
-	// Fill several socket writes during one storage visit when buffers are
-	// available. This bounds the work before the first frame can be sent.
-	liveReplayVisitBuffers = 4
-)
+// A previously fast socket can slow down inside Write, before the
+// transport can adapt. Bound each replay write independently of the
+// larger buffer used to stage rows from one storage visit.
+const liveReplayWriteBytes = 16 << 10
 
 // LiveBatchVisitor accepts a decoded row or a verified JSON object for that
 // row. A nonempty object replaces the decoded row and is borrowed only
@@ -134,17 +130,12 @@ type liveDelivery struct {
 func streamLiveRows(ctx context.Context, w io.Writer, transport *liveTransport, sub LiveSubscription) {
 	ctx, cancel := context.WithCancel(ctx)
 	source, visits := sub.(liveVisitingSubscription)
-	bufferBytes := liveBufferBytes
-	if visits {
-		bufferBytes = liveReplayBufferBytes
-	}
-	bufferCount := 2 * liveBufferBytes / bufferBytes
-	available := make(chan []byte, bufferCount)
-	for range bufferCount {
+	available := make(chan []byte, 2)
+	for range cap(available) {
 		available <- nil
 	}
-	prepared := make(chan liveDelivery, bufferCount-1)
-	go prepareLiveRows(ctx, sub, source, bufferBytes, available, prepared)
+	prepared := make(chan liveDelivery, 1)
+	go prepareLiveRows(ctx, sub, source, available, prepared)
 	defer func() {
 		cancel()
 		// Join the producer before the handler closes the subscription.
@@ -176,7 +167,13 @@ func streamLiveRows(ctx context.Context, w io.Writer, transport *liveTransport, 
 		if trace.IsEnabled() {
 			trace.Logf(ctx, "tail.delivery-start", "flushed-rows=%d rows=%d wire=%d", flushedRows, batch.rows, len(batch.wire))
 		}
-		flushed, err := transport.writeBatch(ctx, w, batch.wire)
+		var flushed int
+		var err error
+		if visits {
+			flushed, err = writeLiveReplay(ctx, w, transport, batch.wire)
+		} else {
+			flushed, err = transport.writeBatch(ctx, w, batch.wire)
+		}
 		if err != nil {
 			if flushed == 0 && errors.Is(err, ctx.Err()) {
 				return
@@ -201,11 +198,26 @@ func streamLiveRows(ctx context.Context, w io.Writer, transport *liveTransport, 
 	}
 }
 
+// Keep the replay visit large enough to amortize verification while
+// renewing the write deadline on smaller increments of socket progress.
+func writeLiveReplay(ctx context.Context, w io.Writer, transport *liveTransport, wire []byte) (int, error) {
+	flushed := 0
+	for flushed < len(wire) {
+		end := min(len(wire), flushed+liveReplayWriteBytes)
+		n, err := transport.writeBatch(ctx, w, wire[flushed:end])
+		flushed += n
+		if err != nil {
+			return flushed, err
+		}
+	}
+	return flushed, nil
+}
+
 // One producer owns the subscription cursor and its scratch. It takes a
 // buffer before reading storage, so only a fixed number of deliveries can
 // wait on a blocked socket. The subscription releases pins before delivery.
 // The writer returns a buffer after its complete frames are flushed.
-func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisitingSubscription, bufferBytes int, available <-chan []byte, prepared chan<- liveDelivery) {
+func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisitingSubscription, available <-chan []byte, prepared chan<- liveDelivery) {
 	defer close(prepared)
 	var pending []store.Row
 	var encoder liveRowEncoder
@@ -214,17 +226,19 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 	var stage string
 	var tracing bool
 	var rows []store.Row
-	var deliveries [liveReplayVisitBuffers]liveDelivery
-	var staged []liveDelivery
-	var batch *liveDelivery
+	var buffer, wire []byte
 	var visit LiveBatchVisitor
 	if source == nil {
 		rows = make([]store.Row, liveBatchRows)
 	} else {
 		// Reuse the callback and its scratch for each synchronous visit.
 		visit = func(row store.Row, record []byte) (bool, error) {
-			if len(batch.wire) > bufferBytes {
+			if len(wire) > liveBufferBytes {
 				return false, nil
+			}
+			if buffer == nil {
+				buffer = make([]byte, 0, liveBufferBytes)
+				wire = buffer
 			}
 			var encodeStart time.Time
 			if tracing {
@@ -233,21 +247,7 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 				}
 				visited++
 			}
-			batch.allocate(bufferBytes)
-			next, accepted, err := encoder.appendFrame(batch.wire, row, record)
-			if err == nil && !accepted && len(staged) < cap(staged) {
-				// The source can still hold a storage pin. If the
-				// writer owns the remaining buffers, end this visit.
-				select {
-				case buffer := <-available:
-					staged = staged[:len(staged)+1]
-					batch = &staged[len(staged)-1]
-					*batch = liveDelivery{buffer: buffer, wire: buffer[:0]}
-					batch.allocate(bufferBytes)
-					next, accepted, err = encoder.appendFrame(batch.wire, row, record)
-				default:
-				}
-			}
+			next, accepted, err := encoder.appendFrame(wire, row, record)
 			if !encodeStart.IsZero() {
 				encodeSamples++
 				encodeTime += time.Since(encodeStart)
@@ -255,14 +255,12 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 			if err != nil {
 				stage = "encode"
 			} else if accepted {
-				batch.wire = next
-				batch.rows++
+				wire = next
 			}
 			return accepted, err
 		}
 	}
 	for {
-		var buffer []byte
 		wait := trace.StartRegion(ctx, "tail.wait-buffer")
 		select {
 		case <-ctx.Done():
@@ -271,9 +269,7 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 		case buffer = <-available:
 		}
 		wait.End()
-		staged = deliveries[:1]
-		batch = &staged[0]
-		*batch = liveDelivery{buffer: buffer, wire: buffer[:0]}
+		wire = buffer[:0]
 		var n int
 		var err error
 		stage = "read"
@@ -292,9 +288,10 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 			}
 			if err == nil {
 				stage = "encode"
-				batch.allocate(bufferBytes)
-				batch.wire, n, err = encoder.appendBatch(ctx, batch.wire, pending, nil)
-				batch.rows = n
+				if buffer == nil {
+					buffer = make([]byte, 0, liveBufferBytes)
+				}
+				wire, n, err = encoder.appendBatch(ctx, buffer[:0], pending, nil)
 				clear(pending[:n])
 				pending = pending[n:]
 			}
@@ -302,25 +299,17 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 		if ctx.Err() != nil {
 			return
 		}
-		if (n == 0 || staged[0].rows == 0) && err == nil {
+		if (n == 0 || len(wire) == 0) && err == nil {
 			err = io.ErrNoProgress
 		}
-		for i, delivery := range staged {
-			if delivery.rows == 0 {
-				break
-			}
+		if n != 0 && len(wire) != 0 {
 			if trace.IsEnabled() {
-				encodedRows += delivery.rows
-				// Report the encoder sample totals once per storage visit.
-				var samples int
-				var elapsed time.Duration
-				if i == 0 {
-					samples, elapsed = encodeSamples, encodeTime
-				}
+				encodedRows += n
 				trace.Logf(ctx, "tail.encoded", "encoded-rows=%d rows=%d wire=%d encode-samples=%d sampled-encode-ns=%d",
-					encodedRows, delivery.rows, len(delivery.wire), samples, elapsed.Nanoseconds())
+					encodedRows, n, len(wire), encodeSamples, encodeTime.Nanoseconds())
 			}
-			if source != nil && len(delivery.wire) > bufferBytes {
+			delivery := liveDelivery{wire: wire, buffer: buffer, rows: n}
+			if source != nil && len(wire) > liveBufferBytes {
 				// Keep at most one oversized replay frame in flight. The
 				// extra slots are for ordinary bounded deliveries.
 				delivery.oversizedFlushed = make(chan struct{})
@@ -338,7 +327,6 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 				}
 			}
 		}
-		clear(staged)
 		if err == io.EOF {
 			return
 		}
@@ -351,12 +339,5 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 			}
 			return
 		}
-	}
-}
-
-func (d *liveDelivery) allocate(bufferBytes int) {
-	if d.buffer == nil {
-		d.buffer = make([]byte, 0, bufferBytes)
-		d.wire = d.buffer
 	}
 }

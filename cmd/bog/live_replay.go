@@ -175,16 +175,18 @@ func (s *retainedLive) scanReplayWAL(ctx context.Context, limit int, compact boo
 	if err != nil || tail == nil {
 		return n, err
 	}
-	defer trace.StartRegion(ctx, "tail.replay-wal-pin").End()
-	defer func() {
-		release := trace.StartRegion(ctx, "tail.replay-wal-release")
-		err = errors.Join(err, tail.Release())
-		release.End()
-	}()
-	// The visitor copies the records directly into the delivery buffer.
-	// A refused record stays in scratch so the next delivery resumes from
-	// verified bytes, even if checkpoint selection has reclaimed this WAL.
-	err = s.walScratch.ScanRecords(ctx, tail, from, end, compact, appendRecord)
+	pin := trace.StartRegion(ctx, "tail.replay-wal-pin")
+	stageErr := s.walScratch.Stage(ctx, tail, from, s.through)
+	release := trace.StartRegion(ctx, "tail.replay-wal-release")
+	err = errors.Join(stageErr, tail.Release())
+	release.End()
+	pin.End()
+	if err != nil {
+		return n, err
+	}
+	// Encoding and any subsequent delivery run on detached verified bytes.
+	// Unconsumed frames remain readable after the WAL is replaced.
+	err = s.walScratch.ScanCachedRecords(ctx, from, end, compact, appendRecord)
 	return n, err
 }
 

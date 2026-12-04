@@ -4,28 +4,40 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"runtime/trace"
 
 	"bog/internal/store"
 )
 
-const liveReplayDecodeBytes = 256 << 10
+const (
+	liveReplayDecodeBytes = 256 << 10
+	liveReplayReadBytes   = 1 << 20
+	liveReplayReadFrames  = 16
+)
 
-// LiveReplayScratch retains at most one verified frame and the undelivered
-// rows from one decode window. It keeps no capture or file reference.
+type liveReplayFrame struct {
+	end     int
+	through uint64
+}
+
+// LiveReplayScratch owns one verified read window and the undelivered rows
+// from one decode window. It keeps no capture or file reference.
 type LiveReplayScratch struct {
-	data        []byte
-	rewrite     []byte
-	record      []byte
-	wireEnd     int
-	wireClean   bool
-	pending     []store.Row
-	pendingAt   int
-	fingerprint frameFingerprint
-	first, end  uint64
-	next        uint64
-	offset      int
+	window     []byte
+	frames     [liveReplayReadFrames]liveReplayFrame
+	frameCount int
+	frame      int
+	data       []byte
+	rewrite    []byte
+	record     []byte
+	wireEnd    int
+	wireClean  bool
+	pending    []store.Row
+	pendingAt  int
+	end, next  uint64
+	offset     int
 }
 
 // LiveReplayRecord holds either a decoded row or its complete JSON object.
@@ -38,40 +50,10 @@ type LiveReplayRecord struct {
 
 type liveReplayVisitor func(uint64, LiveReplayRecord) (bool, error)
 
-// ScanCached visits the next ordinals in the scratch's verified frame alone.
-// It holds no storage pin, so it can finish the frame after checkpoint
-// selection. The caller uses the same scratch for a single replay cursor.
-func (s *LiveReplayScratch) ScanCached(ctx context.Context, from, through uint64, visit func(uint64, store.Row) (bool, error)) error {
-	return s.ScanCachedRecords(ctx, from, through, false, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
-		return visit(ordinal, record.Row)
-	})
-}
-
-// ScanCachedRecords is ScanCached with optional canonical JSON output.
-func (s *LiveReplayScratch) ScanCachedRecords(ctx context.Context, from, through uint64, compact bool, visit liveReplayVisitor) error {
-	if s.next != from || from >= min(s.end, through) {
-		return ctx.Err()
-	}
-	before := s.next
-	decoded, wire, err := s.scanFrame(ctx, min(s.end, through), compact, visit)
-	if trace.IsEnabled() {
-		trace.Logf(ctx, "tail.replay-wal-cache", "from=%d through=%d decoded=%d compact=%d emitted=%d", from, s.next, decoded, wire, s.next-before)
-	}
-	return err
-}
-
-// Scan reads a half-open append range. A visitor returning false leaves its
-// current ordinal unconsumed. The next scan can resume a partially consumed
-// frame without reading, verifying, or skipping that frame's prefix again.
-func (s *LiveReplayScratch) Scan(ctx context.Context, c *Capture, from, through uint64, visit func(uint64, store.Row) (bool, error)) error {
-	return s.ScanRecords(ctx, c, from, through, false, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
-		return visit(ordinal, record.Row)
-	})
-}
-
-// ScanRecords is Scan with optional canonical JSON output. Keep compact
-// consistent across calls on a scratch, including calls to ScanCachedRecords.
-func (s *LiveReplayScratch) ScanRecords(ctx context.Context, c *Capture, from, through uint64, compact bool, visit liveReplayVisitor) error {
+// Stage loads and verifies contiguous whole frames starting at from. A read
+// may stop short of through at the byte or frame limit. The first frame can
+// exceed the byte limit. Release the capture before visiting staged rows.
+func (s *LiveReplayScratch) Stage(ctx context.Context, c *Capture, from, through uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -82,70 +64,120 @@ func (s *LiveReplayScratch) ScanRecords(ctx context.Context, c *Capture, from, t
 	if err != nil {
 		return err
 	}
-	var readBytes, decodedBytes, wireBytes, emitted uint64
-	defer func() {
-		if trace.IsEnabled() {
-			trace.Logf(ctx, "tail.replay-wal-bytes", "from=%d through=%d read=%d decoded=%d compact=%d emitted=%d", from, through, readBytes, decodedBytes, wireBytes, emitted)
+	if len(frames) == 0 || frames[0].FirstOrdinal > from {
+		return errors.New("WAL live replay is missing committed ordinals")
+	}
+
+	s.frameCount = 0
+	start, end := frames[0].Start, frames[0].Start
+	next := frames[0].FirstOrdinal
+	count := 0
+	for i := range frames[:min(len(frames), len(s.frames))] {
+		f := &frames[i]
+		if count != 0 && f.End-start > liveReplayReadBytes {
+			break
 		}
-	}()
-	return c.withCaptureFile(func(input io.ReaderAt) error {
-		next := from
-		for i := range frames {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			f := &frames[i]
-			if next < f.FirstOrdinal || next >= f.NextOrdinal {
+		size := f.End - f.Start
+		if f.Start != end || f.FirstOrdinal != next || f.NextOrdinal <= next ||
+			size <= frameHeader || size > store.MaxBatch+frameHeader {
+			return errors.New("invalid WAL live replay frame extent")
+		}
+		end, next = f.End, f.NextOrdinal
+		s.frames[count] = liveReplayFrame{end: int(end - start), through: next}
+		count++
+	}
+
+	size := int(end - start)
+	if cap(s.window) < size {
+		s.window = make([]byte, size, min(store.MaxBatch+frameHeader, max(size, 2*cap(s.window))))
+	}
+	s.window = s.window[:size]
+	n, err := c.ReadAt(s.window, start)
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return io.ErrUnexpectedEOF
+	}
+	offset := 0
+	for i := range frames[:count] {
+		f := &frames[i]
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := s.frames[i].end
+		if !f.fingerprint.matches(s.window[offset:end]) {
+			return fmt.Errorf("WAL frame differs from committed frame at %d", f.Start)
+		}
+		offset = end
+	}
+
+	s.next = from
+	s.openFrame(0)
+	if skip := from - frames[0].FirstOrdinal; skip != 0 {
+		start, _, err := watchFrameRowBounds(ctx, s.data[s.offset:], skip, skip+1)
+		if err != nil {
+			return err
+		}
+		s.offset += start
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.frameCount = count
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "tail.replay-wal-staged", "from=%d through=%d read=%d frames=%d", from, next, size, count)
+	}
+	return nil
+}
+
+func (s *LiveReplayScratch) openFrame(i int) {
+	start := 0
+	if i != 0 {
+		start = s.frames[i-1].end
+	}
+	f := s.frames[i]
+	s.frame, s.end = i, f.through
+	s.data = s.window[start:f.end]
+	s.offset, s.wireEnd = frameHeader, 0
+	s.record = nil
+	clear(s.pending)
+	s.pending, s.pendingAt = s.pending[:0], 0
+}
+
+// ScanCachedRecords visits successive ordinals in the verified window alone.
+// The visitor can refuse a record to leave it for the next delivery. Keep
+// compact consistent until all staged records have been consumed.
+func (s *LiveReplayScratch) ScanCachedRecords(ctx context.Context, from, through uint64, compact bool, visit liveReplayVisitor) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.next != from || s.frameCount == 0 {
+		return nil
+	}
+	var decodedBytes, wireBytes uint64
+	for s.next < through {
+		if s.next == s.end {
+			if s.frame+1 == s.frameCount {
 				break
 			}
-			if s.next != next || s.first != f.FirstOrdinal || s.end != f.NextOrdinal || s.fingerprint != f.fingerprint {
-				s.end = 0
-				s.record = nil
-				s.wireEnd = 0
-				clear(s.pending)
-				s.pending = s.pending[:0]
-				s.pendingAt = 0
-				size := f.End - f.Start
-				if size <= frameHeader || size > store.MaxBatch+frameHeader {
-					return errors.New("invalid WAL live replay frame extent")
-				}
-				if cap(s.data) < int(size) {
-					s.data = make([]byte, size, min(store.MaxBatch+frameHeader, max(int(size), 2*cap(s.data))))
-				}
-				s.data = s.data[:size]
-				if err := f.readVerified(input, s.data); err != nil {
-					return err
-				}
-				readBytes += uint64(size)
-				s.offset = frameHeader
-				if skip := next - f.FirstOrdinal; skip != 0 {
-					data := s.data[s.offset:]
-					start, _, err := watchFrameRowBounds(ctx, data, skip, skip+1)
-					if err != nil {
-						return err
-					}
-					s.offset += start
-				}
-				s.next, s.first, s.end, s.fingerprint = next, f.FirstOrdinal, f.NextOrdinal, f.fingerprint
-			}
-			limit := min(through, f.NextOrdinal)
-			decoded, wire, err := s.scanFrame(ctx, limit, compact, visit)
-			decodedBytes += decoded
-			wireBytes += wire
-			emitted += s.next - next
-			if err != nil {
-				return err
-			}
-			next = s.next
-			if next == through || next < limit {
-				return ctx.Err()
-			}
+			s.openFrame(s.frame + 1)
 		}
-		if next != through {
-			return errors.New("WAL live replay is missing committed ordinals")
+		limit := min(s.end, through)
+		decoded, wire, err := s.scanFrame(ctx, limit, compact, visit)
+		decodedBytes += decoded
+		wireBytes += wire
+		if err != nil {
+			return err
 		}
-		return ctx.Err()
-	})
+		if s.next < limit {
+			break
+		}
+	}
+	if trace.IsEnabled() && (s.next != from || decodedBytes != 0 || wireBytes != 0) {
+		trace.Logf(ctx, "tail.replay-wal-cache", "from=%d through=%d decoded=%d compact=%d emitted=%d", from, s.next, decodedBytes, wireBytes, s.next-from)
+	}
+	return ctx.Err()
 }
 
 func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, compact bool, visit liveReplayVisitor) (decoded, wire uint64, err error) {
@@ -237,7 +269,7 @@ func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, compa
 		if err != nil {
 			// A partial decode cannot resume from its previous byte offset.
 			// A retry can seek to the ordinal again in a fresh capture.
-			s.end = 0
+			s.frameCount = 0
 			clear(s.pending)
 			s.pending = s.pending[:0]
 			return decoded, wire, err

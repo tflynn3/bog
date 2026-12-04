@@ -224,7 +224,7 @@ func TestLiveReplayOverflowQueuesBehindFixedGap(t *testing.T) {
 	var scratch LiveReplayScratch
 	var replay []store.Row
 	for _, from := range []uint64{2, 7} {
-		if err := scratch.Scan(ctx, pin, from, from+2, func(_ uint64, row store.Row) (bool, error) {
+		if err := scanLiveTestRows(ctx, &scratch, pin, from, from+2, func(_ uint64, row store.Row) (bool, error) {
 			replay = append(replay, row)
 			return true, nil
 		}); err != nil {
@@ -491,7 +491,7 @@ func TestLiveReplayRestartsWithinVerifiedFrame(t *testing.T) {
 			t.Fatal(err)
 		}
 		var got []store.Row
-		err = scratch.Scan(t.Context(), pin, from, through, func(ordinal uint64, row store.Row) (bool, error) {
+		err = scanLiveTestRows(t.Context(), &scratch, pin, from, through, func(ordinal uint64, row store.Row) (bool, error) {
 			if ordinal != from+uint64(len(got)) {
 				return false, errors.New("live replay skipped an ordinal")
 			}
@@ -545,14 +545,14 @@ func TestLiveReplayDecodesEachWindowOnce(t *testing.T) {
 	var scratch LiveReplayScratch
 	c := mustCapture(t, l)
 	const end = 5
-	if err := scratch.Scan(t.Context(), c, 0, end, func(uint64, store.Row) (bool, error) { return false, nil }); err != nil {
+	if err := scanLiveTestRows(t.Context(), &scratch, c, 0, end, func(uint64, store.Row) (bool, error) { return false, nil }); err != nil {
 		t.Fatal(err)
 	}
 	// The first row was decoded and refused. A canceled call leaves that
 	// row available for a retry and does not advance the verified cursor.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := scratch.ScanCached(ctx, 0, end, func(uint64, store.Row) (bool, error) {
+	if err := scratch.ScanCachedRecords(ctx, 0, end, false, func(uint64, LiveReplayRecord) (bool, error) {
 		t.Fatal("canceled replay visited a row")
 		return false, nil
 	}); !errors.Is(err, context.Canceled) {
@@ -630,18 +630,13 @@ func TestLiveReplayCompactRecordsPreserveOrdinalsAndLine(t *testing.T) {
 	}
 	// Leave the first verified record in scratch when the consumer runs
 	// out of space. Resume it after releasing the only storage pin.
-	err := scratch.ScanRecords(ctx, c, 0, end, true, func(uint64, LiveReplayRecord) (bool, error) {
+	err := scanLiveTestRecords(ctx, &scratch, c, 0, end, true, func(uint64, LiveReplayRecord) (bool, error) {
 		return false, nil
 	})
 	if err := errors.Join(err, c.Release()); err != nil {
 		t.Fatal(err)
 	}
 	if err := scratch.ScanCachedRecords(ctx, 0, end, true, visit); err != nil {
-		t.Fatal(err)
-	}
-	c = mustCapture(t, l)
-	err = scratch.ScanRecords(ctx, c, 1, end, true, visit)
-	if err := errors.Join(err, c.Release()); err != nil {
 		t.Fatal(err)
 	}
 	if len(records) != len(inputs) {
@@ -707,7 +702,7 @@ func TestLiveReplayCompactsAroundUncommonRecordsInSameFrame(t *testing.T) {
 		}
 	}
 	end := uint64(len(want))
-	err = scratch.ScanRecords(ctx, c, next, end, true, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
+	err = scanLiveTestRecords(ctx, &scratch, c, next, end, true, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
 		verify(ordinal, record)
 		if ordinal == 1 {
 			return false, nil
@@ -725,5 +720,127 @@ func TestLiveReplayCompactsAroundUncommonRecordsInSameFrame(t *testing.T) {
 	})
 	if err != nil || next != end {
 		t.Fatalf("detached replay ended at %d, want %d (%v)", next, end, err)
+	}
+}
+
+// Exercise the same stage/consume boundary as the retained listener. A staged
+// window may end before through or leave a refused row for another call.
+func scanLiveTestRecords(ctx context.Context, scratch *LiveReplayScratch, c *Capture, from, through uint64, compact bool, visit liveReplayVisitor) error {
+	for from < through {
+		if scratch.frameCount == 0 || scratch.next != from || from == scratch.frames[scratch.frameCount-1].through {
+			if err := scratch.Stage(ctx, c, from, through); err != nil {
+				return err
+			}
+		}
+		if err := scratch.ScanCachedRecords(ctx, from, through, compact, visit); err != nil {
+			return err
+		}
+		from = scratch.next
+		if from < scratch.frames[scratch.frameCount-1].through {
+			break
+		}
+	}
+	return nil
+}
+
+func scanLiveTestRows(ctx context.Context, scratch *LiveReplayScratch, c *Capture, from, through uint64, visit func(uint64, store.Row) (bool, error)) error {
+	return scanLiveTestRecords(ctx, scratch, c, from, through, false, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
+		return visit(ordinal, record.Row)
+	})
+}
+
+func TestLiveReplayStagedWindowBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		lineBytes, rows int
+		wantFrames      int
+	}{
+		{name: "frame limit", rows: liveReplayReadFrames + 1, wantFrames: liveReplayReadFrames},
+		{name: "byte limit", lineBytes: liveReplayReadBytes/3 - 128, rows: 4, wantFrames: 3},
+		{name: "oversized first frame", lineBytes: liveReplayReadBytes + 1, rows: 2, wantFrames: 1},
+		{name: "gap boundary", rows: 3, wantFrames: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			l := openLiveTestLog(t, t.TempDir())
+			var want []store.Row
+			for i := range tc.rows {
+				payload, rows := testBatch(t, strings.Repeat("x", tc.lineBytes)+time.Unix(int64(i), 0).String())
+				if err := l.Append(payload, rows); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, rows...)
+			}
+			through := uint64(len(want))
+			if tc.name == "gap boundary" {
+				through--
+			}
+			pin := mustCapture(t, l)
+			var scratch LiveReplayScratch
+			if err := errors.Join(scratch.Stage(ctx, pin, 0, through), pin.Release()); err != nil {
+				t.Fatal(err)
+			}
+			if scratch.frameCount != tc.wantFrames {
+				t.Fatalf("staged %d frames, want %d", scratch.frameCount, tc.wantFrames)
+			}
+			for i := range tc.wantFrames {
+				visited := 0
+				err := scratch.ScanCachedRecords(ctx, uint64(i), through, true, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
+					if visited != 0 {
+						return false, nil
+					}
+					visited++
+					row := record.Row
+					if len(record.JSON) != 0 {
+						if err := json.Unmarshal(record.JSON, &row); err != nil {
+							return false, err
+						}
+					}
+					if ordinal != uint64(i) || row != want[i] {
+						t.Fatalf("expected exact detached row %d, got ordinal %d with %d line bytes", i, ordinal, len(row.Line))
+					}
+					return true, nil
+				})
+				if err != nil || visited != 1 {
+					t.Fatalf("row %d: visited %d, %v", i, visited, err)
+				}
+			}
+			if err := scratch.ScanCachedRecords(ctx, uint64(tc.wantFrames), through, true, func(uint64, LiveReplayRecord) (bool, error) {
+				t.Fatal("visited a frame beyond the staged window")
+				return false, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLiveReplayRejectsCorruptLaterFrameBeforeServingWindow(t *testing.T) {
+	ctx := t.Context()
+	l := openLiveTestLog(t, t.TempDir())
+	for _, text := range []string{"intact", "corrupt"} {
+		payload, rows := testBatch(t, text)
+		if err := l.Append(payload, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pin := mustCapture(t, l)
+	offset := pin.lease.frames[1].Start + frameHeader
+	if n, err := l.f.(*os.File).WriteAt([]byte{'!'}, offset); n != 1 || err != nil {
+		t.Fatalf("corrupt committed test payload: wrote %d, %v", n, err)
+	}
+	var scratch LiveReplayScratch
+	readErr := scratch.Stage(ctx, pin, 0, 2)
+	if err := pin.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if readErr == nil || !strings.Contains(readErr.Error(), "differs from committed frame") {
+		t.Fatalf("stage accepted a corrupt frame: %v", readErr)
+	}
+	if err := scratch.ScanCachedRecords(ctx, 0, 2, true, func(uint64, LiveReplayRecord) (bool, error) {
+		t.Fatal("exposed rows from an unverified window")
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

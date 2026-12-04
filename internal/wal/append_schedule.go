@@ -428,8 +428,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		if goal > maxGroup/2 {
 			// Let a full group form during the short grace. Once at
 			// least three quarters of the observed writers are ready,
-			// commit that work without waiting for stragglers. Smaller
-			// groups repeatedly pay the fixed selector and directory sync.
+			// commit that work without waiting for stragglers.
 			dispatchReady = (3*goal + 3) / 4
 		}
 		if l.suffix != nil {
@@ -456,7 +455,8 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	}
 	defer (*timer).Stop()
 	observed := l.admittedAppends()
-	refill := false
+	initialReady := len(l.queue)
+	refill, finalGrace := false, false
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
 		admitted := l.admittedAppends()
 		if refill && len(l.queue) >= dispatchReady {
@@ -501,8 +501,18 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			case remaining <= 0:
 				l.observeMissedRefill(admitted)
 				return digest
-			case len(l.queue) >= dispatchReady:
+			case finalGrace:
 				return digest
+			case len(l.queue) >= dispatchReady:
+				if refill || len(l.queue) == initialReady || admitted == len(l.queue) {
+					return digest
+				}
+				// A large cohort still making progress can often finish
+				// in one more short turn. Let it share the sync instead
+				// of separating the last few frames into a second group.
+				refill, finalGrace = true, true
+				dispatchReady = goal - goal/8
+				(*timer).Reset(min(grace, remaining))
 			case admitted > len(l.queue):
 				refill = true
 				(*timer).Reset(remaining)

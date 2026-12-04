@@ -210,126 +210,50 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	defer readyTimeout.Stop()
 	res, err := tailClient.Do(req)
 	requireCheckpointOK(t, err)
-	scan := bufio.NewScanner(res.Body)
-	scan.Buffer(make([]byte, 32<<10), 6*store.MaxBatch+256)
+	scan := newBackfillSSEScanner(res.Body)
 	if res.StatusCode != http.StatusOK || !scan.Scan() || scan.Text() != "event: ready" || !scan.Scan() || len(scan.Bytes()) != 0 || !readyTimeout.Stop() {
 		t.Fatalf("tail did not become ready: %s %q, scan: %v; close: %v", res.Status, scan.Text(), scan.Err(), res.Body.Close())
 	}
-	arrivals := make([]time.Time, len(rows))
-	appendOrder := make([]int, 0, len(rows))
+	tail := backfillTailProbe{
+		epoch: epoch, rows: rows, seedRows: seedRows, batchRows: batchRows,
+		arrivals: make([]time.Time, len(rows)), appendOrder: make([]int, 0, len(rows)),
+		lastFrame: backfillTailFrame{ordinal: -1, batch: -1, row: -1},
+	}
 	tailComplete, tailDone := make(chan struct{}), make(chan struct{})
+	acks := make([]time.Time, len(payloads))
+	var started time.Time
 	var tailErr error
+	var tailStop string
 	witness := store.Row{TS: epoch, Line: "after full backfill tail delivery"}
+	var finalWitness *store.Row
+	if !bulkBackfill {
+		finalWitness = &witness
+	}
 	go func() {
 		defer close(tailDone)
-		tailErr = func() (err error) {
-			received, previous := 0, -1
-			var lastFrame time.Time
-			reason := "error"
-			defer func() {
-				if trace.IsEnabled() {
-					if reason == "error" {
-						switch {
-						case tailCtx.Err() != nil:
-							reason = "canceled"
-						case errors.Is(scan.Err(), io.ErrUnexpectedEOF), errors.Is(err, io.ErrUnexpectedEOF):
-							reason = "eof"
-						}
-					}
-					age := time.Duration(0)
-					if !lastFrame.IsZero() {
-						age = time.Since(lastFrame)
-					}
-					batch, row := -1, -1
-					if previous >= 0 {
-						batch, row = previous/batchRows, previous%batchRows
-					}
-					trace.Logf(ctx, "backfill.client-tail-stop",
-						"reason=%s received=%d ordinal=%d batch=%d row=%d frame-age-ns=%d error=%v",
-						reason, received, seedRows+received-1, batch, row, age.Nanoseconds(), err)
-				}
-			}()
-			defer func() { err = errors.Join(err, res.Body.Close()) }()
-			for scan.Scan() {
-				data, ok := bytes.CutPrefix(scan.Bytes(), []byte("data: "))
-				if !ok {
-					return fmt.Errorf("unexpected SSE frame %q", scan.Bytes())
-				}
-				var row store.Row
-				if err := json.Unmarshal(data, &row); err != nil {
-					return err
-				}
-				if !scan.Scan() {
-					readErr := scan.Err()
-					if readErr == nil {
-						readErr = io.ErrUnexpectedEOF
-					}
-					return fmt.Errorf("incomplete SSE frame at ordinal %d: %w", seedRows+received, readErr)
-				}
-				if len(scan.Bytes()) != 0 {
-					return fmt.Errorf("missing SSE separator at ordinal %d", seedRows+received)
-				}
-				frameAt := time.Now()
-				if received == len(rows) && row == witness {
-					reason = "witness"
-					return nil
-				}
-				base := epoch
-				if row.TS.Before(epoch) {
-					base = base.Add(-24 * time.Hour)
-				}
-				i := int(row.TS.Sub(base)/time.Microsecond) - seedRows
-				if i < 0 || i >= len(rows) || !row.TS.Equal(rows[i].TS) || row.Line != rows[i].Line || !arrivals[i].IsZero() {
-					return fmt.Errorf("unexpected or duplicate tail row %+v", row)
-				}
-				offset := received % batchRows
-				if i%batchRows != offset || offset != 0 && i != previous+1 {
-					return fmt.Errorf("tail interleaved append batches at ordinal %d: row %d followed %d", seedRows+received, i, previous)
-				}
-				previous = i
-				lastFrame = frameAt
-				arrivals[i] = lastFrame
-				appendOrder = append(appendOrder, i)
-				if trace.IsEnabled() && (i%batchRows == 0 || i%batchRows == batchRows-1) {
-					trace.Logf(ctx, "backfill.client-tail", "batch=%d row=%d ordinal=%d last=%t age-ns=%d",
-						i/batchRows, i%batchRows, seedRows+received, i%batchRows == batchRows-1, time.Since(frameAt).Nanoseconds())
-				}
-				received++
-				if received == 1 && readerPause != 0 {
-					trace.Logf(ctx, "backfill.client-tail-pause", "duration-ns=%d", readerPause.Nanoseconds())
-					timer := time.NewTimer(readerPause)
-					select {
-					case <-tailCtx.Done():
-						timer.Stop()
-						reason = "canceled"
-						return tailCtx.Err()
-					case <-timer.C:
-					}
-				}
-				if received == len(rows) {
-					close(tailComplete)
-				}
+		tailStop, tailErr = tail.read(tailCtx, scan, finalWitness, readerPause, tailComplete)
+		if err := res.Body.Close(); err != nil {
+			if tailErr == nil {
+				tailStop = "close-error"
 			}
-			switch {
-			case tailCtx.Err() != nil:
-				reason = "canceled"
-			case scan.Err() == nil || errors.Is(scan.Err(), io.ErrUnexpectedEOF):
-				reason = "eof"
+			tailErr = errors.Join(tailErr, err)
+		}
+		if trace.IsEnabled() {
+			frame := tail.lastFrame
+			var age time.Duration
+			if !frame.at.IsZero() {
+				age = time.Since(frame.at)
 			}
-			if bulkBackfill && received == len(rows) && tailCtx.Err() != nil {
-				return nil
-			}
-			if err := scan.Err(); err != nil {
-				return fmt.Errorf("tail ended after %d of %d rows: %w", received, len(rows), err)
-			}
-			return fmt.Errorf("tail ended after %d of %d rows without its final witness", received, len(rows))
-		}()
+			trace.Logf(ctx, "backfill.client-tail-stop",
+				"reason=%s received=%d ordinal=%d batch=%d row=%d frame-age-ns=%d error=%v",
+				tailStop, len(tail.appendOrder), frame.ordinal, frame.batch, frame.row, age.Nanoseconds(), tailErr)
+		}
 	}()
 	defer func() {
 		stopTail()
 		<-tailDone
-		if tailErr != nil && !t.Failed() {
-			t.Error(tailErr)
+		if !started.IsZero() {
+			tail.report(t, ctx, started, acks, writers, tailStop, tailErr)
 		}
 	}()
 
@@ -345,7 +269,6 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	}
 	var rawRecent, eventRecent, rawRetained, eventRetained []observation
 	var sampleMu sync.Mutex
-	acks := make([]time.Time, len(payloads))
 	probes := make(chan int, len(payloads))
 	var readers sync.WaitGroup
 	for range 4 {
@@ -491,80 +414,59 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		logBackfillCPU(t, ctx, pid, "before")
 		defer logBackfillCPU(t, ctx, pid, "after")
 	}
-	started := time.Now()
+	started = time.Now()
 	close(begin)
 	intake.Wait()
-	last := time.Time{}
+	var last time.Time
+	var accepted int
 	for _, at := range acks {
+		if !at.IsZero() {
+			accepted++
+		}
 		if at.After(last) {
 			last = at
 		}
 	}
 	close(probes)
 	readers.Wait()
-	var accepted int
-	for _, ack := range acks {
-		if !ack.IsZero() {
-			accepted++
-		}
+	elapsed := time.Since(started)
+	if !last.IsZero() {
+		elapsed = last.Sub(started)
 	}
 	t.Logf("%d/%d batches acknowledged, expected durable ordinal %d, in %s (%.0f rows/s)",
-		accepted, len(payloads), seedRows+accepted*batchRows, last.Sub(started), float64(accepted*batchRows)/last.Sub(started).Seconds())
+		accepted, len(payloads), seedRows+accepted*batchRows, elapsed, float64(accepted*batchRows)/elapsed.Seconds())
+	if accepted == len(payloads) {
+		deadline := last.Add(3 * time.Second)
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		select {
+		case <-tailComplete:
+			if tail.arrivals[tail.appendOrder[len(rows)-1]].After(deadline) {
+				t.Error("tail did not deliver every row within three seconds of the last receipt")
+			}
+		case <-tailDone: // The joined result below reports the read failure and row counts.
+		case <-timer.C:
+			stopTail()
+			t.Error("tail did not deliver every row within three seconds of the last receipt")
+		}
+		if !bulkBackfill && !t.Failed() {
+			if _, err := request(ctx, http.MethodPost, "/ingest", encodeCheckpointBatch(t, []store.Row{witness}), http.StatusNoContent); err != nil {
+				t.Error(err)
+			} else {
+				select {
+				case <-tailDone:
+				case <-timer.C:
+					t.Error("tail did not deliver the first row appended after catch-up")
+				}
+			}
+		}
+	}
 	if accepted != len(payloads) {
+		t.Errorf("received %d complete intake acknowledgments, want %d", accepted, len(payloads))
 		return
 	}
-	if bulkBackfill && last.Sub(started) > 12*time.Second {
-		t.Fatalf("full intake took %s", last.Sub(started))
-	}
-	timer := time.NewTimer(time.Until(last.Add(3 * time.Second)))
-	defer timer.Stop()
-	select {
-	case <-tailComplete:
-	case <-tailDone:
-		t.Errorf("tail stopped before catching up: %v", tailErr)
-	case <-timer.C:
-		stopTail()
-		<-tailDone
-		t.Errorf("tail did not deliver every row within three seconds of the last receipt: %v", tailErr)
-	}
-	if !bulkBackfill && !t.Failed() {
-		_, err = request(ctx, http.MethodPost, "/ingest", encodeCheckpointBatch(t, []store.Row{witness}), http.StatusNoContent)
-		requireCheckpointOK(t, err)
-		select {
-		case <-tailDone:
-			requireCheckpointOK(t, tailErr)
-		case <-timer.C:
-			t.Fatal("tail did not deliver the first row appended after catch-up")
-		}
-	}
-	late := len(rows) - len(appendOrder)
-	worstLag := time.Duration(0)
-	firstLate, firstWaveLate := false, false
-	for offset, i := range appendOrder {
-		lag := max(0, arrivals[i].Sub(acks[i/batchRows]))
-		worstLag = max(worstLag, lag)
-		if lag > time.Second {
-			late++
-			if !firstLate {
-				firstLate = true
-				t.Logf("first late tail row: append ordinal %d, batch %d row %d, lag %s",
-					seedRows+offset, i/batchRows, i%batchRows, lag)
-				trace.Logf(ctx, "backfill.first-late-tail", "ordinal=%d batch=%d row=%d lag_ns=%d",
-					seedRows+offset, i/batchRows, i%batchRows, lag.Nanoseconds())
-			}
-			if i < writers*batchRows && !firstWaveLate {
-				firstWaveLate = true
-				t.Errorf("first-wave tail row %d arrived %s after acknowledgment", i, lag)
-			}
-		}
-	}
-	if len(appendOrder) < len(rows) {
-		t.Logf("first missing tail row: append ordinal %d", seedRows+len(appendOrder))
-		trace.Logf(ctx, "backfill.first-missing-tail", "ordinal=%d", seedRows+len(appendOrder))
-	}
-	t.Logf("tail delivered %d of %d rows within one second of acknowledgment, maximum observed lag %v", len(rows)-late, len(rows), worstLag)
-	if late*100 > len(rows) {
-		t.Errorf("%d of %d tail rows were late or missing", late, len(rows))
+	if bulkBackfill && elapsed > 12*time.Second {
+		t.Fatalf("full intake took %s", elapsed)
 	}
 	if latencyCheck {
 		body, err := request(ctx, http.MethodGet, "/metrics", nil, http.StatusOK)
@@ -675,6 +577,287 @@ func logBackfillDisk(t *testing.T, ctx context.Context, dir string) {
 	size, err := strconv.ParseUint(string(parts[0]), 10, 64)
 	requireCheckpointOK(t, err)
 	t.Logf("allocated bytes %d", size)
+}
+
+type backfillTailFrame struct {
+	ordinal, batch, row int
+	at                  time.Time
+}
+
+type backfillTailProbe struct {
+	epoch               time.Time
+	rows                []store.Row
+	seedRows, batchRows int
+	arrivals            []time.Time
+	appendOrder         []int
+	lastFrame           backfillTailFrame
+}
+
+func newBackfillSSEScanner(r io.Reader) *bufio.Scanner {
+	scan := bufio.NewScanner(r)
+	scan.Buffer(make([]byte, 32<<10), 6*store.MaxBatch+256)
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		// SSE ends a frame with a blank line. ScanLines would accept a
+		// final bare CR as the separator even if its LF never arrived.
+		if atEOF && len(data) != 0 && bytes.IndexByte(data, '\n') < 0 {
+			return 0, nil, io.ErrUnexpectedEOF
+		}
+		return bufio.ScanLines(data, atEOF)
+	})
+	return scan
+}
+
+func (p *backfillTailProbe) read(ctx context.Context, scan *bufio.Scanner, witness *store.Row, pause time.Duration, complete chan<- struct{}) (string, error) {
+	previous := -1
+	for scan.Scan() {
+		received := len(p.appendOrder)
+		ordinal := p.seedRows + received
+		data, ok := bytes.CutPrefix(scan.Bytes(), []byte("data: "))
+		if !ok {
+			return "invalid-frame", fmt.Errorf("unexpected SSE frame at ordinal %d: %q", ordinal, scan.Bytes())
+		}
+		var row store.Row
+		decodeErr := json.Unmarshal(data, &row)
+		if !scan.Scan() {
+			err := scan.Err()
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return "incomplete-frame", fmt.Errorf("incomplete SSE frame at ordinal %d: %w", ordinal, err)
+		}
+		if len(scan.Bytes()) != 0 {
+			return "invalid-frame", fmt.Errorf("missing SSE separator at ordinal %d", ordinal)
+		}
+		frameAt := time.Now()
+		p.lastFrame = backfillTailFrame{ordinal: ordinal, batch: -1, row: -1, at: frameAt}
+		if decodeErr != nil {
+			return "invalid-frame", fmt.Errorf("invalid SSE row at ordinal %d: %w", ordinal, decodeErr)
+		}
+		if received == len(p.rows) && witness != nil && row == *witness {
+			return "witness", nil
+		}
+		base := p.epoch
+		if row.TS.Before(base) {
+			base = base.Add(-24 * time.Hour)
+		}
+		i := int(row.TS.Sub(base)/time.Microsecond) - p.seedRows
+		if i < 0 || i >= len(p.rows) || !row.TS.Equal(p.rows[i].TS) {
+			return "unexpected-row", fmt.Errorf("unexpected tail row at ordinal %d: %+v", ordinal, row)
+		}
+		p.lastFrame.batch, p.lastFrame.row = i/p.batchRows, i%p.batchRows
+		if row.Line != p.rows[i].Line || !p.arrivals[i].IsZero() {
+			return "unexpected-row", fmt.Errorf("unexpected or duplicate tail row at ordinal %d: %+v", ordinal, row)
+		}
+		offset := received % p.batchRows
+		if i%p.batchRows != offset || offset != 0 && i != previous+1 {
+			return "out-of-order", fmt.Errorf("tail interleaved append batches at ordinal %d: row %d followed %d", ordinal, i, previous)
+		}
+		previous = i
+		p.arrivals[i] = frameAt
+		p.appendOrder = append(p.appendOrder, i)
+		if trace.IsEnabled() && (offset == 0 || offset == p.batchRows-1) {
+			trace.Logf(ctx, "backfill.client-tail", "batch=%d row=%d ordinal=%d last=%t age-ns=%d",
+				p.lastFrame.batch, offset, ordinal, offset == p.batchRows-1, time.Since(frameAt).Nanoseconds())
+		}
+		if received == 0 && pause != 0 {
+			trace.Logf(ctx, "backfill.client-tail-pause", "duration-ns=%d", pause.Nanoseconds())
+			timer := time.NewTimer(pause)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "canceled", ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if len(p.appendOrder) == len(p.rows) {
+			close(complete)
+		}
+	}
+	received := len(p.appendOrder)
+	err := scan.Err()
+	switch {
+	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+		if witness == nil && received == len(p.rows) {
+			return "drained", nil
+		}
+		return "canceled", fmt.Errorf("tail stopped after %d of %d rows: %w", received, len(p.rows), err)
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "incomplete-frame", fmt.Errorf("incomplete SSE frame at ordinal %d: %w", p.seedRows+received, err)
+	case err != nil:
+		return "read-error", fmt.Errorf("tail stopped after %d of %d rows: %w", received, len(p.rows), err)
+	default:
+		return "eof", fmt.Errorf("tail ended after %d of %d rows: %w", received, len(p.rows), io.EOF)
+	}
+}
+
+type backfillTailScore struct {
+	timely, late, missing, withoutAck int
+	firstLate, firstWaveLate          int // Offsets in appendOrder.
+	worstLag                          time.Duration
+}
+
+func (p *backfillTailProbe) score(acks []time.Time, writers int) backfillTailScore {
+	score := backfillTailScore{missing: len(p.rows) - len(p.appendOrder), firstLate: -1, firstWaveLate: -1}
+	for offset, i := range p.appendOrder {
+		ack := acks[i/p.batchRows]
+		if ack.IsZero() {
+			score.withoutAck++
+			continue
+		}
+		lag := max(0, p.arrivals[i].Sub(ack))
+		score.worstLag = max(score.worstLag, lag)
+		if lag <= time.Second {
+			score.timely++
+			continue
+		}
+		score.late++
+		if score.firstLate < 0 {
+			score.firstLate = offset
+		}
+		if i < writers*p.batchRows && score.firstWaveLate < 0 {
+			score.firstWaveLate = offset
+		}
+	}
+	return score
+}
+
+func (p *backfillTailProbe) report(t *testing.T, ctx context.Context, started time.Time, acks []time.Time, writers int, reason string, err error) {
+	t.Helper()
+	frame := p.lastFrame
+	if frame.at.IsZero() {
+		t.Logf("tail stopped: reason=%s; no complete data frame; error=%v", reason, err)
+	} else {
+		t.Logf("tail stopped: reason=%s; last complete SSE frame: ordinal=%d batch=%d row=%d elapsed-from-barrier=%s; error=%v",
+			reason, frame.ordinal, frame.batch, frame.row, frame.at.Sub(started), err)
+	}
+	if err != nil {
+		t.Error(err)
+	}
+	score := p.score(acks, writers)
+	if offset := score.firstLate; offset >= 0 {
+		i := p.appendOrder[offset]
+		lag := p.arrivals[i].Sub(acks[i/p.batchRows])
+		t.Logf("first late tail row: append ordinal %d, batch %d row %d, lag %s", p.seedRows+offset, i/p.batchRows, i%p.batchRows, lag)
+		trace.Logf(ctx, "backfill.first-late-tail", "ordinal=%d batch=%d row=%d lag_ns=%d", p.seedRows+offset, i/p.batchRows, i%p.batchRows, lag.Nanoseconds())
+	}
+	if offset := score.firstWaveLate; offset >= 0 {
+		i := p.appendOrder[offset]
+		t.Errorf("first-wave tail row %d arrived %s after acknowledgment", i, p.arrivals[i].Sub(acks[i/p.batchRows]))
+	}
+	if score.missing != 0 {
+		ordinal := p.seedRows + len(p.appendOrder)
+		t.Logf("first missing tail row: append ordinal %d", ordinal)
+		trace.Logf(ctx, "backfill.first-missing-tail", "ordinal=%d", ordinal)
+		t.Errorf("tail delivered %d of %d exact rows", len(p.appendOrder), len(p.rows))
+	}
+	t.Logf("tail delivered %d of %d rows within one second of acknowledgment; %d late, %d missing, %d received without a complete 204; maximum observed lag %s",
+		score.timely, len(p.rows), score.late, score.missing, score.withoutAck, score.worstLag)
+	if (score.late+score.missing)*100 > len(p.rows) {
+		t.Errorf("%d late and %d missing of %d tail rows exceed the one-second visibility allowance", score.late, score.missing, len(p.rows))
+	}
+}
+
+func TestBackfillTailProbeFrames(t *testing.T) {
+	const seedRows, batchRows = 4, 2
+	epoch := eventEpoch
+	rows := make([]store.Row, 4)
+	for i := range rows {
+		rows[i] = store.Row{TS: epoch.Add(time.Duration(seedRows+i) * time.Microsecond), Line: fmt.Sprintf("line %d\n<original>", i)}
+	}
+	frame := func(row store.Row) string {
+		t.Helper()
+		data, err := json.Marshal(row)
+		requireCheckpointOK(t, err)
+		return "data: " + string(data) + "\n\n"
+	}
+	first, second := frame(rows[2]), frame(rows[3])
+	altered := rows[2]
+	altered.Line = "changed"
+	for _, tc := range []struct {
+		name, stream, reason string
+		err                  error
+		order                []int
+		ordinal, batch, row  int
+	}{
+		{name: "EOF before any data", reason: "eof", err: io.EOF, ordinal: -1, batch: -1, row: -1},
+		{name: "EOF on a frame boundary", stream: first, reason: "eof", err: io.EOF, order: []int{2}, ordinal: 4, batch: 1, row: 0},
+		{name: "EOF in a data line", stream: first + strings.TrimRight(second, "\n"), reason: "incomplete-frame", err: io.ErrUnexpectedEOF, order: []int{2}, ordinal: 4, batch: 1, row: 0},
+		{name: "EOF before separator", stream: first + strings.TrimSuffix(second, "\n"), reason: "incomplete-frame", err: io.ErrUnexpectedEOF, order: []int{2}, ordinal: 4, batch: 1, row: 0},
+		{name: "EOF within CRLF separator", stream: first + strings.TrimSuffix(second, "\n") + "\r", reason: "incomplete-frame", err: io.ErrUnexpectedEOF, order: []int{2}, ordinal: 4, batch: 1, row: 0},
+		{name: "altered row", stream: frame(altered), reason: "unexpected-row", ordinal: 4, batch: 1, row: 0},
+		{name: "duplicate row", stream: first + second + first, reason: "unexpected-row", order: []int{2, 3}, ordinal: 6, batch: 1, row: 0},
+		{name: "interleaved batches", stream: first + frame(rows[1]), reason: "out-of-order", order: []int{2}, ordinal: 5, batch: 0, row: 1},
+		{name: "all rows then EOF", stream: first + second + frame(rows[0]) + frame(rows[1]), reason: "eof", err: io.EOF, order: []int{2, 3, 0, 1}, ordinal: 7, batch: 0, row: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := backfillTailProbe{
+				epoch: epoch, rows: rows, seedRows: seedRows, batchRows: batchRows, arrivals: make([]time.Time, len(rows)),
+				lastFrame: backfillTailFrame{ordinal: -1, batch: -1, row: -1},
+			}
+			started := time.Now()
+			complete := make(chan struct{})
+			reason, err := p.read(t.Context(), newBackfillSSEScanner(strings.NewReader(tc.stream)), nil, 0, complete)
+			if reason != tc.reason || err == nil || tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("stop = %s, %v; want %s, %v", reason, err, tc.reason, tc.err)
+			}
+			if !slices.Equal(p.appendOrder, tc.order) {
+				t.Errorf("append order = %v, want %v", p.appendOrder, tc.order)
+			}
+			frame := p.lastFrame
+			if frame.ordinal != tc.ordinal || frame.batch != tc.batch || frame.row != tc.row {
+				t.Errorf("last complete frame = %+v, want ordinal %d batch %d row %d", frame, tc.ordinal, tc.batch, tc.row)
+			}
+			if tc.ordinal < 0 && !frame.at.IsZero() || tc.ordinal >= 0 && frame.at.Before(started) {
+				t.Errorf("unexpected frame completion time %v", frame.at)
+			}
+			select {
+			case <-complete:
+				if len(tc.order) != len(rows) {
+					t.Error("signaled completeness for a partial stream")
+				}
+			default:
+				if len(tc.order) == len(rows) {
+					t.Error("did not signal completeness after all expected rows")
+				}
+			}
+		})
+	}
+}
+
+func TestBackfillTailProbeScore(t *testing.T) {
+	ack := eventEpoch
+	for _, tc := range []struct {
+		name     string
+		acks     []time.Time
+		arrivals []time.Time
+		order    []int
+		want     backfillTailScore
+	}{
+		{
+			name: "timely late and missing in append order",
+			acks: []time.Time{ack, ack}, arrivals: []time.Time{ack.Add(-time.Millisecond), {}, ack.Add(time.Second), ack.Add(time.Second + time.Nanosecond)},
+			order: []int{2, 3, 0},
+			want:  backfillTailScore{timely: 2, late: 1, missing: 1, firstLate: 1, firstWaveLate: -1, worstLag: time.Second + time.Nanosecond},
+		},
+		{
+			name: "partial intake has an unacknowledged row and a late first-wave row",
+			acks: []time.Time{ack, {}}, arrivals: []time.Time{ack.Add(2 * time.Second), {}, ack, {}},
+			order: []int{2, 0},
+			want:  backfillTailScore{late: 1, missing: 2, withoutAck: 1, firstLate: 1, firstWaveLate: 1, worstLag: 2 * time.Second},
+		},
+		{
+			name: "EOF before any row",
+			acks: []time.Time{ack, ack}, arrivals: make([]time.Time, 4),
+			want: backfillTailScore{missing: 4, firstLate: -1, firstWaveLate: -1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := backfillTailProbe{batchRows: 2, rows: make([]store.Row, len(tc.arrivals)), arrivals: tc.arrivals, appendOrder: tc.order}
+			if got := p.score(tc.acks, 1); got != tc.want {
+				t.Errorf("score = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
 }
 
 // Match the common spaced NDJSON form while preserving microsecond times.

@@ -74,6 +74,8 @@ func TestLiveReplayResumesRefusedWireRecordAfterSelection(t *testing.T) {
 	// The third row pushes this entire frame past the queue budget.
 	gap := []store.Row{first, second, {TS: stamp, Line: strings.Repeat("x", 768<<10)}}
 	requireCheckpointOK(t, owner.wal.Append(encodePackedJourneyBatch(gap), gap))
+	later := []store.Row{{TS: stamp.Add(-2 * time.Second), Line: "next WAL frame"}}
+	requireCheckpointOK(t, owner.wal.Append(encodePackedJourneyBatch(later), later))
 	for range 2 {
 		n, err := s.VisitLiveBatch(ctx, 4, func(row store.Row, raw []byte) (bool, error) {
 			if len(raw) != 0 || row != queued {
@@ -102,7 +104,7 @@ func TestLiveReplayResumesRefusedWireRecordAfterSelection(t *testing.T) {
 		t.Fatalf("first delivery = %d rows through %d, row %+v", n, s.next, got)
 	}
 
-	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 5}))
+	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 6}))
 	requireCheckpointOK(t, owner.reclaim(ctx))
 	if len(owner.retired) != 0 {
 		t.Fatal("delivery kept the predecessor pinned")
@@ -113,6 +115,23 @@ func TestLiveReplayResumesRefusedWireRecordAfterSelection(t *testing.T) {
 	requireCheckpointOK(t, err)
 	if n != 1 || s.next != 4 || got != second || s.checkpointRows != nil {
 		t.Fatalf("verified retry = %d rows through %d, row %+v", n, s.next, got)
+	}
+	n, err = s.VisitLiveBatch(ctx, 1, func(row store.Row, raw []byte) (bool, error) {
+		if row != gap[2] || len(raw) != 0 {
+			t.Fatal("oversized row did not follow the refused record")
+		}
+		return true, nil
+	})
+	requireCheckpointOK(t, err)
+	if n != 1 {
+		t.Fatalf("oversized delivery returned %d rows, want 1", n)
+	}
+	n, err = s.VisitLiveBatch(ctx, 1, func(_ store.Row, raw []byte) (bool, error) {
+		return true, json.Unmarshal(raw, &got)
+	})
+	requireCheckpointOK(t, err)
+	if n != 1 || s.next != 6 || got != later[0] {
+		t.Fatalf("detached second frame = %d rows through %d, row %+v", n, s.next, got)
 	}
 }
 

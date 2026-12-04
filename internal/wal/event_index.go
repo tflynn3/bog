@@ -210,6 +210,38 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 	var ordinal uint64
 	var rowBytes int
 	var projections ingest.ProjectionBatch
+	appendEvent := func(event ingest.OCSFEvent, stamp time.Time, ordinal uint64, off int, line []byte) error {
+		rowBytes = max(rowBytes, len(line))
+		postings = event.AppendTailPostings(postings, stamp, ordinal,
+			uint32(off), uint32(len(line)), crc32.Checksum(line, table))
+		if limit != 0 && len(postings) > limit {
+			return errPreparedPostingsLimit
+		}
+		return nil
+	}
+	if batch != nil && batch.records.RecordCount() != 0 {
+		if uint64(len(batch.rows)) != count {
+			return nil, 0, errors.New("event index frame ordinal mismatch")
+		}
+		for i, row := range batch.rows {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+			}
+			event, ok := projections.Project(projector, row.Line)
+			if !ok {
+				continue
+			}
+			// Only projected rows need a raw locator and checksum.
+			off, line := batch.records.Record(i)
+			if err := appendEvent(event, row.TS, uint64(i), off, line); err != nil {
+				return nil, 0, err
+			}
+		}
+		return postings, rowBytes, nil
+	}
+
 	add := func(row store.Row, off int, line []byte) error {
 		if ordinal >= count {
 			return errors.New("event index frame ordinal mismatch")
@@ -219,14 +251,11 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 				return err
 			}
 		}
-		if event, ok := projections.Project(projector, row.Line); ok {
-			rowBytes = max(rowBytes, len(line))
-			postings = event.AppendTailPostings(postings, row.TS, ordinal,
-				uint32(off), uint32(len(line)), crc32.Checksum(line, table))
-		}
+		event, ok := projections.Project(projector, row.Line)
+		i := ordinal
 		ordinal++
-		if limit != 0 && len(postings) > limit {
-			return errPreparedPostingsLimit
+		if ok {
+			return appendEvent(event, row.TS, i, off, line)
 		}
 		return nil
 	}
@@ -234,13 +263,6 @@ func collectFramePostings(ctx context.Context, projector *ingest.EventProjector,
 	case batch == nil:
 		if err := store.VisitDecodedRecords(payload, add); err != nil {
 			return postings, 0, err
-		}
-	case batch.records.RecordCount() != 0:
-		for i, row := range batch.rows {
-			off, line := batch.records.Record(i)
-			if err := add(row, off, line); err != nil {
-				return nil, 0, err
-			}
 		}
 	default:
 		for remaining := payload; len(remaining) > 0; {

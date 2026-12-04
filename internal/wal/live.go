@@ -98,29 +98,29 @@ func (l *Log) LiveReplayPending() bool {
 	return false
 }
 
-// CaptureReplayWAL returns a pin over the live suffix if it still covers
-// from. A nil capture means from has moved into the checkpoint. The caller
-// releases the pin before handing rows to the network.
-func (s *LiveSubscription) CaptureReplayWAL(ctx context.Context, from uint64) (*Capture, error) {
+// CaptureReplayWAL pins the live suffix if it still covers from and reports
+// whether appends are in flight. A nil capture means from is checkpointed.
+// The caller releases the pin before handing rows to the network.
+func (s *LiveSubscription) CaptureReplayWAL(ctx context.Context, from uint64) (*Capture, bool, error) {
 	l := s.log
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if s.err != nil {
-		return nil, s.err
+		return nil, false, s.err
 	}
 	if err := l.admissionError(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if l.captures == nil || from >= l.committed.nextOrdinal {
-		return nil, errors.New("invalid WAL live replay range")
+		return nil, false, errors.New("invalid WAL live replay range")
 	}
 	if len(l.frames) == 0 || from < l.frames[0].FirstOrdinal {
-		return nil, nil
+		return nil, false, nil
 	}
-	return l.captureLocked(), nil
+	return l.captureLocked(), l.admittedAppends()+l.committing != 0, nil
 }
 
 // NextBatch waits for at least one row, then drains into dst without waiting

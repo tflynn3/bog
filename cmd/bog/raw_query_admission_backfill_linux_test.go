@@ -943,7 +943,7 @@ func TestBackfillTailKeepsMakingProgressAfterFastWrites(t *testing.T) {
 		}()
 
 		// Read the initial fast prefix without delay. Then accept up to
-		// 16 KiB every 300 ms. Progress continues even if a large write
+		// 8 KiB every 1.1 s. Progress continues even if a 32 KiB write
 		// would hit the four-second deadline before returning.
 		const ready = "event: ready\n\n"
 		read := io.MultiReader(io.LimitReader(peer, int64(len(ready)+fastRows*frameBytes)),
@@ -967,8 +967,8 @@ func TestBackfillTailKeepsMakingProgressAfterFastWrites(t *testing.T) {
 type backfillSlowReader struct{ reader io.Reader }
 
 func (r backfillSlowReader) Read(p []byte) (int, error) {
-	time.Sleep(300 * time.Millisecond)
-	return r.reader.Read(p[:min(len(p), 16<<10)])
+	time.Sleep(1100 * time.Millisecond)
+	return r.reader.Read(p[:min(len(p), 8<<10)])
 }
 
 type backfillTailPipeWriter struct {

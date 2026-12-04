@@ -16,6 +16,9 @@ const (
 	// One prepared delivery can take several writes on a small TCP window.
 	liveWriteBytes     = 64 << 10
 	liveFastWriteBytes = 256 << 10
+	// A previously fast replay client can slow down inside Write or Flush.
+	// Cap each piece so the transport can observe progress and adapt sooner.
+	liveReplayWriteBytes = 16 << 10
 	// Limit how many bytes must fit in a backed-up socket before delivery
 	// can acknowledge progress and renew its deadline.
 	liveSlowWriteBytes = 8 << 10
@@ -34,12 +37,13 @@ func writeLiveString(w io.Writer, text string) {
 }
 
 type liveTransport struct {
-	stream     *http.ResponseController
-	timeout    time.Duration
-	mu         sync.Mutex // Serializes deadline updates with process shutdown.
-	writing    bool       // Protected by mu.
-	chunkBytes int        // Owned by the handler.
-	fast       int
+	stream        *http.ResponseController
+	timeout       time.Duration
+	mu            sync.Mutex // Serializes deadline updates with process shutdown.
+	writing       bool       // Protected by mu.
+	chunkBytes    int        // Owned by the handler.
+	maxChunkBytes int
+	fast          int
 }
 
 func (t *liveTransport) beginWrite(ctx context.Context, started time.Time) error {
@@ -123,10 +127,10 @@ func (t *liveTransport) observeWrite(n int, elapsed time.Duration) {
 	switch {
 	case elapsed >= liveSlowWrite:
 		t.chunkBytes, t.fast = liveSlowWriteBytes, 0
-	case t.chunkBytes < liveFastWriteBytes && n == t.chunkBytes:
+	case t.chunkBytes < t.maxChunkBytes && n == t.chunkBytes:
 		t.fast++
 		if t.fast == liveFastWrites {
-			t.chunkBytes, t.fast = min(liveFastWriteBytes, t.chunkBytes*8), 0
+			t.chunkBytes, t.fast = min(t.maxChunkBytes, t.chunkBytes*8), 0
 		}
 	}
 }

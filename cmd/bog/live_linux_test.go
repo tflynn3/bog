@@ -65,6 +65,7 @@ func TestStandaloneTailResumesAfterSocketPause(t *testing.T) {
 		rows[i] = store.Row{TS: packedJourneyStart.Add(-time.Duration(i) * time.Millisecond),
 			Line: fmt.Sprintf("%s row=%d", padding, i)}
 	}
+	rows[0].Line = "Jan 02 00:00:00 edge sshd[42]: Accepted password for witness0 from 192.0.2.10 port 2222 ssh2"
 	upload := func(batch []store.Row) {
 		t.Helper()
 		_, body := client.expectResponseContext(t, ctx, http.MethodPost, "/ingest",
@@ -74,9 +75,38 @@ func TestStandaloneTailResumesAfterSocketPause(t *testing.T) {
 		}
 	}
 	upload(rows[:batchRows])
-	resume := time.Now().Add(1350 * time.Millisecond)
+	resume := time.Now().Add(2350 * time.Millisecond)
 	for b := 1; b < batches; b++ {
 		upload(rows[b*batchRows : (b+1)*batchRows])
+	}
+	probe := func(route string, want store.Row, fields url.Values) []byte {
+		t.Helper()
+		fields.Set("start", want.TS.Format(time.RFC3339Nano))
+		fields.Set("end", want.TS.Add(time.Microsecond).Format(time.RFC3339Nano))
+		fields.Set("limit", "2")
+		_, body := client.expectResponseContext(t, ctx, http.MethodGet, route+"?"+fields.Encode(), "", http.StatusOK)
+		var got store.Row
+		dec := json.NewDecoder(bytes.NewReader(body))
+		requireCheckpointOK(t, dec.Decode(&got))
+		if got != want || dec.Decode(new(json.RawMessage)) != io.EOF {
+			t.Fatalf("%s did not return one exact row during the pause", route)
+		}
+		return body
+	}
+	probe("/query", rows[1], url.Values{})
+	body := probe("/events", rows[0], url.Values{
+		"class_uid": {"3002"}, "user.name": {"witness0"}, "status_id": {"1"},
+	})
+	var projected struct {
+		Event struct {
+			Class  int               `json:"class_uid"`
+			Status int               `json:"status_id"`
+			User   map[string]string `json:"user"`
+		} `json:"event"`
+	}
+	requireCheckpointOK(t, json.Unmarshal(body, &projected))
+	if got := projected.Event; got.Class != 3002 || got.Status != 1 || got.User["name"] != "witness0" {
+		t.Fatalf("incorrect SSH projection during the pause: %+v", got)
 	}
 	time.Sleep(time.Until(resume))
 	witness := store.Row{TS: packedJourneyStart, Line: "tail after socket pause"}

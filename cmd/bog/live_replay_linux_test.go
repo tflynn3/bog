@@ -443,7 +443,7 @@ func TestLiveTailStalledSocketReleasesListenerSlot(t *testing.T) {
 	}
 	select {
 	case <-finished:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("stalled tail did not release its subscription before client disconnect")
 	}
 	if pins := owner.budget.Usage().InUse[checkpoint.LiveCaptures]; pins != 0 {

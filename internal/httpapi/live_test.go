@@ -422,7 +422,7 @@ func TestLiveHandlerDistinguishesReplayFailureFromEOF(t *testing.T) {
 func TestLiveHandlerStalledWrite(t *testing.T) {
 	lifetime, stop := context.WithCancel(t.Context())
 	source := &testLiveSource{make(chan store.Row), make(chan struct{})}
-	server := httptest.NewServer(NewLiveHandler(lifetime, func() (LiveSubscription, error) { return source, nil }))
+	server := httptest.NewServer(NewReplayLiveHandler(lifetime, func() (LiveSubscription, error) { return source, nil }))
 	defer server.Close()
 	defer stop()
 
@@ -616,11 +616,42 @@ func TestLiveWriteBatchStopsAtLastFlushedChunk(t *testing.T) {
 			if tc.wantErr == context.Canceled {
 				probe.afterFlush = cancel
 			}
-			flushed, err := writeLiveBatch(ctx, &probe, http.NewResponseController(&probe), wire)
+			transport := liveTransport{stream: http.NewResponseController(&probe), chunkBytes: liveWriteBytes}
+			flushed, err := transport.writeBatch(ctx, &probe, wire)
 			if !errors.Is(err, tc.wantErr) || flushed != tc.flushed || probe.deadlines != tc.deadlines || probe.writes != tc.writes || probe.flushes != tc.flushes {
 				t.Fatalf("flushed=%d deadlines=%d writes=%d flushes=%d error=%v, want %d %d %d %d %v",
 					flushed, probe.deadlines, probe.writes, probe.flushes, err, tc.flushed, tc.deadlines, tc.writes, tc.flushes, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestLiveTransportAdaptsToSlowProgress(t *testing.T) {
+	transport := liveTransport{chunkBytes: liveWriteBytes}
+	transport.observeWrite(liveWriteBytes, liveSlowWrite)
+	if size := transport.chunkBytes; size != liveSlowWriteBytes {
+		t.Fatalf("slow write left chunk size at %d", size)
+	}
+	for range liveFastWrites {
+		transport.observeWrite(liveSlowWriteBytes/2, 0)
+	}
+	if size := transport.chunkBytes; size != liveSlowWriteBytes {
+		t.Fatalf("small deliveries raised chunk size to %d", size)
+	}
+	for range liveFastWrites {
+		transport.observeWrite(liveSlowWriteBytes, 0)
+	}
+	if size := transport.chunkBytes; size != liveWriteBytes {
+		t.Fatalf("steady writes left chunk size at %d", size)
+	}
+	for range liveFastWrites {
+		transport.observeWrite(liveWriteBytes, 0)
+	}
+	if size := transport.chunkBytes; size != liveFastWriteBytes {
+		t.Fatalf("fast writes left chunk size at %d", size)
+	}
+	transport.observeWrite(liveFastWriteBytes, liveSlowWrite)
+	if size := transport.chunkBytes; size != liveSlowWriteBytes {
+		t.Fatalf("renewed backpressure left chunk size at %d", size)
 	}
 }

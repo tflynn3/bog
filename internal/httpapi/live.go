@@ -10,8 +10,8 @@ import (
 	"io"
 	"net/http"
 	"runtime/trace"
-	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"bog/internal/store"
@@ -38,18 +38,35 @@ const (
 	liveBufferBytes = 512 << 10
 	// Renew the socket deadline after each flushed piece of a delivery.
 	// One prepared delivery can take several writes on a small TCP window.
-	liveWriteBytes = 64 << 10
+	liveWriteBytes     = 64 << 10
+	liveFastWriteBytes = 128 << 10
+	// Limit how many bytes must fit in a backed-up socket before delivery
+	// can acknowledge progress and renew its deadline.
+	liveSlowWriteBytes = 8 << 10
+	liveSlowWrite      = 25 * time.Millisecond
+	liveFastWrites     = 8
 	// A quoted JSON string can expand to six bytes per input byte. The
 	// envelope includes an RFC3339 timestamp with nanoseconds and offset.
 	liveRecordOverhead = len(`data: {"ts":"","line":""}`) + len(time.RFC3339Nano) + 2
-	// Give a temporarily stalled reader time to resume its delivery.
-	// Keep the per-write limit below the server's drain budget.
-	liveWriteTimeout = 2 * time.Second
+	liveWriteTimeout   = 2 * time.Second
+	// Retained replay can catch up after a longer transient reader stall.
+	// Shutdown interrupts a blocked write independently of this budget.
+	liveReplayWriteTimeout = 4 * time.Second
 )
 
 // NewLiveHandler streams newly published rows as SSE messages. It flushes a
 // ready marker after subscribing. Cancel lifetime before HTTP drain.
 func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription, error)) http.Handler {
+	return newLiveHandler(lifetime, subscribe, liveWriteTimeout)
+}
+
+// NewReplayLiveHandler allows extra time for a stalled client to resume a
+// subscription that can recover missed queue entries from retained storage.
+func NewReplayLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription, error)) http.Handler {
+	return newLiveHandler(lifetime, subscribe, liveReplayWriteTimeout)
+}
+
+func newLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription, error), writeTimeout time.Duration) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -63,8 +80,18 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 			ctx, task = trace.NewTask(ctx, "live tail")
 			defer task.End()
 		}
-		stop := context.AfterFunc(lifetime, cancel)
-		defer stop()
+		transport := liveTransport{stream: http.NewResponseController(w), chunkBytes: liveWriteBytes, timeout: writeTimeout}
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(lifetime, func() {
+			defer close(interrupted)
+			cancel()
+			transport.interrupt(ctx)
+		})
+		defer func() {
+			if !stop() {
+				<-interrupted
+			}
+		}()
 		if lifetime.Err() != nil {
 			http.Error(w, "live tail unavailable", http.StatusServiceUnavailable)
 			return
@@ -73,9 +100,10 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 			return
 		}
 
-		stream := http.NewResponseController(w)
-		if err := stream.SetWriteDeadline(time.Now().Add(liveWriteTimeout)); err != nil {
-			http.Error(w, "streaming unavailable", http.StatusInternalServerError)
+		if err := transport.beginWrite(ctx, time.Now()); err != nil {
+			if ctx.Err() == nil {
+				http.Error(w, "streaming unavailable", http.StatusInternalServerError)
+			}
 			return
 		}
 		sub, err := subscribe()
@@ -96,10 +124,12 @@ func NewLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 			ready = "event: ready\ndata: {}\n\n"
 		}
 		writeLiveString(w, ready)
-		flushLive(stream)
-		clearLiveWriteDeadline(stream)
+		flushLive(transport.stream)
+		if err := transport.endWrite(); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 
-		streamLiveRows(ctx, w, stream, sub)
+		streamLiveRows(ctx, w, &transport, sub)
 	})
 }
 
@@ -110,7 +140,7 @@ type liveDelivery struct {
 	stage        string
 }
 
-func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseController, sub LiveSubscription) {
+func streamLiveRows(ctx context.Context, w io.Writer, transport *liveTransport, sub LiveSubscription) {
 	ctx, cancel := context.WithCancel(ctx)
 	available := make(chan []byte, 2)
 	available <- nil
@@ -148,7 +178,7 @@ func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseContr
 		if trace.IsEnabled() {
 			trace.Logf(ctx, "tail.delivery-start", "flushed-rows=%d rows=%d wire=%d", flushedRows, batch.rows, len(batch.wire))
 		}
-		flushed, err := writeLiveBatch(ctx, w, stream, batch.wire)
+		flushed, err := transport.writeBatch(ctx, w, batch.wire)
 		if err != nil {
 			if flushed == 0 && errors.Is(err, ctx.Err()) {
 				return
@@ -158,6 +188,8 @@ func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseContr
 			}
 			stopStage, stopErr = "transport", err
 			flushedBytes, deliveryBytes = flushed, len(batch.wire)
+			// Abort even on cancellation when a batch write has started.
+			// A clean HTTP end would hide a partial SSE frame.
 			panic(http.ErrAbortHandler)
 		}
 		flushedRows += batch.rows
@@ -365,28 +397,65 @@ func livePlainPrefix(s string) int {
 	return i
 }
 
-func setLiveWriteDeadline(stream *http.ResponseController, deadline time.Time) {
-	if err := stream.SetWriteDeadline(deadline); err != nil {
-		panic(http.ErrAbortHandler)
-	}
-}
-
 func writeLiveString(w io.Writer, text string) {
 	if n, err := io.WriteString(w, text); err != nil || n != len(text) {
 		panic(http.ErrAbortHandler)
 	}
 }
 
-// The timeout applies to progress on the socket. The SSE message boundaries
-// come from the encoded stream and can span several writes.
-func writeLiveBatch(ctx context.Context, w io.Writer, stream *http.ResponseController, wire []byte) (int, error) {
+type liveTransport struct {
+	stream     *http.ResponseController
+	timeout    time.Duration
+	mu         sync.Mutex // Serializes deadline updates with process shutdown.
+	writing    bool       // Protected by mu.
+	chunkBytes int        // Owned by the handler.
+	fast       int
+}
+
+func (t *liveTransport) beginWrite(ctx context.Context, started time.Time) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := t.stream.SetWriteDeadline(started.Add(t.timeout)); err != nil {
+		return err
+	}
+	t.writing = true
+	return nil
+}
+
+func (t *liveTransport) endWrite() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.writing = false
+	// An idle stream may outlive the server's ordinary WriteTimeout.
+	return t.stream.SetWriteDeadline(time.Time{})
+}
+
+func (t *liveTransport) interrupt(ctx context.Context) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.writing {
+		return
+	}
+	// The HTTP server delegates deadline changes to the connection, which
+	// can wake a blocked write. The handler still owns writes and flushes.
+	if err := t.stream.SetWriteDeadline(time.Now()); err != nil && trace.IsEnabled() {
+		trace.Logf(ctx, "tail.interrupt", "set write deadline: %v", err)
+	}
+}
+
+// The timeout applies to flushed progress. Use smaller steps when a
+// client falls behind so a narrow receive window can renew the deadline.
+// The SSE message boundaries come from the encoded stream.
+func (t *liveTransport) writeBatch(ctx context.Context, w io.Writer, wire []byte) (int, error) {
 	flushed, rows := 0, 0
 	tracing := trace.IsEnabled()
-	for chunk := range slices.Chunk(wire, liveWriteBytes) {
-		if err := ctx.Err(); err != nil {
-			return flushed, err
-		}
-		if err := stream.SetWriteDeadline(time.Now().Add(liveWriteTimeout)); err != nil {
+	for flushed < len(wire) {
+		chunk := wire[flushed:min(len(wire), flushed+t.chunkBytes)]
+		start := time.Now()
+		if err := t.beginWrite(ctx, start); err != nil {
 			return flushed, fmt.Errorf("set write deadline: %w", err)
 		}
 		write := trace.StartRegion(ctx, "tail.write")
@@ -399,7 +468,7 @@ func writeLiveBatch(ctx context.Context, w io.Writer, stream *http.ResponseContr
 			return flushed, io.ErrShortWrite
 		}
 		flush := trace.StartRegion(ctx, "tail.flush")
-		err = stream.Flush()
+		err = t.stream.Flush()
 		flush.End()
 		if err != nil {
 			return flushed, fmt.Errorf("flush: %w", err)
@@ -412,20 +481,28 @@ func writeLiveBatch(ctx context.Context, w io.Writer, stream *http.ResponseContr
 			trace.Logf(ctx, "tail.flush-progress", "rows=%d wire=%d", rows, flushed+n)
 		}
 		flushed += n
+		t.observeWrite(n, time.Since(start))
 	}
-	if err := stream.SetWriteDeadline(time.Time{}); err != nil {
+	if err := t.endWrite(); err != nil {
 		return flushed, fmt.Errorf("clear write deadline: %w", err)
 	}
 	return flushed, nil
+}
+
+func (t *liveTransport) observeWrite(n int, elapsed time.Duration) {
+	switch {
+	case elapsed >= liveSlowWrite:
+		t.chunkBytes, t.fast = liveSlowWriteBytes, 0
+	case t.chunkBytes < liveFastWriteBytes && n == t.chunkBytes:
+		t.fast++
+		if t.fast == liveFastWrites {
+			t.chunkBytes, t.fast = min(liveFastWriteBytes, t.chunkBytes*8), 0
+		}
+	}
 }
 
 func flushLive(stream *http.ResponseController) {
 	if err := stream.Flush(); err != nil {
 		panic(http.ErrAbortHandler)
 	}
-}
-
-func clearLiveWriteDeadline(stream *http.ResponseController) {
-	// An idle stream may outlive the server's ordinary WriteTimeout.
-	setLiveWriteDeadline(stream, time.Time{})
 }

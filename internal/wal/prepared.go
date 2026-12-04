@@ -149,7 +149,7 @@ func prepareValidatedFrames(validated store.ValidatedBatch, opts prepareOptions)
 	bounds := validated.Bounds()
 	batch := preparedBatch{
 		payload: payload, rows: rows, records: validated, options: opts,
-		liveBytes: liveBackingBytes(payload) + liveRowBytes*len(rows) + bounds.LineBytes,
+		liveBytes: liveBackingBytes(payload) + liveRowBytes*len(rows) + validated.RetainedTextBytes(),
 		frame: Frame{
 			NextOrdinal: uint64(len(rows)), MinTime: bounds.MinTime, MaxTime: bounds.MaxTime,
 			MaxLineBytes: bounds.MaxLineBytes, Ordered: bounds.Ordered,

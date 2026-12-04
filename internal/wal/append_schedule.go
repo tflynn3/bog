@@ -221,13 +221,14 @@ func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBa
 		return err
 	}
 	req := &appendRequest{preparedBatch: batch, needsIndexes: deferIndexes, done: make(chan error, 1)}
-	// Let wide bulk cohorts prepare private indexes during refill. For
-	// smaller cohorts, keep the processors available for the other body
-	// readers and build their indexes alongside the group syncs.
+	// Let wide bulk cohorts start private indexes once their bodies are
+	// prepared. During refill, leave processors available for body readers
+	// and overlap the remaining index work with disk sync.
 	var indexes chan indexPreparation
 	processors := runtime.GOMAXPROCS(0)
 	if deferIndexes && batch.frame.End >= bulkFrameBytes && batch.options.contended &&
-		processors >= 4 && l.appendPeak > 2*processors && (batch.options.search || batch.options.events) {
+		processors >= 4 && l.appendPeak > 2*processors && l.receiving+l.preparing == 0 &&
+		(batch.options.search || batch.options.events) {
 		indexes = make(chan indexPreparation, 1)
 		req.preparingIndexes = indexes
 		req.needsIndexes = false
@@ -612,12 +613,9 @@ func (l *Log) AppendPending() bool {
 	return l.admittedAppends()+l.committing != 0
 }
 
-// IntakeActivity lets automatic maintenance distinguish a sustained bulk
-// refill from paced or sparse traffic. A quiet gap lets maintenance start
-// even if the same HTTP writers will send another wave later.
-func (l *Log) IntakeActivity(now time.Time) (pending, bulk bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// intakeActivityLocked distinguishes a sustained bulk refill from paced or
+// sparse traffic. Call under Log.mu with the committed head it describes.
+func (l *Log) intakeActivityLocked(now time.Time) (pending, bulk bool) {
 	const refillHorizon = 2 * refillWindow
 	pending = l.admittedAppends()+l.committing != 0
 	bulk = l.bulkCommit || now.Sub(l.lastBulk) < refillHorizon && l.appendPeak >= 4

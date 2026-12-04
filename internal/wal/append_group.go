@@ -51,7 +51,7 @@ func (w *groupWrite) joinRefill() {
 func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
 	defer trace.StartRegion(context.Background(), "wal.write-during-refill").End()
 	if w.count == 0 {
-		l.reserveAppendExtent(group)
+		l.reserveAppendExtent(group, true)
 	}
 	delta := group[w.count:]
 	w.err = writeGroupFrames(l.f, delta)
@@ -83,7 +83,7 @@ func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int6
 	err := write.err
 	if err == nil {
 		// The selector can stage while we reserve disk blocks and write frames.
-		l.reserveAppendExtent(group)
+		l.reserveAppendExtent(group, false)
 		if remaining := group[write.count:]; len(remaining) != 0 {
 			err = writeGroupFrames(l.f, remaining)
 		}
@@ -117,6 +117,7 @@ func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int6
 // filesystem allocate and flush the extent together. Split writeback pays
 // for extra writes and can contend with the append on the same inode.
 const bulkWritebackBytes = 2 << 20
+const minRefillWriteBytes = 256 << 10
 
 // planGroup checks admission against the selected WAL while ioMu excludes
 // replacement. If requested, it assigns logical offsets and ordinals.
@@ -159,7 +160,7 @@ func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*a
 	// validate. Once held, the fence lets subsequent ready chunks follow
 	// without waiting for group dispatch. Keep each I/O large enough to
 	// amortize the writev and range writeback system calls.
-	refillBytes := int64(256 << 10)
+	refillBytes := int64(minRefillWriteBytes)
 	if write.fenced {
 		refillBytes = 512 << 10
 	}
@@ -474,7 +475,10 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 		// commit prepares postings. The disk workers are independently joined.
 		processors--
 	}
-	width := min(processors, n)
+	// Posting preparation overlaps disk I/O. Keep small groups at four
+	// workers or fewer. A full group can occupy up to eight workers,
+	// amortizing the additional scratch across four batches per worker.
+	width := min(processors, n, max(4, n/4))
 	var workers sync.WaitGroup
 	var failures [maxGroup]error
 	build := func(first int) {

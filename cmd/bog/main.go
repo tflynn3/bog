@@ -32,12 +32,19 @@ type config struct {
 	journalFile                        string
 	eventProjector                     *ingest.EventProjector
 	ocsfDisabled                       bool
+	bulkHeapLimit                      int64
 }
 
 const defaultRetainedQueryWork = 1 << 30
 
 // Leave time for the process to exit and be reaped within four seconds.
 const shutdownTimeout = 3 * time.Second
+
+const (
+	// Leave RSS headroom for mappings and allocations that outpace GC.
+	defaultHeapLimit = 40 << 20
+	bulkHeapLimit    = 64 << 20
+)
 
 func parseFlags(args []string, output io.Writer) (config, error) {
 	var c config
@@ -198,6 +205,9 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 	defer stopBackground()
 	patternSource := startPatterns(background, storage.source, nil)
 	handler, api := newStorageHandlerForSource(background, c, storage, patternSource, probe, capacity, fileFollowErrorsSnapshot(followers))
+	if !capacity && storage.original == nil {
+		storage.active.bulkHeapLimit = c.bulkHeapLimit
+	}
 	storage.startMaintenance(capacity)
 	followers.start()
 	var originalFatal <-chan error
@@ -253,12 +263,10 @@ func main() {
 		log.Print(err)
 		os.Exit(2)
 	}
-	// Leave headroom under the 64 MiB RSS target for executable mappings and
-	// for allocations made while the garbage collector catches up.
-	// An operator-supplied lower Go heap target still takes precedence.
-	const heapTarget = 40 << 20
-	if debug.SetMemoryLimit(-1) > heapTarget {
-		debug.SetMemoryLimit(heapTarget)
+	// Keep an operator-supplied lower target, including during bulk ingest.
+	if limit := debug.SetMemoryLimit(-1); limit > defaultHeapLimit {
+		c.bulkHeapLimit = min(limit, bulkHeapLimit)
+		debug.SetMemoryLimit(defaultHeapLimit)
 	}
 	err = run(c)
 	if err != nil {

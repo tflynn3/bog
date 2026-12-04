@@ -199,6 +199,42 @@ func TestUnorderedTailCheckpointsDuringIngest(t *testing.T) {
 	}
 }
 
+func TestBulkCheckpointSealsWholeHeadAfterRefill(t *testing.T) {
+	ctx := t.Context()
+	s, err := openRetained(privateDataDir(t))
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, s.close(context.Background())) })
+	line := strings.Repeat("x", 1<<20)
+	const batches = 5
+	for i := range batches {
+		rows := []store.Row{{TS: eventEpoch.Add(-time.Duration(i) * time.Second), Line: line}}
+		requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+	}
+
+	// Automatic maintenance already saw a bulk group. The pending refill
+	// is now between groups, so this WAL observation alone reports no bulk.
+	_, release := s.PrepareIngest()
+	defer release()
+	idle := idleObservation{bulkSince: time.Now()}
+	if job := s.nextCompaction(ctx, false, &idle); job.cutoff != 0 {
+		t.Fatalf("started a partial checkpoint during refill: %+v", job)
+	}
+
+	release()
+	last := s.LastCommitOutcome()
+	time.Sleep(time.Until(last.At.Add(maintenanceBulkQuiet)))
+	job := s.nextCompaction(ctx, false, &idle)
+	if job.active || job.cutoff != batches || job.suffixRead != 0 {
+		t.Fatalf("quiet refill checkpoint = %+v, want whole durable head of %d rows", job, batches)
+	}
+	requireCheckpointOK(t, s.compact(ctx, job))
+	authority, err := s.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
+	if authority.NextOrdinal != batches || authority.CommittedOrdinal != batches || authority.CommittedEnd != authority.TailBase {
+		t.Fatalf("selected authority = %+v, want %d rows and an empty tail", authority, batches)
+	}
+}
+
 func TestAutomaticCheckpointReusesTailDuringRefill(t *testing.T) {
 	ctx := t.Context()
 	dir := privateDataDir(t)

@@ -15,14 +15,14 @@ func TestBulkExtentPreservesPhysicalWALBoundary(t *testing.T) {
 	payload, _ := testBatch(t, "original bulk row")
 	// Exercise the disk optimization with a mixture of records and legal
 	// blank input. Give each request a full, separately durable WAL frame.
-	payload = append(payload, bytes.Repeat([]byte{'\n'}, 560<<10)...)
+	payload = append(payload, bytes.Repeat([]byte{'\n'}, 140<<10)...)
 	batch, err := store.DecodeValidatedBatch(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var group []*appendRequest
 	var want []store.Row
-	for range 4 {
+	for range 8 {
 		prepared, err := l.prepareValidatedBatch(batch, l.prepareOptions())
 		if err != nil {
 			t.Fatal(err)
@@ -37,14 +37,19 @@ func TestBulkExtentPreservesPhysicalWALBoundary(t *testing.T) {
 	}
 	l.ioMu.Lock()
 	l.frames = make([]Frame, MaxLiveFrames)
-	l.reserveAppendExtent(group)
+	l.reserveAppendExtent(group[:2], true)
 	refused := l.extent.file == nil
 	l.frames = nil
-	l.reserveAppendExtent(group)
+	l.reserveAppendExtent(group[:2], false)
+	small := l.extent.file == nil
+	l.reserveAppendExtent(group[:2], true)
 	reserved := l.extent.end
 	l.ioMu.Unlock()
 	if !refused {
 		t.Fatal("reserved blocks for a group beyond the frame limit")
+	}
+	if !small || l.extent.file != f {
+		t.Fatal("only the refill prefix should attempt an extent reservation")
 	}
 	after, err := f.Stat()
 	if err != nil {

@@ -256,7 +256,12 @@ func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validateP
 		limit = min(limit, r.ContentLength+1)
 	}
 	validated, canAppendValidated := a.wal.(store.ValidatedBatchAppender)
+	// Large standalone batches can keep their unescaped lines in the body
+	// they already own. Keep the same conservative admission charge for
+	// both layouts.
+	const minOwnedBodyBytes = 64 << 10
 	reuseBody := canAppendValidated && r.ContentLength >= 0 && validatePolicy == nil
+	ownedBody := a.standaloneIngest != nil && reuseBody && r.ContentLength >= minOwnedBodyBytes
 	if b := a.standaloneIngest; b != nil {
 		charge := standaloneIngestCharge(int(limit), reuseBody)
 		admit := trace.StartRegion(r.Context(), "ingest.byte-admission")
@@ -300,7 +305,7 @@ func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validateP
 	}
 	var buffer []byte
 	if r.ContentLength >= 0 || a.standaloneIngest != nil {
-		if reuseBody {
+		if reuseBody && !ownedBody {
 			buffer = store.TakeBatchBuffer(int(limit))
 			defer store.PutBatchBuffer(buffer)
 		} else {
@@ -325,7 +330,9 @@ func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validateP
 	var batch store.ValidatedBatch
 	var rows []store.Row
 	decode := trace.StartRegion(r.Context(), "ingest.decode")
-	if canAppendValidated {
+	if ownedBody {
+		batch, err = store.DecodeOwnedValidatedBatch(b)
+	} else if canAppendValidated {
 		batch, err = store.DecodeBorrowedValidatedBatch(b)
 		if validatePolicy != nil {
 			rows = batch.Rows()

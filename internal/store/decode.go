@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const MaxBatch = 4 << 20
@@ -126,6 +127,12 @@ func VisitDecodedRecords(data []byte, visit func(Row, int, []byte) error) error 
 }
 
 func visitBatch(data []byte, ingest bool, visit func(Row, int, []byte) error) error {
+	return visitBatchText(data, ingest, nil, visit)
+}
+
+// A non-nil sharedText permits borrowing unescaped text from an immutable,
+// privately owned input and records how many decoded bytes share its backing.
+func visitBatchText(data []byte, ingest bool, sharedText *int, visit func(Row, int, []byte) error) error {
 	if len(data) > MaxBatch {
 		return errBatchTooLarge
 	}
@@ -149,7 +156,7 @@ func visitBatch(data []byte, ingest bool, visit func(Row, int, []byte) error) er
 		if len(line) == 0 || line[0] != '{' && len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		row, err := decodeRow(line, ingest, arena, &clock)
+		row, err := decodeRow(line, ingest, arena, &clock, sharedText)
 		if err != nil {
 			if ingest {
 				return fmt.Errorf("line %d: %w", number, err)
@@ -167,8 +174,8 @@ func visitBatch(data []byte, ingest bool, visit func(Row, int, []byte) error) er
 	return nil
 }
 
-func decodeRow(line []byte, ingest bool, arena *strings.Builder, clock *batchClock) (Row, error) {
-	stamp, text, ok := compactRow(line, arena)
+func decodeRow(line []byte, ingest bool, arena *strings.Builder, clock *batchClock, sharedText *int) (Row, error) {
+	stamp, text, ok := compactRow(line, arena, sharedText)
 	if ok {
 		t, err := clock.parse(string(stamp))
 		return Row{t, text}, err
@@ -190,7 +197,7 @@ func decodeRow(line []byte, ingest bool, arena *strings.Builder, clock *batchClo
 
 // compactRow handles the usual compact and spaced wire forms without
 // decoding or allocating the field names.
-func compactRow(row []byte, arena *strings.Builder) (ts []byte, line string, ok bool) {
+func compactRow(row []byte, arena *strings.Builder, sharedText *int) (ts []byte, line string, ok bool) {
 	stamp, raw, _, ok := encoderWireFields(row)
 	if !ok {
 		return nil, "", false
@@ -215,6 +222,12 @@ func compactRow(row []byte, arena *strings.Builder) (ts []byte, line string, ok 
 			return nil, "", false
 		}
 		return stamp, batchLine(arena, text), true
+	}
+	if sharedText != nil && len(value) != 0 {
+		// The validated batch owns the backing array. Its readers only
+		// receive immutable views, and the string keeps the array live.
+		*sharedText += len(value)
+		return stamp, unsafe.String(unsafe.SliceData(value), len(value)), true
 	}
 	return stamp, batchLine(arena, value), true
 }

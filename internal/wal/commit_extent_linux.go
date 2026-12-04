@@ -22,9 +22,9 @@ type appendExtent struct {
 	unsupported bool
 }
 
-func (l *Log) reserveAppendExtent(group []*appendRequest) {
+func (l *Log) reserveAppendExtent(group []*appendRequest, refill bool) {
 	disk, ok := l.f.(*os.File)
-	if !ok || l.root == nil || l.s != nil || len(group) < 4 ||
+	if !ok || l.root == nil || l.s != nil || !refill && len(group) < 4 ||
 		len(group) > MaxLiveFrames-len(l.frames) {
 		return
 	}
@@ -32,10 +32,14 @@ func (l *Log) reserveAppendExtent(group []*appendRequest) {
 	for _, req := range group {
 		end += req.frame.End
 	}
-	// Leave smaller groups to delayed allocation. Preallocation on
-	// those groups adds unwritten-extent conversion to the sync path
-	// even when the filesystem can allocate the whole write directly.
-	if end-l.offset < minExtentGroup || end > MaxTailBytes {
+	// Leave small commits to delayed allocation. Refill writes already
+	// know that more data is expected, so they can reserve blocks before
+	// the first prefix dirties the extent.
+	minBytes := int64(minExtentGroup)
+	if refill {
+		minBytes = minRefillWriteBytes
+	}
+	if end-l.offset < minBytes || end > MaxTailBytes {
 		return
 	}
 	if l.extent.file != disk {

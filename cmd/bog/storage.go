@@ -66,6 +66,7 @@ type retained struct {
 	fatal              chan error
 	cancel             context.CancelFunc
 	auto               bool
+	bulkHeapLimit      int64
 
 	progressMu sync.Mutex
 	progress   chan struct{}

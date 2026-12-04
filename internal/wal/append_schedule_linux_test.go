@@ -29,15 +29,15 @@ type beforeSyncFile struct {
 func TestIntakeActivityKeepsBulkDuringSlowCommit(t *testing.T) {
 	now := time.Now()
 	l := &Log{committing: 8, bulkCommit: true, lastBulk: now.Add(-time.Second), appendPeak: 8}
-	if pending, bulk := l.IntakeActivity(now); !pending || !bulk {
+	if pending, bulk := l.intakeActivityLocked(now); !pending || !bulk {
 		t.Fatalf("slow bulk commit: pending=%v, bulk=%v", pending, bulk)
 	}
 	l.bulkCommit = false
-	if pending, bulk := l.IntakeActivity(now); !pending || bulk {
+	if pending, bulk := l.intakeActivityLocked(now); !pending || bulk {
 		t.Fatalf("paced commit after bulk traffic: pending=%v, bulk=%v", pending, bulk)
 	}
 	l.committing, l.lastBulk = 0, now.Add(-refillWindow)
-	if pending, bulk := l.IntakeActivity(now); pending || !bulk {
+	if pending, bulk := l.intakeActivityLocked(now); pending || !bulk {
 		t.Fatalf("bulk refill gap: pending=%v, bulk=%v", pending, bulk)
 	}
 }
@@ -70,7 +70,7 @@ func testGroupWritesSelectorBeforeSync(t *testing.T, serial bool) {
 	defer func() { l.f = f }()
 	l.f = beforeSyncFile{f, func() error {
 		syncs++
-		view, err := l.Capture(t.Context())
+		view, intake, err := l.CaptureForCheckpoint(t.Context())
 		if err != nil {
 			return err
 		}
@@ -80,6 +80,9 @@ func testGroupWritesSelectorBeforeSync(t *testing.T, serial bool) {
 		}
 		if end != previousEnd || rows != 0 {
 			return fmt.Errorf("capture during WAL sync saw end %d and %d rows, want %d and 0", end, rows, previousEnd)
+		}
+		if !intake.Pending || intake.LastCommit.State == CommitDurable {
+			return fmt.Errorf("checkpoint intake during WAL sync: %+v", intake)
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {

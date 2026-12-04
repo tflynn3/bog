@@ -662,7 +662,9 @@ func TestLiveTransportAdaptsToSlowProgress(t *testing.T) {
 
 func TestReplayLiveHandlerKeepsProgressThroughNarrowWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const frameBytes, fastRows, totalRows = 1024, 128, 256
+		const frameBytes = 1024
+		const fastRows = liveBufferBytes / frameBytes
+		const totalRows = fastRows + 128
 		var expected strings.Builder
 		expected.WriteString("event: ready\n\n")
 		source := &liveProgressSource{records: make([][]byte, totalRows)}
@@ -728,8 +730,12 @@ func (s *liveProgressSource) VisitLiveBatch(_ context.Context, limit int, visit 
 		}
 		s.released.Add(int64(n))
 	}()
+	var scratch []byte
 	for _, record := range s.records[:min(limit, len(s.records))] {
-		ok, err := visit(store.Row{}, record)
+		scratch = append(scratch[:0], record...)
+		ok, err := visit(store.Row{}, scratch)
+		// The producer must copy borrowed records before the visit returns.
+		clear(scratch)
 		if !ok || err != nil {
 			return n, err
 		}
@@ -765,11 +771,11 @@ func (w *liveProgressWriter) Write(p []byte) (int, error) {
 		return 0, w.writeErr
 	}
 	// After the fast prefix, the peer keeps reading 8 KiB at a time.
-	// A 64 KiB write misses its deadline even as the peer makes progress.
+	// A 32 KiB write misses its deadline even as the peer makes progress.
 	const step = 8 << 10
 	slow := end - max(w.fastUntil, w.Body.Len())
 	if slow > 0 {
-		elapsed := time.Duration((slow+step-1)/step) * (600 * time.Millisecond)
+		elapsed := time.Duration((slow+step-1)/step) * (1100 * time.Millisecond)
 		remaining := time.Until(w.deadline)
 		time.Sleep(min(elapsed, remaining))
 		if elapsed >= remaining {
@@ -795,9 +801,9 @@ func TestReplayLiveHandlerDeliversVerifiedPrefixBeforeTerminalError(t *testing.T
 			frames.WriteString("event: ready\n\n")
 			source := &liveProgressSource{terminal: tc.terminal}
 			for _, line := range []string{
-				strings.Repeat("first", liveReplayBufferBytes/8),
-				strings.Repeat("second", liveReplayBufferBytes/8),
-				strings.Repeat("oversized\n", liveReplayBufferBytes/8),
+				strings.Repeat("first", liveBufferBytes/8),
+				strings.Repeat("second", liveBufferBytes/8),
+				strings.Repeat("oversized\n", liveBufferBytes/8),
 				"last\r\n雪",
 			} {
 				record, err := json.Marshal(store.Row{TS: stamp, Line: line})

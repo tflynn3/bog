@@ -416,6 +416,30 @@ func TestLiveBatchChargesBackingUntilNextDrain(t *testing.T) {
 	}
 }
 
+func TestLiveDrainUsesPreparedRowCharges(t *testing.T) {
+	l := openLiveTestLog(t, t.TempDir())
+	s := subscribeLive(t, l)
+	at := time.Unix(0, 0).UTC()
+	rows := []store.Row{
+		{TS: at, Line: strings.Repeat("x", maxLiveDrainBytes/2-liveRowBytes)},
+		{TS: at, Line: strings.Repeat("y", maxLiveDrainBytes/2-liveRowBytes)},
+		{TS: at, Line: "next"},
+	}
+	for _, row := range rows {
+		appendFrameSearchRows(t, l, row)
+	}
+	var dst [3]store.Row
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, want := range [][]store.Row{rows[:2], rows[2:]} {
+		n, err := s.NextBatch(ctx, dst[:])
+		if err != nil || !slices.Equal(dst[:n], want) {
+			t.Fatalf("drained %d rows, error %v, want %d exact rows", n, err, len(want))
+		}
+		clear(dst[:n])
+	}
+}
+
 func TestLiveReplayRestartsWithinVerifiedFrame(t *testing.T) {
 	l := openLiveTestLog(t, t.TempDir())
 	a, ar := testBatch(t, "ignored prefix")

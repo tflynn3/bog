@@ -66,7 +66,11 @@ func (b *segmentIndexBuilder) prepare(ctx context.Context, s *segment, meta chec
 	if err := s.openVerifiedBlock(b.dir, meta, data); err != nil {
 		return err
 	}
-	rawIndex, err := b.prepareRawIndex(s)
+	return b.prepareVerified(ctx, s, data, walkRows, searchBudget)
+}
+
+func (b *segmentIndexBuilder) prepareVerified(ctx context.Context, s *segment, data []byte, walkRows bool, searchBudget int) error {
+	rawIndex, err := b.prepareRawIndex(s, &searchBudget)
 	if err != nil {
 		return segmentError(s.name, err)
 	}

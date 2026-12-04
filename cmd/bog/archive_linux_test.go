@@ -150,6 +150,78 @@ func TestStandaloneArchiveRollover(t *testing.T) {
 	}
 }
 
+func TestLargeArchiveAdvanceUsesBlockSearchIndexWhenRawPagesCannotFit(t *testing.T) {
+	dir := privateDataDir(t)
+	owner, handler := eventServer(t, dir, 1<<30)
+	ctx := t.Context()
+	appendRows := func(rows []store.Row) {
+		t.Helper()
+		requireCheckpointOK(t, owner.Append(encodePackedJourneyBatch(rows), rows))
+	}
+	advance := func(cutoff uint64) {
+		t.Helper()
+		requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: cutoff}))
+		requireCheckpointOK(t, owner.reclaim(ctx))
+	}
+
+	// Divide the warm search budget across existing small archives. Their
+	// rows are too small to build block indexes of their own.
+	const inherited = 80
+	for i := range inherited {
+		appendRows([]store.Row{archiveFixtureRow(i, false, false)})
+		advance(uint64(i + 1))
+	}
+	rows := make([]store.Row, 10_000)
+	for i := range rows {
+		rows[i] = archiveFixtureRow(inherited+i, false, i == 100)
+	}
+	want := rows[100]
+	for batch := range slices.Chunk(rows, 1_000) {
+		appendRows(batch)
+	}
+
+	bounds := url.Values{
+		"start": {packedJourneyStart.Format(time.RFC3339Nano)},
+		"end":   {packedJourneyStart.Add(time.Minute).Format(time.RFC3339Nano)},
+		"limit": {"2"},
+	}
+	checkSearch := func() {
+		t.Helper()
+		bounds.Set("contains", "rollprobe from 192.0.2.8")
+		raw := eventRequest(t, handler, http.MethodGet, "/query?"+bounds.Encode())
+		if raw.Code != http.StatusOK || raw.Header().Get("Bog-Next-Cursor") != "" {
+			t.Fatalf("raw response = %d %q", raw.Code, raw.Body)
+		}
+		requireRawEventRows(t, raw.Body, []store.Row{want})
+		bounds.Del("contains")
+		bounds.Set("class_uid", "3002")
+		bounds.Set("user.name", "rollprobe")
+		requireEvents(t, eventRequest(t, handler, http.MethodGet, "/events?"+bounds.Encode()), want)
+		bounds.Del("class_uid")
+		bounds.Del("user.name")
+	}
+	checkSearch()
+	advance(uint64(inherited + len(rows)))
+	wire, _, err := owner.readManifest(owner.manifest)
+	requireCheckpointOK(t, err)
+	manifest, _, err := checkpoint.DecodeManifest(wire)
+	requireCheckpointOK(t, err)
+	if len(manifest.Segments) != inherited+1 {
+		t.Fatalf("created %d segments, want one new archive", len(manifest.Segments))
+	}
+	name := manifest.Segments[inherited].Name
+	wire, err = os.ReadFile(filepath.Join(dir, name))
+	requireCheckpointOK(t, err)
+	block, err := checkpoint.OpenBlock(wire)
+	requireCheckpointOK(t, err)
+	if !block.ArchivePacked() {
+		t.Fatal("fixture did not create a shared-template archive")
+	}
+	_, err = os.Stat(filepath.Join(dir, name+".raw-index"))
+	requireCheckpointOK(t, err)
+	checkSearch()
+}
+
 func testArchiveRollover(t *testing.T, ctx context.Context, binary string, rawOnly bool, first, second int) {
 	t.Helper()
 	dir := privateDataDir(t)

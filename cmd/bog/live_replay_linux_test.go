@@ -146,6 +146,60 @@ func TestLiveWALReplayWithCaptureBudgetExhausted(t *testing.T) {
 	}
 }
 
+func TestLiveTailFinishesVerifiedFrameAfterSelection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
+	queue, err := owner.wal.SubscribeLiveWithReplay()
+	requireCheckpointOK(t, err)
+	s := retainedLive{owner: owner, queue: queue, next: queue.StartOrdinal(), through: queue.StartOrdinal()}
+	defer s.Close()
+
+	stamp := packedJourneyStart
+	appendRows := func(rows ...store.Row) {
+		t.Helper()
+		requireCheckpointOK(t, owner.wal.Append(encodePackedJourneyBatch(rows), rows))
+	}
+	queued := store.Row{TS: stamp, Line: strings.Repeat("q", 3<<20)}
+	appendRows(queued)
+	appendRows(queued)
+	// A single WAL frame overflows the queue. Its timestamps run backward,
+	// so the checkpoint's order differs from its append order.
+	gap := []store.Row{
+		{TS: stamp, Line: strings.Repeat("first ", 180_000)},
+		{TS: stamp.Add(-time.Second), Line: strings.Repeat("second ", 160_000)},
+		{TS: stamp.Add(-2 * time.Second), Line: "last \" \\ 雪\r\n"},
+	}
+	appendRows(gap...)
+	var dst [1]store.Row
+	read := func(want store.Row) {
+		t.Helper()
+		n, err := s.NextBatch(ctx, dst[:])
+		requireCheckpointOK(t, err)
+		if n != 1 || dst[0] != want {
+			t.Fatalf("ordinal %d: received %d rows, exact match %t", s.next, n, dst[0] == want)
+		}
+		clear(dst[:])
+	}
+	read(queued)
+	read(queued)
+	read(gap[0])
+	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 5}))
+	requireCheckpointOK(t, owner.reclaim(ctx))
+	if len(owner.retired) != 0 || owner.checkpointStatus().Rows != 5 {
+		t.Fatal("WAL replay kept its predecessor pinned during delivery")
+	}
+
+	last := store.Row{TS: stamp, Line: "queued after selection"}
+	appendRows(last)
+	read(gap[1])
+	if s.checkpointRows != nil || s.next != 4 {
+		t.Fatal("the verified frame was not drained as an append-order prefix")
+	}
+	read(gap[2])
+	read(last)
+}
+
 func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()

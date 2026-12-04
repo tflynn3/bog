@@ -176,6 +176,16 @@ func rawPageCost(dataBytes int) int {
 	return 256 + dataBytes + dataBytes/8 + 4*(1+len(rawPagePostings{}.buckets))
 }
 
+// This is the cost even if every line compresses to zero bytes and all
+// positions fit the short directory. Range boundaries can only add pages.
+func rawPageMinimumBytes(rows int) int {
+	n := rows / rawPageRows * rawPageCost(rawPageRows*rawPageShortRecordBytes)
+	if last := rows % rawPageRows; last != 0 {
+		n += rawPageCost(last * rawPageShortRecordBytes)
+	}
+	return n
+}
+
 func (b *rawPageBuilder) compress(lines []byte) ([]byte, error) {
 	if b.encoder == nil {
 		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(rawPageBytes),

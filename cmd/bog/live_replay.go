@@ -76,14 +76,9 @@ func (s *retainedLive) NextBatch(ctx context.Context, dst []store.Row) (int, err
 func (s *retainedLive) replay(ctx context.Context, dst []store.Row) (int, error) {
 	defer trace.StartRegion(ctx, "tail.replay").End()
 	if len(s.staged) == 0 {
-		wait := trace.StartRegion(ctx, "tail.replay-wal-pin-wait")
-		tail, err := s.queue.CaptureReplayWAL(ctx, s.next)
-		wait.End()
-		if err != nil {
-			return 0, err
-		}
-		if tail != nil {
-			return s.scanReplayWAL(ctx, tail, dst)
+		n, err := s.scanReplayWAL(ctx, dst)
+		if err != nil || n != 0 {
+			return n, err
 		}
 		s.walScratch = wal.LiveReplayScratch{}
 		if err := s.stageReplayCheckpoint(ctx); err != nil {
@@ -105,30 +100,46 @@ func (s *retainedLive) replay(ctx context.Context, dst []store.Row) (int, error)
 	return n, nil
 }
 
-func (s *retainedLive) scanReplayWAL(ctx context.Context, tail *wal.Capture, dst []store.Row) (n int, err error) {
-	defer trace.StartRegion(ctx, "tail.replay-wal-pin").End()
+func (s *retainedLive) scanReplayWAL(ctx context.Context, dst []store.Row) (n int, err error) {
 	defer func() {
-		release := trace.StartRegion(ctx, "tail.replay-wal-release")
-		releaseErr := tail.Release()
-		release.End()
-		err = errors.Join(err, releaseErr)
 		if err != nil {
 			clear(dst[:n])
 			n = 0
 		}
 	}()
 	end := s.next + min(s.through-s.next, uint64(len(dst)))
-	bytes := 0
-	err = s.walScratch.Scan(ctx, tail, s.next, end, func(_ uint64, row store.Row) (bool, error) {
+	bytes, full := 0, false
+	visit := func(_ uint64, row store.Row) (bool, error) {
 		size := liveRowCharge + len(row.Line)
 		if n != 0 && size > liveReplayBytes-bytes {
+			full = true
 			return false, nil
 		}
 		dst[n] = row
 		n++
 		bytes += size
 		return true, nil
-	})
+	}
+	if err := s.walScratch.ScanCached(ctx, s.next, end, visit); err != nil {
+		return n, err
+	}
+	from := s.next + uint64(n)
+	if full || from == end || bytes >= liveReplayBytes {
+		return n, nil
+	}
+	wait := trace.StartRegion(ctx, "tail.replay-wal-pin-wait")
+	tail, err := s.queue.CaptureReplayWAL(ctx, from)
+	wait.End()
+	if err != nil || tail == nil {
+		return n, err
+	}
+	defer trace.StartRegion(ctx, "tail.replay-wal-pin").End()
+	defer func() {
+		release := trace.StartRegion(ctx, "tail.replay-wal-release")
+		err = errors.Join(err, tail.Release())
+		release.End()
+	}()
+	err = s.walScratch.Scan(ctx, tail, from, end, visit)
 	return n, err
 }
 

@@ -43,10 +43,11 @@ type LiveSubscription struct {
 }
 
 type liveBatch struct {
-	rows  []store.Row // immutable and shared across subscribers
-	first uint64
-	bytes int
-	next  *liveBatch
+	rows     []store.Row // immutable and shared across subscribers
+	first    uint64
+	bytes    int // Queue charge, including the backing allocation.
+	rowBytes int // Sum of drain charges for all rows.
+	next     *liveBatch
 }
 
 // SubscribeLive registers at the current committed ordinal under the same lock
@@ -190,14 +191,21 @@ func (s *LiveSubscription) drain(next uint64, dst []store.Row) int {
 		}
 		start := s.row
 		rows := batch.rows[start:]
-		take := 0
-		for _, row := range rows[:min(len(rows), len(dst)-n)] {
-			size := liveRowBytes + len(row.Line)
-			if n+take != 0 && size > maxLiveDrainBytes-bytes {
-				break
+		take := len(rows)
+		if start == 0 && take <= len(dst)-n && batch.rowBytes <= maxLiveDrainBytes-bytes {
+			// Whole batches are common during refill. Use the charge from
+			// preparation to avoid walking every line under the commit lock.
+			bytes += batch.rowBytes
+		} else {
+			take = 0
+			for _, row := range rows[:min(len(rows), len(dst)-n)] {
+				size := liveRowBytes + len(row.Line)
+				if n+take != 0 && size > maxLiveDrainBytes-bytes {
+					break
+				}
+				bytes += size
+				take++
 			}
-			bytes += size
-			take++
 		}
 		copy(dst[n:], rows[:take])
 		n += take
@@ -272,7 +280,9 @@ func (l *Log) publishLive(group []*appendRequest) {
 				continue
 			}
 			s.overflow = false
-			node := &liveBatch{rows: req.rows, first: first, bytes: size}
+			node := &liveBatch{
+				rows: req.rows, first: first, bytes: size, rowBytes: size - liveBackingBytes(req.payload),
+			}
 			if s.tail == nil {
 				s.head = node
 			} else {

@@ -114,9 +114,9 @@ func (b *segmentIndexBuilder) prepareGenerationSegment(ctx context.Context, s *s
 		return err
 	}
 	if !s.block.ArchivePacked() {
-		return b.prepare(ctx, s, meta, data, true, searchBudget)
+		return b.prepareVerified(ctx, s, data, true, searchBudget)
 	}
-	rawIndex, err := b.prepareRawIndex(s)
+	rawIndex, err := b.prepareRawIndex(s, &searchBudget)
 	if err != nil {
 		return segmentError(s.name, err)
 	}

@@ -151,14 +151,21 @@ func (s *segment) rawIndexMayContain(dir *os.File, grams []uint64, work *store.Q
 	return true, nil
 }
 
-func (b *segmentIndexBuilder) prepareRawIndex(s *segment) ([]byte, error) {
-	// Large warm v6 blocks share the generation’s in-memory search budget.
-	// Keep the separate disk bitmap for cold blocks and smaller archives.
-	if !b.archiveIndexes || s.archiveRows == 0 || s.block.Info.DecodedSize < rawIndexMinBlock ||
-		s.block.ArchivePacked() && b.requests && !s.cold && s.block.Info.DecodedSize >= 512<<10 {
+func (b *segmentIndexBuilder) prepareRawIndex(s *segment, searchBudget *int) ([]byte, error) {
+	info := s.block.Info
+	if !b.archiveIndexes || s.archiveRows == 0 || info.DecodedSize < rawIndexMinBlock {
 		return nil, nil
 	}
-	size := rawIndexBytes(s.block.Info.DecodedSize)
+	// Warm v6 blocks can share the in-memory search budget. When a complete
+	// set of raw pages cannot fit, use the same block bitmap as cold archives.
+	if s.block.ArchivePacked() && b.requests && !s.cold && info.DecodedSize >= 512<<10 {
+		pageBudget := rawPageBudgetFactor * *searchBudget
+		if rawPageMinimumBytes(info.Rows) < pageBudget {
+			return nil, nil
+		}
+		*searchBudget = 0
+	}
+	size := rawIndexBytes(info.DecodedSize)
 	data := b.rawIndexScratch[:rawIndexHeader+size+sha256.Size]
 	var err error
 	s.rawIndex, err = s.loadRawIndex(b.dir, data)

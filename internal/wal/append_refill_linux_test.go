@@ -36,10 +36,12 @@ func makeBulkGroup(t *testing.T, l *Log, size int) []*appendRequest {
 func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 	for _, test := range []struct {
 		name, failureStage string
+		failSecond         bool
 	}{
 		{name: "select whole group"},
 		{name: "roll back a sync failure", failureStage: "wal_sync"},
 		{name: "roll back a partial prefix", failureStage: "wal_write"},
+		{name: "roll back a partial second prefix", failureStage: "wal_write", failSecond: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -55,15 +57,15 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 			commit := func() {
 				l.mu.Lock()
 				var write groupWrite
-				prefix := l.prepareRefillWrite(&write, group[:4])
+				prefix := l.prepareRefillWrite(&write, group[:1])
 				l.mu.Unlock()
 				if !write.fenced {
 					t.Fatal("bulk prefix did not get the writer fence")
 				}
 				defer l.ioMu.Unlock()
-				if test.failureStage == "wal_write" {
+				if test.failureStage == "wal_write" && !test.failSecond {
 					f := l.f.(*os.File)
-					l.f = &groupFile{File: f, failWrite: 3}
+					l.f = &groupFile{File: f, failWrite: 2}
 					defer func() { l.f = f }()
 					write.prepare(l, prefix)
 					if write.err == nil || write.count != 0 {
@@ -76,7 +78,7 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 					return
 				}
 				write.prepare(l, prefix)
-				if write.err != nil || write.count != 4 {
+				if write.err != nil || write.count != 1 {
 					t.Fatalf("speculative prefix: %d frames, %v", write.count, write.err)
 				}
 				if got, err := l.f.Seek(0, io.SeekCurrent); err != nil || got != before.CommittedEnd()+write.bytes {
@@ -87,6 +89,29 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 				}
 				if end, exists, err := committedEnd(l.dir, before.CommittedEnd()+write.bytes); err != nil || !exists || end != before.CommittedEnd() {
 					t.Fatalf("marker after speculative write = %d (%v)", end, err)
+				}
+				l.mu.Lock()
+				next := l.prepareRefillWrite(&write, group[:7])
+				l.mu.Unlock()
+				if test.failSecond {
+					f := l.f.(*os.File)
+					l.f = &groupFile{File: f, failWrite: 3}
+					defer func() { l.f = f }()
+					// Dispatch with the second speculative write pending. Its
+					// error must prevent selection and roll back both prefixes.
+					write.start(l, next)
+					stage, err := l.appendGroup(group, groupDigest{}, write)
+					if stage != test.failureStage || err == nil || !strings.Contains(err.Error(), "injected later frame failure") || errors.Is(err, ErrUncertain) {
+						t.Fatalf("append after a partial second write = %s, %v", stage, err)
+					}
+					return
+				}
+				write.prepare(l, next)
+				if write.err != nil || write.count != 7 || write.chunks != 2 {
+					t.Fatalf("second speculative prefix: %d frames, %d chunks, %v", write.count, write.chunks, write.err)
+				}
+				if got, err := l.f.Seek(0, io.SeekCurrent); err != nil || got != before.CommittedEnd()+write.bytes {
+					t.Fatalf("physical offset after second prefix = %d (%v)", got, err)
 				}
 				if test.failureStage == "wal_sync" {
 					f := l.f

@@ -23,7 +23,7 @@ type appendExtent struct {
 
 func (l *Log) reserveAppendExtent(group []*appendRequest) {
 	disk, ok := l.f.(*os.File)
-	if !ok || l.root == nil || l.s != nil || len(group) < 4 ||
+	if !ok || l.root == nil || l.s != nil || len(group) < 2 ||
 		len(group) > MaxLiveFrames-len(l.frames) {
 		return
 	}
@@ -31,7 +31,7 @@ func (l *Log) reserveAppendExtent(group []*appendRequest) {
 	for _, req := range group {
 		end += req.frame.End
 	}
-	if end-l.offset < 1<<20 || end > MaxTailBytes {
+	if end-l.offset < groupWritebackBytes || end > MaxTailBytes {
 		return
 	}
 	if l.extent.file != disk {

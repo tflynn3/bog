@@ -554,7 +554,7 @@ func TestCheckpointPreparationRefusalLeavesPredecessor(t *testing.T) {
 				CommittedEnd: old.CommittedEnd, CommittedOrdinal: old.CommittedOrdinal,
 			}
 			selected, err := s.prepareCheckpoint(ctx, ticket, g, point, old.Sequence+1,
-				false, time.Now(), func(context.Context) (*wal.PreparedReplacement, error) { return staged, nil })
+				time.Now(), func(context.Context) (*wal.PreparedReplacement, error) { return staged, nil })
 			requireCheckpointOK(t, s.root.Rename(saved, name))
 			if selected || !errors.Is(err, os.ErrNotExist) || errors.Is(err, wal.ErrUncertain) {
 				t.Errorf("missing successor selected=%t, err=%v", selected, err)

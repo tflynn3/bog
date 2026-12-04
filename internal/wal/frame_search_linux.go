@@ -176,6 +176,7 @@ func (c *Capture) ScanLiteral(ctx context.Context, start, end time.Time, literal
 		}
 
 		reader := frameRowReader{input: input}
+		defer func() { store.PutBatchBuffer(reader.verified) }()
 		probeCount := uint64(store.RetainedByteGramProbeCount(literal))
 		var probes store.RetainedByteGramProbes
 		match := func(ordinal uint64, row store.Row) error {

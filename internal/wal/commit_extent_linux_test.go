@@ -22,7 +22,9 @@ func TestBulkExtentPreservesPhysicalWALBoundary(t *testing.T) {
 	}
 	var group []*appendRequest
 	var want []store.Row
-	for range 4 {
+	// The first two ready frames can reserve space during refill, before
+	// the rest of the group is available.
+	for range 2 {
 		prepared, err := l.prepareValidatedBatch(batch, l.prepareOptions())
 		if err != nil {
 			t.Fatal(err)
@@ -41,10 +43,14 @@ func TestBulkExtentPreservesPhysicalWALBoundary(t *testing.T) {
 	refused := l.extent.file == nil
 	l.frames = nil
 	l.reserveAppendExtent(group)
+	attempted := l.extent.file == f
 	reserved := l.extent.end
 	l.ioMu.Unlock()
 	if !refused {
 		t.Fatal("reserved blocks for a group beyond the frame limit")
+	}
+	if !attempted {
+		t.Fatal("did not try to reserve space for the refill prefix")
 	}
 	after, err := f.Stat()
 	if err != nil {

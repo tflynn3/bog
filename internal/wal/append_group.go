@@ -91,11 +91,11 @@ func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int6
 		return walGroupIO{"wal_write", err}
 	}
 	start, end := l.offset+write.bytes, next-tailBase
-	// A small final slice still benefits from early writeback when the
-	// preceding pages were sent during refill. Keep the larger threshold
-	// for a group that did not start any I/O while it was filling.
+	// A medium group can send its leading pages during refill and let
+	// fdatasync submit the rest. A large split group has enough remaining
+	// I/O to benefit from kicking writeback a second time.
 	threshold := int64(bulkWritebackBytes)
-	if write.count != 0 {
+	if write.count != 0 && end-l.offset >= bulkWritebackBytes {
 		threshold = bulkFrameBytes
 	}
 	if end-start >= threshold {
@@ -109,9 +109,8 @@ func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int6
 	return walGroupIO{"wal_sync", l.syncGroupWAL()}
 }
 
-// For a medium group, a single writev followed by fdatasync lets the
-// filesystem allocate and flush the extent together. Split writeback pays
-// for extra writes and can contend with the append on the same inode.
+// Avoid an extra writeback call for a medium group once all its frames
+// have reached the WAL. fdatasync still synchronizes the entire append.
 const bulkWritebackBytes = 2 << 20
 const minRefillWriteBytes = 256 << 10
 

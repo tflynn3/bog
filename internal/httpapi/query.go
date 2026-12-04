@@ -120,10 +120,15 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 		return
 	}
 	defer resources.releaseSharedCapture()
-	req := PageRequest{Filter: params.filter, Limit: params.limit, LastPositionOnly: true, EncodedBytes: a.maxResponseBytes}
+	req := PageRequest{Filter: params.filter, Limit: params.limit, LastPositionOnly: true,
+		EncodedBytes: a.maxResponseBytes, AllowDirectRelease: true}
+	var releaseTransient func() error
 	defer func() {
 		if req.Capture != "" {
 			a.captures.releaseTransient(req.Capture)
+		}
+		if releaseTransient != nil {
+			a.captures.recordTransientRelease(releaseTransient())
 		}
 	}()
 	response := a.newQueryResponse()
@@ -135,6 +140,12 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 			// Take ownership before inspecting rows or charging encoding work.
 			if req.Capture == "" {
 				req.Capture = result.Capture
+			}
+			if result.ReleaseTransient != nil {
+				releaseTransient = result.ReleaseTransient
+				if !req.AllowDirectRelease || req.Capture != "" || result.More && len(result.Rows) < req.Limit {
+					return errPageSourceContract
+				}
 			}
 			if result.Encoded != nil {
 				if response.size != 0 || len(result.Rows) != 0 || result.More ||
@@ -170,6 +181,7 @@ func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params q
 				req.After = PagePosition(strings.Clone(string(result.Rows[n-1].Position)))
 				req.Limit -= n
 				req.EncodedBytes = 0
+				req.AllowDirectRelease = false
 			}
 			return nil
 		})

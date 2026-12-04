@@ -51,7 +51,7 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 		defer func() { err = errors.Join(err, s.donePage(v)) }()
 	} else {
 		defer func() {
-			if result.Capture == "" {
+			if result.Capture == "" && result.ReleaseTransient == nil {
 				err = errors.Join(err, v.close())
 				s.signalPinRelease()
 			}
@@ -78,6 +78,17 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 	result, err = v.page(ctx, req, after, work)
 	if err != nil || req.Capture != "" {
 		return result, err
+	}
+	// Manual capacity observation counts registered views, including
+	// ordinary queries. Use the direct pin only on the automatic path.
+	if s.auto && s.policy.archives && req.AllowDirectRelease && !req.Snapshot &&
+		v.original == nil && (!result.More || len(result.Rows) == req.Limit) {
+		result.ReleaseTransient = func() error {
+			err := v.close()
+			s.signalPinRelease()
+			return err
+		}
+		return result, nil
 	}
 	s.mu.Lock()
 	s.nextID++

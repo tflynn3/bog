@@ -25,16 +25,26 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"bog/internal/store"
 )
 
 // Run with -trace to separate group fill, commit barriers and checkpoint
-// work during a refill benchmark. Supply a 1,000-row-per-batch NDJSON file.
+// work during a refill benchmark. Supply a 1,000-row-per-batch NDJSON file
+// or select the synthetic 32-writer workload with BOG_BACKFILL_J1=1.
 func TestStandaloneBackfillProfile(t *testing.T) {
 	fixture := os.Getenv("BOG_BACKFILL_FIXTURE")
-	if fixture == "" {
-		t.Skip("set BOG_BACKFILL_FIXTURE to profile a prebuilt NDJSON corpus")
+	synthetic := os.Getenv("BOG_BACKFILL_J1") == "1"
+	if fixture == "" && !synthetic {
+		t.Skip("set BOG_BACKFILL_FIXTURE or BOG_BACKFILL_J1 to profile a backfill workload")
 	}
 	writers := 8
+	if synthetic {
+		if fixture != "" {
+			t.Fatal("select one backfill fixture")
+		}
+		writers = 32
+	}
 	if value := os.Getenv("BOG_BACKFILL_WRITERS"); value != "" {
 		var err error
 		writers, err = strconv.Atoi(value)
@@ -43,7 +53,20 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 			t.Fatalf("invalid writer count %d", writers)
 		}
 	}
-	batches := readBackfillBatches(t, fixture, 1000)
+	var batches [][]byte
+	if synthetic {
+		epoch := time.Now().UTC().Truncate(24 * time.Hour)
+		var batch [1000]store.Row
+		batches = make([][]byte, 32*64)
+		for b := range batches {
+			for k := range batch {
+				batch[k], _ = fullBackfillRow(epoch, b*len(batch)+k, b%32 == 31)
+			}
+			batches[b] = encodeBackfillBatch(batch[:])
+		}
+	} else {
+		batches = readBackfillBatches(t, fixture, 1000)
+	}
 	rows := len(batches) * 1000
 	var base string
 	var process *child
@@ -100,7 +123,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 				}
 				body, err := io.ReadAll(response.Body)
 				if err := errors.Join(err, response.Body.Close()); err != nil || response.StatusCode != receipt || receipt == http.StatusNoContent && len(body) != 0 {
-					t.Errorf("batch %d: %s %q (%v)", i, response.Status, body, err)
+					t.Errorf("batch %d (%d bytes): %s %q (%v)", i, len(batches[i]), response.Status, body, err)
 					return
 				}
 				receipts[i] = time.Now()
@@ -112,6 +135,13 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	close(barrier)
 	group.Wait()
 	if t.Failed() {
+		acknowledged := 0
+		for _, receipt := range receipts {
+			if !receipt.IsZero() {
+				acknowledged++
+			}
+		}
+		t.Logf("%d/%d complete receipts", acknowledged, len(receipts))
 		return
 	}
 	last := slices.MaxFunc(receipts, time.Time.Compare)

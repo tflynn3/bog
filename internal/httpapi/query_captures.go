@@ -163,7 +163,11 @@ func (s *queryCaptures) retireByID(id uint64) error {
 // releaseTransient releases an ordinary query's view before finishQuery
 // allows the issuer to finish draining.
 func (s *queryCaptures) releaseTransient(id string) {
-	if err := s.source.Release(id); err != nil {
+	s.recordTransientRelease(s.source.Release(id))
+}
+
+func (s *queryCaptures) recordTransientRelease(err error) {
+	if err != nil {
 		log.Printf("release query capture: %v", err)
 		s.mu.Lock()
 		s.err = errors.Join(s.err, err)

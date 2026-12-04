@@ -20,31 +20,134 @@ type pausedRefillFile struct {
 	beforeWrite func()
 }
 
-func (f pausedRefillFile) Write(data []byte) (int, error) {
-	f.beforeWrite()
-	return f.file.Write(data)
-}
-
-func TestRefillDispatchesWhilePrefixWrites(t *testing.T) {
-	for _, cohort := range []struct {
-		name string
-		size int
-	}{
-		{name: "eight writers", size: 8},
-		{name: "32 writers", size: 32},
-	} {
-		t.Run(cohort.name, func(t *testing.T) {
-			t.Run("commit", func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) { testRefillDispatchesWhilePrefixWrites(t, cohort.size, false) })
-			})
-			t.Run("rollback", func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) { testRefillDispatchesWhilePrefixWrites(t, cohort.size, true) })
+func TestWideRefillGivesAdmittedPeersOneLastTurn(t *testing.T) {
+	for _, complete := range []bool{true, false} {
+		name := "stalled peers"
+		if complete {
+			name = "peers join"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const cohort, threshold = 32, 24
+				var group [cohort]*appendRequest
+				for i := range group {
+					group[i] = &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+				}
+				l := &Log{queue: group[:20], receiving: 12, appendPeak: cohort}
+				dispatched := make(chan int, 1)
+				started := time.Now()
+				go func() {
+					l.mu.Lock()
+					defer l.mu.Unlock()
+					var timer *time.Timer
+					l.coalesce(&timer, &groupWrite{})
+					dispatched <- len(l.queue)
+				}()
+				time.Sleep(refillGrace + time.Nanosecond)
+				l.mu.Lock()
+				l.queue, l.receiving = group[:threshold], cohort-threshold
+				l.wakeGroup()
+				l.mu.Unlock()
+				synctest.Wait()
+				select {
+				case got := <-dispatched:
+					t.Fatalf("dispatched %d frames immediately at the partial threshold", got)
+				default:
+				}
+				want := threshold
+				if complete {
+					time.Sleep(refillGrace / 2)
+					l.mu.Lock()
+					l.queue, l.receiving = group[:], 0
+					l.wakeGroup()
+					l.mu.Unlock()
+					want = cohort
+				}
+				if got := <-dispatched; got != want {
+					t.Fatalf("dispatched %d frames, want %d", got, want)
+				}
+				if elapsed := time.Since(started); elapsed > 2*refillGrace+time.Nanosecond {
+					t.Fatalf("refill occupied %v after reaching the partial threshold", elapsed)
+				}
 			})
 		})
 	}
 }
 
-func testRefillDispatchesWhilePrefixWrites(t *testing.T, size int, failWrite bool) {
+func (f pausedRefillFile) Write(data []byte) (int, error) {
+	f.beforeWrite()
+	return f.file.Write(data)
+}
+
+func TestMediumRefillStartsPrefixDuringInitialGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const cohort, prefixSize = 8, 6
+		l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+		group := makeBulkGroup(t, l, cohort)
+		for _, req := range group {
+			defer req.release()
+		}
+		l.queue, l.preparing, l.appendPeak = group[:cohort/2], cohort/2, cohort
+		prefix := make(chan groupWrite, 1)
+		go func() {
+			var write groupWrite
+			var timer *time.Timer
+			l.mu.Lock()
+			l.coalesce(&timer, &write)
+			l.mu.Unlock()
+			if write.fenced {
+				write.joinRefill()
+				l.ioMu.Unlock()
+				write.fence.End()
+			}
+			prefix <- write
+		}()
+		synctest.Wait()
+		if !l.ioMu.TryLock() {
+			t.Fatal("the medium group started writeback with only half its frames")
+		}
+		l.ioMu.Unlock()
+		l.mu.Lock()
+		l.queue, l.preparing = group[:prefixSize], cohort-prefixSize
+		l.wakeGroup()
+		l.mu.Unlock()
+		synctest.Wait()
+		if l.ioMu.TryLock() {
+			l.ioMu.Unlock()
+			t.Error("the medium group did not start a prefix write during its initial grace")
+		}
+		time.Sleep(refillGrace / 2)
+		l.mu.Lock()
+		l.queue, l.preparing = group, 0
+		l.wakeGroup()
+		l.mu.Unlock()
+		written := <-prefix
+		if written.err != nil || written.count != prefixSize {
+			t.Fatalf("prefix wrote %d frames, want %d: %v", written.count, prefixSize, written.err)
+		}
+	})
+}
+
+func TestRefillDispatchesWhilePrefixWrites(t *testing.T) {
+	for _, cohort := range []struct {
+		name             string
+		size, prefixSize int
+	}{
+		{name: "eight writers", size: 8, prefixSize: 6},
+		{name: "32 writers", size: 32, prefixSize: 16},
+	} {
+		t.Run(cohort.name, func(t *testing.T) {
+			t.Run("commit", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { testRefillDispatchesWhilePrefixWrites(t, cohort.size, cohort.prefixSize, false) })
+			})
+			t.Run("rollback", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { testRefillDispatchesWhilePrefixWrites(t, cohort.size, cohort.prefixSize, true) })
+			})
+		})
+	}
+}
+
+func testRefillDispatchesWhilePrefixWrites(t *testing.T, size, prefixSize int, failWrite bool) {
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
 	group := makeBulkGroup(t, l, size)
@@ -67,8 +170,7 @@ func testRefillDispatchesWhilePrefixWrites(t *testing.T, size int, failWrite boo
 	defer writer.Wait()
 	defer resume()
 
-	half := size / 2
-	l.queue, l.appendPeak, l.preparing = group[:half:half], size, size-half
+	l.queue, l.appendPeak, l.preparing = group[:prefixSize:prefixSize], size, size-prefixSize
 	dispatched := make(chan struct{})
 	done := make(chan error, 1)
 	writer.Go(func() {

@@ -54,9 +54,12 @@ type PageRequest struct {
 	// EncodedBytes permits a source to return a complete ordinary query
 	// response, if it can prove it fits and has no continuation.
 	EncodedBytes int
-	Capture      string       // empty on the initial call, set to reuse a view
-	After        PagePosition // exclusive, empty at the beginning
-	ScanBytes    uint64       // reservation passed to the source by the issuing API
+	// AllowDirectRelease permits an ordinary opening to transfer a pin
+	// without a reusable capture ID when no internal fill is needed.
+	AllowDirectRelease bool
+	Capture            string       // empty on the initial call, set to reuse a view
+	After              PagePosition // exclusive, empty at the beginning
+	ScanBytes          uint64       // reservation passed to the source by the issuing API
 	// GrowScan may increase the total reservation if the pinned view needs
 	// more bytes than the preflight estimate. Call synchronously before
 	// allocating scan buffers. Admission still uses the API's shared budget.
@@ -79,8 +82,12 @@ type PageResult struct {
 	ExpiresAt time.Time // optional on acquisition; HTTP caps it at 15 minutes
 	// Encoded is optional canonical NDJSON, exclusive with Rows and More.
 	// The source charges scan memory through return. HTTP then retains the
-	// same backing under its response reservation through delivery. When
-	// Capture is set, the source keeps Encoded valid until Release.
+	// same backing under its response reservation through delivery. The
+	// source keeps Encoded valid until any transferred pin is released.
 	Encoded      []byte
 	EncodedCount int
+	// ReleaseTransient transfers a pin directly to the ordinary request.
+	// It is exclusive with Capture and requires AllowDirectRelease.
+	// HTTP calls it once after delivery or on error.
+	ReleaseTransient func() error
 }

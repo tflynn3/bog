@@ -23,7 +23,7 @@ import (
 
 func TestStandaloneTailResumesAfterSocketPause(t *testing.T) {
 	t.Setenv("BOG_CAPACITY_CONTROL", "")
-	client, _ := startMetricsServer(t, buildVolumeTestBinary(t), privateDataDir(t), "-ocsf=true")
+	client, child := startMetricsServer(t, buildVolumeTestBinary(t), privateDataDir(t), "-ocsf=true")
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	dialer := new(net.Dialer)
@@ -108,6 +108,14 @@ func TestStandaloneTailResumesAfterSocketPause(t *testing.T) {
 	if got := projected.Event; got.Class != 3002 || got.Status != 1 || got.User["name"] != "witness0" {
 		t.Fatalf("incorrect SSH projection during the pause: %+v", got)
 	}
+	// Keep the reader paused across automatic checkpoint selection. Its
+	// overflow must still replay exactly, and must not hold packing open.
+	checkpointCtx, stopCheckpoint := context.WithDeadline(ctx, resume.Add(750*time.Millisecond))
+	defer stopCheckpoint()
+	if covered := waitForCrashCheckpoint(t, checkpointCtx, client, child, uint64(len(rows))); covered != uint64(len(rows)) {
+		t.Fatalf("checkpoint covered %d rows during the pause, want %d", covered, len(rows))
+	}
+	stopCheckpoint()
 	time.Sleep(time.Until(resume))
 	witness := store.Row{TS: packedJourneyStart, Line: "tail after socket pause"}
 	upload([]store.Row{witness})

@@ -33,6 +33,7 @@ const maintenanceBurstGrace = 50 * time.Millisecond
 const maintenanceActiveInterval = 100 * time.Millisecond
 const maintenanceBulkGrace = 1250 * time.Millisecond
 const maintenanceBulkQuiet = 25 * time.Millisecond
+const maintenanceLiveReplayGrace = time.Second
 
 // Small advances reread the remaining suffix. Bound each reread and charge
 // its estimated cost to the cooldown before the next advance.
@@ -42,15 +43,16 @@ const maintenanceSuffixBytesPerSecond = 256 << 20
 
 // idleObservation belongs exclusively to the maintenance worker.
 type idleObservation struct {
-	ordinal        uint64
-	headSince      time.Time
-	since          time.Time
-	thresholdSince time.Time
-	bulkSince      time.Time
-	lastActive     time.Time
-	activeCooldown time.Duration
-	activeReadEnd  int64
-	activeReadSize int64
+	ordinal         uint64
+	headSince       time.Time
+	since           time.Time
+	thresholdSince  time.Time
+	bulkSince       time.Time
+	liveReplayUntil time.Time
+	lastActive      time.Time
+	activeCooldown  time.Duration
+	activeReadEnd   int64
+	activeReadSize  int64
 }
 
 // Keep the bulk grace across smaller commit groups in the same refill. A
@@ -65,6 +67,21 @@ func (o *idleObservation) deferBulk(now time.Time, active, bulk, pressure bool) 
 		o.bulkSince = now
 	}
 	return !o.bulkSince.IsZero() && now.Sub(o.bulkSince) < maintenanceBulkGrace
+}
+
+// Packing and live replay both stream the durable suffix. Give a subscriber
+// catching up after overflow a short head start on a quiet WAL. Keep the
+// original deadline across new commits, and bypass it for an already settled
+// head, including one held stable by a stalled upload.
+func (o *idleObservation) deferLiveReplay(now time.Time, pending bool) bool {
+	if !pending {
+		o.liveReplayUntil = time.Time{}
+		return false
+	}
+	if o.liveReplayUntil.IsZero() {
+		o.liveReplayUntil = o.headSince.Add(maintenanceLiveReplayGrace)
+	}
+	return now.Before(o.liveReplayUntil)
 }
 
 // Give active writers a bounded period to clear an ordered burst before
@@ -329,6 +346,16 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		deferring := idle.deferBulk(now, bulkActive, intake.Bulk, pressure)
 		if active && !pressure && (deferring || !intake.Pending) {
 			due = false
+		}
+		if due && !active && !pressure {
+			first := idle.liveReplayUntil.IsZero()
+			if idle.deferLiveReplay(now, s.wal.LiveReplayPending()) {
+				if first && trace.IsEnabled() {
+					trace.Logf(ctx, "checkpoint.live-replay-grace", "covered=%d committed=%d remaining-ns=%d",
+						coveredOrdinal, endOrdinal, idle.liveReplayUntil.Sub(now).Nanoseconds())
+				}
+				due = false
+			}
 		}
 	}
 	var suffixRead int64

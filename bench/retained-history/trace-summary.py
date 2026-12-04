@@ -18,6 +18,7 @@ def timing(samples):
         "count": len(ordered),
         "p50_us": ordered[(50 * len(ordered) + 99) // 100 - 1] / 1000,
         "p95_us": ordered[(95 * len(ordered) + 99) // 100 - 1] / 1000,
+        "max_us": ordered[-1] / 1000,
         "sum_ms": sum(ordered) / 1_000_000,
     }
 
@@ -121,7 +122,8 @@ def main():
                 fixture = message
             elif category == "backfill.cpu":
                 cpu.append(message)
-            elif category in ("checkpoint.requested", "checkpoint.cutoff", "checkpoint.selected", "checkpoint.discarded"):
+            elif category in ("checkpoint.live-replay-grace", "checkpoint.requested", "checkpoint.cutoff",
+                              "checkpoint.selected", "checkpoint.discarded"):
                 checkpoints.append({"stage": category, "time_ns": stamp, **stop_fields(message)})
             elif category == "ingest.refused":
                 refusals[message] += 1
@@ -224,6 +226,9 @@ def main():
     missing_timeline = []
     if missing and missing["ordinal"] != ordinal:
         missing_timeline = tail_ordinal_timeline(missing["ordinal"], tail_ranges, acks, client_stop, server_stops)
+    slow_writes = [{"time_ns": stamp, **fields} for category, stamp, fields in tail_ranges
+                   if category == "tail.write" and fields["duration_us"] >= 25_000]
+    slow_writes.sort(key=lambda item: item["duration_us"], reverse=True)
     print(json.dumps({
         "responder_sha256": responder,
         "fixture_sha256": fixture,
@@ -244,6 +249,7 @@ def main():
         "tail_client_stop": client_stop,
         "tail_client_pause": client_pause,
         "tail_server_stops": server_stops,
+        "tail_slowest_writes": slow_writes[:8],
         "tail_timeline": tail_ordinal_timeline(ordinal, tail_ranges, acks, client_stop, server_stops) if ordinal is not None else [],
         "tail_missing_timeline": missing_timeline,
     }, indent=2))

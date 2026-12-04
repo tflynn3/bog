@@ -1,0 +1,147 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json/jsontext"
+	"runtime/trace"
+	"strconv"
+	"time"
+
+	"bog/internal/store"
+)
+
+const (
+	// A typical full drain fits into one buffer even with SSE framing.
+	liveBufferBytes = 512 << 10
+	// A quoted JSON string can expand to six bytes per input byte. The
+	// envelope includes an RFC3339 timestamp with nanoseconds and offset.
+	liveRecordOverhead = len(`data: {"ts":"","line":""}`) + len(time.RFC3339Nano) + 2
+)
+
+// Successive rows often share a UTC second. Cache its formatted date and
+// time for this stream while preserving nanoseconds and the exact wire form.
+type liveRowEncoder struct {
+	stamp  [len("2006-01-02T15:04:05Z")]byte
+	second int64
+	cached bool
+}
+
+// Encode a bounded group of complete frames before writing to the socket.
+// A large first row can grow past the buffer and is written on its own.
+func (e *liveRowEncoder) appendBatch(ctx context.Context, dst []byte, rows []store.Row, records [][]byte) ([]byte, int, error) {
+	defer trace.StartRegion(ctx, "tail.encode").End()
+	for i, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		remaining := cap(dst) - len(dst)
+		var wire []byte
+		if records != nil && len(records[i]) != 0 {
+			record := records[i]
+			if i != 0 && len(record)+len("data: \n\n") > remaining {
+				return dst, i, nil
+			}
+			wire = append(dst, "data: "...)
+			wire = append(wire, record...)
+			wire = append(wire, '\n', '\n')
+		} else {
+			if i != 0 && (remaining < liveRecordOverhead || len(row.Line) > (remaining-liveRecordOverhead)/6) {
+				return dst, i, nil
+			}
+			var err error
+			wire, err = e.appendRow(dst, row)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if cap(wire) > liveBufferBytes {
+			return wire, i + 1, nil
+		}
+		dst = wire
+	}
+	return dst, len(rows), nil
+}
+
+func (e *liveRowEncoder) appendRow(dst []byte, row store.Row) ([]byte, error) {
+	dst = append(dst, `data: {"ts":"`...)
+	dst, err := e.appendTime(dst, row.TS)
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, `","line":`...)
+	dst, err = appendLiveText(dst, row.Line)
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, "}\n\n"...), nil
+}
+
+func (e *liveRowEncoder) appendTime(dst []byte, ts time.Time) ([]byte, error) {
+	if ts.Location() != time.UTC {
+		return ts.AppendText(dst)
+	}
+	second := ts.Unix()
+	if !e.cached || e.second != second {
+		e.cached = false
+		if _, err := ts.Truncate(time.Second).AppendText(e.stamp[:0]); err != nil {
+			return nil, err
+		}
+		e.second, e.cached = second, true
+	}
+	nanos := ts.Nanosecond()
+	if nanos == 0 {
+		return append(dst, e.stamp[:]...), nil
+	}
+	dst = append(dst, e.stamp[:len(e.stamp)-1]...)
+	point := len(dst)
+	// Leading 1 preserves all nine fractional digits, including zeros.
+	dst = strconv.AppendInt(dst, int64(nanos)+1e9, 10)
+	dst[point] = '.'
+	for dst[len(dst)-1] == '0' {
+		dst = dst[:len(dst)-1]
+	}
+	return append(dst, 'Z'), nil
+}
+
+func appendLiveText(dst []byte, text string) ([]byte, error) {
+	original, start := text, len(dst)
+	dst = append(dst, '"')
+	for len(text) != 0 {
+		n := livePlainPrefix(text)
+		dst = append(dst, text[:n]...)
+		text = text[n:]
+		if len(text) == 0 {
+			break
+		}
+		if c := text[0]; c == '"' || c == '\\' {
+			dst = append(dst, '\\', c)
+			text = text[1:]
+		} else {
+			return jsontext.AppendQuote(dst[:start], original)
+		}
+	}
+	return append(dst, '"'), nil
+}
+
+// Check ordinary ASCII eight bytes at a time. Control bytes and Unicode
+// go through the same JSON encoder used for every other SSE record.
+func livePlainPrefix(s string) int {
+	const ones = 0x0101010101010101
+	const high = 0x8080808080808080
+	hasZero := func(word uint64) bool { return (word-ones)&^word&high != 0 }
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		word := binary.LittleEndian.Uint64([]byte(s[i : i+8]))
+		if word&high != 0 || hasZero(word&0xe0e0e0e0e0e0e0e0) ||
+			hasZero(word^('"'*ones)) || hasZero(word^('\\'*ones)) {
+			break
+		}
+	}
+	for ; i < len(s); i++ {
+		if c := s[i]; c < ' ' || c >= 0x80 || c == '"' || c == '\\' {
+			break
+		}
+	}
+	return i
+}

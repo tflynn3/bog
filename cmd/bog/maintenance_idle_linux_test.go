@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +78,66 @@ func TestBulkCheckpointDeferral(t *testing.T) {
 	var idle idleObservation
 	if idle.deferBulk(now, true, false, false) {
 		t.Fatal("deferred a paced checkpoint before observing a bulk refill")
+	}
+}
+
+func TestLiveReplayCheckpointDeferral(t *testing.T) {
+	now := time.Unix(60, 0)
+	var idle idleObservation
+	idle.due(now, 1, 0, true, false)
+	if !idle.deferLiveReplay(now, true) {
+		t.Fatal("checkpoint did not give an overflowing reader time to catch up")
+	}
+	deadline := now.Add(maintenanceLiveReplayGrace)
+	idle.due(deadline.Add(-time.Millisecond), 2, 0, true, false)
+	if idle.deferLiveReplay(deadline, true) {
+		t.Fatal("a new commit extended the grace for a stalled reader")
+	}
+	if idle.deferLiveReplay(deadline, false) || !idle.liveReplayUntil.IsZero() {
+		t.Fatal("a caught-up reader did not end the grace")
+	}
+	if !idle.deferLiveReplay(deadline, true) {
+		t.Fatal("a later overflow at a fresh head did not receive grace")
+	}
+
+	idle = idleObservation{}
+	idle.due(now, 1, 0, true, true)
+	settled := now.Add(maintenanceIdleInterval)
+	idle.due(settled, 1, 0, true, true)
+	if idle.deferLiveReplay(settled, true) {
+		t.Fatal("replay delayed a checkpoint at an already settled head")
+	}
+}
+
+func TestLiveReplayGraceAllowsQuietCheckpointAfterDisconnect(t *testing.T) {
+	s, err := openRetained(t.TempDir())
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		requireCheckpointOK(t, s.close(ctx))
+	})
+	sub, err := s.wal.SubscribeLiveWithReplay()
+	requireCheckpointOK(t, err)
+	defer sub.Close()
+
+	payload := []byte(`{"ts":"2026-01-01T00:00:00Z","line":"` + strings.Repeat("x", 3<<20) + `"}`)
+	batch, err := store.DecodeBorrowedValidatedBatch(payload)
+	requireCheckpointOK(t, err)
+	const rows = 6 // Cover the byte trigger and overflow the idle subscriber's queue.
+	for range rows {
+		requireCheckpointOK(t, s.AppendValidatedContext(t.Context(), batch))
+	}
+	last := s.wal.LastCommitOutcome()
+	time.Sleep(time.Until(last.At.Add(maintenanceBulkQuiet)))
+
+	var idle idleObservation
+	if job := s.nextCompaction(t.Context(), false, &idle); job.cutoff != 0 || idle.liveReplayUntil.IsZero() {
+		t.Fatalf("quiet suffix should wait for live replay, got job %+v", job)
+	}
+	sub.Close()
+	if job := s.nextCompaction(t.Context(), false, &idle); job.cutoff != rows || job.active {
+		t.Fatalf("quiet suffix should pack through row %d after disconnect, got job %+v", rows, job)
 	}
 }
 

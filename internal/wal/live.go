@@ -39,6 +39,7 @@ type LiveSubscription struct {
 	queued     int
 	inFlight   int
 	overflow   bool
+	catchingUp bool
 	err        error
 }
 
@@ -82,6 +83,20 @@ func (l *Log) subscribeLive(replay bool) (*LiveSubscription, error) {
 
 // StartOrdinal is the first ordinal this subscription can deliver.
 func (s *LiveSubscription) StartOrdinal() uint64 { return s.start }
+
+// LiveReplayPending reports whether a replay subscriber that overflowed has
+// yet to drain to the durable frontier. This is a scheduling hint. A slow
+// socket can keep it true indefinitely, so it cannot be a publication fence.
+func (l *Log) LiveReplayPending() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for s := range l.live {
+		if s.catchingUp {
+			return true
+		}
+	}
+	return false
+}
 
 // CaptureReplayWAL returns a pin over the live suffix if it still covers
 // from. A nil capture means from has moved into the checkpoint. The caller
@@ -156,6 +171,9 @@ func (s *LiveSubscription) nextBatch(ctx context.Context, next uint64, dst []sto
 				// publication lock. Subsequent commits can queue behind it
 				// while the consumer replays this fixed range.
 				s.overflow = false
+				if next == boundary {
+					s.catchingUp = false
+				}
 			}
 			if next != boundary {
 				s.log.mu.Unlock()
@@ -244,6 +262,7 @@ func (s *LiveSubscription) end(err error) {
 	s.err = err
 	s.head, s.tail = nil, nil
 	s.row, s.queued = 0, 0
+	s.catchingUp = false
 	close(s.wake)
 }
 
@@ -282,6 +301,7 @@ func (l *Log) publishLive(group []*appendRequest) {
 						first, l.committed.nextOrdinal, s.queued, s.inFlight, size)
 				}
 				s.overflow = true
+				s.catchingUp = s.replay
 				if !s.replay {
 					s.head, s.tail = nil, nil
 					s.row, s.queued = 0, 0

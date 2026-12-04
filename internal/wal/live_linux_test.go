@@ -158,6 +158,9 @@ func TestLiveReplayOverflowQueuesBehindFixedGap(t *testing.T) {
 	for range 3 { // Ordinals 0 and 1 are queued. Ordinal 2 overflows.
 		appendRows(largePayload, largeRows)
 	}
+	if !l.LiveReplayPending() {
+		t.Fatal("overflow did not mark live replay pending")
+	}
 	var dst [4]store.Row
 	check := func(from, end uint64, want ...store.Row) {
 		t.Helper()
@@ -175,6 +178,9 @@ func TestLiveReplayOverflowQueuesBehindFixedGap(t *testing.T) {
 	p, r := testBatch(t, "committed across the gap")
 	appendRows(p, r)
 	check(2, 4)
+	if !l.LiveReplayPending() {
+		t.Fatal("pending replay cleared when the gap was assigned")
+	}
 	for range 2 {
 		appendRows(largePayload, largeRows)
 	}
@@ -207,6 +213,9 @@ func TestLiveReplayOverflowQueuesBehindFixedGap(t *testing.T) {
 	}
 	l.syncDir = syncDir
 	check(9, 0, r...)
+	if !l.LiveReplayPending() {
+		t.Fatal("pending replay cleared before the producer reached the frontier")
+	}
 
 	pin, err := s.CaptureReplayWAL(ctx, 2)
 	if err != nil || pin == nil {
@@ -236,6 +245,9 @@ func TestLiveReplayOverflowQueuesBehindFixedGap(t *testing.T) {
 	stop()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("caught-up read returned %v, want cancellation", err)
+	}
+	if l.LiveReplayPending() {
+		t.Fatal("caught-up subscriber still reports pending replay")
 	}
 	appendRows(p, r)
 	check(10, 0, r...)

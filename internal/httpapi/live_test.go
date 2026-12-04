@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bog/internal/store"
@@ -653,5 +657,171 @@ func TestLiveTransportAdaptsToSlowProgress(t *testing.T) {
 	transport.observeWrite(liveFastWriteBytes, liveSlowWrite)
 	if size := transport.chunkBytes; size != liveSlowWriteBytes {
 		t.Fatalf("renewed backpressure left chunk size at %d", size)
+	}
+}
+
+func TestReplayLiveHandlerKeepsProgressThroughNarrowWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const frameBytes, fastRows, totalRows = 1024, 128, 256
+		var expected strings.Builder
+		expected.WriteString("event: ready\n\n")
+		source := &liveProgressSource{records: make([][]byte, totalRows)}
+		epoch := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+		for i := range source.records {
+			ts := epoch.Add(-time.Duration(i) * time.Microsecond)
+			prefix := fmt.Sprintf(`{"ts":%q,"line":"row %03d `, ts.Format(time.RFC3339Nano), i)
+			record := prefix + strings.Repeat("x", frameBytes-len("data: \n\n")-len(prefix)-len(`"}`)) + `"}`
+			source.records[i] = []byte(record)
+			expected.WriteString("data: " + record + "\n\n")
+		}
+		writer := &liveProgressWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			fastUntil:        len("event: ready\n\n") + fastRows*frameBytes,
+			released:         &source.released,
+			frameBytes:       frameBytes,
+		}
+		handler := NewReplayLiveHandler(t.Context(), func() (LiveSubscription, error) { return source, nil })
+		serve := func() (aborted bool) {
+			defer func() {
+				if failure := recover(); failure != nil {
+					if failure != http.ErrAbortHandler {
+						panic(failure)
+					}
+					aborted = true
+				}
+			}()
+			handler.ServeHTTP(writer, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/tail", nil))
+			return false
+		}
+		if aborted := serve(); aborted || writer.Body.String() != expected.String() {
+			t.Fatalf("replay sent %d of %d wire bytes, aborted=%t, write error=%v",
+				writer.Body.Len(), expected.Len(), aborted, writer.writeErr)
+		}
+		if !source.closed {
+			t.Fatal("replay subscription was left open")
+		}
+		if source.firstVisit != fastRows {
+			t.Fatalf("prepared %d rows in the first visit, want %d", source.firstVisit, fastRows)
+		}
+	})
+}
+
+type liveProgressSource struct {
+	records    [][]byte
+	released   atomic.Int64
+	firstVisit int
+	closed     bool
+	terminal   error
+}
+
+func (*liveProgressSource) NextBatch(context.Context, []store.Row) (int, error) {
+	panic("expected the replay visitor")
+}
+
+func (s *liveProgressSource) Close() { s.closed = true }
+
+func (s *liveProgressSource) VisitLiveBatch(_ context.Context, limit int, visit LiveBatchVisitor) (n int, err error) {
+	defer func() {
+		s.records = s.records[n:]
+		if s.released.Load() == 0 {
+			s.firstVisit = n
+		}
+		s.released.Add(int64(n))
+	}()
+	for _, record := range s.records[:min(limit, len(s.records))] {
+		ok, err := visit(store.Row{}, record)
+		if !ok || err != nil {
+			return n, err
+		}
+		n++
+	}
+	if n == len(s.records) {
+		if s.terminal == nil {
+			return n, io.EOF
+		}
+		return n, s.terminal
+	}
+	return n, nil
+}
+
+type liveProgressWriter struct {
+	*httptest.ResponseRecorder
+	deadline   time.Time
+	writeErr   error
+	released   *atomic.Int64
+	fastUntil  int
+	frameBytes int
+}
+
+func (w *liveProgressWriter) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func (w *liveProgressWriter) Write(p []byte) (int, error) {
+	end := w.Body.Len() + len(p)
+	if end > len("event: ready\n\n")+int(w.released.Load())*w.frameBytes {
+		w.writeErr = errors.New("socket acquired bytes before replay released them")
+		return 0, w.writeErr
+	}
+	// After the fast prefix, the peer keeps reading 8 KiB at a time.
+	// A 64 KiB write misses its deadline even as the peer makes progress.
+	const step = 8 << 10
+	slow := end - max(w.fastUntil, w.Body.Len())
+	if slow > 0 {
+		elapsed := time.Duration((slow+step-1)/step) * (600 * time.Millisecond)
+		remaining := time.Until(w.deadline)
+		time.Sleep(min(elapsed, remaining))
+		if elapsed >= remaining {
+			w.writeErr = os.ErrDeadlineExceeded
+			return 0, w.writeErr
+		}
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestReplayLiveHandlerDeliversVerifiedPrefixBeforeTerminalError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		terminal  error
+		clientErr error
+	}{
+		{name: "clean end"},
+		{name: "replay failure", terminal: errors.New("verification failed"), clientErr: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stamp := time.Date(2026, 1, 2, 0, 0, 0, 123456789, time.UTC)
+			var frames strings.Builder
+			frames.WriteString("event: ready\n\n")
+			source := &liveProgressSource{terminal: tc.terminal}
+			for _, line := range []string{
+				strings.Repeat("first", liveReplayBufferBytes/8),
+				strings.Repeat("second", liveReplayBufferBytes/8),
+				strings.Repeat("oversized\n", liveReplayBufferBytes/8),
+				"last\r\n雪",
+			} {
+				record, err := json.Marshal(store.Row{TS: stamp, Line: line})
+				if err != nil {
+					t.Fatal(err)
+				}
+				source.records = append(source.records, record)
+				frames.WriteString("data: " + string(record) + "\n\n")
+			}
+			server := httptest.NewServer(NewReplayLiveHandler(t.Context(), func() (LiveSubscription, error) { return source, nil }))
+			defer server.Close()
+			client := server.Client()
+			client.Timeout = 5 * time.Second
+			resp, err := client.Get(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+			if string(body) != frames.String() || !errors.Is(err, tc.clientErr) {
+				t.Fatalf("read %d of %d exact wire bytes, error=%v, want %v", len(body), frames.Len(), err, tc.clientErr)
+			}
+		})
 	}
 }

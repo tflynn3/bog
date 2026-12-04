@@ -57,26 +57,62 @@ func TestLiveReplayChunk(t *testing.T) {
 	})
 }
 
-func TestLiveReplayFillsDeliveryWithPreparedJSON(t *testing.T) {
+func TestLiveReplayResumesRefusedWireRecordAfterSelection(t *testing.T) {
 	ctx := t.Context()
-	record := []byte(`{"ts":"2026-01-02T00:00:00Z","line":"` + strings.Repeat("x", 256) + `"}`)
-	size := len(record) + len("data: \n\n")
-	want := liveReplayBytes / size
-	staged := make([]wal.LiveReplayRecord, want+1)
-	for i := range staged {
-		staged[i].JSON = record
-	}
-	s := retainedLive{walStaged: staged}
-	rows, records := make([]store.Row, len(staged)), make([][]byte, len(staged))
-	n, err := s.replay(ctx, rows, records)
+	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
+	queue, err := owner.wal.SubscribeLiveWithReplay()
 	requireCheckpointOK(t, err)
-	if n != want || len(s.walStaged) != 1 {
-		t.Fatalf("delivery = %d, staged = %d, want %d and 1", n, len(s.walStaged), want)
+	s := retainedLive{owner: owner, queue: queue, next: queue.StartOrdinal(), through: queue.StartOrdinal()}
+	defer s.Close()
+
+	stamp := packedJourneyStart
+	queued := store.Row{TS: stamp, Line: strings.Repeat("q", (3<<20)+(768<<10))}
+	for range 2 {
+		requireCheckpointOK(t, owner.wal.Append(encodePackedJourneyBatch([]store.Row{queued}), []store.Row{queued}))
 	}
-	for i, got := range records[:n] {
-		if !bytes.Equal(got, record) {
-			t.Fatalf("delivery row %d lost its prepared JSON", i)
+	first, second := store.Row{TS: stamp, Line: "first 雪"}, store.Row{TS: stamp.Add(-time.Second), Line: "second \r\n"}
+	// The third row pushes this entire frame past the queue budget.
+	gap := []store.Row{first, second, {TS: stamp, Line: strings.Repeat("x", 768<<10)}}
+	requireCheckpointOK(t, owner.wal.Append(encodePackedJourneyBatch(gap), gap))
+	for range 2 {
+		n, err := s.VisitLiveBatch(ctx, 4, func(row store.Row, raw []byte) (bool, error) {
+			if len(raw) != 0 || row != queued {
+				t.Fatalf("wanted queued row, got %d decoded bytes and %d wire bytes", len(row.Line), len(raw))
+			}
+			return true, nil
+		})
+		requireCheckpointOK(t, err)
+		if n != 1 {
+			t.Fatalf("queued %d rows, want 1", n)
 		}
+	}
+
+	var wire []byte
+	n, err := s.VisitLiveBatch(ctx, 4, func(_ store.Row, raw []byte) (bool, error) {
+		if wire != nil {
+			return false, nil
+		}
+		wire = bytes.Clone(raw)
+		return true, nil
+	})
+	requireCheckpointOK(t, err)
+	var got store.Row
+	requireCheckpointOK(t, json.Unmarshal(wire, &got))
+	if n != 1 || s.next != 3 || got != first {
+		t.Fatalf("first delivery = %d rows through %d, row %+v", n, s.next, got)
+	}
+
+	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 5}))
+	requireCheckpointOK(t, owner.reclaim(ctx))
+	if len(owner.retired) != 0 {
+		t.Fatal("delivery kept the predecessor pinned")
+	}
+	n, err = s.VisitLiveBatch(ctx, 1, func(_ store.Row, raw []byte) (bool, error) {
+		return true, json.Unmarshal(raw, &got)
+	})
+	requireCheckpointOK(t, err)
+	if n != 1 || s.next != 4 || got != second || s.checkpointRows != nil {
+		t.Fatalf("verified retry = %d rows through %d, row %+v", n, s.next, got)
 	}
 }
 
@@ -209,9 +245,6 @@ func TestLiveTailFinishesVerifiedFramesAfterSelection(t *testing.T) {
 	read(queued)
 	read(queued)
 	read(gap[0])
-	if len(s.walStaged) != 3 || s.walStaged[2].Row != nextFrame {
-		t.Fatal("replay did not stage a bounded slice spanning both frames")
-	}
 	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 6}))
 	requireCheckpointOK(t, owner.reclaim(ctx))
 	if len(owner.retired) != 0 || owner.checkpointStatus().Rows != 6 {
@@ -226,14 +259,17 @@ func TestLiveTailFinishesVerifiedFramesAfterSelection(t *testing.T) {
 	}
 	read(gap[2])
 	read(nextFrame)
-	// The post-gap append stays queued while the detached WAL window
-	// drains, even if checkpoint selection moved its replay predecessors.
-	var records [1][]byte
-	n, err := s.NextBatchWithJSON(ctx, dst[:], records[:])
+	// A post-gap append stays queued while the old WAL frame and the
+	// newly checkpointed range drain.
+	n, err := s.VisitLiveBatch(ctx, 1, func(row store.Row, raw []byte) (bool, error) {
+		if row != last || len(raw) != 0 {
+			t.Fatalf("expected the queued row after checkpoint handoff, got %+v, replay JSON %t", row, len(raw) != 0)
+		}
+		return true, nil
+	})
 	requireCheckpointOK(t, err)
-	if n != 1 || dst[0] != last || len(records[0]) != 0 {
-		t.Fatalf("expected the queued row after checkpoint handoff, got %d rows, exact match %t, replay JSON %t",
-			n, dst[0] == last, len(records[0]) != 0)
+	if n != 1 {
+		t.Fatalf("queued delivery = %d rows, want 1", n)
 	}
 }
 

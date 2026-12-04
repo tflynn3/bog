@@ -35,32 +35,37 @@ func (e *liveRowEncoder) appendBatch(ctx context.Context, dst []byte, rows []sto
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		remaining := cap(dst) - len(dst)
-		var wire []byte
-		if records != nil && len(records[i]) != 0 {
-			record := records[i]
-			if i != 0 && len(record)+len("data: \n\n") > remaining {
-				return dst, i, nil
-			}
-			wire = append(dst, "data: "...)
-			wire = append(wire, record...)
-			wire = append(wire, '\n', '\n')
-		} else {
-			if i != 0 && (remaining < liveRecordOverhead || len(row.Line) > (remaining-liveRecordOverhead)/6) {
-				return dst, i, nil
-			}
-			var err error
-			wire, err = e.appendRow(dst, row)
-			if err != nil {
-				return nil, 0, err
-			}
+		var record []byte
+		if records != nil {
+			record = records[i]
 		}
-		if cap(wire) > liveBufferBytes {
-			return wire, i + 1, nil
+		wire, accepted, err := e.appendFrame(dst, row, record)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !accepted {
+			return dst, i, nil
 		}
 		dst = wire
 	}
 	return dst, len(rows), nil
+}
+
+func (e *liveRowEncoder) appendFrame(dst []byte, row store.Row, record []byte) ([]byte, bool, error) {
+	remaining := min(liveBufferBytes, cap(dst)) - len(dst)
+	if len(record) != 0 {
+		if len(dst) != 0 && len(record)+len("data: \n\n") > remaining {
+			return dst, false, nil
+		}
+		dst = append(dst, "data: "...)
+		dst = append(dst, record...)
+		return append(dst, '\n', '\n'), true, nil
+	}
+	if len(dst) != 0 && (remaining < liveRecordOverhead || len(row.Line) > (remaining-liveRecordOverhead)/6) {
+		return dst, false, nil
+	}
+	wire, err := e.appendRow(dst, row)
+	return wire, err == nil, err
 }
 
 func (e *liveRowEncoder) appendRow(dst []byte, row store.Row) ([]byte, error) {

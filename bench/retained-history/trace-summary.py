@@ -74,6 +74,38 @@ def tail_ordinal_timeline(ordinal, ranges, receipts, client_stop, server_stops):
     return sorted(timeline, key=lambda item: item["time_ns"])
 
 
+def tail_deadline_progress(ordinal, timeline, ranges, client_stop, server_stops):
+    ack = next((item for item in timeline if item["stage"] == "complete 204"), None)
+    if ack is None:
+        return None
+    deadline = ack["time_ns"] + 1_000_000_000
+    progress = {
+        "read_through": ("tail.queued-range", "tail.replayed-range"),
+        "encoded_through": ("tail.encoded",),
+        "flushed_through": ("tail.flush-progress",),
+        "client_sample_through": ("backfill.client-tail", "complete SSE row"),
+    }
+    frontiers = {
+        name: max((fields["through"] for stage, stamp, fields in ranges
+                   if stage in stages and stamp <= deadline), default=None)
+        for name, stages in progress.items()
+    }
+    if client_stop and client_stop["time_ns"] <= deadline:
+        state = client_stop["reason"]
+    elif any(item["time_ns"] <= deadline and item.get("first_unflushed_ordinal", 0) <= ordinal
+             for item in server_stops):
+        state = "server stopped"
+    elif (frontiers["flushed_through"] or 0) > ordinal:
+        state = "flushed"
+    elif (frontiers["encoded_through"] or 0) > ordinal:
+        state = "awaiting flush"
+    elif (frontiers["read_through"] or 0) > ordinal:
+        state = "awaiting encoding"
+    else:
+        state = "awaiting storage or queue"
+    return {"time_ns": deadline, "server_or_client_state": state, **frontiers}
+
+
 def main():
     starts, phases = defaultdict(list), defaultdict(list)
     groups, refusals, capacity_waits = defaultdict(int), defaultdict(int), defaultdict(int)
@@ -84,7 +116,7 @@ def main():
     responder, fixture, client_stop, client_pause = None, None, None, None
     tail_starts, active_windows, encode, deliveries, flushed = {}, {}, {}, {}, {}
     server_stops, cpu = [], []
-    durable_ordinal = 0
+    durable_ordinal, selected_ordinal = 0, 0
     tail_ranges, first_overflow, tail_failures = [], None, {}
     for line in sys.stdin:
         if match := REGION.search(line):
@@ -124,7 +156,13 @@ def main():
                 cpu.append(message)
             elif category in ("checkpoint.live-replay-grace", "checkpoint.requested", "checkpoint.cutoff",
                               "checkpoint.selected", "checkpoint.discarded"):
-                checkpoints.append({"stage": category, "time_ns": stamp, **stop_fields(message)})
+                fields = stop_fields(message)
+                checkpoints.append({"stage": category, "time_ns": stamp, **fields})
+                if category == "checkpoint.cutoff":
+                    tail_ranges.append((category, stamp, {**fields, "from": fields["covered"], "through": fields["cutoff"]}))
+                elif category == "checkpoint.selected":
+                    tail_ranges.append((category, stamp, {**fields, "from": selected_ordinal, "through": fields["rows"]}))
+                    selected_ordinal = fields["rows"]
             elif category == "ingest.refused":
                 refusals[message] += 1
                 problems.append({"stage": message, "responder_sha256": responder, **requests.get(task, {})})
@@ -229,6 +267,7 @@ def main():
     slow_writes = [{"time_ns": stamp, **fields} for category, stamp, fields in tail_ranges
                    if category == "tail.write" and fields["duration_us"] >= 25_000]
     slow_writes.sort(key=lambda item: item["duration_us"], reverse=True)
+    timeline = tail_ordinal_timeline(ordinal, tail_ranges, acks, client_stop, server_stops) if ordinal is not None else []
     print(json.dumps({
         "responder_sha256": responder,
         "fixture_sha256": fixture,
@@ -250,7 +289,8 @@ def main():
         "tail_client_pause": client_pause,
         "tail_server_stops": server_stops,
         "tail_slowest_writes": slow_writes[:8],
-        "tail_timeline": tail_ordinal_timeline(ordinal, tail_ranges, acks, client_stop, server_stops) if ordinal is not None else [],
+        "tail_timeline": timeline,
+        "tail_progress_at_first_failure_deadline": tail_deadline_progress(ordinal, timeline, tail_ranges, client_stop, server_stops) if first_missed else None,
         "tail_missing_timeline": missing_timeline,
     }, indent=2))
 

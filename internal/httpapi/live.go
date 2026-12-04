@@ -21,13 +21,19 @@ type LiveSubscription interface {
 	Close()
 }
 
-// A subscription may lend complete JSON objects from verified storage until
-// the next call. For each nonempty record, the corresponding row is unused.
-type liveJSONSubscription interface {
-	NextBatchWithJSON(context.Context, []store.Row, [][]byte) (int, error)
-}
-
 const liveBatchRows = 4096
+
+// LiveBatchVisitor accepts a decoded row or a verified JSON object for that
+// row. A nonempty object replaces the decoded row and is borrowed only
+// until the call returns. Returning false leaves the row for the next
+// delivery. Accept the first row even when it needs a larger buffer.
+type LiveBatchVisitor func(row store.Row, record []byte) (bool, error)
+
+// A replay subscription can build a delivery straight from verified storage.
+// It must release its storage pins before returning to the socket writer.
+type liveVisitingSubscription interface {
+	VisitLiveBatch(context.Context, int, LiveBatchVisitor) (int, error)
+}
 
 // NewLiveHandler streams newly published rows as SSE messages. It flushes a
 // ready marker after subscribing. Cancel lifetime before HTTP drain.
@@ -181,18 +187,13 @@ func streamLiveRows(ctx context.Context, w io.Writer, transport *liveTransport, 
 // the writer returns a buffer only after its complete frames are flushed.
 func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan []byte, prepared chan<- liveDelivery) {
 	defer close(prepared)
-	var rows [liveBatchRows]store.Row
-	var records [][]byte
 	var pending []store.Row
-	var pendingJSON [][]byte
 	var encoder liveRowEncoder
 	var encodedRows int
-	next := sub.NextBatch
-	if source, ok := sub.(liveJSONSubscription); ok {
-		records = make([][]byte, len(rows))
-		next = func(ctx context.Context, dst []store.Row) (int, error) {
-			return source.NextBatchWithJSON(ctx, dst, records[:len(dst)])
-		}
+	source, visits := sub.(liveVisitingSubscription)
+	var rows []store.Row
+	if !visits {
+		rows = make([]store.Row, liveBatchRows)
 	}
 	for {
 		var buffer []byte
@@ -204,26 +205,46 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 		case buffer = <-available:
 		}
 		wait.End()
-		if len(pending) == 0 {
-			n, err := next(ctx, rows[:])
-			if err != nil {
-				if ctx.Err() == nil && err != io.EOF {
-					select {
-					case <-ctx.Done():
-					case prepared <- liveDelivery{err: err, stage: "read"}:
-					}
+		wire := buffer[:0]
+		var n int
+		var err error
+		stage := "read"
+		if visits {
+			n, err = source.VisitLiveBatch(ctx, liveBatchRows, func(row store.Row, record []byte) (bool, error) {
+				if buffer == nil {
+					buffer = make([]byte, 0, liveBufferBytes)
+					wire = buffer
 				}
-				return
+				next, accepted, err := encoder.appendFrame(wire, row, record)
+				wire = next
+				if err != nil {
+					stage = "encode"
+				}
+				return accepted, err
+			})
+		} else {
+			if len(pending) == 0 {
+				n, err = sub.NextBatch(ctx, rows)
+				if err == nil {
+					pending = rows[:n]
+				}
 			}
-			pending = rows[:n]
-			if records != nil {
-				pendingJSON = records[:n]
+			if err == nil {
+				stage = "encode"
+				if buffer == nil {
+					buffer = make([]byte, 0, liveBufferBytes)
+				}
+				wire, n, err = encoder.appendBatch(ctx, buffer, pending, nil)
+				clear(pending[:n])
+				pending = pending[n:]
 			}
 		}
-		if buffer == nil {
-			buffer = make([]byte, 0, liveBufferBytes)
+		if ctx.Err() != nil || err == io.EOF {
+			return
 		}
-		wire, n, err := encoder.appendBatch(ctx, buffer, pending, pendingJSON)
+		if n == 0 && err == nil {
+			err = io.ErrNoProgress
+		}
 		if err == nil && trace.IsEnabled() {
 			encodedRows += n
 			trace.Logf(ctx, "tail.encoded", "encoded-rows=%d rows=%d wire=%d", encodedRows, n, len(wire))
@@ -231,16 +252,10 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 		select {
 		case <-ctx.Done():
 			return
-		case prepared <- liveDelivery{wire: wire, buffer: buffer, rows: n, err: err, stage: "encode"}:
+		case prepared <- liveDelivery{wire: wire, buffer: buffer, rows: n, err: err, stage: stage}:
 		}
 		if err != nil {
 			return
-		}
-		clear(pending[:n])
-		pending = pending[n:]
-		if pendingJSON != nil {
-			clear(pendingJSON[:n])
-			pendingJSON = pendingJSON[n:]
 		}
 	}
 }

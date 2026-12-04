@@ -91,9 +91,9 @@ func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int6
 		return walGroupIO{"wal_write", err}
 	}
 	start, end := l.offset+write.bytes, next-tailBase
-	// A small final slice still benefits from early writeback when the
-	// preceding pages were sent during refill. Keep the larger threshold
-	// for a group that did not start any I/O while it was filling.
+	// The pages written after a refill prefix can start writeback while
+	// the selector and derived indexes finish. An unsplit group needs a
+	// larger write to justify a separate syscall before fdatasync.
 	threshold := int64(bulkWritebackBytes)
 	if write.count != 0 {
 		threshold = bulkFrameBytes
@@ -109,9 +109,6 @@ func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int6
 	return walGroupIO{"wal_sync", l.syncGroupWAL()}
 }
 
-// For a medium group, a single writev followed by fdatasync lets the
-// filesystem allocate and flush the extent together. Split writeback pays
-// for extra writes and can contend with the append on the same inode.
 const bulkWritebackBytes = 2 << 20
 const minRefillWriteBytes = 256 << 10
 
@@ -277,7 +274,6 @@ func (l *Log) publishAppendGroup(a Authority, sum hash.Cloner, boundary captureB
 func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
 	frames []Frame, group []*appendRequest, next int64, write *groupWrite,
 ) (string, error) {
-	synced := make(chan walGroupIO, 1)
 	var walWritten, recordWritten chan struct{}
 	if l.root != nil {
 		walWritten, recordWritten = make(chan struct{}), make(chan struct{})
@@ -288,15 +284,21 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 	// groups, start WAL sync independently of writing that selector.
 	// Retained groups with substantial hashing use the same overlap.
 	ready := (<-chan struct{})(recordWritten)
-	if reuse && l.appendSelector.spare != "" && next-frames[0].Start >= minExtentGroup ||
+	groupBytes := next - frames[0].Start
+	if reuse && l.appendSelector.spare != "" && groupBytes >= minExtentGroup ||
 		digest.sum != nil && digest.count < len(group) && len(group) > 1 &&
 			next-frames[digest.count].Start >= minExtentGroup {
 		ready = nil
 	}
 	tailBase := a.TailBase
-	go func() {
-		synced <- l.writeGroupWAL(write, group, next, tailBase, walWritten, ready)
-	}()
+	onWriter := write.refill != nil && groupBytes < bulkWritebackBytes
+	var synced chan walGroupIO
+	if !onWriter {
+		synced = make(chan walGroupIO, 1)
+		go func() {
+			synced <- l.writeGroupWAL(write, group, next, tailBase, walWritten, ready)
+		}()
+	}
 	var staged chan groupRecord
 	if l.root != nil {
 		// The derived spool is private until publication. Prepare the
@@ -308,15 +310,25 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 			staged <- l.stageGroupRecord(*a, next, reuse, recordWritten, walWritten)
 		}()
 	}
-	// Let both writes reach the filesystem before running CPU-heavy
-	// index preparation on the only Go processor. The syncs can then
-	// progress while that processor builds the private posting spool.
-	if walWritten != nil && runtime.GOMAXPROCS(0) == 1 {
-		<-walWritten
-		<-recordWritten
+	prepareIndexes := func() error {
+		// On a single Go processor, submit both writes before building
+		// indexes so the syncs can progress while the CPU is busy.
+		if walWritten != nil && runtime.GOMAXPROCS(0) == 1 {
+			<-walWritten
+			<-recordWritten
+		}
+		return prepareGroupIndexes(tail, events, frames, group)
 	}
-	indexErr := prepareGroupIndexes(tail, events, frames, group)
-	return l.commitGroup(staged, synced, indexErr)
+	if onWriter {
+		// Extend a medium refill on the owner as soon as the prefix is
+		// ready. Selector staging and index preparation run independently.
+		indexed := make(chan error, 1)
+		go func() { indexed <- prepareIndexes() }()
+		result := l.writeGroupWAL(write, group, next, tailBase, walWritten, ready)
+		return l.commitGroup(staged, result, <-indexed)
+	}
+	indexErr := prepareIndexes()
+	return l.commitGroup(staged, <-synced, indexErr)
 }
 
 // A single append during interactive reads uses one disk worker. Running the
@@ -617,8 +629,7 @@ func (l *Log) syncGroupRecord(record groupRecord, f *os.File) groupRecord {
 
 // Recovery ignores the staged name. Rename only after both syncs complete,
 // then sync the directory before acknowledging any request.
-func (l *Log) commitGroup(staged <-chan groupRecord, synced <-chan walGroupIO, indexErr error) (string, error) {
-	result := <-synced
+func (l *Log) commitGroup(staged <-chan groupRecord, result walGroupIO, indexErr error) (string, error) {
 	if indexErr != nil {
 		if result.err != nil {
 			indexErr = errors.Join(indexErr, result.err)

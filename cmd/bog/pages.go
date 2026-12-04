@@ -100,18 +100,38 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 	if req.Limit < 1 || req.Limit > 1000 {
 		return aggregateScanBytes
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// The scan-bound interface has no request context. These regions run
+	// on the caller's goroutine inside HTTP's query.scan-bound region.
+	ctx := context.Background()
 	if req.Capture != "" {
+		wait := trace.StartRegion(ctx, "query.scan-bound-lock-wait")
+		s.mu.Lock()
+		wait.End()
+		defer s.mu.Unlock()
 		if v := s.views[req.Capture]; v != nil {
 			return v.pageScanBound(req)
 		}
 		return scanBound(req.Limit, 0, 0)
 	}
 	start, end := req.Filter.Start, req.Filter.End
+	// The WAL planner snapshots immutable metadata. Let it wait for WAL
+	// publication without blocking captures or checkpoint activation.
+	walPlan := trace.StartRegion(ctx, "query.scan-bound-wal")
 	frame, line := s.wal.QueryScanBounds(start, end)
+	walPlan.End()
+
+	// Read the catalog after the WAL estimate, so a concurrent checkpoint
+	// can only make us count covered data twice. Page still rechecks the
+	// matching pinned generation and suffix before allocating scratch.
+	wait := trace.StartRegion(ctx, "query.scan-bound-lock-wait")
+	s.mu.Lock()
+	wait.End()
+	catalogPlan := trace.StartRegion(ctx, "query.scan-bound-catalog")
 	restarts := s.catalog.ScanRestartBytes(start, end)
-	return scanBound(req.Limit, frame, max(line, s.current.MaxLineBytes)) + restarts
+	maxLine := s.current.MaxLineBytes
+	catalogPlan.End()
+	s.mu.Unlock()
+	return scanBound(req.Limit, frame, max(line, maxLine)) + restarts
 }
 
 func (v *retainedView) scanBound(limit int) uint64 {

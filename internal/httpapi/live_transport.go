@@ -28,6 +28,9 @@ const (
 	// Retained replay can catch up after a longer transient reader stall.
 	// Shutdown interrupts a blocked write independently of this budget.
 	liveReplayWriteTimeout = 4 * time.Second
+	// Cover several fast replay chunks with one socket deadline. The slack
+	// gives each chunk at least the full progress budget between renewals.
+	liveReplayDeadlineSlack = 2 * time.Millisecond
 )
 
 func writeLiveString(w io.Writer, text string) {
@@ -52,7 +55,12 @@ func (t *liveTransport) beginWrite(ctx context.Context, started time.Time) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := t.stream.SetWriteDeadline(started.Add(t.timeout)); err != nil {
+	deadline := started.Add(t.timeout)
+	if t.timeout == liveReplayWriteTimeout {
+		deadline = deadline.Add(liveReplayDeadlineSlack)
+	}
+	defer trace.StartRegion(ctx, "tail.arm-write-deadline").End()
+	if err := t.stream.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	t.writing = true
@@ -86,11 +94,23 @@ func (t *liveTransport) interrupt(ctx context.Context) {
 func (t *liveTransport) writeBatch(ctx context.Context, w io.Writer, wire []byte) (int, error) {
 	flushed, rows := 0, 0
 	tracing := trace.IsEnabled()
+	var renewAt time.Time
 	for flushed < len(wire) {
 		chunk := wire[flushed:min(len(wire), flushed+t.chunkBytes)]
 		start := time.Now()
-		if err := t.beginWrite(ctx, start); err != nil {
-			return flushed, fmt.Errorf("set write deadline: %w", err)
+		if start.Before(renewAt) {
+			// Shutdown can still interrupt the write using the deadline
+			// armed by the first chunk.
+			if err := ctx.Err(); err != nil {
+				return flushed, err
+			}
+		} else {
+			if err := t.beginWrite(ctx, start); err != nil {
+				return flushed, fmt.Errorf("set write deadline: %w", err)
+			}
+			if t.timeout == liveReplayWriteTimeout {
+				renewAt = start.Add(liveReplayDeadlineSlack)
+			}
 		}
 		write := trace.StartRegion(ctx, "tail.write")
 		n, err := w.Write(chunk)
@@ -107,6 +127,7 @@ func (t *liveTransport) writeBatch(ctx context.Context, w io.Writer, wire []byte
 		if err != nil {
 			return flushed, fmt.Errorf("flush: %w", err)
 		}
+		elapsed := time.Since(start)
 		if tracing {
 			rows += bytes.Count(chunk, []byte("\n\n"))
 			if flushed > 0 && wire[flushed-1] == '\n' && chunk[0] == '\n' {
@@ -115,7 +136,7 @@ func (t *liveTransport) writeBatch(ctx context.Context, w io.Writer, wire []byte
 			trace.Logf(ctx, "tail.flush-progress", "rows=%d wire=%d", rows, flushed+n)
 		}
 		flushed += n
-		t.observeWrite(n, time.Since(start))
+		t.observeWrite(n, elapsed)
 	}
 	if err := t.endWrite(); err != nil {
 		return flushed, fmt.Errorf("clear write deadline: %w", err)

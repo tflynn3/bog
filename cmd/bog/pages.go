@@ -100,18 +100,34 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 	if req.Limit < 1 || req.Limit > 1000 {
 		return aggregateScanBytes
 	}
+	ctx := context.Background()
+	start, end := req.Filter.Start, req.Filter.End
+	var frame, line int
+	if req.Capture == "" {
+		// WAL planning takes its own metadata snapshot. Keep its lock
+		// wait and frame traversal out of the retained critical section.
+		walBound := trace.StartRegion(ctx, "query.preflight-wal-bound")
+		frame, line = s.wal.QueryScanBounds(start, end)
+		walBound.End()
+	}
+	wait := trace.StartRegion(ctx, "query.preflight-lock-wait")
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	wait.End()
 	if req.Capture != "" {
+		defer s.mu.Unlock()
 		if v := s.views[req.Capture]; v != nil {
 			return v.pageScanBound(req)
 		}
 		return scanBound(req.Limit, 0, 0)
 	}
-	start, end := req.Filter.Start, req.Filter.End
-	frame, line := s.wal.QueryScanBounds(start, end)
+	historyBound := trace.StartRegion(ctx, "query.preflight-history-bound")
+	// A checkpoint between the WAL and history samples can count covered
+	// data twice. Page rechecks the pinned view before allocating.
+	line = max(line, s.current.MaxLineBytes)
 	restarts := s.catalog.ScanRestartBytes(start, end)
-	return scanBound(req.Limit, frame, max(line, s.current.MaxLineBytes)) + restarts
+	s.mu.Unlock()
+	historyBound.End()
+	return scanBound(req.Limit, frame, line) + restarts
 }
 
 func (v *retainedView) scanBound(limit int) uint64 {

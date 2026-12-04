@@ -33,6 +33,10 @@ type groupWrite struct {
 	count  int
 	bytes  int64
 	err    error
+	// Medium groups can send one prefix to disk while the scheduler
+	// continues collecting the rest. The writer joins it before appending
+	// any remaining frames.
+	refill <-chan groupWrite
 }
 
 func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
@@ -66,6 +70,8 @@ func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
 func (l *Log) writeGroupWAL(write groupWrite, group []*appendRequest, next int64, tailBase int64,
 	written chan<- struct{}, ready <-chan struct{},
 ) walGroupIO {
+	// The selector can stage while we reserve disk blocks and write frames.
+	l.reserveAppendExtent(group)
 	remaining := group[write.count:]
 	var err error
 	if len(remaining) != 0 {
@@ -130,7 +136,7 @@ func (l *Log) planGroup(group []*appendRequest, frames []Frame) (captureBoundary
 // The scheduler holds mu. Try the writer fence without blocking checkpoint
 // activation, which takes the same locks in the opposite order.
 func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*appendRequest {
-	if write == nil || l.root == nil || l.s != nil || len(ready) < 2 {
+	if write == nil || l.root == nil || l.s != nil || len(ready) < 2 || write.refill != nil {
 		return nil
 	}
 	group := ready[:appendGroupCount(ready)]
@@ -160,6 +166,12 @@ func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*a
 }
 
 func (l *Log) appendGroup(group []*appendRequest, digest groupDigest, write groupWrite) (_ string, err error) {
+	if write.refill != nil {
+		wait := trace.StartRegion(context.Background(), "wal.refill-write-wait")
+		prefix := <-write.refill
+		wait.End()
+		write.count, write.bytes, write.err = prefix.count, prefix.bytes, prefix.err
+	}
 	// Rollback also covers failures discovered after a prefix has been
 	// written during refill, before authority preparation starts.
 	dirty := write.count != 0 || write.err != nil
@@ -208,7 +220,6 @@ func (l *Log) appendGroup(group []*appendRequest, digest groupDigest, write grou
 		}
 		a.CommittedEnd, a.CommittedOrdinal = boundary.end, boundary.nextOrdinal
 	}
-	l.reserveAppendExtent(group)
 	dirty = true
 	var operation string
 	if l.root != nil && len(group) == 1 && l.serialForRawReads.Load() && group[0].options.recentRawQuery() {

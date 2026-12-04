@@ -6,11 +6,94 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"bog/internal/store"
 )
+
+type pausedRefillFile struct {
+	file
+	beforeWrite func()
+}
+
+func (f pausedRefillFile) Write(data []byte) (int, error) {
+	f.beforeWrite()
+	return f.file.Write(data)
+}
+
+func TestMediumRefillDispatchesWhilePrefixWrites(t *testing.T) {
+	synctest.Test(t, testMediumRefillDispatchesWhilePrefixWrites)
+}
+
+func testMediumRefillDispatchesWhilePrefixWrites(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	group := makeBulkGroup(t, l, 8)
+	for _, req := range group {
+		defer req.release()
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	f := l.f
+	l.f = pausedRefillFile{f, sync.OnceFunc(func() {
+		close(started)
+		<-release
+	})}
+	defer func() { l.f = f }()
+	var writer sync.WaitGroup
+	defer writer.Wait()
+	defer resume()
+
+	l.queue, l.appendPeak, l.preparing = group[:4:4], len(group), 4
+	dispatched := make(chan struct{})
+	done := make(chan error, 1)
+	writer.Go(func() {
+		var timer *time.Timer
+		var write groupWrite
+		l.mu.Lock()
+		digest := l.coalesce(&timer, &write)
+		ready := l.queue
+		l.mu.Unlock()
+		if write.fenced {
+			defer write.fence.End()
+			defer l.ioMu.Unlock()
+		}
+		close(dispatched)
+		if write.refill == nil || len(ready) != len(group) {
+			if write.refill != nil {
+				<-write.refill
+			}
+			done <- errors.New("medium refill did not dispatch all frames with a pending prefix")
+			return
+		}
+		_, err := l.appendGroup(ready, digest, write)
+		done <- err
+	})
+	waitCaptureTest(t, started)
+	l.mu.Lock()
+	l.queue, l.preparing = group, 0
+	l.wakeGroup()
+	l.mu.Unlock()
+	waitCaptureTest(t, dispatched)
+	if captured := mustCapture(t, l); captured.NextOrdinal() != 0 {
+		t.Fatal("capture advanced while the prefix write was blocked")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("commit finished with a prefix still pending: %v", err)
+	default:
+	}
+	resume()
+	if err := waitCaptureTest(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if captured := mustCapture(t, l); captured.NextOrdinal() != 8000 || captured.FrameCount() != 8 {
+		t.Fatal("commit did not publish all eight complete frames")
+	}
+}
 
 func makeBulkGroup(t *testing.T, l *Log, size int) []*appendRequest {
 	t.Helper()

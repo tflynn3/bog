@@ -416,7 +416,9 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	grace, window := groupWindow, groupWindow
 	dispatchReady := maxGroup
 	bulk := goal >= 4 && l.queue[0].frame.End >= bulkFrameBytes
-	earlyWriteback := bulk && int64(goal)*l.queue[0].frame.End >= bulkWritebackBytes
+	estimatedBytes := int64(goal) * l.queue[0].frame.End
+	earlyWriteback := bulk && estimatedBytes >= bulkWritebackBytes
+	mediumWriteback := bulk && !earlyWriteback && goal >= 8 && estimatedBytes >= bulkWritebackBytes/2
 	if goal >= 8 && !bulk {
 		// A wave of small bodies can arrive across scheduler turns too.
 		// Group the wave so its first receipts do not trigger reads while
@@ -428,8 +430,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		if goal > maxGroup/2 {
 			// Let a full group form during the short grace. Once at
 			// least three quarters of the observed writers are ready,
-			// commit that work without waiting for stragglers. Smaller
-			// groups repeatedly pay the fixed selector and directory sync.
+			// commit that work without waiting for stragglers.
 			dispatchReady = (3*goal + 3) / 4
 		}
 		if l.suffix != nil {
@@ -456,7 +457,8 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	}
 	defer (*timer).Stop()
 	observed := l.admittedAppends()
-	refill := false
+	initialReady := len(l.queue)
+	refill, finalGrace := false, false
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
 		admitted := l.admittedAppends()
 		if refill && len(l.queue) >= dispatchReady {
@@ -471,7 +473,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		// Overlap writeback with the remaining preparations once the
 		// ready prefix is large enough. A group that fills immediately
 		// skips coalescing and writes its frames together.
-		if earlyWriteback {
+		if earlyWriteback || mediumWriteback && len(ready) >= (goal+1)/2 && admitted > len(ready) {
 			fenced := write != nil && write.fenced
 			writable = l.prepareRefillWrite(write, ready)
 			if len(writable) != 0 && !fenced {
@@ -481,7 +483,17 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			}
 		}
 		l.mu.Unlock()
-		if len(writable) != 0 {
+		if len(writable) != 0 && mediumWriteback {
+			// Flush one substantial prefix without pausing the refill.
+			// The writer joins this work before it touches the remaining WAL.
+			result := make(chan groupWrite, 1)
+			write.refill = result
+			go func() {
+				var prefix groupWrite
+				prefix.prepare(l, writable)
+				result <- prefix
+			}()
+		} else if len(writable) != 0 {
 			write.prepare(l, writable)
 			if write.err != nil {
 				l.mu.Lock()
@@ -501,8 +513,18 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			case remaining <= 0:
 				l.observeMissedRefill(admitted)
 				return digest
-			case len(l.queue) >= dispatchReady:
+			case finalGrace:
 				return digest
+			case len(l.queue) >= dispatchReady:
+				if refill || len(l.queue) == initialReady || admitted == len(l.queue) {
+					return digest
+				}
+				// A large cohort still making progress can often finish
+				// in one more short turn. Let it share the sync instead
+				// of separating the last few frames into a second group.
+				refill, finalGrace = true, true
+				dispatchReady = goal - goal/8
+				(*timer).Reset(min(grace, remaining))
 			case admitted > len(l.queue):
 				refill = true
 				(*timer).Reset(remaining)

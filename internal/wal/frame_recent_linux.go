@@ -8,7 +8,8 @@ import (
 
 const (
 	recentFrameSlots = 64
-	recentFrameBytes = 128 << 10
+	recentFrameBytes = 256 << 10
+	recentCacheBytes = 8 << 20
 )
 
 // The standalone owner retains at most 8 MiB of recently committed, decoded
@@ -16,13 +17,17 @@ const (
 // metadata verifies the cache key after eviction or a tail replacement.
 type recentFrameCache struct {
 	slots [recentFrameSlots]atomic.Pointer[recentFrameRows]
-	next  uint8 // updated only under Log.mu
+	// The writer updates these fields under Log.mu. Readers load the
+	// immutable entries directly through the slots.
+	next, count int
+	bytes       int
 }
 
 type recentFrameRows struct {
 	fingerprint frameFingerprint
 	first       uint64
 	rows        []store.Row
+	bytes       int
 }
 
 // EnableRecentPageRows enables the bounded raw-page cache for a standalone
@@ -36,14 +41,22 @@ func (l *Log) EnableRecentPageRows() {
 }
 
 func (c *recentFrameCache) publish(frame *Frame, req *appendRequest) {
-	if c == nil || !frame.Ordered || req.records.RecordCount() == 0 || req.liveBytes > recentFrameBytes {
+	if c == nil || req.records.RecordCount() == 0 || req.liveBytes > recentFrameBytes {
 		return
+	}
+	for c.count == recentFrameSlots || c.bytes+req.liveBytes > recentCacheBytes {
+		oldest := (c.next + recentFrameSlots - c.count) % recentFrameSlots
+		expired := c.slots[oldest].Swap(nil)
+		c.bytes -= expired.bytes
+		c.count--
 	}
 	i := c.next
 	// Only validated requests own immutable row slices and line backing.
 	// The separately pooled NDJSON body can be returned immediately.
-	c.slots[i].Store(&recentFrameRows{frame.fingerprint, frame.FirstOrdinal, req.rows})
-	frame.recentSlot = i + 1
+	c.slots[i].Store(&recentFrameRows{frame.fingerprint, frame.FirstOrdinal, req.rows, req.liveBytes})
+	frame.recentSlot = uint8(i + 1)
+	c.bytes += req.liveBytes
+	c.count++
 	c.next = (i + 1) % recentFrameSlots
 }
 

@@ -305,6 +305,14 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	if s.policy.archives && idle.deferBulk(now, threshold, bulk, physical, frames) {
 		due = false
 	}
+	if s.policy.archives && active && !pending &&
+		physical < wal.TailRebaseBytes && frames < wal.MaxLiveFrames*3/4 {
+		// Receipts can precede the next refill by one scheduling turn.
+		// At the end of a burst, a partial advance here would reverify
+		// the surviving suffix and then pack it on the very next pass.
+		// Wait for the next intake tick to distinguish those cases.
+		due = false
+	}
 	var suffixRead int64
 	end := c.CommittedEnd()
 	if due && threshold && active {

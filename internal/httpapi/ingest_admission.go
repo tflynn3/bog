@@ -74,7 +74,7 @@ const (
 	ingestByteWait = time.Second
 	// A slot can be held through a grouped file and directory sync.
 	// Let a short commit finish before refusing a known-length refill.
-	ingestSlotWait = 25 * time.Millisecond
+	ingestSlotWait = 100 * time.Millisecond
 )
 
 // Leave a short, bounded queue for known-length uploads. A refill can
@@ -92,12 +92,14 @@ func (a *API) acquireIngestSlot(r *http.Request) bool {
 	default:
 	}
 	if b == nil || r.ContentLength < 0 || r.ContentLength > store.MaxBatch {
+		trace.Log(ctx, "ingest.slot-admission", "immediate refusal")
 		return false
 	}
 	select {
 	case b.slotWaiters <- struct{}{}:
 		defer func() { <-b.slotWaiters }()
 	default:
+		trace.Log(ctx, "ingest.slot-admission", "wait queue full")
 		return false
 	}
 	defer trace.StartRegion(ctx, "ingest.slot-wait").End()
@@ -106,12 +108,16 @@ func (a *API) acquireIngestSlot(r *http.Request) bool {
 	select {
 	case a.slots <- struct{}{}:
 		if ctx.Err() == nil {
+			trace.Log(ctx, "ingest.slot-admission", "acquired after wait")
 			return true
 		}
 		<-a.slots
 	case <-timer.C:
+		trace.Log(ctx, "ingest.slot-admission", "wait deadline")
+		return false
 	case <-ctx.Done():
 	}
+	trace.Log(ctx, "ingest.slot-admission", "wait canceled")
 	return false
 }
 
@@ -134,6 +140,7 @@ func (b *ingestByteAdmission) reserve(ctx context.Context, charge uint64, knownL
 	}
 	wait, cancel := context.WithTimeout(ctx, ingestByteWait)
 	defer cancel()
+	defer trace.StartRegion(ctx, "ingest.byte-wait").End()
 	w := &ingestByteWaiter{charge: charge, ready: make(chan struct{})}
 	entry := b.waiters.PushBack(w)
 	b.mu.Unlock()
@@ -145,7 +152,13 @@ func (b *ingestByteAdmission) reserve(ctx context.Context, charge uint64, knownL
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if w.granted && wait.Err() == nil {
+		trace.Log(ctx, "ingest.byte-admission", "acquired after wait")
 		return true
+	}
+	if ctx.Err() != nil {
+		trace.Log(ctx, "ingest.byte-admission", "wait canceled")
+	} else {
+		trace.Log(ctx, "ingest.byte-admission", "wait deadline")
 	}
 	if w.granted {
 		b.used -= charge

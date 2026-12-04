@@ -206,7 +206,7 @@ func TestLiveTailFinishesVerifiedFramesAfterSelection(t *testing.T) {
 	read(last)
 }
 
-func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
+func TestLiveTailReplaysRepeatedGapsAcrossCheckpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	owner, handler := eventServerWithControl(t, privateDataDir(t), 1<<30, true)
@@ -339,7 +339,7 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 		appendRows(batch)
 	}
 	// Select another generation while the first replay delivery is held.
-	// The backed-up queue overflows again and the second gap spans both
+	// Commits beyond that replay horizon form another gap covering both
 	// the successor checkpoint and its remaining WAL suffix.
 	publish(2+waveRows+4*batchRows, firstGeneration)
 	close(resumeReplay)

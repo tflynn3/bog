@@ -206,12 +206,12 @@ func TestLiveWireBatchesPreserveRecordBoundaries(t *testing.T) {
 	}
 	var encoder liveRowEncoder
 	buffer := make([]byte, 0, liveBufferBytes)
-	records := make([]string, len(rows))
+	records := make([][]byte, len(rows))
 	wireRow, err := json.Marshal(rows[2])
 	if err != nil {
 		t.Fatal(err)
 	}
-	records[2] = string(wireRow)
+	records[2] = wireRow
 	decoded := slices.Clone(rows)
 	decoded[2] = store.Row{} // A verified JSON record needs no decoded row.
 	for _, want := range [][]store.Row{rows[:1], rows[1:2], rows[2:]} {

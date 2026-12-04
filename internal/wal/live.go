@@ -56,7 +56,7 @@ func (l *Log) SubscribeLive() (*LiveSubscription, error) {
 	return l.subscribeLive(false)
 }
 
-// SubscribeLiveWithReplay keeps admitting batches as space becomes available.
+// SubscribeLiveWithReplay uses storage to catch up after queue overflow.
 // The caller reads with NextReplayBatch and fills missing ranges from storage.
 func (l *Log) SubscribeLiveWithReplay() (*LiveSubscription, error) {
 	return l.subscribeLive(true)
@@ -158,6 +158,12 @@ func (s *LiveSubscription) nextBatch(ctx context.Context, next uint64, dst []sto
 					return 0, boundary, nil
 				}
 				return 0, 0, errors.New("WAL live replay skipped queued ordinals")
+			}
+			if s.head == nil {
+				// The cursor has reached the durable frontier. Resume queueing
+				// under the publication lock so no append can fall between
+				// ending replay and waiting for the next notification.
+				s.overflow = false
 			}
 		} else if s.overflow {
 			s.log.mu.Unlock()
@@ -269,11 +275,14 @@ func (l *Log) publishLive(group []*appendRequest) {
 		}
 		size := req.liveBytes
 		for s := range l.live {
-			if s.err != nil || (!s.replay && s.overflow) {
+			if s.err != nil || s.overflow {
+				// Once a replay subscriber falls behind, retaining additional
+				// decoded rows competes with replay and ingest for heap. Leave
+				// one contiguous suffix on disk until it catches up.
 				continue
 			}
 			if size > maxLiveQueueBytes-s.queued-s.inFlight {
-				if !s.overflow && trace.IsEnabled() {
+				if trace.IsEnabled() {
 					trace.Logf(context.Background(), "wal.live-overflow", "first-missed=%d committed=%d queued=%d in-flight=%d incoming=%d",
 						first, l.committed.nextOrdinal, s.queued, s.inFlight, size)
 				}
@@ -285,7 +294,6 @@ func (l *Log) publishLive(group []*appendRequest) {
 				s.notify()
 				continue
 			}
-			s.overflow = false
 			node := &liveBatch{
 				rows: req.rows, first: first, bytes: size, rowBytes: size - liveBackingBytes(req.payload),
 			}

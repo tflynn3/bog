@@ -139,7 +139,7 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	}
 }
 
-func TestLiveReplayGapsPreserveQueuedAndConcurrentCommits(t *testing.T) {
+func TestLiveReplayOverflowDrainsCommittedSuffixBeforeQueueing(t *testing.T) {
 	l := openLiveTestLog(t, t.TempDir())
 	s, err := l.SubscribeLiveWithReplay()
 	if err != nil {
@@ -170,17 +170,14 @@ func TestLiveReplayGapsPreserveQueuedAndConcurrentCommits(t *testing.T) {
 	check(0, 0, largeRows...)
 	check(1, 0, largeRows...)
 
-	// There is now space for a small row even while ordinal 2 is missing.
-	p, r := testBatch(t, "queued across the gap")
+	// A new commit fits the queue but belongs to the contiguous disk
+	// suffix until the consumer catches up.
+	p, r := testBatch(t, "committed across the gap")
 	appendRows(p, r)
-	check(2, 3)
-	check(3, 0, r...)
-	// The next undeliverable row starts a separate gap.
+	check(2, 4)
 	for range 3 {
 		appendRows(largePayload, largeRows)
 	}
-	check(4, 0, largeRows...)
-	check(5, 0, largeRows...)
 
 	entered, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
@@ -195,12 +192,13 @@ func TestLiveReplayGapsPreserveQueuedAndConcurrentCommits(t *testing.T) {
 	go func() { done <- l.Append(p, r) }()
 	waitCaptureTest(t, entered)
 	// The group at the durability fence does not belong to the gap.
-	check(6, 7)
+	check(4, 7)
 	resume()
 	if err := waitCaptureTest(t, done); err != nil {
 		t.Fatal(err)
 	}
-	check(7, 0, r...)
+	l.syncDir = syncDir
+	check(7, 8)
 
 	pin, err := s.CaptureReplayWAL(ctx, 2)
 	if err != nil || pin == nil {
@@ -223,8 +221,38 @@ func TestLiveReplayGapsPreserveQueuedAndConcurrentCommits(t *testing.T) {
 		t.Fatal("the capture did not contain both missed rows")
 	}
 
+	// Reaching the frontier restores queueing even if the idle read is
+	// canceled. A new commit must then wake the next reader normally.
+	waitCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	doneWait := make(chan error, 1)
+	go func() {
+		_, _, err := s.NextReplayBatch(waitCtx, 8, dst[:])
+		doneWait <- err
+	}()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		l.mu.Lock()
+		caughtUp := !s.overflow
+		l.mu.Unlock()
+		if caughtUp {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-tick.C:
+		}
+	}
+	stop()
+	if err := waitCaptureTest(t, doneWait); !errors.Is(err, context.Canceled) {
+		t.Fatalf("caught-up read returned %v, want cancellation", err)
+	}
+	appendRows(p, r)
+	check(8, 0, r...)
 	s.Close()
-	if _, _, err := s.NextReplayBatch(ctx, 8, dst[:]); !errors.Is(err, io.EOF) {
+	if _, _, err := s.NextReplayBatch(ctx, 9, dst[:]); !errors.Is(err, io.EOF) {
 		t.Fatalf("closed subscriber: %v", err)
 	}
 }
@@ -562,11 +590,14 @@ func TestLiveReplayCompactRecordsPreserveOrdinalsAndLine(t *testing.T) {
 	}{
 		{`{"ts":"2026-01-02T00:00:00.001Z","line":"quoted \"text\" and a slash \\"}` + "\n", true},
 		{` {"ts": "2026-01-02T00:00:00.010000Z", "line": "two\r\nlines"}` + "\n", false},
-		{`{"ts":"2026-01-02T00:00:00.010000Z","line":"needs canonical time"}` + "\n", false},
+		{`{"ts":"2026-01-02T00:00:00.010000Z","line":"needs canonical time"}` + "\n", true},
+		{`{"ts": "2026-01-02T00:00:00.000000Z", "line": "fixed-width zero\t<"}` + "\n", true},
 		{`{"ts":"2026-01-02T00:00:00Z","line":"two\r\nlines and <tag>&雪"}` + "\n", true},
 		{`{"ts":"2026-01-02T01:00:00+01:00","line":"offset"}` + "\n", false},
-		{`{"ts":"2026-01-02T00:00:00Z","line":"<tag>&雪\u2028"}` + "\n", false},
+		{`{"ts":"2026-01-02T00:00:00Z","line":"<tag>&雪\u2028"}` + "\n", true},
 		{`{"ts":"2026-01-02T00:00:00Z","line":"legacy unpaired \ud800"}` + "\n", false},
+		{`{"ts":"2026-01-02T00:00:00Z","line":"paired \uD83D\uDE00"}` + "\n", false},
+		{`{"ts":"2026-01-02T00:00:00\u005a","line":"escaped timestamp"}` + "\n", false},
 		{`{"line":"odd field order","ts":"2026-01-02T00:00:00Z"}` + "\n", false},
 		{"\n \t\n" + `{"ts":"2026-01-02T00:00:00Z","line":"missing final newline"}`, false},
 	}
@@ -591,6 +622,7 @@ func TestLiveReplayCompactRecordsPreserveOrdinalsAndLine(t *testing.T) {
 		if ordinal != uint64(len(records)) {
 			return false, errors.New("replay ordinal differs from delivery position")
 		}
+		record.JSON = bytes.Clone(record.JSON)
 		records = append(records, record)
 		return true, nil
 	}
@@ -615,16 +647,41 @@ func TestLiveReplayCompactRecordsPreserveOrdinalsAndLine(t *testing.T) {
 	}
 	for i, record := range records {
 		got := record.Row
-		if (record.JSON != "") != inputs[i].compact {
-			t.Fatalf("record %d compact=%t, want %t", i, record.JSON != "", inputs[i].compact)
+		if (len(record.JSON) != 0) != inputs[i].compact {
+			t.Fatalf("record %d compact=%t, want %t", i, len(record.JSON) != 0, inputs[i].compact)
 		}
-		if record.JSON != "" {
-			if err := json.Unmarshal([]byte(record.JSON), &got); err != nil {
+		if len(record.JSON) != 0 {
+			if err := json.Unmarshal(record.JSON, &got); err != nil {
 				t.Fatal(err)
+			}
+			wantPrefix := `{"ts":"` + want[i].TS.Format(time.RFC3339Nano) + `","line":"`
+			if !bytes.HasPrefix(record.JSON, []byte(wantPrefix)) {
+				t.Errorf("record %d retained noncanonical envelope: %q", i, record.JSON)
 			}
 		}
 		if got != want[i] {
 			t.Errorf("ordinal %d got %+v, want %+v", i, got, want[i])
 		}
+	}
+}
+
+func TestLiveReplayCompactsMixedEnvelopeWindow(t *testing.T) {
+	const canonical = `{"ts":"2026-01-02T00:00:00.000001Z","line":"quoted \"text\""}` + "\n"
+	const padded = `{"ts": "2026-01-02T00:00:00.010000Z", "line": "line\u003c\r\n"}` + "\n"
+	const normalized = `{"ts":"2026-01-02T00:00:00.01Z","line":"line\u003c\r\n"}` + "\n"
+	input := []byte(canonical + padded + canonical)
+	if _, err := store.Decode(input); err != nil {
+		t.Fatal(err)
+	}
+	var scratch LiveReplayScratch
+	want := canonical + normalized + canonical
+	if got := scratch.compactWire(input); string(got) != want {
+		t.Errorf("compact mixed records = %q, want %q", got, want)
+	}
+	if string(input) != canonical+padded+canonical {
+		t.Fatal("compaction mutated verified frame backing")
+	}
+	if got := scratch.compactWire([]byte(canonical)); string(got) != canonical {
+		t.Errorf("following canonical record = %q, want %q", got, canonical)
 	}
 }

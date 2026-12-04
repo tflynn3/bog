@@ -33,6 +33,7 @@ type retainedLive struct {
 	walScratch     wal.LiveReplayScratch
 	walRows        []wal.LiveReplayRecord
 	walStaged      []wal.LiveReplayRecord
+	walWire        []byte
 	historyScratch history.WatchScanScratch
 	checkpointRows []store.Row
 	checkpointSeen []bool
@@ -45,9 +46,9 @@ func (s *retainedLive) NextBatch(ctx context.Context, dst []store.Row) (int, err
 	return s.nextBatch(ctx, dst, nil)
 }
 
-// NextBatchWithJSON allows the SSE producer to reuse verified canonical WAL
-// records without decoding their timestamps and reconstructing their lines.
-func (s *retainedLive) NextBatchWithJSON(ctx context.Context, dst []store.Row, records []string) (int, error) {
+// NextBatchWithJSON lends detached WAL records until the next call, under
+// the same lifetime as decoded rows.
+func (s *retainedLive) NextBatchWithJSON(ctx context.Context, dst []store.Row, records [][]byte) (int, error) {
 	if len(records) != len(dst) {
 		return 0, io.ErrShortBuffer
 	}
@@ -55,7 +56,7 @@ func (s *retainedLive) NextBatchWithJSON(ctx context.Context, dst []store.Row, r
 	return s.nextBatch(ctx, dst, records)
 }
 
-func (s *retainedLive) nextBatch(ctx context.Context, dst []store.Row, records []string) (int, error) {
+func (s *retainedLive) nextBatch(ctx context.Context, dst []store.Row, records [][]byte) (int, error) {
 	if len(dst) == 0 {
 		return 0, io.ErrShortBuffer
 	}
@@ -88,13 +89,14 @@ func (s *retainedLive) nextBatch(ctx context.Context, dst []store.Row, records [
 	if s.next == s.through {
 		s.walScratch = wal.LiveReplayScratch{}
 		s.walStaged = nil
+		s.walWire = nil
 		s.historyScratch = history.WatchScanScratch{}
 		s.checkpointRows, s.checkpointSeen, s.staged = nil, nil, nil
 	}
 	return n, err
 }
 
-func (s *retainedLive) replay(ctx context.Context, dst []store.Row, records []string) (int, error) {
+func (s *retainedLive) replay(ctx context.Context, dst []store.Row, records [][]byte) (int, error) {
 	defer trace.StartRegion(ctx, "tail.replay").End()
 	if len(s.staged) == 0 && len(s.walStaged) == 0 {
 		if err := s.stageReplayWAL(ctx, records != nil); err != nil {
@@ -115,7 +117,7 @@ func (s *retainedLive) replay(ctx context.Context, dst []store.Row, records []st
 				break
 			}
 			dst[n] = record.Row
-			if record.JSON != "" {
+			if len(record.JSON) != 0 {
 				if records == nil {
 					return 0, errors.New("live replay switched away from JSON delivery mid-gap")
 				}
@@ -164,11 +166,23 @@ func (s *retainedLive) stageReplayWAL(ctx context.Context, compact bool) (err er
 	}()
 	end := s.next + width
 	bytes, full := 0, false
+	wire := s.walWire[:0]
 	visit := func(_ uint64, record wal.LiveReplayRecord) (bool, error) {
 		size := liveReplayRecordBytes(record)
 		if len(rows) != 0 && size > liveReplayWindowBytes-bytes {
 			full = true
 			return false, nil
+		}
+		if len(record.JSON) != 0 {
+			// Copy into one bounded delivery arena. The verified frame
+			// buffers can be reused while earlier records are staged.
+			if wire == nil {
+				s.walWire = make([]byte, 0, liveReplayWindowBytes)
+				wire = s.walWire
+			}
+			start := len(wire)
+			wire = append(wire, record.JSON...)
+			record.JSON = wire[start:len(wire):len(wire)]
 		}
 		rows = append(rows, record)
 		bytes += size

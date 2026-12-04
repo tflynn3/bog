@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"runtime/trace"
-	"strings"
 
 	"bog/internal/store"
 )
@@ -17,7 +16,8 @@ const liveReplayDecodeBytes = 256 << 10
 // rows from one decode window. It keeps no capture or file reference.
 type LiveReplayScratch struct {
 	data        []byte
-	wire        string
+	wire        []byte
+	rewrite     []byte
 	pending     []store.Row
 	pendingAt   int
 	fingerprint frameFingerprint
@@ -26,11 +26,12 @@ type LiveReplayScratch struct {
 	offset      int
 }
 
-// LiveReplayRecord holds either a decoded row or its complete canonical JSON
-// object. JSON has immutable backing and can outlive the capture and scratch.
+// LiveReplayRecord holds either a decoded row or its complete JSON object.
+// JSON borrows scratch space until the visitor returns. Copy it to the
+// delivery buffer before keeping it, including when no capture is needed.
 type LiveReplayRecord struct {
 	Row  store.Row
-	JSON string
+	JSON []byte
 }
 
 type liveReplayVisitor func(uint64, LiveReplayRecord) (bool, error)
@@ -97,7 +98,7 @@ func (s *LiveReplayScratch) ScanRecords(ctx context.Context, c *Capture, from, t
 			}
 			if s.next != next || s.first != f.FirstOrdinal || s.end != f.NextOrdinal || s.fingerprint != f.fingerprint {
 				s.end = 0
-				s.wire = ""
+				s.wire = nil
 				clear(s.pending)
 				s.pending = s.pending[:0]
 				s.pendingAt = 0
@@ -149,8 +150,8 @@ func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, compa
 		if err := ctx.Err(); err != nil {
 			return decoded, wire, err
 		}
-		if s.wire != "" {
-			record, remaining, _ := strings.Cut(s.wire, "\n")
+		if len(s.wire) != 0 {
+			record, remaining, _ := bytes.Cut(s.wire, []byte{'\n'})
 			accepted, err := visit(s.next, LiveReplayRecord{JSON: record})
 			if err != nil || !accepted {
 				return decoded, wire, err
@@ -178,11 +179,12 @@ func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, compa
 		// every delivery would revalidate UTF-8 in the rest of the frame and
 		// decode the first refused row again on the next call.
 		data := liveReplayDecodeWindow(s.data[s.offset:])
-		if compact && len(data) <= liveReplayDecodeBytes && liveCompactWire(data) {
-			s.wire = string(data)
-			wire += uint64(len(data))
-			s.offset += len(data)
-			continue
+		if compact && len(data) <= liveReplayDecodeBytes {
+			if s.wire = s.compactWire(data); len(s.wire) != 0 {
+				wire += uint64(len(data))
+				s.offset += len(data)
+				continue
+			}
 		}
 		stopped := false
 		err := store.VisitDecodedRecords(data, func(row store.Row, _ int, raw []byte) error {
@@ -221,32 +223,82 @@ func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, compa
 	return decoded, wire, ctx.Err()
 }
 
-// The frame fingerprint binds these bytes to already validated WAL records.
-// Check the subset we can copy as an SSE data field without interpreting
-// JSON again. A historical WAL can contain unpaired surrogate escapes, and
-// a CR would be parsed as a line boundary by an SSE reader. Both fall back
-// to decoding and encoding the row. UTC and trimmed fractional seconds
-// preserve the timestamp spelling used by the live encoder.
-func liveCompactWire(data []byte) bool {
-	const prefix = `{"ts":"`
-	if len(data) == 0 || data[len(data)-1] != '\n' ||
-		bytes.Contains(data, []byte(`\u`)) || bytes.IndexByte(data, '\r') >= 0 {
-		return false
+// compactWire borrows a verified window as-is when possible. It normalizes
+// common JSON field spacing and UTC fractional seconds without decoding the
+// log string or allocating per frame. The fingerprint binds the bytes to
+// records that already passed the WAL decoder.
+func (s *LiveReplayScratch) compactWire(data []byte) []byte {
+	const prefix, separator = `{"ts":"`, `","line":"`
+	const spacedPrefix, spacedSeparator = `{"ts": "`, `", "line": "`
+	if data[len(data)-1] != '\n' || bytes.IndexByte(data, '\r') >= 0 || liveWireHasSurrogate(data) {
+		return nil
 	}
-	for len(data) != 0 {
-		record, rest, _ := bytes.Cut(data, []byte{'\n'})
-		fields, ok := bytes.CutPrefix(record, []byte(prefix))
-		if !ok {
+	rewriting := false
+	for rest := data; len(rest) != 0; {
+		offset := len(data) - len(rest)
+		record, next, _ := bytes.Cut(rest, []byte{'\n'})
+		sep := separator
+		fields, compact := bytes.CutPrefix(record, []byte(prefix))
+		if !compact {
+			var ok bool
+			fields, ok = bytes.CutPrefix(record, []byte(spacedPrefix))
+			if !ok {
+				return nil
+			}
+			sep = spacedSeparator
+		}
+		stamp, line, ok := bytes.Cut(fields, []byte(sep))
+		if !ok || len(stamp) < 20 || len(stamp) > 30 || stamp[len(stamp)-1] != 'Z' ||
+			bytes.IndexByte(stamp, '\\') >= 0 || !bytes.HasSuffix(line, []byte(`"}`)) {
+			return nil
+		}
+		end := len(stamp) - 1
+		for end > 20 && stamp[end-1] == '0' {
+			end--
+		}
+		if end == 20 {
+			end = 19
+		}
+		if !compact || end != len(stamp)-1 {
+			if !rewriting {
+				if cap(s.rewrite) < len(data) {
+					s.rewrite = make([]byte, 0, liveReplayDecodeBytes)
+				}
+				s.rewrite = append(s.rewrite[:0], data[:offset]...)
+				rewriting = true
+			}
+			s.rewrite = append(s.rewrite, prefix...)
+			s.rewrite = append(s.rewrite, stamp[:end]...)
+			s.rewrite = append(s.rewrite, 'Z')
+			s.rewrite = append(s.rewrite, separator...)
+			s.rewrite = append(s.rewrite, line...)
+			s.rewrite = append(s.rewrite, '\n')
+		} else if rewriting {
+			s.rewrite = append(s.rewrite, rest[:len(rest)-len(next)]...)
+		}
+		rest = next
+	}
+	if rewriting {
+		return s.rewrite
+	}
+	return data
+}
+
+// Legacy WAL may contain lone surrogate escapes. Send those records through
+// the decoder so the client sees the same replacement character as search.
+// A possible surrogate is enough to select that path.
+func liveWireHasSurrogate(data []byte) bool {
+	for {
+		_, rest, found := bytes.Cut(data, []byte(`\u`))
+		if !found || len(rest) < 2 {
 			return false
 		}
-		stamp, line, ok := bytes.Cut(fields, []byte(`","line":"`))
-		if !ok || len(stamp) < 20 || len(stamp) > 30 || stamp[len(stamp)-1] != 'Z' ||
-			len(stamp) > 20 && stamp[len(stamp)-2] == '0' || !bytes.HasSuffix(line, []byte(`"}`)) {
-			return false
+		nibble := rest[1] | 0x20
+		if rest[0]|0x20 == 'd' && ('8' <= nibble && nibble <= '9' || 'a' <= nibble && nibble <= 'f') {
+			return true
 		}
 		data = rest
 	}
-	return true
 }
 
 // A window ends at a physical line boundary. A single large line (or a

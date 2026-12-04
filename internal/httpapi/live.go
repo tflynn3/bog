@@ -26,10 +26,10 @@ type LiveSubscription interface {
 	Close()
 }
 
-// A subscription may return complete, canonical JSON objects from verified
-// storage. For each nonempty record, the corresponding decoded row is unused.
+// A subscription may lend complete JSON objects from verified storage until
+// the next call. For each nonempty record, the corresponding row is unused.
 type liveJSONSubscription interface {
-	NextBatchWithJSON(context.Context, []store.Row, []string) (int, error)
+	NextBatchWithJSON(context.Context, []store.Row, [][]byte) (int, error)
 }
 
 const (
@@ -160,13 +160,13 @@ func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseContr
 func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan []byte, prepared chan<- liveDelivery) {
 	defer close(prepared)
 	var rows [liveBatchRows]store.Row
-	var records []string
+	var records [][]byte
 	var pending []store.Row
-	var pendingJSON []string
+	var pendingJSON [][]byte
 	var encoder liveRowEncoder
 	next := sub.NextBatch
 	if source, ok := sub.(liveJSONSubscription); ok {
-		records = make([]string, len(rows))
+		records = make([][]byte, len(rows))
 		next = func(ctx context.Context, dst []store.Row) (int, error) {
 			return source.NextBatchWithJSON(ctx, dst, records[:len(dst)])
 		}
@@ -228,7 +228,7 @@ type liveRowEncoder struct {
 
 // Encode a bounded group of complete frames before writing to the socket.
 // A large first row can grow past the buffer and is written on its own.
-func (e *liveRowEncoder) appendBatch(ctx context.Context, dst []byte, rows []store.Row, records []string) ([]byte, int, error) {
+func (e *liveRowEncoder) appendBatch(ctx context.Context, dst []byte, rows []store.Row, records [][]byte) ([]byte, int, error) {
 	defer trace.StartRegion(ctx, "tail.encode").End()
 	for i, row := range rows {
 		if err := ctx.Err(); err != nil {
@@ -236,7 +236,7 @@ func (e *liveRowEncoder) appendBatch(ctx context.Context, dst []byte, rows []sto
 		}
 		remaining := cap(dst) - len(dst)
 		var wire []byte
-		if records != nil && records[i] != "" {
+		if records != nil && len(records[i]) != 0 {
 			record := records[i]
 			if i != 0 && len(record)+len("data: \n\n") > remaining {
 				return dst, i, nil

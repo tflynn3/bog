@@ -18,10 +18,14 @@ const (
 	liveRowCharge   = 64
 
 	// An archive block is normally 2 MiB decoded. Stage its append-order
-	// prefix once. Use the same bounded read-ahead for WAL gaps, then
-	// drain either source in smaller deliveries without a pin.
+	// prefix once, then drain it in smaller deliveries without a pin.
 	liveReplayWindowRows  = 16 << 10
 	liveReplayWindowBytes = 3 << 20
+
+	// WAL replay can resume a verified frame in its own scratch. A
+	// smaller staging window leaves more memory for concurrent ingest.
+	liveWALReplayRows  = 4 << 10
+	liveWALReplayBytes = 1 << 20
 )
 
 type retainedLive struct {
@@ -150,26 +154,34 @@ func liveReplayRecordBytes(record wal.LiveReplayRecord) int {
 }
 
 func (s *retainedLive) stageReplayWAL(ctx context.Context, compact bool) (err error) {
-	width := min(s.through-s.next, liveReplayWindowRows)
+	windowRows, windowBytes := liveReplayWindowRows, liveReplayWindowBytes
+	if s.owner.wal.AppendPending() {
+		windowRows, windowBytes = liveWALReplayRows, liveWALReplayBytes
+	}
+	width := min(s.through-s.next, uint64(windowRows))
 	if uint64(cap(s.walRows)) < width {
 		s.walRows = make([]wal.LiveReplayRecord, 0, width)
 	}
 	// Previous deliveries cleared the old row slots, so keeping this
 	// allocation between gaps does not keep their line text alive.
 	rows := s.walRows[:0]
+	wire := s.walWire[:0]
+	if cap(wire) < windowBytes {
+		wire = nil
+	}
 	defer func() {
 		if err != nil {
 			clear(rows)
 			rows = rows[:0]
 		}
 		s.walRows, s.walStaged = rows, rows
+		s.walWire = wire[:0]
 	}()
 	end := s.next + width
 	bytes, full := 0, false
-	wire := s.walWire[:0]
 	visit := func(_ uint64, record wal.LiveReplayRecord) (bool, error) {
 		size := liveReplayRecordBytes(record)
-		if len(rows) != 0 && size > liveReplayWindowBytes-bytes {
+		if len(rows) != 0 && size > windowBytes-bytes {
 			full = true
 			return false, nil
 		}
@@ -177,8 +189,7 @@ func (s *retainedLive) stageReplayWAL(ctx context.Context, compact bool) (err er
 			// Copy into one bounded delivery arena. The verified frame
 			// buffers can be reused while earlier records are staged.
 			if wire == nil {
-				s.walWire = make([]byte, 0, liveReplayWindowBytes)
-				wire = s.walWire
+				wire = make([]byte, 0, windowBytes)
 			}
 			start := len(wire)
 			wire = append(wire, record.JSON...)
@@ -192,7 +203,7 @@ func (s *retainedLive) stageReplayWAL(ctx context.Context, compact bool) (err er
 		return err
 	}
 	from := s.next + uint64(len(rows))
-	if full || from == end || bytes >= liveReplayWindowBytes {
+	if full || from == end || bytes >= windowBytes {
 		return nil
 	}
 	if trace.IsEnabled() {

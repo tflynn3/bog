@@ -262,7 +262,10 @@ bog-linux run -- bash -c 'set -euo pipefail
 Trace-region sums can include concurrent work. The final-row SSE lag by batch
 is measured from the client receipt of the ingest response through the
 client receipt of the last SSE row, with arrivals before the receipt
-counted at zero.
+counted at zero. The trace summary reports complete client receipts, the WAL's
+published ordinal, and the checkpoints requested and selected. The search
+lag series includes only fully received results that matched the expected row
+and projection.
 The in-process visibility probe uses the standalone HTTP composition and
 pattern learner. Give it `BOG_BACKFILL_FIXTURE` in place of
 `BOG_BACKFILL_J1` to trace the mixed corpus. The summary joins the

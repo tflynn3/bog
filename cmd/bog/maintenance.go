@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
 	"runtime/trace"
 	"syscall"
 	"time"
@@ -31,6 +32,7 @@ const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
 const maintenanceActiveInterval = 100 * time.Millisecond
 const maintenanceBulkGrace = 1250 * time.Millisecond
+const maintenanceBulkQuiet = 25 * time.Millisecond
 
 // Small advances reread the remaining suffix. Bound each reread and charge
 // its estimated cost to the cooldown before the next advance.
@@ -41,6 +43,7 @@ const maintenanceSuffixBytesPerSecond = 256 << 20
 // idleObservation belongs exclusively to the maintenance worker.
 type idleObservation struct {
 	ordinal        uint64
+	headSince      time.Time
 	since          time.Time
 	thresholdSince time.Time
 	bulkSince      time.Time
@@ -50,18 +53,18 @@ type idleObservation struct {
 	activeReadSize int64
 }
 
-// Packing during a dense refill competes for CPU and can make a short
-// checkpoint reverify a long, fast-growing suffix. Wait for a gap or the
-// grace deadline, leaving space for new groups before the rebase watermark.
-func (o *idleObservation) deferBulk(now time.Time, threshold, bulk bool, physical int64, frames int) bool {
-	if !threshold || !bulk || physical >= wal.TailRebaseBytes || frames >= wal.MaxLiveFrames*3/4 {
+// Keep the bulk grace across smaller commit groups in the same refill. A
+// short advance here can copy most of the WAL only to pack it on the next
+// pass. A quiet head or capacity pressure ends the grace immediately.
+func (o *idleObservation) deferBulk(now time.Time, active, bulk, pressure bool) bool {
+	if !active || pressure {
 		o.bulkSince = time.Time{}
 		return false
 	}
-	if o.bulkSince.IsZero() {
+	if bulk && o.bulkSince.IsZero() {
 		o.bulkSince = now
 	}
-	return now.Sub(o.bulkSince) < maintenanceBulkGrace
+	return !o.bulkSince.IsZero() && now.Sub(o.bulkSince) < maintenanceBulkGrace
 }
 
 // Give active writers a bounded period to clear an ordered burst before
@@ -82,11 +85,14 @@ func (o *idleObservation) thresholdDue(now time.Time, threshold, deferForBurst b
 
 func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold, pending bool) bool {
 	if ordinal <= covered {
-		o.ordinal, o.since, o.thresholdSince = 0, time.Time{}, time.Time{}
+		o.ordinal, o.headSince, o.since, o.thresholdSince = 0, time.Time{}, time.Time{}, time.Time{}
 		return false
 	}
-	if pending || o.since.IsZero() || o.ordinal != ordinal {
-		o.ordinal, o.since = ordinal, now
+	if o.headSince.IsZero() || o.ordinal != ordinal {
+		o.ordinal, o.headSince, o.since = ordinal, now, now
+	}
+	if pending || o.since.IsZero() {
+		o.since = now
 	}
 	return threshold || now.Sub(o.since) >= maintenanceIdleInterval
 }
@@ -126,6 +132,9 @@ func (s *retained) startMaintenance(manual bool) {
 	s.auto = !manual
 	go func() {
 		defer close(s.done)
+		if s.bulkHeapLimit != 0 {
+			defer debug.SetMemoryLimit(defaultHeapLimit)
+		}
 		var idle idleObservation
 		interval := maintenanceInterval
 		if !manual && s.policy.archives {
@@ -240,7 +249,9 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	s.mu.Unlock()
 	if err == nil {
 		if job.active {
-			idle.ordinal, idle.since, idle.thresholdSince = 0, time.Time{}, time.Time{}
+			// Carry the durable head's age across a partial selection.
+			// Its suffix may have stopped moving while we were packing.
+			idle.since, idle.thresholdSince = time.Time{}, time.Time{}
 		} else {
 			*idle = idleObservation{}
 		}
@@ -271,47 +282,54 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	if manual {
 		return compactionJob{}
 	}
-	c, err := s.wal.Capture(ctx)
+	c, intake, err := s.wal.CaptureForCheckpoint(ctx)
 	if err != nil {
 		return compactionJob{}
 	}
 	endOrdinal := c.NextOrdinal()
 	cutoff := endOrdinal
-	now := time.Now()
-	covered := s.current.Boundary.CoveredOffset
+	now := intake.At
+	covered, coveredOrdinal := s.current.Boundary.CoveredOffset, s.current.Boundary.NextOrdinal
 	physical := c.TailBytes()
 	frames := c.FrameCount()
-	last := s.wal.LastCommitOutcome()
-	// A long body read or sync can leave the committed head unchanged for
-	// several ticks. A quiet head alone does not mean the intake is idle.
-	pending, bulk := s.wal.IntakeActivity(now)
+	pressure := physical >= wal.TailRebaseBytes || frames >= wal.MaxLiveFrames*3/4
+	last := intake.LastCommit
+	initial := s.manifest == ordinaryManifest
 	quietInterval := maintenanceInterval
 	if s.policy.archives {
-		// Once a bulk refill has drained, use the shorter intake tick to
-		// select the whole quiet head. A small "active" advance here would
-		// leave a large suffix to copy and immediately pack again.
 		quietInterval = maintenanceIntakeInterval
+		if initial && (intake.Bulk || !idle.bulkSince.IsZero()) {
+			quietInterval = maintenanceBulkQuiet
+		}
 	}
-	active := pending || last.State == wal.CommitDurable && now.Sub(last.At) < quietInterval
+	active := intake.Pending || last.State == wal.CommitDurable && now.Sub(last.At) < quietInterval
 	unordered := !c.Ordered()
-	deferForBurst := active && !unordered && physical < wal.TailRebaseBytes &&
+	deferForBurst := active && !unordered && !pressure &&
 		c.CommittedEnd()-covered < 2*checkpointBytes && frames < checkpointFrames
 	// Keep small time-seekable tails together while serving interactive
 	// searches. Packing and successor validation then run less often
 	// between paced ingest waves. Idle and rebase still apply.
 	interactive := s.policy.archives && s.wal.RecentRawQuery()
-	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered, interactive), deferForBurst)
-	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold, pending)
-	if s.policy.archives && idle.deferBulk(now, threshold, bulk, physical, frames) {
-		due = false
-	}
-	if s.policy.archives && active && !pending &&
-		physical < wal.TailRebaseBytes && frames < wal.MaxLiveFrames*3/4 {
-		// Receipts can precede the next refill by one scheduling turn.
-		// At the end of a burst, a partial advance here would reverify
-		// the surviving suffix and then pack it on the very next pass.
-		// Wait for the next intake tick to distinguish those cases.
-		due = false
+	threshold := idle.thresholdDue(now, pressure || checkpointDue(c, covered, interactive), deferForBurst)
+	due := idle.due(now, cutoff, coveredOrdinal, threshold, intake.Pending)
+	if s.policy.archives && endOrdinal > coveredOrdinal {
+		// An admitted body or a stalled commit cannot keep a stable
+		// durable head in the active-read cooldown indefinitely. Seal the
+		// complete observed prefix. Selection will still catch up any
+		// commits made while we build it.
+		settled := now.Sub(idle.headSince) >= maintenanceIdleInterval
+		finishedBulk := initial && !active && !idle.bulkSince.IsZero()
+		if settled || finishedBulk {
+			active, due = false, true
+		}
+		// The initial cutover must copy the surviving WAL. An installed
+		// generation can reuse its tail during short advances, including
+		// the gaps between bulk groups of a continuing refill.
+		bulkActive := active && (initial || threshold && intake.Bulk)
+		deferring := idle.deferBulk(now, bulkActive, intake.Bulk, pressure)
+		if active && !pressure && (deferring || !intake.Pending) {
+			due = false
+		}
 	}
 	var suffixRead int64
 	end := c.CommittedEnd()
@@ -320,13 +338,12 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		due = size > 0
 		if due {
 			cutoff = c.CheckpointOrdinal(covered, covered+size)
-			if cutoff == endOrdinal && s.manifest != ordinaryManifest &&
-				physical < wal.TailRebaseBytes && frames < wal.MaxLiveFrames*3/4 {
+			if cutoff == endOrdinal && !initial && !pressure {
 				// Keep one captured frame for an active advance. This
 				// lets the owner reuse the inode for new commits while
 				// packing, and gives the idle pass a boundary to retire
 				// the physical prefix even if intake stops now.
-				if beforeHead := c.PreviousFrameOrdinal(); beforeHead > s.current.Boundary.NextOrdinal {
+				if beforeHead := c.PreviousFrameOrdinal(); beforeHead > coveredOrdinal {
 					cutoff = beforeHead
 				}
 			}
@@ -341,11 +358,32 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	if err := c.Release(); err != nil {
 		log.Printf("release WAL maintenance observation: %v", err)
 	}
+	s.updateIntakeHeapLimit(intake, due)
 	if !due {
 		return compactionJob{}
 	}
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "checkpoint.requested", "covered=%d cutoff=%d committed=%d pending=%t bulk=%t active=%t",
+			coveredOrdinal, cutoff, endOrdinal, intake.Pending, intake.Bulk, active)
+	}
 	s.running, s.requested = true, cutoff
 	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal, suffixRead: suffixRead, observedEnd: end}
+}
+
+func (s *retained) updateIntakeHeapLimit(intake wal.CheckpointIntake, packing bool) {
+	if s.bulkHeapLimit == 0 {
+		return
+	}
+	// Repeated collections compete with wide refills for CPU while
+	// request bodies, private postings and live deliveries overlap.
+	// Restore the usual target before packing or once the refill ends.
+	limit := int64(defaultHeapLimit)
+	if !packing && intake.Bulk && intake.WriterPeak >= standaloneIngestRequests/2 {
+		limit = s.bulkHeapLimit
+	}
+	if debug.SetMemoryLimit(-1) != limit {
+		debug.SetMemoryLimit(limit)
+	}
 }
 
 func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldown time.Duration, unordered bool) int64 {

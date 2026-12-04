@@ -109,24 +109,50 @@ type captureLease struct {
 // store I/O. Once acquired, the caller owns the pin and must call Release.
 func (l *Log) Capture(ctx context.Context) (*Capture, error) {
 	l.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		l.mu.Unlock()
-		return nil, err
-	}
-	if err := l.admissionError(); err != nil {
-		l.mu.Unlock()
-		return nil, err
-	}
-	if l.captures == nil {
-		l.mu.Unlock()
-		return nil, os.ErrClosed
-	}
-	c := l.captureLocked()
+	c, err := l.captureContextLocked(ctx)
 	l.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
 		return nil, errors.Join(err, c.Release())
 	}
 	return c, nil
+}
+
+// CheckpointIntake describes intake at the same observation as a WAL capture.
+type CheckpointIntake struct {
+	At         time.Time
+	LastCommit CommitOutcome
+	Pending    bool
+	Bulk       bool
+}
+
+// CaptureForCheckpoint pairs one fully published head with the state of
+// the writers that can move it. The caller owns the returned capture.
+func (l *Log) CaptureForCheckpoint(ctx context.Context) (*Capture, CheckpointIntake, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	c, err := l.captureContextLocked(ctx)
+	if err != nil {
+		return nil, CheckpointIntake{}, err
+	}
+	now := time.Now()
+	pending, bulk := l.intakeActivityLocked(now)
+	return c, CheckpointIntake{At: now, LastCommit: l.LastCommitOutcome(), Pending: pending, Bulk: bulk}, nil
+}
+
+func (l *Log) captureContextLocked(ctx context.Context) (*Capture, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := l.admissionError(); err != nil {
+		return nil, err
+	}
+	if l.captures == nil {
+		return nil, os.ErrClosed
+	}
+	return l.captureLocked(), nil
 }
 
 // WithCapture pairs a committed file and its bounds with caller-owned state
@@ -135,16 +161,11 @@ func (l *Log) Capture(ctx context.Context) (*Capture, error) {
 func (l *Log) WithCapture(ctx context.Context, take func(*Capture, Authority) error) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	c, err := l.captureContextLocked(ctx)
+	if err != nil {
 		return err
 	}
-	if err := l.admissionError(); err != nil {
-		return err
-	}
-	if l.captures == nil {
-		return os.ErrClosed
-	}
-	return take(l.captureLocked(), l.authority)
+	return take(c, l.authority)
 }
 
 func (l *Log) captureLocked() *Capture {

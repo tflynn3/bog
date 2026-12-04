@@ -9,10 +9,10 @@ import (
 const (
 	recentFrameSlots = 64
 	recentFrameBytes = 256 << 10
-	recentCacheBytes = 8 << 20
+	recentCacheBytes = 4 << 20
 )
 
-// The standalone owner retains at most 8 MiB of recently committed, decoded
+// The standalone owner retains at most 4 MiB of recently committed, decoded
 // rows. Captures share the slots and never extend their lifetime. The frame
 // metadata verifies the cache key after eviction or a tail replacement.
 type recentFrameCache struct {
@@ -51,8 +51,8 @@ func (c *recentFrameCache) publish(frame *Frame, req *appendRequest) {
 		c.count--
 	}
 	i := c.next
-	// Only validated requests own immutable row slices and line backing.
-	// The separately pooled NDJSON body can be returned immediately.
+	// Validated requests own immutable rows. The charge includes the
+	// body backing when the rows share it.
 	c.slots[i].Store(&recentFrameRows{frame.fingerprint, frame.FirstOrdinal, req.rows, req.liveBytes})
 	frame.recentSlot = uint8(i + 1)
 	c.bytes += req.liveBytes

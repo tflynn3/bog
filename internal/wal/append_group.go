@@ -474,7 +474,11 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 		// commit prepares postings. The disk workers are independently joined.
 		processors--
 	}
-	width := min(processors, n)
+	// Posting preparation overlaps disk I/O. A wide worker fan-out also
+	// brings more scratch into the heap and competes with body readers and
+	// live delivery during a refill.
+	const maxIndexWorkers = 4
+	width := min(processors, n, maxIndexWorkers)
 	var workers sync.WaitGroup
 	var failures [maxGroup]error
 	build := func(first int) {

@@ -97,6 +97,27 @@ func TestBorrowedBatchRowsSurviveBufferReuse(t *testing.T) {
 	}
 }
 
+func TestOwnedBatchChargesSharedBodyAndDecodedEscapes(t *testing.T) {
+	const plain = `{"ts":"2026-01-02T00:00:00Z","line":"ssh café"}`
+	const escaped = `{"ts":"2026-01-02T00:00:00Z","line":"a\tb"}`
+	input := plain + "\n\n" + escaped + "\n"
+	payload := make([]byte, len(input), len(input)+17)
+	copy(payload, input)
+	wantBytes := cap(payload) + len("a\tb")
+	batch, err := DecodeOwnedValidatedBatch(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := batch.RetainedTextBytes(); got != wantBytes {
+		t.Fatalf("retained text bytes = %d, want %d", got, wantBytes)
+	}
+	rows := batch.Rows()
+	clear(batch.Payload())
+	if len(rows) != 2 || rows[0].Line != "ssh café" || rows[1].Line != "a\tb" {
+		t.Fatalf("decoded rows = %+v", rows)
+	}
+}
+
 func TestValidatedBatchBounds(t *testing.T) {
 	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	const first = `{"ts":"2026-01-02T00:00:00Z","line":"é"}`

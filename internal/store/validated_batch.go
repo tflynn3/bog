@@ -10,10 +10,11 @@ import (
 // ValidatedBatch binds an immutable NDJSON payload to its canonical rows. Its
 // zero value is invalid. Copies can be reused while the payload is valid.
 type ValidatedBatch struct {
-	payload []byte
-	rows    []Row
-	spans   []recordSpan
-	bounds  BatchBounds
+	payload         []byte
+	rows            []Row
+	spans           []recordSpan
+	bounds          BatchBounds
+	sharedTextBytes int
 }
 
 type recordSpan struct{ start, end uint32 }
@@ -38,18 +39,23 @@ func DecodeValidatedBatch(payload []byte) (ValidatedBatch, error) {
 	if len(payload) > MaxBatch {
 		return ValidatedBatch{}, errBatchTooLarge
 	}
-	return DecodeOwnedValidatedBatch(bytes.Clone(payload))
+	return DecodeBorrowedValidatedBatch(bytes.Clone(payload))
 }
 
 // DecodeOwnedValidatedBatch takes ownership of the caller's private body
-// buffer. The caller must no longer access its backing storage.
+// buffer. The caller must no longer access its backing storage, which may
+// also back the line strings in decoded rows.
 func DecodeOwnedValidatedBatch(payload []byte) (ValidatedBatch, error) {
-	return DecodeBorrowedValidatedBatch(payload)
+	return decodeValidatedBatch(payload, true)
 }
 
 // DecodeBorrowedValidatedBatch validates payload without copying it. Keep
 // payload unchanged while using the batch. Decoded rows own their line text.
 func DecodeBorrowedValidatedBatch(payload []byte) (ValidatedBatch, error) {
+	return decodeValidatedBatch(payload, false)
+}
+
+func decodeValidatedBatch(payload []byte, owned bool) (ValidatedBatch, error) {
 	if len(payload) > MaxBatch {
 		return ValidatedBatch{}, errBatchTooLarge
 	}
@@ -62,7 +68,11 @@ func DecodeBorrowedValidatedBatch(payload []byte) (ValidatedBatch, error) {
 		spans:   make([]recordSpan, 0, capacity),
 		bounds:  BatchBounds{Ordered: true},
 	}
-	if err := visitBatch(payload, true, func(row Row, offset int, line []byte) error {
+	var sharedText *int
+	if owned {
+		sharedText = &b.sharedTextBytes
+	}
+	if err := visitBatchText(payload, true, sharedText, func(row Row, offset int, line []byte) error {
 		bounds := &b.bounds
 		switch {
 		case len(b.rows) == 0:
@@ -113,6 +123,15 @@ func (b ValidatedBatch) RecordCount() int { return len(b.rows) }
 
 // Bounds returns metadata computed during validation.
 func (b ValidatedBatch) Bounds() BatchBounds { return b.bounds }
+
+// RetainedTextBytes accounts for decoded line text and any body backing that
+// stays alive with the rows. Decoder chunk slack is charged separately.
+func (b ValidatedBatch) RetainedTextBytes() int {
+	if b.sharedTextBytes != 0 {
+		return b.bounds.LineBytes - b.sharedTextBytes + cap(b.payload)
+	}
+	return b.bounds.LineBytes
+}
 
 // Record returns the original bytes of row i and their byte offset in the
 // payload. Line separators and blank records are excluded. The bytes follow

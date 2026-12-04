@@ -396,9 +396,6 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 						})
 						body, err := request(traced, http.MethodGet, route+"?"+params.Encode(), nil, http.StatusOK)
 						now := time.Now()
-						if trace.IsEnabled() {
-							trace.Logf(queryCtx, "backfill.client-search", "batch=%d route=%s row=%d", b, route, point.index)
-						}
 						task.End()
 						if err != nil {
 							t.Errorf("batch %d %s: %v", b, route, err)
@@ -429,6 +426,10 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 						}
 						if now.Sub(acks[b]) > time.Second {
 							t.Errorf("batch %d %s took %s from ACK to full result", b, route, now.Sub(acks[b]))
+						}
+						if trace.IsEnabled() {
+							trace.Logf(ctx, "backfill.client-search", "batch=%d route=%s row=%d lag-ns=%d",
+								b, route, point.index, now.Sub(acks[b]).Nanoseconds())
 						}
 						sampleMu.Lock()
 						dispatch, firstByte := time.Duration(wrote.Load()), time.Duration(first.Load())
@@ -505,7 +506,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 			accepted++
 		}
 	}
-	t.Logf("%d/%d batches acknowledged, committed ordinal %d, in %s (%.0f rows/s)",
+	t.Logf("%d/%d batches acknowledged, expected durable ordinal %d, in %s (%.0f rows/s)",
 		accepted, len(payloads), seedRows+accepted*batchRows, last.Sub(started), float64(accepted*batchRows)/last.Sub(started).Seconds())
 	if accepted != len(payloads) {
 		return

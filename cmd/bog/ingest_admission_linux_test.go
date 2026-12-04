@@ -4,11 +4,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -143,6 +146,67 @@ func TestStandaloneListenerAdmits32IngestWriters(t *testing.T) {
 			restarted.waitReady(t, child)
 			checkReceipts(restarted)
 		})
+	}
+}
+
+func TestStandaloneCheckpointCatchesUpDuringStalledRefill(t *testing.T) {
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	binary := os.Getenv("BOG_BACKFILL_BINARY")
+	if binary == "" {
+		binary = buildVolumeTestBinary(t)
+	}
+	client, process := startMetricsServer(t, binary, privateDataDir(t), "-ocsf=true")
+	client.waitReady(t, process)
+	post := func(rows []store.Row) {
+		t.Helper()
+		if body := client.expect(t, http.MethodPost, "/ingest", string(encodeBackfillBatch(rows)), http.StatusNoContent); len(body) != 0 {
+			t.Fatalf("nonempty ingest receipt %q", body)
+		}
+	}
+	wait := func(rows uint64) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if got := waitForCrashCheckpoint(t, ctx, client, process, rows); got != rows {
+			t.Fatalf("checkpoint rows = %d, want %d", got, rows)
+		}
+	}
+	const batchRows = 1000
+	batch := make([]store.Row, batchRows)
+	for i := range batch {
+		batch[i], _ = backfillVisibilityRow(i, false)
+	}
+	post(batch)
+	wait(batchRows)
+
+	// The listener has admitted this request but cannot validate or commit
+	// it until the client sends the body. Other writers can still get 204s.
+	witness, _ := backfillVisibilityRow(2*batchRows, true)
+	wire := encodeBackfillBatch([]store.Row{witness})
+	held := openIngestAdmissionSocket(t, strings.TrimPrefix(client.base, "http://"), len(wire))
+	requireCheckpointOK(t, held.expect(http.StatusContinue, ""))
+	for i := range batch {
+		batch[i], _ = backfillVisibilityRow(batchRows+i, i%2 != 0)
+	}
+	post(batch)
+	wait(2 * batchRows)
+
+	// Completing the delayed request after the cutover must append to the
+	// new authority. A narrow raw query verifies exact row fidelity.
+	if n, err := held.conn.Write(wire); err != nil || n != len(wire) {
+		t.Fatalf("write delayed body: %d of %d bytes: %v", n, len(wire), err)
+	}
+	requireCheckpointOK(t, held.expect(http.StatusNoContent, ""))
+	params := url.Values{
+		"start": {witness.TS.Format(time.RFC3339Nano)},
+		"end":   {witness.TS.Add(time.Microsecond).Format(time.RFC3339Nano)},
+		"limit": {"2"},
+	}
+	body := client.expect(t, http.MethodGet, "/query?"+params.Encode(), "", http.StatusOK)
+	rows, err := store.DecodeIngest(body)
+	requireCheckpointOK(t, err)
+	if len(rows) != 1 || !rows[0].TS.Equal(witness.TS) || rows[0].Line != witness.Line {
+		t.Fatalf("query after cutover returned %+v, want %+v", rows, witness)
 	}
 }
 

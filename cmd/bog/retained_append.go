@@ -44,6 +44,7 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 		return errors.New("historical data directory is frozen")
 	}
 	if !s.EventIndexReady() {
+		trace.Log(ctx, "ingest.admission", "event index recovering")
 		return syscall.ENOSPC
 	}
 	var retry *time.Timer

@@ -99,7 +99,7 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 	// A wire-frame probe only pays when a whole frame can fit. Tiny
 	// windows normally return a row or two through the verified scan.
 	if req.Limit >= 16 && req.EncodedBytes >= 64<<10 && req.Capture == "" && after == nil && !req.Snapshot && req.Filter.Contains == "" {
-		frameBytes, _ := v.tail.ScanBounds()
+		frameBytes, _ := v.tail.ScanBoundsInRange(req.Filter.Start, req.Filter.End)
 		if frameBytes >= 64<<10 && work.CanCharge(4*uint64(frameBytes)+64<<10) {
 			region := trace.StartRegion(ctx, "query.tail-wire")
 			result, err := v.encodedPage(ctx, req, work)
@@ -143,10 +143,9 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 	region := trace.StartRegion(ctx, "query.tail-scan")
 	var tail tailPrefix
 	var err error
-	// An empty captured suffix needs no additional WAL read lease. Only
-	// inspect the immutable capture, so a racing append cannot change the
-	// result of this check or the query's snapshot.
-	if v.tail.FrameCount() != 0 {
+	// A disjoint captured suffix needs no additional WAL read lease. A
+	// racing append cannot change these bounds or the query's snapshot.
+	if frame, _ := v.tail.ScanBoundsInRange(q.Start, q.End); frame != 0 {
 		if req.Snapshot && q.Contains == "" && !v.tail.Ordered() {
 			tail, err = v.scanUnfilteredSnapshotTail(ctx, req, after, work)
 		} else {

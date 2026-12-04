@@ -63,13 +63,23 @@ func (a *API) ServeQueryRetirement(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) query(w http.ResponseWriter, r *http.Request) {
-	work := store.NewQueryWork(r.Context(), a.queryWorkBudget)
+	ctx := r.Context()
+	if trace.IsEnabled() {
+		var task *trace.Task
+		ctx, task = trace.NewTask(ctx, "query")
+		defer task.End()
+		trace.Log(ctx, "query.peer", r.RemoteAddr)
+		r = r.WithContext(ctx)
+	}
+	work := store.NewQueryWork(ctx, a.queryWorkBudget)
 	tokenSize := cursorTokenSize
 	if a.legacy != nil {
 		tokenSize = legacyCursorReservation
 	}
 	scope := projectCursorScopeFor(r.Context())
+	parse := trace.StartRegion(ctx, "query.parse")
 	params, err := parseQuery(r, tokenSize, scope.export)
+	parse.End()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -82,7 +92,6 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 	}
 	// A resume after Close still authenticates its cursor. The registry
 	// rejects its capture before it can reach the source.
-	ctx := r.Context()
 	if params.cursor != "" {
 		if a.legacy != nil {
 			a.resumeLegacyQuery(w, params, work)
@@ -100,13 +109,13 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) ordinaryQuery(w http.ResponseWriter, ctx context.Context, params queryParams, work *store.QueryWork) {
 	if trace.IsEnabled() {
-		var task *trace.Task
-		ctx, task = trace.NewTask(ctx, "query.ordinary")
-		defer task.End()
 		trace.Logf(ctx, "query.window", "%s", params.filter.Start.Format(time.RFC3339Nano))
 	}
 	resources := a.initResources()
-	if err := resources.reserveSharedCapture(); err != nil {
+	reserve := trace.StartRegion(ctx, "query.capture-reserve")
+	err := resources.reserveSharedCapture()
+	reserve.End()
+	if err != nil {
 		writeQueryError(w, err)
 		return
 	}

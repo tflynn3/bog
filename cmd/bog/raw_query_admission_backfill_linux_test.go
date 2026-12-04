@@ -267,8 +267,8 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	}()
 
 	type observation struct {
-		dispatch, firstByte, full time.Duration
-		completed                 time.Time
+		probeWait, dispatch, firstByte, delivery, full time.Duration
+		completed                                      time.Time
 	}
 	type samplePoint struct {
 		index      int
@@ -317,8 +317,14 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 						var wrote, first atomic.Int64
 						queryCtx, task := trace.NewTask(ctx, "backfill client "+route)
 						traced := httptrace.WithClientTrace(queryCtx, &httptrace.ClientTrace{
-							WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(int64(time.Since(start))) },
-							GotFirstResponseByte: func() { first.Store(int64(time.Since(start))) },
+							WroteRequest: func(httptrace.WroteRequestInfo) {
+								wrote.Store(int64(time.Since(start)))
+								trace.Log(queryCtx, "backfill.client", "request written")
+							},
+							GotFirstResponseByte: func() {
+								first.Store(int64(time.Since(start)))
+								trace.Log(queryCtx, "backfill.client", "first response byte")
+							},
 						})
 						body, err := request(traced, http.MethodGet, route+"?"+params.Encode(), nil, http.StatusOK)
 						now := time.Now()
@@ -357,8 +363,12 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 							t.Errorf("batch %d %s took %s from ACK to full result", b, route, now.Sub(acks[b]))
 						}
 						sampleMu.Lock()
-						dispatch := wrote.Load()
-						*samples = append(*samples, observation{time.Duration(dispatch), time.Duration(max(0, first.Load()-dispatch)), now.Sub(start), now})
+						dispatch, firstByte := time.Duration(wrote.Load()), time.Duration(first.Load())
+						full := now.Sub(start)
+						*samples = append(*samples, observation{
+							probeWait: start.Sub(acks[b]), dispatch: dispatch, firstByte: max(0, firstByte-dispatch),
+							delivery: max(0, full-firstByte), full: full, completed: now,
+						})
 						sampleMu.Unlock()
 					}
 				}
@@ -510,9 +520,11 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 			t.Errorf("%s returned no complete results during intake", surface.name)
 		}
 		full := p95(surface.samples, func(o observation) time.Duration { return o.full })
-		t.Logf("%s p95: dispatch %v, request to first byte %v, full %v", surface.name,
+		t.Logf("%s p95: ACK to probe start %v, request dispatch %v, request to first byte %v, response delivery %v, round trip %v", surface.name,
+			p95(surface.samples, func(o observation) time.Duration { return o.probeWait }),
 			p95(surface.samples, func(o observation) time.Duration { return o.dispatch }),
-			p95(surface.samples, func(o observation) time.Duration { return o.firstByte }), full)
+			p95(surface.samples, func(o observation) time.Duration { return o.firstByte }),
+			p95(surface.samples, func(o observation) time.Duration { return o.delivery }), full)
 		if latencyCheck && surface.target > 0 && full > surface.target {
 			t.Errorf("%s p95 %v exceeds %v", surface.name, full, surface.target)
 		}

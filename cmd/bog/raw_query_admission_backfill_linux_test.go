@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"bog/internal/httpapi"
@@ -221,14 +222,14 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	defer readyTimeout.Stop()
 	res, err := tailClient.Do(req)
 	requireCheckpointOK(t, err)
-	scan := newBackfillSSEScanner(res.Body)
-	if res.StatusCode != http.StatusOK || !scan.Scan() || scan.Text() != "event: ready" || !readyTimeout.Stop() {
-		t.Fatalf("tail did not become ready: %s %q, scan: %v; close: %v", res.Status, scan.Text(), scan.Err(), res.Body.Close())
-	}
 	tail := backfillTailProbe{
 		epoch: epoch, rows: rows, seedRows: seedRows, batchRows: batchRows,
 		arrivals: make([]time.Time, len(rows)), appendOrder: make([]int, 0, len(rows)),
 		lastFrame: backfillTailFrame{ordinal: -1, batch: -1, row: -1},
+	}
+	scan := newBackfillSSEScanner(&backfillTailReader{ctx: tailCtx, body: res.Body, probe: &tail})
+	if res.StatusCode != http.StatusOK || !scan.Scan() || scan.Text() != "event: ready" || !readyTimeout.Stop() {
+		t.Fatalf("tail did not become ready: %s %q, scan: %v; close: %v", res.Status, scan.Text(), scan.Err(), res.Body.Close())
 	}
 	tailComplete, tailDone := make(chan struct{}), make(chan struct{})
 	acks := make([]time.Time, len(payloads))
@@ -623,6 +624,23 @@ type backfillTailFrame struct {
 	at                  time.Time
 }
 
+type backfillTailTiming struct {
+	count   int
+	total   time.Duration
+	longest time.Duration
+	ordinal int
+}
+
+func (s *backfillTailTiming) record(elapsed time.Duration, ordinal int) bool {
+	s.count++
+	s.total += elapsed
+	if s.count == 1 || elapsed > s.longest {
+		s.longest, s.ordinal = elapsed, ordinal
+		return true
+	}
+	return false
+}
+
 type backfillTailProbe struct {
 	epoch               time.Time
 	rows                []store.Row
@@ -630,6 +648,42 @@ type backfillTailProbe struct {
 	arrivals            []time.Time
 	appendOrder         []int
 	lastFrame           backfillTailFrame
+	readWait            backfillTailTiming
+	readGap             backfillTailTiming
+	validation          backfillTailTiming
+}
+
+// Measure body reads independently of Scanner, which can serve many
+// complete frames from a single read. A gap measures time outside Read.
+type backfillTailReader struct {
+	ctx      context.Context
+	body     io.Reader
+	probe    *backfillTailProbe
+	lastRead time.Time
+}
+
+func (r *backfillTailReader) Read(dst []byte) (int, error) {
+	ordinal := r.probe.seedRows + len(r.probe.appendOrder)
+	if len(r.probe.appendOrder) == len(r.probe.rows) {
+		// Keep watching for unexpected frames until shutdown, but exclude
+		// the idle read after all expected workload rows have arrived.
+		return r.body.Read(dst)
+	}
+	start := time.Now()
+	if !r.lastRead.IsZero() {
+		gap := start.Sub(r.lastRead)
+		if r.probe.readGap.record(gap, ordinal) && gap >= 10*time.Millisecond && trace.IsEnabled() {
+			trace.Logf(r.ctx, "backfill.client-tail-read-gap", "next-ordinal=%d duration-ns=%d", ordinal, gap.Nanoseconds())
+		}
+	}
+	n, err := r.body.Read(dst)
+	r.lastRead = time.Now()
+	wait := r.lastRead.Sub(start)
+	if r.probe.readWait.record(wait, ordinal) && wait >= 10*time.Millisecond && trace.IsEnabled() {
+		trace.Logf(r.ctx, "backfill.client-tail-read-wait", "next-ordinal=%d bytes=%d duration-ns=%d error=%v",
+			ordinal, n, wait.Nanoseconds(), err)
+	}
+	return n, err
 }
 
 func newBackfillSSEScanner(r io.Reader) *bufio.Scanner {
@@ -694,6 +748,14 @@ func (p *backfillTailProbe) read(ctx context.Context, scan *bufio.Scanner, witne
 		offset := received % p.batchRows
 		if i%p.batchRows != offset || offset != 0 && i != previous+1 {
 			return "out-of-order", fmt.Errorf("tail interleaved append batches at ordinal %d: row %d followed %d", ordinal, i, previous)
+		}
+		// Sample validation without moving the frame timestamp or adding
+		// another clock read to every frame on the throughput path.
+		if received%64 == 0 {
+			elapsed := time.Since(frameAt)
+			if p.validation.record(elapsed, ordinal) && elapsed >= 10*time.Millisecond && trace.IsEnabled() {
+				trace.Logf(ctx, "backfill.client-tail-validate", "ordinal=%d duration-ns=%d", ordinal, elapsed.Nanoseconds())
+			}
 		}
 		previous = i
 		p.arrivals[i] = frameAt
@@ -778,6 +840,17 @@ func (p *backfillTailProbe) report(t *testing.T, ctx context.Context, started ti
 	if err != nil {
 		t.Error(err)
 	}
+	for _, timing := range []struct {
+		name  string
+		stats backfillTailTiming
+	}{
+		{"body read wait", p.readWait}, {"body read gap", p.readGap}, {"sampled frame validation", p.validation},
+	} {
+		if s := timing.stats; s.count != 0 {
+			t.Logf("tail %s: %d observations, total %s, maximum %s at ordinal %d",
+				timing.name, s.count, s.total, s.longest, s.ordinal)
+		}
+	}
 	score := p.score(acks, writers)
 	if offset := score.firstLate; offset >= 0 {
 		i := p.appendOrder[offset]
@@ -802,6 +875,37 @@ func (p *backfillTailProbe) report(t *testing.T, ctx context.Context, started ti
 	if (score.late+score.missing)*100 > len(p.rows) {
 		t.Errorf("%d late and %d missing of %d tail rows exceed the one-second visibility allowance", score.late, score.missing, len(p.rows))
 	}
+}
+
+func TestBackfillTailReadTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body, writer := io.Pipe()
+		written := make(chan error, 1)
+		go func() {
+			time.Sleep(2 * time.Millisecond)
+			_, err := io.WriteString(writer, "x")
+			written <- errors.Join(err, writer.Close())
+		}()
+
+		probe := backfillTailProbe{seedRows: 10, rows: make([]store.Row, 2)}
+		reader := backfillTailReader{ctx: t.Context(), body: body, probe: &probe}
+		var dst [1]byte
+		n, err := reader.Read(dst[:])
+		if n != 1 || dst[0] != 'x' || err != nil {
+			t.Errorf("first read = %d, %q, %v", n, dst, err)
+		}
+		probe.appendOrder = append(probe.appendOrder, 0)
+		time.Sleep(8 * time.Millisecond)
+		if n, err := reader.Read(dst[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Errorf("terminal read = %d, %v", n, err)
+		}
+		requireCheckpointOK(t, errors.Join(body.Close(), <-written))
+		wantWait := backfillTailTiming{count: 2, total: 2 * time.Millisecond, longest: 2 * time.Millisecond, ordinal: 10}
+		wantGap := backfillTailTiming{count: 1, total: 8 * time.Millisecond, longest: 8 * time.Millisecond, ordinal: 11}
+		if probe.readWait != wantWait || probe.readGap != wantGap {
+			t.Errorf("read wait = %+v, want %+v; read gap = %+v, want %+v", probe.readWait, wantWait, probe.readGap, wantGap)
+		}
+	})
 }
 
 func TestBackfillTailProbeFrames(t *testing.T) {

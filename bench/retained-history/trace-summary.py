@@ -2,6 +2,7 @@
 """Summarize phases in go tool trace -d=parsed output from the backfill probe."""
 
 import ast
+from bisect import bisect_left
 from collections import defaultdict
 import json
 import re
@@ -40,7 +41,7 @@ def stop_fields(message):
     }
 
 
-def tail_ordinal_timeline(ordinal, ranges, receipts, client_stop, server_stops):
+def tail_ordinal_timeline(ordinal, ranges, receipts, client_stop, server_stops, client_batch=None):
     gaps = {fields["from"] for category, _, fields in ranges if category == "tail.replay-gap"
             and fields["from"] <= ordinal < fields["through"]}
     timeline = []
@@ -53,6 +54,9 @@ def tail_ordinal_timeline(ordinal, ranges, receipts, client_stop, server_stops):
             timeline.append({"stage": category, "time_ns": stamp, **fields})
     batch = next((item["batch"] for item in timeline
                   if item["stage"] == "wal.live-published" and "batch" in item), None)
+    if batch not in receipts:
+        batch = client_batch if client_batch is not None else next(
+            (item["batch"] for item in timeline if item["stage"] == "backfill.client-tail"), None)
     ack = receipts.get(batch)
     for stop in server_stops:
         timeline.append({"stage": "tail.delivery-stop", **stop})
@@ -104,6 +108,32 @@ def tail_deadline_progress(ordinal, timeline, ranges, client_stop, server_stops)
     else:
         state = "awaiting storage or queue"
     return {"time_ns": deadline, "server_or_client_state": state, **frontiers}
+
+
+def tail_receipt_stages(ranges, receipts, arrivals):
+    """Join each receipt to observed stages for the last row of its batch."""
+    ends = {
+        fields["batch"]: fields["through"] - 1
+        for stage, _, fields in ranges if stage == "wal.live-published" and "batch" in fields
+    }
+    ends.update({batch: ordinal for batch, (_, ordinal) in arrivals.items()})
+    batches = {ordinal: batch for batch, ordinal in ends.items() if batch in receipts}
+    ordinals = sorted(batches)
+    stages = {"wal.live-published", "tail.queued-range", "tail.replayed-range",
+              "tail.encoded", "tail.flush-progress"}
+    matched = defaultdict(dict)
+    for stage, stamp, fields in ranges:
+        if stage not in stages:
+            continue
+        start = bisect_left(ordinals, fields["from"])
+        end = bisect_left(ordinals, fields["through"], start)
+        for ordinal in ordinals[start:end]:
+            batch = batches[ordinal]
+            matched[stage].setdefault(batch, stamp - receipts[batch])
+    for batch, (stamp, _) in arrivals.items():
+        if batch in receipts:
+            matched["complete SSE row"][batch] = stamp - receipts[batch]
+    return {stage: timing(list(samples.values())) for stage, samples in sorted(matched.items())}
 
 
 def main():
@@ -196,7 +226,7 @@ def main():
                 fields = {key: int(value) for key, value in fields.items()}
                 stamp -= fields.pop("age-ns", 0)
                 if last != "false":
-                    arrivals[fields["batch"]] = stamp
+                    arrivals[fields["batch"]] = stamp, fields["ordinal"]
                 tail_ranges.append((category, stamp,
                                     {"from": fields["ordinal"], "through": fields["ordinal"] + 1, **fields}))
             elif category == "backfill.client-tail-stop":
@@ -252,7 +282,7 @@ def main():
                 fields = numeric_fields(message)
                 kind = "late" if category == "backfill.first-late-tail" else "missing"
                 tail_failures.setdefault(kind, {"kind": kind, **fields})
-    tail_lag = [max(0, stamp - acks[batch]) for batch, stamp in arrivals.items() if batch in acks]
+    tail_lag = [max(0, stamp - acks[batch]) for batch, (stamp, _) in arrivals.items() if batch in acks]
     first_missed = min(tail_failures.values(), key=lambda item: item["ordinal"], default=None)
     ordinal = first_overflow["first-missed"] if first_overflow else None
     if first_missed is not None:
@@ -263,11 +293,13 @@ def main():
     missing = tail_failures.get("missing")
     missing_timeline = []
     if missing and missing["ordinal"] != ordinal:
-        missing_timeline = tail_ordinal_timeline(missing["ordinal"], tail_ranges, acks, client_stop, server_stops)
+        missing_timeline = tail_ordinal_timeline(missing["ordinal"], tail_ranges, acks, client_stop,
+                                                 server_stops, missing.get("batch"))
     slow_writes = [{"time_ns": stamp, **fields} for category, stamp, fields in tail_ranges
                    if category == "tail.write" and fields["duration_us"] >= 25_000]
     slow_writes.sort(key=lambda item: item["duration_us"], reverse=True)
-    timeline = tail_ordinal_timeline(ordinal, tail_ranges, acks, client_stop, server_stops) if ordinal is not None else []
+    timeline = tail_ordinal_timeline(ordinal, tail_ranges, acks, client_stop, server_stops,
+                                     first_missed.get("batch") if first_missed else None) if ordinal is not None else []
     print(json.dumps({
         "responder_sha256": responder,
         "fixture_sha256": fixture,
@@ -282,6 +314,7 @@ def main():
         "checkpoints": checkpoints,
         "search_receipt_to_complete_match": {route: timing(samples) for route, samples in search_lag.items()},
         "last_tail_row_lag_by_batch": timing(tail_lag) if tail_lag else None,
+        "tail_receipt_stages": tail_receipt_stages(tail_ranges, acks, arrivals),
         "tail_ordinal": ordinal,
         "tail_first_late_or_missing": first_missed,
         "tail_first_overflow": first_overflow,

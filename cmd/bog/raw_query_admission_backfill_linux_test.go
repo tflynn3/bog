@@ -829,6 +829,19 @@ func (p *backfillTailProbe) score(acks []time.Time, writers int) backfillTailSco
 	return score
 }
 
+// The validated prefix preserves whole batches in append order. Within a
+// partially received batch, its last verified row identifies the next row.
+// At a batch boundary, concurrent writers can publish in any order.
+func (p *backfillTailProbe) firstMissing() (ordinal, batch, row int) {
+	received := len(p.appendOrder)
+	ordinal = p.seedRows + received
+	row = received % p.batchRows
+	if row == 0 {
+		return ordinal, -1, row
+	}
+	return ordinal, p.appendOrder[received-1] / p.batchRows, row
+}
+
 func (p *backfillTailProbe) report(t *testing.T, ctx context.Context, started time.Time, acks []time.Time, writers int, reason string, err error) {
 	t.Helper()
 	frame := p.lastFrame
@@ -866,15 +879,42 @@ func (p *backfillTailProbe) report(t *testing.T, ctx context.Context, started ti
 		t.Errorf("first-wave tail row %d arrived %s after acknowledgment", i, p.arrivals[i].Sub(acks[i/p.batchRows]))
 	}
 	if score.missing != 0 {
-		ordinal := p.seedRows + len(p.appendOrder)
-		t.Logf("first missing tail row: append ordinal %d", ordinal)
-		trace.Logf(ctx, "backfill.first-missing-tail", "ordinal=%d", ordinal)
+		ordinal, batch, row := p.firstMissing()
+		if batch >= 0 {
+			t.Logf("first missing tail row: append ordinal %d, batch %d row %d", ordinal, batch, row)
+			trace.Logf(ctx, "backfill.first-missing-tail", "ordinal=%d batch=%d row=%d", ordinal, batch, row)
+		} else {
+			t.Logf("first missing tail row: append ordinal %d", ordinal)
+			trace.Logf(ctx, "backfill.first-missing-tail", "ordinal=%d", ordinal)
+		}
 		t.Errorf("tail delivered %d of %d exact rows", len(p.appendOrder), len(p.rows))
 	}
 	t.Logf("tail delivered %d of %d rows within one second of acknowledgment; %d late, %d missing, %d received without a complete 204; maximum observed lag %s",
 		score.timely, len(p.rows), score.late, score.missing, score.withoutAck, score.worstLag)
 	if (score.late+score.missing)*100 > len(p.rows) {
 		t.Errorf("%d late and %d missing of %d tail rows exceed the one-second visibility allowance", score.late, score.missing, len(p.rows))
+	}
+}
+
+func TestBackfillTailFirstMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		prefix              []int
+		ordinal, batch, row int
+	}{
+		{name: "before first batch", ordinal: 10, batch: -1},
+		{name: "after a complete batch", prefix: []int{6, 7, 8}, ordinal: 13, batch: -1},
+		{name: "within a reordered batch", prefix: []int{6, 7, 8, 3, 4}, ordinal: 15, batch: 1, row: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := backfillTailProbe{
+				seedRows: 10, batchRows: 3, appendOrder: tc.prefix,
+				lastFrame: backfillTailFrame{batch: 4}, // May be an invalid, unverified frame.
+			}
+			if ordinal, batch, row := probe.firstMissing(); ordinal != tc.ordinal || batch != tc.batch || row != tc.row {
+				t.Fatalf("first missing = (%d, %d, %d), want (%d, %d, %d)", ordinal, batch, row, tc.ordinal, tc.batch, tc.row)
+			}
+		})
 	}
 }
 
@@ -962,6 +1002,66 @@ func TestBackfillTailKeepsMakingProgressAfterFastWrites(t *testing.T) {
 		}
 		t.Logf("received all %d exact frames after the socket slowed", totalRows)
 	})
+}
+
+func TestBackfillTailReusesDeadlineDuringFastWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		writeDelay      time.Duration
+		deadlineUpdates int
+	}{
+		{name: "fast chunks", deadlineUpdates: 2},
+		{name: "chunks outlast the renewal window", writeDelay: 10 * time.Millisecond, deadlineUpdates: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const frameBytes = 1024
+				record := []byte(`{"ts":"2026-01-02T00:00:00Z","line":"` +
+					strings.Repeat("x", frameBytes-len(`data: {"ts":"2026-01-02T00:00:00Z","line":""}`)-2) + `"}`)
+				source := &backfillTailWireSource{records: make([][]byte, 64)}
+				for i := range source.records {
+					source.records[i] = record
+				}
+				handler := httpapi.NewReplayLiveHandler(t.Context(), func() (httpapi.LiveSubscription, error) {
+					return source, nil
+				})
+				writer := &backfillTailDeadlineWriter{
+					ResponseRecorder: httptest.NewRecorder(), writeDelay: tc.writeDelay,
+				}
+				handler.ServeHTTP(writer, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/tail", nil))
+				if writer.updates != tc.deadlineUpdates || writer.chunks != 4 || !writer.deadline.IsZero() {
+					t.Fatalf("wrote %d chunks, armed %d deadlines, remaining %v", writer.chunks, writer.updates, writer.deadline)
+				}
+				if got := writer.Body.String(); got != "event: ready\n\n"+strings.Repeat("data: "+string(record)+"\n\n", 64) {
+					t.Fatalf("tail produced %d bytes without the expected frames", len(got))
+				}
+			})
+		})
+	}
+}
+
+type backfillTailDeadlineWriter struct {
+	*httptest.ResponseRecorder
+	writeDelay      time.Duration
+	deadline        time.Time
+	updates, chunks int
+}
+
+func (w *backfillTailDeadlineWriter) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	if !deadline.IsZero() {
+		w.updates++
+	}
+	return nil
+}
+
+func (w *backfillTailDeadlineWriter) Write(data []byte) (int, error) {
+	w.chunks++
+	time.Sleep(w.writeDelay)
+	if w.deadline.IsZero() || !time.Now().Before(w.deadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return w.ResponseRecorder.Write(data)
 }
 
 type backfillSlowReader struct{ reader io.Reader }

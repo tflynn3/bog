@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,6 +20,78 @@ import (
 
 	"bog/internal/store"
 )
+
+func TestStandaloneTailResumesAfterSocketPause(t *testing.T) {
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	client, _ := startMetricsServer(t, buildVolumeTestBinary(t), privateDataDir(t), "-ocsf=true")
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	dialer := new(net.Dialer)
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+			return nil, errors.Join(err, conn.Close())
+		}
+		return conn, nil
+	}}
+	defer transport.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.base+"/tail", nil)
+	requireCheckpointOK(t, err)
+	resp, err := (&http.Client{Transport: transport}).Do(req)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, resp.Body.Close()) }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tail status: %s", resp.Status)
+	}
+	reader := bufio.NewReaderSize(resp.Body, 64<<10)
+	for _, want := range []string{"event: ready\n", "\n"} {
+		line, err := reader.ReadString('\n')
+		requireCheckpointOK(t, err)
+		if line != want {
+			t.Fatalf("tail ready frame: got %q, want %q", line, want)
+		}
+	}
+
+	// Stop reading with a small TCP window while enough data is committed
+	// to fill both the socket and the decoded queue. Resume before the
+	// stalled subscriber should be evicted, then verify the entire stream.
+	const batchRows, batches = 1000, 6
+	rows := make([]store.Row, batchRows*batches)
+	padding := strings.Repeat("mixed \"append\" \\ 雪", 143)
+	for i := range rows {
+		rows[i] = store.Row{TS: packedJourneyStart.Add(-time.Duration(i) * time.Millisecond),
+			Line: fmt.Sprintf("%s row=%d", padding, i)}
+	}
+	upload := func(batch []store.Row) {
+		t.Helper()
+		_, body := client.expectResponseContext(t, ctx, http.MethodPost, "/ingest",
+			string(encodePackedJourneyBatch(batch)), http.StatusNoContent)
+		if len(body) != 0 {
+			t.Fatalf("ingest returned a nonempty 204: %q", body)
+		}
+	}
+	upload(rows[:batchRows])
+	resume := time.Now().Add(1350 * time.Millisecond)
+	for b := 1; b < batches; b++ {
+		upload(rows[b*batchRows : (b+1)*batchRows])
+	}
+	time.Sleep(time.Until(resume))
+	witness := store.Row{TS: packedJourneyStart, Line: "tail after socket pause"}
+	upload([]store.Row{witness})
+	ack := time.Now()
+	for i, want := range append(rows, witness) {
+		got, err := readLiveReplayRow(reader)
+		if err != nil || got != want {
+			t.Fatalf("tail first missing or different row at ordinal %d (received %d line bytes): %v", i, len(got.Line), err)
+		}
+	}
+	if lag := time.Since(ack); lag > time.Second {
+		t.Fatalf("new tail row arrived %s after the complete 204", lag)
+	}
+}
 
 func TestLiveTailCommand(t *testing.T) {
 	buildCtx, stopBuild := context.WithTimeout(t.Context(), 2*time.Minute)

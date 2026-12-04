@@ -195,6 +195,9 @@ func (s *retainedLive) stageReplayWAL(ctx context.Context, compact bool) (err er
 	if full || from == end || bytes >= liveReplayWindowBytes {
 		return nil
 	}
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "tail.replay-wal-window", "from=%d through=%d", from, end)
+	}
 	wait := trace.StartRegion(ctx, "tail.replay-wal-pin-wait")
 	tail, err := s.queue.CaptureReplayWAL(ctx, from)
 	wait.End()
@@ -211,6 +214,10 @@ func (s *retainedLive) stageReplayWAL(ctx context.Context, compact bool) (err er
 }
 
 func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
+	through := s.next + min(s.through-s.next, liveReplayWindowRows)
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "tail.replay-checkpoint-window", "from=%d through=%d", s.next, through)
+	}
 	reader, err := s.pinReplay(ctx)
 	if err != nil {
 		return err
@@ -228,7 +235,7 @@ func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
 		pin.End()
 		s.owner.signalMaintenance()
 	}()
-	end, err := reader.LiveOrdinalEnd(s.next, s.next+min(s.through-s.next, liveReplayWindowRows))
+	end, err := reader.LiveOrdinalEnd(s.next, through)
 	if err != nil {
 		return err
 	}

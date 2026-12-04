@@ -61,6 +61,15 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		epoch = first[0].TS.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
 	}
 	bulkBackfill := fullBackfill || mixedFixture != ""
+	var readerPause time.Duration
+	if value := os.Getenv("BOG_BACKFILL_TAIL_PAUSE"); value != "" {
+		var err error
+		readerPause, err = time.ParseDuration(value)
+		requireCheckpointOK(t, err)
+		if readerPause <= 0 {
+			t.Fatal("BOG_BACKFILL_TAIL_PAUSE must be positive")
+		}
+	}
 	var mixed []string
 	if dir := os.Getenv("BOG_BACKFILL_LOGHUB"); dir != "" {
 		if mixedFixture != "" {
@@ -186,7 +195,9 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		for _, payload := range payloads {
 			digest.Write(payload)
 		}
-		t.Logf("fixture SHA-256 %x, writers %d, durable, fresh store", digest.Sum(nil), writers)
+		sum := fmt.Sprintf("%x", digest.Sum(nil))
+		t.Logf("fixture SHA-256 %s, writers %d, durable, fresh store", sum, writers)
+		trace.Log(t.Context(), "backfill.fixture", sum)
 	}
 
 	// Keep the tail socket separate from the two-second request timeout.
@@ -200,6 +211,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	res, err := tailClient.Do(req)
 	requireCheckpointOK(t, err)
 	scan := bufio.NewScanner(res.Body)
+	scan.Buffer(make([]byte, 32<<10), 6*store.MaxBatch+256)
 	if res.StatusCode != http.StatusOK || !scan.Scan() || scan.Text() != "event: ready" || !scan.Scan() || len(scan.Bytes()) != 0 || !readyTimeout.Stop() {
 		t.Fatalf("tail did not become ready: %s %q, scan: %v; close: %v", res.Status, scan.Text(), scan.Err(), res.Body.Close())
 	}
@@ -211,8 +223,33 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	go func() {
 		defer close(tailDone)
 		tailErr = func() (err error) {
-			defer func() { err = errors.Join(err, res.Body.Close()) }()
 			received, previous := 0, -1
+			var lastFrame time.Time
+			reason := "error"
+			defer func() {
+				if trace.IsEnabled() {
+					if reason == "error" {
+						switch {
+						case tailCtx.Err() != nil:
+							reason = "canceled"
+						case errors.Is(scan.Err(), io.ErrUnexpectedEOF), errors.Is(err, io.ErrUnexpectedEOF):
+							reason = "eof"
+						}
+					}
+					age := time.Duration(0)
+					if !lastFrame.IsZero() {
+						age = time.Since(lastFrame)
+					}
+					batch, row := -1, -1
+					if previous >= 0 {
+						batch, row = previous/batchRows, previous%batchRows
+					}
+					trace.Logf(ctx, "backfill.client-tail-stop",
+						"reason=%s received=%d ordinal=%d batch=%d row=%d frame-age-ns=%d error=%v",
+						reason, received, seedRows+received-1, batch, row, age.Nanoseconds(), err)
+				}
+			}()
+			defer func() { err = errors.Join(err, res.Body.Close()) }()
 			for scan.Scan() {
 				data, ok := bytes.CutPrefix(scan.Bytes(), []byte("data: "))
 				if !ok {
@@ -222,10 +259,19 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 				if err := json.Unmarshal(data, &row); err != nil {
 					return err
 				}
-				if !scan.Scan() || len(scan.Bytes()) != 0 {
-					return fmt.Errorf("incomplete SSE frame at ordinal %d: %v", seedRows+received, scan.Err())
+				if !scan.Scan() {
+					readErr := scan.Err()
+					if readErr == nil {
+						readErr = io.ErrUnexpectedEOF
+					}
+					return fmt.Errorf("incomplete SSE frame at ordinal %d: %w", seedRows+received, readErr)
 				}
+				if len(scan.Bytes()) != 0 {
+					return fmt.Errorf("missing SSE separator at ordinal %d", seedRows+received)
+				}
+				frameAt := time.Now()
 				if received == len(rows) && row == witness {
+					reason = "witness"
 					return nil
 				}
 				base := epoch
@@ -241,15 +287,34 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 					return fmt.Errorf("tail interleaved append batches at ordinal %d: row %d followed %d", seedRows+received, i, previous)
 				}
 				previous = i
-				arrivals[i] = time.Now()
+				lastFrame = frameAt
+				arrivals[i] = lastFrame
 				appendOrder = append(appendOrder, i)
 				if trace.IsEnabled() && (i%batchRows == 0 || i%batchRows == batchRows-1) {
-					trace.Logf(ctx, "backfill.client-tail", "batch=%d row=%d ordinal=%d", i/batchRows, i%batchRows, seedRows+received)
+					trace.Logf(ctx, "backfill.client-tail", "batch=%d row=%d ordinal=%d last=%t age-ns=%d",
+						i/batchRows, i%batchRows, seedRows+received, i%batchRows == batchRows-1, time.Since(frameAt).Nanoseconds())
 				}
 				received++
+				if received == 1 && readerPause != 0 {
+					trace.Logf(ctx, "backfill.client-tail-pause", "duration-ns=%d", readerPause.Nanoseconds())
+					timer := time.NewTimer(readerPause)
+					select {
+					case <-tailCtx.Done():
+						timer.Stop()
+						reason = "canceled"
+						return tailCtx.Err()
+					case <-timer.C:
+					}
+				}
 				if received == len(rows) {
 					close(tailComplete)
 				}
+			}
+			switch {
+			case tailCtx.Err() != nil:
+				reason = "canceled"
+			case scan.Err() == nil || errors.Is(scan.Err(), io.ErrUnexpectedEOF):
+				reason = "eof"
 			}
 			if bulkBackfill && received == len(rows) && tailCtx.Err() != nil {
 				return nil
@@ -397,7 +462,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 				}
 				acks[b] = time.Now()
 				if trace.IsEnabled() {
-					trace.Logf(ctx, "backfill.client-ack", "batch=%d", b)
+					trace.Logf(ctx, "backfill.client-ack", "batch=%d age-ns=%d", b, time.Since(acks[b]).Nanoseconds())
 				}
 				if j%sampleEvery == 0 {
 					probes <- b
@@ -415,6 +480,14 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		})
 	}
 	ready.Wait()
+	if bulkBackfill {
+		pid := os.Getpid()
+		if child != nil {
+			pid = child.cmd.Process.Pid
+		}
+		logBackfillCPU(t, ctx, pid, "before")
+		defer logBackfillCPU(t, ctx, pid, "after")
+	}
 	started := time.Now()
 	close(begin)
 	intake.Wait()
@@ -434,10 +507,10 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	}
 	t.Logf("%d/%d batches acknowledged, committed ordinal %d, in %s (%.0f rows/s)",
 		accepted, len(payloads), seedRows+accepted*batchRows, last.Sub(started), float64(accepted*batchRows)/last.Sub(started).Seconds())
-	if t.Failed() {
+	if accepted != len(payloads) {
 		return
 	}
-	if fullBackfill && last.Sub(started) > 12*time.Second {
+	if bulkBackfill && last.Sub(started) > 12*time.Second {
 		t.Fatalf("full intake took %s", last.Sub(started))
 	}
 	timer := time.NewTimer(time.Until(last.Add(3 * time.Second)))
@@ -551,12 +624,23 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		if !bulkBackfill {
 			want++ // The ordinary replay check also appends a final witness.
 		}
-		waitPackedCondition(t, checkpointCtx, func() bool {
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for status.Rows != want {
 			body, err := request(checkpointCtx, http.MethodGet, "/checkpointz", nil, http.StatusOK)
-			requireCheckpointOK(t, err)
+			if err != nil {
+				t.Fatalf("waiting for checkpoint at %d rows, last had %d: %v", want, status.Rows, err)
+			}
 			requireCheckpointOK(t, json.Unmarshal(body, &status))
-			return status.Rows == want
-		})
+			if status.Rows == want {
+				break
+			}
+			select {
+			case <-checkpointCtx.Done():
+				t.Fatalf("waiting for checkpoint at %d rows, last had %d: %v", want, status.Rows, checkpointCtx.Err())
+			case <-tick.C:
+			}
+		}
 		t.Logf("checkpoint covered %d rows by %s after the final intake acknowledgment (%d segment bytes)",
 			status.Rows, time.Since(last), status.StoredBytes)
 		if child != nil {

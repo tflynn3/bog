@@ -17,7 +17,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime/trace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,7 +54,9 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	for _, batch := range batches {
 		digest.Write(batch)
 	}
-	t.Logf("fixture SHA-256 %x, writers %d", digest.Sum(nil), writers)
+	sum := fmt.Sprintf("%x", digest.Sum(nil))
+	t.Logf("fixture SHA-256 %s, writers %d", sum, writers)
+	trace.Log(t.Context(), "backfill.fixture", sum)
 	if external := os.Getenv("BOG_BACKFILL_VL_URL"); external != "" {
 		u, err := url.Parse(external)
 		requireCheckpointOK(t, err)
@@ -75,6 +79,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		base, process = service.base, child
 	}
 	var group, ready sync.WaitGroup
+	receipts := make([]time.Time, len(batches))
 	ready.Add(writers)
 	barrier := make(chan struct{})
 	for writer := range writers {
@@ -98,6 +103,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 					t.Errorf("batch %d: %s %q (%v)", i, response.Status, body, err)
 					return
 				}
+				receipts[i] = time.Now()
 			}
 		})
 	}
@@ -105,13 +111,29 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	start := time.Now()
 	close(barrier)
 	group.Wait()
-	elapsed := time.Since(start)
 	if t.Failed() {
 		return
 	}
+	last := slices.MaxFunc(receipts, time.Time.Compare)
+	elapsed := last.Sub(start)
 	t.Logf("%d rows in %s (%.0f rows/s)", rows, elapsed, float64(rows)/elapsed.Seconds())
 	if receipt == http.StatusOK {
-		waitBackfillVictoriaRows(t, client, base, rows, 12*time.Second)
+		if elapsed > 12*time.Second {
+			t.Fatalf("VictoriaLogs intake took %s", elapsed)
+		}
+		deadline := last.Add(12 * time.Second)
+		waitBackfillVictoriaRows(t, client, base, rows, time.Until(deadline))
+		t.Logf("VictoriaLogs counted %d rows by %s after the final receipt", rows, time.Since(last))
+		if dir := os.Getenv("BOG_BACKFILL_VL_DATA_DIR"); dir != "" {
+			timer := time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				logBackfillDisk(t, t.Context(), dir)
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			}
+		}
 		return
 	}
 	deadline := time.Now().Add(12 * time.Second)
@@ -167,8 +189,11 @@ func waitBackfillVictoriaRows(t *testing.T, client *http.Client, base string, wa
 			var row struct {
 				Rows json.Number `json:"rows"`
 			}
-			err = json.NewDecoder(res.Body).Decode(&row)
-			err = errors.Join(err, res.Body.Close())
+			body, readErr := io.ReadAll(res.Body)
+			err = errors.Join(readErr, res.Body.Close())
+			if err == nil && res.StatusCode == http.StatusOK {
+				err = json.Unmarshal(body, &row)
+			}
 			if res.StatusCode == http.StatusOK && err == nil && string(row.Rows) == strconv.Itoa(want) {
 				return
 			}
@@ -233,15 +258,80 @@ func traceBackfillListener(t *testing.T) string {
 	})
 	probe, err := s.root.Open(".")
 	requireCheckpointOK(t, err)
-	h, api := newStorageHandler(t.Context(), cfg, storage, probe, false)
+	serveCtx, stop := context.WithCancel(t.Context())
+	patterns := startPatterns(serveCtx, storage.source, nil)
+	h, api := newStorageHandlerForSource(serveCtx, cfg, storage, patterns, probe, false, nil)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		requireCheckpointOK(t, errors.Join(api.Close(ctx), probe.Close()))
+		requireCheckpointOK(t, errors.Join(patterns.learner.Wait(ctx), api.Close(ctx), probe.Close()))
 	})
 	s.startMaintenance(false)
 	t.Cleanup(s.stopMaintenance)
-	server := httptest.NewServer(h)
-	t.Cleanup(server.Close)
+	server := httptest.NewUnstartedServer(h)
+	server.Config = newHTTPServer(h)
+	server.Start()
+	t.Cleanup(func() {
+		stop()
+		server.Close()
+	})
 	return server.URL
+}
+
+// Record the responder's cgroup and any throttling ancestors. Read before
+// and after the workload so the reported counters have a known interval.
+func logBackfillCPU(t *testing.T, ctx context.Context, pid int, phase string) {
+	t.Helper()
+	report := func(message string) {
+		t.Logf("CPU throttling %s %s", phase, message)
+		trace.Logf(ctx, "backfill.cpu", "phase=%s %s", phase, message)
+	}
+	membership, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		report(fmt.Sprintf("unavailable: %v", err))
+		return
+	}
+	root, group := "/sys/fs/cgroup", ""
+	for line := range strings.SplitSeq(string(membership), "\n") {
+		_, controllers, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		controller, path, ok := strings.Cut(controllers, ":")
+		if !ok || !filepath.IsAbs(path) {
+			continue
+		}
+		if controller == "" {
+			group = filepath.Join(root, path)
+		} else if slices.Contains(strings.Split(controller, ","), "cpu") {
+			root = filepath.Join(root, "cpu")
+			group = filepath.Join(root, path)
+			break
+		}
+	}
+	found := false
+	for dir := group; dir != "" && (dir == root || strings.HasPrefix(dir, root+"/")); dir = filepath.Dir(dir) {
+		data, err := os.ReadFile(filepath.Join(dir, "cpu.stat"))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				report(fmt.Sprintf("unavailable: %v", err))
+			}
+			continue
+		}
+		fields := strings.Fields(string(data))
+		var counters []string
+		for i := 0; i+1 < len(fields); i += 2 {
+			switch fields[i] {
+			case "nr_periods", "nr_throttled", "throttled_usec", "throttled_time":
+				counters = append(counters, fields[i]+"="+fields[i+1])
+			}
+		}
+		if len(counters) != 0 {
+			found = true
+			report(fmt.Sprintf("cgroup=%s %s", dir, strings.Join(counters, " ")))
+		}
+	}
+	if !found {
+		report("unavailable: no cgroup CPU throttling counters")
+	}
 }

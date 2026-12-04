@@ -474,7 +474,7 @@ func TestLiveHandlerStalledWrite(t *testing.T) {
 }
 
 func TestLiveHandlerContinuesWhileSocketMakesProgress(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	source := &testLiveSource{make(chan store.Row, 1), make(chan struct{})}
 	server := httptest.NewUnstartedServer(NewLiveHandler(ctx, func() (LiveSubscription, error) { return source, nil }))
@@ -538,7 +538,7 @@ func TestLiveHandlerContinuesWhileSocketMakesProgress(t *testing.T) {
 	source.rows <- row
 	wire := make([]byte, len(`data: {"ts":"2026-01-02T00:00:00Z","line":""}`)+len(row.Line)+2)
 	for chunk := range slices.Chunk(wire, 32<<10) {
-		time.Sleep(110 * time.Millisecond)
+		time.Sleep(160 * time.Millisecond)
 		if _, err := io.ReadFull(reader, chunk); err != nil {
 			t.Fatalf("stream ended while the reader was making progress: %v", err)
 		}

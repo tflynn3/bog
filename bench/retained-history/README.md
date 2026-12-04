@@ -245,6 +245,9 @@ reports the acknowledged ordinal and selected checkpoint separately.
 `TestStandaloneBackfillProfile` can also use a fresh local VictoriaLogs
 listener with `BOG_BACKFILL_VL_URL=http://127.0.0.1:PORT`. The same HTTP
 driver measures all insert receipts and verifies the final row count.
+Set `BOG_BACKFILL_WRITERS=32` for the mixed visibility comparison and
+`BOG_BACKFILL_VL_DATA_DIR` to the comparator data directory to report its
+allocated bytes 12 seconds after the last complete receipt.
 
 To attribute group formation, write barriers, checkpoint work, pinned reads,
 and SSE delivery, collect an in-process trace.
@@ -260,9 +263,17 @@ Trace-region sums can include concurrent work. The final-row SSE lag by batch
 is measured from the client receipt of the ingest response through the
 client receipt of the last SSE row, with arrivals before the receipt
 counted at zero.
-For the in-process visibility probe, the trace summary joins ingest
-refusals and terminal WAL stages to client peers and batch numbers.
-Its ordinal timeline follows the first late or missing row, or the first
-queue overflow when all rows arrive on time. It includes the complete 204,
-queue or verified replay, encoding, socket flush, and client receipt
-where observed. Keep the binary and fixture hashes with each result.
+The in-process visibility probe uses the standalone HTTP composition and
+pattern learner. Give it `BOG_BACKFILL_FIXTURE` in place of
+`BOG_BACKFILL_J1` to trace the mixed corpus. The summary joins the
+first late or missing ordinal to its complete 204 and durable WAL
+publication, then shows the queued range or replay gap, storage pin
+waits, encoding, socket flush progress, and the last complete client
+frame. It follows the first queue overflow when all rows arrive on time.
+The summary also shows the server's stop stage, the client's EOF or
+cancellation, checkpoint selection, executable and payload SHA-256
+digests, and available cgroup CPU throttling counters.
+
+Set `BOG_BACKFILL_TAIL_PAUSE=1350ms` to reproduce a transient socket
+stall after the first complete SSE row. Use the regular unpaused probe
+to measure the one-second visibility target.

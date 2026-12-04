@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Summarize phases in go tool trace -d=parsed output from the backfill probe."""
 
+import ast
 from collections import defaultdict
 import json
 import re
 import sys
 
-REGION = re.compile(r'G=(\d+) Region(Begin|End) Time=(\d+) Task=\d+ Type="([^"]+)"')
-LOG = re.compile(r'Time=(\d+) Task=(\d+) Category="([^"]+)" Message="([^"]*)"')
+REGION = re.compile(r'G=(\d+) Region(Begin|End) Time=(\d+) Task=(\d+) Type="([^"]+)"')
+LOG = re.compile(r'Time=(\d+) Task=(\d+) Category="([^"]+)" Message=("(?:\\.|[^"\\])*")')
 PREFIXES = ("ingest.", "wal.", "checkpoint.", "query.", "events ", "tail.", "search.")
 
 
@@ -22,21 +23,49 @@ def timing(samples):
 
 
 def numeric_fields(message):
-    return {key: int(value) for key, value in (item.split("=") for item in message.split())}
+    return {key: int(value) for key, value in fields_of(message).items()}
 
 
-def tail_ordinal_timeline(ordinal, ranges, receipts):
+def fields_of(message):
+    return dict(item.split("=", 1) for item in message.split())
+
+
+def stop_fields(message):
+    fields, sep, error = message.partition(" error=")
+    return {
+        **{key: int(value) if value.lstrip("-").isdigit() else value
+           for key, value in fields_of(fields).items()},
+        **({"error": error} if sep else {}),
+    }
+
+
+def tail_ordinal_timeline(ordinal, ranges, receipts, client_stop, server_stops):
+    gaps = {fields["from"] for category, _, fields in ranges if category == "tail.replay-gap"
+            and fields["from"] <= ordinal < fields["through"]}
     timeline = []
     for category, stamp, fields in ranges:
         if category == "wal.live-overflow":
             start, end = fields["first-missed"], fields["committed"]
         else:
             start, end = fields["from"], fields["through"]
-        if start <= ordinal < end:
+        if start <= ordinal < end or category == "wal.live-overflow" and start in gaps:
             timeline.append({"stage": category, "time_ns": stamp, **fields})
     batch = next((item["batch"] for item in timeline
                   if item["stage"] == "wal.live-published" and "batch" in item), None)
     ack = receipts.get(batch)
+    for stop in server_stops:
+        timeline.append({"stage": "tail.delivery-stop", **stop})
+    if client_stop:
+        if client_stop["received"]:
+            last = {
+                "stage": "last complete client SSE frame",
+                **{key: client_stop[key] for key in ("ordinal", "batch", "row")},
+                "time_ns": client_stop["time_ns"] - client_stop["frame-age-ns"],
+            }
+            if (last_ack := receipts.get(last["batch"])) is not None:
+                last["lag_us"] = max(0, last["time_ns"] - last_ack) / 1000
+            timeline.append(last)
+        timeline.append({"stage": "backfill.client-tail-stop", **client_stop})
     if ack is not None:
         timeline.append({"stage": "complete 204", "batch": batch, "time_ns": ack})
         for item in timeline:
@@ -49,26 +78,47 @@ def main():
     groups, refusals, capacity_waits = defaultdict(int), defaultdict(int), defaultdict(int)
     acks, arrivals = {}, {}
     clients, requests = {}, {}
-    problems = []
-    responder = None
-    tail_start = 0
-    tail_ranges, first_overflow, first_missed = [], None, None
+    problems, checkpoints = [], []
+    responder, fixture, client_stop, client_pause = None, None, None, None
+    tail_starts, active_windows, encode, deliveries, flushed = {}, {}, {}, {}, {}
+    server_stops, cpu = [], []
+    tail_ranges, first_overflow, tail_failures = [], None, {}
     for line in sys.stdin:
         if match := REGION.search(line):
-            goroutine, state, stamp, name = match.groups()
+            goroutine, state, stamp, task, name = match.groups()
             if not name.startswith(PREFIXES):
                 continue
-            key = (goroutine, name)
+            stamp = int(stamp)
+            key = (goroutine, task, name)
             if state == "Begin":
-                starts[key].append(int(stamp))
+                starts[key].append(stamp)
             elif starts[key]:
-                phases[name].append(int(stamp) - starts[key].pop())
+                begin = starts[key].pop()
+                phases[name].append(stamp - begin)
+                span = {"begin_ns": begin, "duration_us": (stamp - begin) / 1000}
+                if name == "tail.encode":
+                    encode[task] = span
+                elif name in ("tail.write", "tail.flush") and task in deliveries:
+                    delivery = deliveries[task]
+                    tail_ranges.append((name, stamp, {**delivery, **span}))
+                elif name.startswith("tail.replay-"):
+                    source = "wal" if name.startswith("tail.replay-wal-") else "checkpoint"
+                    if window := active_windows.get((task, source)):
+                        tail_ranges.append((name, stamp, {**window, **span}))
         elif match := LOG.search(line):
-            stamp, task, category, message = match.groups()
+            stamp, task, category, quoted = match.groups()
+            stamp = int(stamp)
+            message = ast.literal_eval(quoted) if "\\" in quoted else quoted[1:-1]
             if category == "wal.group":
                 groups[int(message)] += 1
             elif category == "backfill.responder":
                 responder = message
+            elif category == "backfill.fixture":
+                fixture = message
+            elif category == "backfill.cpu":
+                cpu.append(message)
+            elif category in ("checkpoint.cutoff", "checkpoint.selected", "checkpoint.discarded"):
+                checkpoints.append({"stage": category, "time_ns": stamp, **stop_fields(message)})
             elif category == "ingest.refused":
                 refusals[message] += 1
                 problems.append({"stage": message, "responder_sha256": responder, **requests.get(task, {})})
@@ -79,10 +129,10 @@ def main():
                     capacity_waits[message] += 1
                 problems.append({"phase": category, "stage": message, "responder_sha256": responder, **requests.get(task, {})})
             elif category == "backfill.client-ingest":
-                fields = dict(item.split("=", 1) for item in message.split())
+                fields = fields_of(message)
                 clients[fields["peer"]] = {"batch": int(fields["batch"]), "bytes": int(fields["bytes"])}
             elif category == "ingest.request":
-                fields = dict(item.split("=", 1) for item in message.split())
+                fields = fields_of(message)
                 peer = fields.get("peer")
                 requests[task] = {
                     "peer": peer,
@@ -90,49 +140,101 @@ def main():
                     **clients.get(peer, {}),
                 }
             elif category == "backfill.client-ack":
-                acks[numeric_fields(message)["batch"]] = int(stamp)
-            elif category == "backfill.client-tail":
                 fields = numeric_fields(message)
-                arrivals[fields["batch"]] = int(stamp)
-                tail_ranges.append((category, int(stamp),
+                acks[fields["batch"]] = stamp - fields.get("age-ns", 0)
+            elif category == "backfill.client-tail":
+                fields = fields_of(message)
+                last = fields.pop("last", None)
+                fields = {key: int(value) for key, value in fields.items()}
+                stamp -= fields.pop("age-ns", 0)
+                if last != "false":
+                    arrivals[fields["batch"]] = stamp
+                tail_ranges.append((category, stamp,
                                     {"from": fields["ordinal"], "through": fields["ordinal"] + 1, **fields}))
-            elif category in ("tail.start", "tail.encoded", "tail.delivery", "wal.live-overflow", "wal.live-published",
+            elif category == "backfill.client-tail-stop":
+                client_stop = {"time_ns": stamp, **stop_fields(message)}
+            elif category == "backfill.client-tail-pause":
+                client_pause = {"time_ns": stamp, **numeric_fields(message)}
+            elif category == "tail.delivery-stop":
+                fields = stop_fields(message)
+                fields["stop_stage"] = fields.pop("stage")
+                if task in tail_starts:
+                    fields["first_unflushed_ordinal"] = tail_starts[task] + fields["flushed-rows"]
+                server_stops.append({"time_ns": stamp, **fields})
+                deliveries.pop(task, None)
+            elif category == "tail.flush-progress" and task in deliveries:
+                fields = numeric_fields(message)
+                start = deliveries[task]["from"]
+                tail_ranges.append((category, stamp, {
+                    "from": start + flushed[task], "through": start + fields["rows"], **fields,
+                }))
+                flushed[task] = fields["rows"]
+            elif category in ("tail.replay-wal-window", "tail.replay-checkpoint-window"):
+                source = "wal" if category == "tail.replay-wal-window" else "checkpoint"
+                active_windows[task, source] = numeric_fields(message)
+            elif category in ("tail.start", "tail.encoded", "tail.delivery-start", "tail.delivery", "wal.live-overflow", "wal.live-published",
                               "tail.queued-range", "tail.replay-gap", "tail.replayed-range",
                               "tail.replay-wal-cache", "tail.replay-wal-bytes", "tail.replay-checkpoint-bytes"):
                 fields = numeric_fields(message)
                 if category == "tail.start":
-                    tail_start = fields["ordinal"]
+                    tail_starts[task] = fields["ordinal"]
                     continue
+                if category == "tail.delivery-start":
+                    start = tail_starts.get(task, 0) + fields["flushed-rows"]
+                    deliveries[task] = {"from": start, "through": start + fields["rows"]}
+                    flushed[task] = 0
+                    fields.update(deliveries[task])
                 if category in ("tail.encoded", "tail.delivery"):
                     count_key = "encoded-rows" if category == "tail.encoded" else "flushed-rows"
-                    end = tail_start + fields[count_key]
+                    end = tail_starts.get(task, 0) + fields[count_key]
                     fields.update({"from": end - fields["rows"], "through": end})
+                    if category == "tail.encoded":
+                        fields.update(encode.get(task, {}))
+                    else:
+                        deliveries.pop(task, None)
                 if category == "tail.replay-wal-bytes":
+                    fields["requested-through"] = fields["through"]
                     fields["through"] = fields["from"] + fields["emitted"]
                 if category == "wal.live-overflow" and first_overflow is None:
-                    first_overflow = fields["first-missed"]
+                    first_overflow = {"time_ns": stamp, **fields}
                 if category == "wal.live-published":
                     fields.update(requests.get(task, {}))
-                tail_ranges.append((category, int(stamp), fields))
-            elif category in ("backfill.first-late-tail", "backfill.first-missing-tail") and first_missed is None:
-                first_missed = numeric_fields(message)
+                tail_ranges.append((category, stamp, fields))
+            elif category in ("backfill.first-late-tail", "backfill.first-missing-tail"):
+                fields = numeric_fields(message)
+                kind = "late" if category == "backfill.first-late-tail" else "missing"
+                tail_failures.setdefault(kind, {"kind": kind, **fields})
     tail_lag = [max(0, stamp - acks[batch]) for batch, stamp in arrivals.items() if batch in acks]
-    ordinal = first_overflow
+    first_missed = min(tail_failures.values(), key=lambda item: item["ordinal"], default=None)
+    ordinal = first_overflow["first-missed"] if first_overflow else None
     if first_missed is not None:
         ordinal = first_missed["ordinal"]
-        if "lag_ns" in first_missed:
-            received = acks[first_missed["batch"]] + first_missed["lag_ns"]
+        if "lag_ns" in first_missed and (ack := acks.get(first_missed["batch"])) is not None:
+            received = ack + first_missed["lag_ns"]
             tail_ranges.append(("complete SSE row", received, {"from": ordinal, "through": ordinal + 1}))
+    missing = tail_failures.get("missing")
+    missing_timeline = []
+    if missing and missing["ordinal"] != ordinal:
+        missing_timeline = tail_ordinal_timeline(missing["ordinal"], tail_ranges, acks, client_stop, server_stops)
     print(json.dumps({
         "responder_sha256": responder,
+        "fixture_sha256": fixture,
+        "cpu_throttling": cpu,
         "regions": {name: timing(samples) for name, samples in sorted(phases.items())},
         "group_frames": groups,
         "refusals": refusals,
         "capacity_waits": capacity_waits,
         "ingest_problems": problems,
+        "checkpoints": checkpoints,
         "last_tail_row_lag_by_batch": timing(tail_lag) if tail_lag else None,
         "tail_ordinal": ordinal,
-        "tail_timeline": tail_ordinal_timeline(ordinal, tail_ranges, acks) if ordinal is not None else [],
+        "tail_first_late_or_missing": first_missed,
+        "tail_first_overflow": first_overflow,
+        "tail_client_stop": client_stop,
+        "tail_client_pause": client_pause,
+        "tail_server_stops": server_stops,
+        "tail_timeline": tail_ordinal_timeline(ordinal, tail_ranges, acks, client_stop, server_stops) if ordinal is not None else [],
+        "tail_missing_timeline": missing_timeline,
     }, indent=2))
 
 

@@ -85,4 +85,5 @@ Bog uses a service-owned local filesystem and a durable WAL. Checkpoints preserv
 | Events | [OCSF events](docs/guides/ocsf-events.md) · [Local mappings](docs/guides/ocsf-mappings.md) · [Incident timeline](docs/guides/incident-timeline.md) |
 | Storage | [Storage operations](docs/guides/storage-operations.md) · [Local volumes](docs/guides/local-volumes.md) · [Backup and restore](docs/guides/backup-restore.md) · [Packed checkpoints](docs/guides/packed-checkpoints.md) |
 | Deploy and upgrade | [Shared mode](docs/guides/shared-mode.md) · [Upgrade to v6](docs/guides/upgrade-v6.md) · [Upgrade to v2](docs/guides/upgrade-v2.md) |
+| Benchmarks and release | [Linux benchmark and release stewardship](docs/guides/benchmark-release.md) · [Release verifier](verify/release/README.md) |
 | Architecture | [System](docs/architecture/SYSTEM.md) · [Architecture decisions](docs/adr/0001-single-writer-retained-history.md) |

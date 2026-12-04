@@ -6,11 +6,135 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"bog/internal/store"
 )
+
+type pausedRefillFile struct {
+	file
+	beforeWrite func()
+}
+
+func (f pausedRefillFile) Write(data []byte) (int, error) {
+	f.beforeWrite()
+	return f.file.Write(data)
+}
+
+func TestMediumRefillDispatchesWhilePrefixWrites(t *testing.T) {
+	t.Run("commit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { testMediumRefillDispatchesWhilePrefixWrites(t, false) })
+	})
+	t.Run("rollback", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { testMediumRefillDispatchesWhilePrefixWrites(t, true) })
+	})
+}
+
+func testMediumRefillDispatchesWhilePrefixWrites(t *testing.T, failWrite bool) {
+	dir := t.TempDir()
+	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	group := makeBulkGroup(t, l, 8)
+	for _, req := range group {
+		defer req.release()
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	f := l.f
+	var underlying file = f
+	if failWrite {
+		underlying = &groupFile{File: f.(*os.File), failWrite: 3}
+	}
+	l.f = pausedRefillFile{underlying, sync.OnceFunc(func() {
+		close(started)
+		<-release
+	})}
+	defer func() { l.f = f }()
+	var writer sync.WaitGroup
+	defer writer.Wait()
+	defer resume()
+
+	l.queue, l.appendPeak, l.preparing = group[:4:4], len(group), 4
+	dispatched := make(chan struct{})
+	done := make(chan error, 1)
+	writer.Go(func() {
+		var timer *time.Timer
+		var write groupWrite
+		l.mu.Lock()
+		digest := l.coalesce(&timer, &write)
+		ready := l.queue
+		l.mu.Unlock()
+		if write.fenced {
+			defer write.fence.End()
+			defer l.ioMu.Unlock()
+		}
+		close(dispatched)
+		if write.refill == nil || len(ready) != len(group) {
+			if write.refill != nil {
+				<-write.refill
+			}
+			done <- errors.New("medium refill did not dispatch all frames with a pending prefix")
+			return
+		}
+		_, err := l.appendGroup(ready, digest, write)
+		done <- err
+	})
+	waitCaptureTest(t, started)
+	l.mu.Lock()
+	l.queue, l.preparing = group, 0
+	l.wakeGroup()
+	l.mu.Unlock()
+	waitCaptureTest(t, dispatched)
+	synctest.Wait()
+	staged, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range staged {
+		found = found || strings.HasPrefix(entry.Name(), markerStagePrefix)
+	}
+	if !found {
+		t.Fatal("selector did not stage while the prefix write was blocked")
+	}
+	if captured := mustCapture(t, l); captured.NextOrdinal() != 0 {
+		t.Fatal("capture advanced while the prefix write was blocked")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("commit finished with a prefix still pending: %v", err)
+	default:
+	}
+	resume()
+	err = waitCaptureTest(t, done)
+	if failWrite {
+		if err == nil || errors.Is(err, ErrUncertain) {
+			t.Fatalf("expected a confirmed rollback, got %v", err)
+		}
+		if captured := mustCapture(t, l); captured.NextOrdinal() != 0 || captured.FrameCount() != 0 {
+			t.Fatal("rollback published part of the group")
+		}
+		staged, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range staged {
+			if strings.HasPrefix(entry.Name(), markerStagePrefix) {
+				t.Fatal("rollback leaked a staged selector")
+			}
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if captured := mustCapture(t, l); captured.NextOrdinal() != 8000 || captured.FrameCount() != 8 {
+		t.Fatal("commit did not publish all eight complete frames")
+	}
+}
 
 func makeBulkGroup(t *testing.T, l *Log, size int) []*appendRequest {
 	t.Helper()

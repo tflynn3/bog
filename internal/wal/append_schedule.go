@@ -53,7 +53,6 @@ func (l *Log) TrackIngestPreparation() *IngestPreparation {
 	if l.running {
 		l.appendPeak = max(l.appendPeak, l.admittedAppends()+l.committing)
 	}
-	l.wakeGroup()
 	l.mu.Unlock()
 	return &IngestPreparation{log: l, active: true}
 }
@@ -165,11 +164,13 @@ func (l *Log) beginPreparationContext(ctx context.Context, preparation *IngestPr
 		}
 		wait.End()
 	}
-	// Keep the request counted while waiting for a slot, and transfer the
-	// count under the same lock so coalescing sees exactly one preparation.
-	if preparation.finish() {
-		l.wakeGroup()
-	}
+	// Keep the request counted while waiting for a slot. Wake the writer
+	// if admission fails and removes it from the refill.
+	defer func() {
+		if preparation.finish() {
+			l.wakeGroup()
+		}
+	}()
 	if err := l.admissionError(); err != nil {
 		trace.Log(ctx, "ingest.wal-admission", "owner closed or fenced")
 		return prepareOptions{}, err
@@ -192,6 +193,8 @@ func (l *Log) beginPreparationContext(ctx context.Context, preparation *IngestPr
 	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= writerIdle {
 		l.appendPeak = 0
 	}
+	// Transfer the count under the same lock without waking the writer.
+	preparation.finish()
 	l.preparing++
 	l.appendPeak = max(l.appendPeak, l.admittedAppends()+l.committing)
 	return l.prepareOptions(), nil
@@ -218,13 +221,13 @@ func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBa
 		return err
 	}
 	req := &appendRequest{preparedBatch: batch, needsIndexes: deferIndexes, done: make(chan error, 1)}
-	// Bulk requests already own a bounded intake slot. Let the submitting
-	// handler prepare private indexes while the writer refills or writes
-	// the group. On small processor budgets the group worker schedules this
-	// work alongside the syncs and leaves room for interactive reads.
+	// Let wide bulk cohorts prepare private indexes during refill. For
+	// smaller cohorts, keep the processors available for the other body
+	// readers and build their indexes alongside the group syncs.
 	var indexes chan indexPreparation
+	processors := runtime.GOMAXPROCS(0)
 	if deferIndexes && batch.frame.End >= bulkFrameBytes && batch.options.contended &&
-		(batch.options.search || batch.options.events) && runtime.GOMAXPROCS(0) >= 4 {
+		processors >= 4 && l.appendPeak > 2*processors && (batch.options.search || batch.options.events) {
 		indexes = make(chan indexPreparation, 1)
 		req.preparingIndexes = indexes
 		req.needsIndexes = false
@@ -416,7 +419,9 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	grace, window := groupWindow, groupWindow
 	dispatchReady := maxGroup
 	bulk := goal >= 4 && l.queue[0].frame.End >= bulkFrameBytes
-	earlyWriteback := bulk && int64(goal)*l.queue[0].frame.End >= bulkWritebackBytes
+	estimatedBytes := int64(goal) * l.queue[0].frame.End
+	earlyWriteback := bulk && estimatedBytes >= bulkWritebackBytes
+	mediumRefill := bulk && !earlyWriteback && goal >= 8 && estimatedBytes >= bulkWritebackBytes/2
 	if goal >= 8 && !bulk {
 		// A wave of small bodies can arrive across scheduler turns too.
 		// Group the wave so its first receipts do not trigger reads while
@@ -428,8 +433,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		if goal > maxGroup/2 {
 			// Let a full group form during the short grace. Once at
 			// least three quarters of the observed writers are ready,
-			// commit that work without waiting for stragglers. Smaller
-			// groups repeatedly pay the fixed selector and directory sync.
+			// commit that work without waiting for stragglers.
 			dispatchReady = (3*goal + 3) / 4
 		}
 		if l.suffix != nil {
@@ -456,7 +460,8 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	}
 	defer (*timer).Stop()
 	observed := l.admittedAppends()
-	refill := false
+	initialReady := len(l.queue)
+	refill, finalGrace := false, false
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
 		admitted := l.admittedAppends()
 		if refill && len(l.queue) >= dispatchReady {
@@ -468,20 +473,30 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		}
 		ready := l.queue[:len(l.queue):len(l.queue)]
 		var writable []*appendRequest
-		// Overlap writeback with the remaining preparations once the
+		// Overlap WAL writes with the remaining preparations once the
 		// ready prefix is large enough. A group that fills immediately
 		// skips coalescing and writes its frames together.
-		if earlyWriteback {
+		if earlyWriteback || mediumRefill && len(ready) >= (goal+1)/2 && admitted > len(ready) {
 			fenced := write != nil && write.fenced
 			writable = l.prepareRefillWrite(write, ready)
 			if len(writable) != 0 && !fenced {
 				region.End()
 				write.fence = trace.StartRegion(context.Background(), "wal.writer-fence")
-				region = trace.StartRegion(context.Background(), "wal.coalesce-with-writeback")
+				region = trace.StartRegion(context.Background(), "wal.coalesce-with-write")
 			}
 		}
 		l.mu.Unlock()
-		if len(writable) != 0 {
+		if len(writable) != 0 && mediumRefill {
+			// Copy one substantial prefix without pausing the refill.
+			// The writer joins this work before it touches the remaining WAL.
+			result := make(chan groupWrite, 1)
+			write.refill = result
+			go func() {
+				var prefix groupWrite
+				prefix.writePrefix(l, writable)
+				result <- prefix
+			}()
+		} else if len(writable) != 0 {
 			write.prepare(l, writable)
 			if write.err != nil {
 				l.mu.Lock()
@@ -501,8 +516,18 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			case remaining <= 0:
 				l.observeMissedRefill(admitted)
 				return digest
-			case len(l.queue) >= dispatchReady:
+			case finalGrace:
 				return digest
+			case len(l.queue) >= dispatchReady:
+				if refill || len(l.queue) == initialReady || admitted == len(l.queue) {
+					return digest
+				}
+				// A large cohort still making progress can often finish
+				// in one more short turn. Let it share the sync instead
+				// of separating the last few frames into a second group.
+				refill, finalGrace = true, true
+				dispatchReady = goal - goal/8
+				(*timer).Reset(min(grace, remaining))
 			case admitted > len(l.queue):
 				refill = true
 				(*timer).Reset(remaining)

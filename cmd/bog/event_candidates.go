@@ -28,9 +28,25 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 	if !req.Start.Before(req.End) {
 		return nil
 	}
-	scratch := history.AcquireEventCandidateScratch()
-	defer scratch.Release()
+	var scratch *history.EventCandidateScratch
+	overlap := true
+	if c.view.original == nil && req.Limit > 0 && req.Limit <= 16 {
+		// Short recent windows often only intersect the captured suffix.
+		// Avoid borrowing a retained decoder workspace in that case.
+		var err error
+		overlap, err = c.view.reader.OverlapsTime(req.Start, req.End, work)
+		if err != nil {
+			return err
+		}
+	}
+	if overlap {
+		scratch = history.AcquireEventCandidateScratch()
+		defer scratch.Release()
+	}
 	scanRuns := func(visit func(ingest.EventCursor, *retainedView) error) error {
+		if scratch == nil {
+			return c.view.tailEventCursors(ctx, req, work, visit)
+		}
 		if original := c.view.original; original != nil {
 			if err := original.eventCursors(ctx, req, work, scratch, visit); err != nil {
 				return err

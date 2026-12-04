@@ -33,9 +33,22 @@ type groupWrite struct {
 	count  int
 	bytes  int64
 	err    error
+	// Medium groups can write one prefix while the scheduler
+	// continues collecting the rest. WAL I/O joins it before extending
+	// the write, while the selector and indexes can prepare independently.
+	refill <-chan groupWrite
 }
 
-func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
+func (w *groupWrite) joinRefill() {
+	if w.refill != nil {
+		wait := trace.StartRegion(context.Background(), "wal.refill-write-wait")
+		prefix := <-w.refill
+		wait.End()
+		w.count, w.bytes, w.err, w.refill = prefix.count, prefix.bytes, prefix.err, nil
+	}
+}
+
+func (w *groupWrite) writePrefix(l *Log, group []*appendRequest) {
 	defer trace.StartRegion(context.Background(), "wal.write-during-refill").End()
 	if w.count == 0 {
 		l.reserveAppendExtent(group)
@@ -45,11 +58,18 @@ func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
 	if w.err != nil {
 		return
 	}
-	start := l.offset + w.bytes
 	for _, req := range delta {
 		w.bytes += req.frame.End
 	}
 	w.count = len(group)
+}
+
+func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
+	start := l.offset + w.bytes
+	w.writePrefix(l, group)
+	if w.err != nil {
+		return
+	}
 	// Reserve the partial page at the end for the next write. Flushing
 	// it now can stall a refill that appends to that same page.
 	page := int64(os.Getpagesize())
@@ -63,13 +83,18 @@ func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
 
 // Complete the physical append and arrange writeback before joining the
 // staged selector. Captures still use the previous durable boundary.
-func (l *Log) writeGroupWAL(write groupWrite, group []*appendRequest, next int64, tailBase int64,
+func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int64, tailBase int64,
 	written chan<- struct{}, ready <-chan struct{},
 ) walGroupIO {
-	remaining := group[write.count:]
-	var err error
-	if len(remaining) != 0 {
-		err = writeGroupFrames(l.f, remaining)
+	mediumRefill := write.refill != nil
+	write.joinRefill()
+	err := write.err
+	if err == nil {
+		// The selector can stage while we reserve disk blocks and write frames.
+		l.reserveAppendExtent(group)
+		if remaining := group[write.count:]; len(remaining) != 0 {
+			err = writeGroupFrames(l.f, remaining)
+		}
 	}
 	if written != nil {
 		close(written)
@@ -78,11 +103,11 @@ func (l *Log) writeGroupWAL(write groupWrite, group []*appendRequest, next int64
 		return walGroupIO{"wal_write", err}
 	}
 	start, end := l.offset+write.bytes, next-tailBase
-	// A small final slice still benefits from early writeback when the
-	// preceding pages were sent during refill. Keep the larger threshold
-	// for a group that did not start any I/O while it was filling.
+	// Continue writeback for a large group whose prefix started writeback during
+	// refill. Medium prefixes remain dirty so fdatasync can flush them
+	// together with the remaining frames.
 	threshold := int64(bulkWritebackBytes)
-	if write.count != 0 {
+	if write.count != 0 && !mediumRefill {
 		threshold = bulkFrameBytes
 	}
 	if end-start >= threshold {
@@ -96,9 +121,9 @@ func (l *Log) writeGroupWAL(write groupWrite, group []*appendRequest, next int64
 	return walGroupIO{"wal_sync", l.syncGroupWAL()}
 }
 
-// For a medium group, a single writev followed by fdatasync lets the
-// filesystem allocate and flush the extent together. Split writeback pays
-// for extra writes and can contend with the append on the same inode.
+// For a medium group, fdatasync lets the filesystem allocate and flush the
+// extent together. Split writeback can contend with the append on the same
+// inode and add another round of writes.
 const bulkWritebackBytes = 2 << 20
 
 // planGroup checks admission against the selected WAL while ioMu excludes
@@ -130,7 +155,7 @@ func (l *Log) planGroup(group []*appendRequest, frames []Frame) (captureBoundary
 // The scheduler holds mu. Try the writer fence without blocking checkpoint
 // activation, which takes the same locks in the opposite order.
 func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*appendRequest {
-	if write == nil || l.root == nil || l.s != nil || len(ready) < 2 {
+	if write == nil || l.root == nil || l.s != nil || len(ready) < 2 || write.refill != nil {
 		return nil
 	}
 	group := ready[:appendGroupCount(ready)]
@@ -138,10 +163,9 @@ func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*a
 	for _, req := range group[write.count:] {
 		bytes += req.frame.End
 	}
-	// Start writeback with a moderate prefix while the remaining requests
-	// validate. Once held, the fence lets subsequent ready chunks follow
-	// without waiting for group dispatch. Keep each I/O large enough to
-	// amortize the writev and range writeback system calls.
+	// Start writing a bounded prefix while the remaining requests validate.
+	// Once held, the fence lets subsequent ready chunks follow without
+	// waiting for dispatch. Keep each write large enough to amortize its I/O.
 	refillBytes := int64(256 << 10)
 	if write.fenced {
 		refillBytes = 512 << 10
@@ -162,8 +186,11 @@ func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*a
 func (l *Log) appendGroup(group []*appendRequest, digest groupDigest, write groupWrite) (_ string, err error) {
 	// Rollback also covers failures discovered after a prefix has been
 	// written during refill, before authority preparation starts.
-	dirty := write.count != 0 || write.err != nil
+	dirty := write.count != 0 || write.err != nil || write.refill != nil
 	defer func() {
+		// A failed preflight can return before the WAL worker starts.
+		// Join in that case before truncating or releasing the requests.
+		write.joinRefill()
 		if dirty && err != nil && !errors.Is(err, ErrUncertain) {
 			err = l.rollback(err)
 		}
@@ -208,13 +235,12 @@ func (l *Log) appendGroup(group []*appendRequest, digest groupDigest, write grou
 		}
 		a.CommittedEnd, a.CommittedOrdinal = boundary.end, boundary.nextOrdinal
 	}
-	l.reserveAppendExtent(group)
 	dirty = true
 	var operation string
 	if l.root != nil && len(group) == 1 && l.serialForRawReads.Load() && group[0].options.recentRawQuery() {
 		operation, err = l.commitSerialGroup(&a, digest, tail, events, frames, group, boundary.end)
 	} else {
-		operation, err = l.commitConcurrentGroup(&a, digest, tail, events, frames, group, boundary.end, write)
+		operation, err = l.commitConcurrentGroup(&a, digest, tail, events, frames, group, boundary.end, &write)
 	}
 	if err != nil {
 		return operation, err
@@ -268,7 +294,7 @@ func (l *Log) publishAppendGroup(a Authority, sum hash.Cloner, boundary captureB
 // Join the staged marker, WAL sync, and index preparation on every path.
 // The caller publishes only on success.
 func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
-	frames []Frame, group []*appendRequest, next int64, write groupWrite,
+	frames []Frame, group []*appendRequest, next int64, write *groupWrite,
 ) (string, error) {
 	synced := make(chan walGroupIO, 1)
 	var walWritten, recordWritten chan struct{}

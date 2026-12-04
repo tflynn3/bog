@@ -612,12 +612,9 @@ func (l *Log) AppendPending() bool {
 	return l.admittedAppends()+l.committing != 0
 }
 
-// IntakeActivity lets automatic maintenance distinguish a sustained bulk
-// refill from paced or sparse traffic. A quiet gap lets maintenance start
-// even if the same HTTP writers will send another wave later.
-func (l *Log) IntakeActivity(now time.Time) (pending, bulk bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// intakeActivityLocked distinguishes a sustained bulk refill from paced or
+// sparse traffic. Call under Log.mu with the committed head it describes.
+func (l *Log) intakeActivityLocked(now time.Time) (pending, bulk bool) {
 	const refillHorizon = 2 * refillWindow
 	pending = l.admittedAppends()+l.committing != 0
 	bulk = l.bulkCommit || now.Sub(l.lastBulk) < refillHorizon && l.appendPeak >= 4

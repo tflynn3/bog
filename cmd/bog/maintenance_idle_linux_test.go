@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"bog/internal/store"
-	"bog/internal/wal"
 )
 
 func TestIdleObservation(t *testing.T) {
@@ -53,31 +52,29 @@ func TestIdleObservation(t *testing.T) {
 func TestBulkCheckpointDeferral(t *testing.T) {
 	now := time.Unix(60, 0)
 	for _, tc := range []struct {
-		name            string
-		elapsed         time.Duration
-		threshold, bulk bool
-		physical        int64
-		frames          int
+		name                   string
+		elapsed                time.Duration
+		active, bulk, pressure bool
+		want                   bool
 	}{
-		{name: "gap between waves", threshold: true},
-		{name: "no eligible work", bulk: true},
-		{name: "maximum grace elapsed", elapsed: maintenanceBulkGrace, threshold: true, bulk: true},
-		{name: "physical pressure", threshold: true, bulk: true, physical: wal.TailRebaseBytes},
-		{name: "frame pressure", threshold: true, bulk: true, frames: 3 * wal.MaxLiveFrames / 4},
+		{name: "short group within refill", active: true, elapsed: maintenanceBulkQuiet, want: true},
+		{name: "quiet head"},
+		{name: "maximum grace elapsed", elapsed: maintenanceBulkGrace, active: true, bulk: true},
+		{name: "capacity pressure", active: true, bulk: true, pressure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var idle idleObservation
-			if !idle.deferBulk(now, true, true, 20<<20, 100) {
+			if !idle.deferBulk(now, true, true, false) {
 				t.Fatal("bulk burst did not defer the first checkpoint")
 			}
-			if idle.deferBulk(now.Add(tc.elapsed), tc.threshold, tc.bulk, tc.physical, tc.frames) {
-				t.Fatal("bulk burst deferred a due checkpoint past its budget")
+			if got := idle.deferBulk(now.Add(tc.elapsed), tc.active, tc.bulk, tc.pressure); got != tc.want {
+				t.Fatalf("defer checkpoint = %t, want %t", got, tc.want)
 			}
 		})
 	}
 	var idle idleObservation
-	if !idle.deferBulk(now, true, true, wal.TailRebaseBytes-1, 100) {
-		t.Fatal("started packing during a bulk commit below the rebase watermark")
+	if idle.deferBulk(now, true, false, false) {
+		t.Fatal("deferred a paced checkpoint before observing a bulk refill")
 	}
 }
 

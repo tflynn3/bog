@@ -77,11 +77,13 @@ def main():
     starts, phases = defaultdict(list), defaultdict(list)
     groups, refusals, capacity_waits = defaultdict(int), defaultdict(int), defaultdict(int)
     acks, arrivals = {}, {}
+    search_lag = defaultdict(list)
     clients, requests = {}, {}
     problems, checkpoints = [], []
     responder, fixture, client_stop, client_pause = None, None, None, None
     tail_starts, active_windows, encode, deliveries, flushed = {}, {}, {}, {}, {}
     server_stops, cpu = [], []
+    durable_ordinal = 0
     tail_ranges, first_overflow, tail_failures = [], None, {}
     for line in sys.stdin:
         if match := REGION.search(line):
@@ -111,13 +113,15 @@ def main():
             message = ast.literal_eval(quoted) if "\\" in quoted else quoted[1:-1]
             if category == "wal.group":
                 groups[int(message)] += 1
+            elif category == "wal.committed":
+                durable_ordinal = max(durable_ordinal, numeric_fields(message)["ordinal"])
             elif category == "backfill.responder":
                 responder = message
             elif category == "backfill.fixture":
                 fixture = message
             elif category == "backfill.cpu":
                 cpu.append(message)
-            elif category in ("checkpoint.cutoff", "checkpoint.selected", "checkpoint.discarded"):
+            elif category in ("checkpoint.requested", "checkpoint.cutoff", "checkpoint.selected", "checkpoint.discarded"):
                 checkpoints.append({"stage": category, "time_ns": stamp, **stop_fields(message)})
             elif category == "ingest.refused":
                 refusals[message] += 1
@@ -142,6 +146,10 @@ def main():
             elif category == "backfill.client-ack":
                 fields = numeric_fields(message)
                 acks[fields["batch"]] = stamp - fields.get("age-ns", 0)
+            elif category == "backfill.client-search":
+                fields = fields_of(message)
+                if "lag-ns" in fields:
+                    search_lag[fields["route"]].append(int(fields["lag-ns"]))
             elif category == "backfill.client-tail":
                 fields = fields_of(message)
                 last = fields.pop("last", None)
@@ -225,7 +233,10 @@ def main():
         "refusals": refusals,
         "capacity_waits": capacity_waits,
         "ingest_problems": problems,
+        "complete_receipts": len(acks),
+        "durable_ordinal": durable_ordinal,
         "checkpoints": checkpoints,
+        "search_receipt_to_complete_match": {route: timing(samples) for route, samples in search_lag.items()},
         "last_tail_row_lag_by_batch": timing(tail_lag) if tail_lag else None,
         "tail_ordinal": ordinal,
         "tail_first_late_or_missing": first_missed,

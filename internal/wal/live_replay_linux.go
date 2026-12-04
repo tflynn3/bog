@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,10 +10,13 @@ import (
 	"bog/internal/store"
 )
 
-// LiveReplayScratch retains at most one verified frame and a physical restart
-// offset. It owns the copied bytes, and keeps no capture or file reference.
+const liveReplayDecodeBytes = 256 << 10
+
+// LiveReplayScratch retains at most one verified frame and the undelivered
+// rows from one decode window. It keeps no capture or file reference.
 type LiveReplayScratch struct {
 	data        []byte
+	pending     []store.Row
 	fingerprint frameFingerprint
 	first, end  uint64
 	next        uint64
@@ -66,6 +70,8 @@ func (s *LiveReplayScratch) Scan(ctx context.Context, c *Capture, from, through 
 			}
 			if s.next != next || s.first != f.FirstOrdinal || s.end != f.NextOrdinal || s.fingerprint != f.fingerprint {
 				s.end = 0
+				clear(s.pending)
+				s.pending = s.pending[:0]
 				size := f.End - f.Start
 				if size <= frameHeader || size > store.MaxBatch+frameHeader {
 					return errors.New("invalid WAL live replay frame extent")
@@ -91,11 +97,11 @@ func (s *LiveReplayScratch) Scan(ctx context.Context, c *Capture, from, through 
 			}
 			limit := min(through, f.NextOrdinal)
 			decoded, err := s.scanFrame(ctx, limit, visit)
+			decodedBytes += decoded
+			emitted += s.next - next
 			if err != nil {
 				return err
 			}
-			decodedBytes += decoded
-			emitted += s.next - next
 			next = s.next
 			if next == through || next < limit {
 				return ctx.Err()
@@ -109,35 +115,76 @@ func (s *LiveReplayScratch) Scan(ctx context.Context, c *Capture, from, through 
 }
 
 func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, visit func(uint64, store.Row) (bool, error)) (uint64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	offset := s.offset
 	var decoded uint64
-	err := store.VisitDecodedRecords(s.data[offset:], func(row store.Row, at int, raw []byte) error {
+	for s.next < through {
 		if err := ctx.Err(); err != nil {
-			return err
+			return decoded, err
 		}
-		decoded += uint64(len(raw))
-		accepted, err := visit(s.next, row)
+		if len(s.pending) != 0 {
+			accepted, err := visit(s.next, s.pending[0])
+			if err != nil || !accepted {
+				return decoded, err
+			}
+			s.next++
+			s.pending[0] = store.Row{}
+			s.pending = s.pending[1:]
+			continue
+		}
+		if s.offset == len(s.data) {
+			return decoded, errors.New("WAL live replay is missing committed ordinals")
+		}
+
+		// Decode each physical window once. Stopping VisitDecodedRecords at
+		// every delivery would revalidate UTF-8 in the rest of the frame and
+		// decode the first refused row again on the next call.
+		data := liveReplayDecodeWindow(s.data[s.offset:])
+		stopped := false
+		err := store.VisitDecodedRecords(data, func(row store.Row, _ int, raw []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			decoded += uint64(len(raw))
+			if !stopped && s.next < through {
+				accepted, err := visit(s.next, row)
+				if err != nil {
+					return err
+				}
+				if accepted {
+					s.next++
+					return nil
+				}
+				stopped = true
+			}
+			s.pending = append(s.pending, row)
+			return nil
+		})
 		if err != nil {
-			return err
+			// A partial decode cannot resume from its previous byte offset.
+			// A retry can seek to the ordinal again in a fresh capture.
+			s.end = 0
+			clear(s.pending)
+			s.pending = s.pending[:0]
+			return decoded, err
 		}
-		if !accepted {
-			return errStopOrdinalScan
+		s.offset += len(data)
+		if stopped {
+			break
 		}
-		s.next++
-		s.offset = min(len(s.data), offset+at+len(raw)+1)
-		if s.next == through {
-			return errStopOrdinalScan
-		}
-		return nil
-	})
-	if err == errStopOrdinalScan {
-		return decoded, ctx.Err()
 	}
-	if err == nil && s.next != through {
-		err = errors.New("WAL live replay is missing committed ordinals")
+	return decoded, ctx.Err()
+}
+
+// A window ends at a physical line boundary. A single large line (or a
+// legacy record without a final newline) may occupy a window by itself.
+func liveReplayDecodeWindow(data []byte) []byte {
+	if len(data) <= liveReplayDecodeBytes {
+		return data
 	}
-	return decoded, err
+	if end := bytes.LastIndexByte(data[:liveReplayDecodeBytes], '\n'); end >= 0 {
+		return data[:end+1]
+	}
+	if end := bytes.IndexByte(data[liveReplayDecodeBytes:], '\n'); end >= 0 {
+		return data[:liveReplayDecodeBytes+end+1]
+	}
+	return data
 }

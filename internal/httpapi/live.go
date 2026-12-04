@@ -140,6 +140,9 @@ func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseContr
 			panic(http.ErrAbortHandler)
 		}
 		flushedRows += batch.rows
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "tail.delivery", "flushed-rows=%d rows=%d wire=%d", flushedRows, batch.rows, flushed)
+		}
 		available <- batch.buffer
 	}
 }

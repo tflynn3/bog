@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -484,5 +485,69 @@ func TestLiveReplayRestartsWithinVerifiedFrame(t *testing.T) {
 	}
 	if got := read(2, 4, 2); !slices.Equal(got, []store.Row{cr[0], dr[0]}) || scratch.next != 4 {
 		t.Fatalf("resumed range returned %v and advanced to %d", got, scratch.next)
+	}
+}
+
+func TestLiveReplayDecodesEachWindowOnce(t *testing.T) {
+	l := openLiveTestLog(t, t.TempDir())
+	var payload []byte
+	var rows []store.Row
+	var recordBytes, firstRecordBytes uint64
+	for _, line := range []string{
+		strings.Repeat("a", liveReplayDecodeBytes/2),
+		strings.Repeat("b", liveReplayDecodeBytes/2),
+		strings.Repeat("雪", liveReplayDecodeBytes/2), // Larger than one decode window.
+		"quoted \"text\"\\ with embedded\r\nnewline",
+		"last record with no newline",
+	} {
+		wire, row := testBatch(t, line)
+		payload = append(payload, '\n', ' ', '\t', '\n')
+		record := bytes.TrimSuffix(wire, []byte{'\n'})
+		if len(rows) == 0 {
+			firstRecordBytes = uint64(len(record))
+		}
+		payload = append(payload, record...)
+		recordBytes += uint64(len(record))
+		rows = append(rows, row...)
+	}
+	if err := l.Append(payload, rows); err != nil {
+		t.Fatal(err)
+	}
+	var scratch LiveReplayScratch
+	c := mustCapture(t, l)
+	const end = 5
+	if err := scratch.Scan(t.Context(), c, 0, end, func(uint64, store.Row) (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
+	// The first row was decoded and refused. A canceled call leaves that
+	// row available for a retry and does not advance the verified cursor.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := scratch.ScanCached(ctx, 0, end, func(uint64, store.Row) (bool, error) {
+		t.Fatal("canceled replay visited a row")
+		return false, nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled replay returned %v", err)
+	}
+	// The first record filled its window and was decoded by Scan. Reusing
+	// the verified window for single-row reads must decode every record once.
+	decoded := firstRecordBytes
+	for i, want := range rows {
+		n, err := scratch.scanFrame(t.Context(), uint64(i+1), func(ordinal uint64, row store.Row) (bool, error) {
+			if ordinal != uint64(i) || row != want {
+				t.Fatalf("ordinal %d: received %d, exact match %t", i, ordinal, row == want)
+			}
+			return true, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 && n != 0 {
+			t.Fatalf("retry decoded %d bytes for the already decoded first row", n)
+		}
+		decoded += n
+	}
+	if scratch.next != end || decoded != recordBytes {
+		t.Fatalf("replayed through %d with %d decoded bytes, want %d and %d", scratch.next, decoded, end, recordBytes)
 	}
 }

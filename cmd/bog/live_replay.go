@@ -18,9 +18,10 @@ const (
 	liveRowCharge   = 64
 
 	// An archive block is normally 2 MiB decoded. Stage its append-order
-	// prefix once, then drain it in smaller deliveries without a pin.
-	liveCheckpointRows  = 16 << 10
-	liveCheckpointBytes = 3 << 20
+	// prefix once. Use the same bounded read-ahead for WAL gaps, then
+	// drain either source in smaller deliveries without a pin.
+	liveReplayWindowRows  = 16 << 10
+	liveReplayWindowBytes = 3 << 20
 )
 
 type retainedLive struct {
@@ -30,6 +31,7 @@ type retainedLive struct {
 	through uint64 // Exclusive end of the current gap.
 
 	walScratch     wal.LiveReplayScratch
+	walRows        []store.Row
 	historyScratch history.WatchScanScratch
 	checkpointRows []store.Row
 	checkpointSeen []bool
@@ -76,13 +78,14 @@ func (s *retainedLive) NextBatch(ctx context.Context, dst []store.Row) (int, err
 func (s *retainedLive) replay(ctx context.Context, dst []store.Row) (int, error) {
 	defer trace.StartRegion(ctx, "tail.replay").End()
 	if len(s.staged) == 0 {
-		n, err := s.scanReplayWAL(ctx, dst)
-		if err != nil || n != 0 {
-			return n, err
-		}
-		s.walScratch = wal.LiveReplayScratch{}
-		if err := s.stageReplayCheckpoint(ctx); err != nil {
+		if err := s.stageReplayWAL(ctx); err != nil {
 			return 0, err
+		}
+		if len(s.staged) == 0 {
+			s.walScratch = wal.LiveReplayScratch{}
+			if err := s.stageReplayCheckpoint(ctx); err != nil {
+				return 0, err
+			}
 		}
 	}
 	n, bytes := 0, 0
@@ -100,38 +103,45 @@ func (s *retainedLive) replay(ctx context.Context, dst []store.Row) (int, error)
 	return n, nil
 }
 
-func (s *retainedLive) scanReplayWAL(ctx context.Context, dst []store.Row) (n int, err error) {
+func (s *retainedLive) stageReplayWAL(ctx context.Context) (err error) {
+	width := min(s.through-s.next, liveReplayWindowRows)
+	if uint64(cap(s.walRows)) < width {
+		s.walRows = make([]store.Row, 0, width)
+	}
+	// Previous deliveries cleared the old row slots, so keeping this
+	// allocation between gaps does not keep their line text alive.
+	rows := s.walRows[:0]
 	defer func() {
 		if err != nil {
-			clear(dst[:n])
-			n = 0
+			clear(rows)
+			rows = rows[:0]
 		}
+		s.walRows, s.staged = rows, rows
 	}()
-	end := s.next + min(s.through-s.next, uint64(len(dst)))
+	end := s.next + width
 	bytes, full := 0, false
 	visit := func(_ uint64, row store.Row) (bool, error) {
 		size := liveRowCharge + len(row.Line)
-		if n != 0 && size > liveReplayBytes-bytes {
+		if len(rows) != 0 && size > liveReplayWindowBytes-bytes {
 			full = true
 			return false, nil
 		}
-		dst[n] = row
-		n++
+		rows = append(rows, row)
 		bytes += size
 		return true, nil
 	}
 	if err := s.walScratch.ScanCached(ctx, s.next, end, visit); err != nil {
-		return n, err
+		return err
 	}
-	from := s.next + uint64(n)
-	if full || from == end || bytes >= liveReplayBytes {
-		return n, nil
+	from := s.next + uint64(len(rows))
+	if full || from == end || bytes >= liveReplayWindowBytes {
+		return nil
 	}
 	wait := trace.StartRegion(ctx, "tail.replay-wal-pin-wait")
 	tail, err := s.queue.CaptureReplayWAL(ctx, from)
 	wait.End()
 	if err != nil || tail == nil {
-		return n, err
+		return err
 	}
 	defer trace.StartRegion(ctx, "tail.replay-wal-pin").End()
 	defer func() {
@@ -139,8 +149,7 @@ func (s *retainedLive) scanReplayWAL(ctx context.Context, dst []store.Row) (n in
 		err = errors.Join(err, tail.Release())
 		release.End()
 	}()
-	err = s.walScratch.Scan(ctx, tail, from, end, visit)
-	return n, err
+	return s.walScratch.Scan(ctx, tail, from, end, visit)
 }
 
 func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
@@ -161,7 +170,7 @@ func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
 		pin.End()
 		s.owner.signalMaintenance()
 	}()
-	end, err := reader.LiveOrdinalEnd(s.next, s.next+min(s.through-s.next, liveCheckpointRows))
+	end, err := reader.LiveOrdinalEnd(s.next, s.next+min(s.through-s.next, liveReplayWindowRows))
 	if err != nil {
 		return err
 	}
@@ -251,7 +260,7 @@ func (c *liveReplayChunk) add(ordinal uint64, row store.Row) error {
 	if i < uint64(len(c.rows)) && c.seen[i] {
 		return errors.New("live replay repeated a committed ordinal")
 	}
-	size, limit := liveRowCharge+len(row.Line), liveCheckpointBytes
+	size, limit := liveRowCharge+len(row.Line), liveReplayWindowBytes
 	if i == 0 {
 		limit = max(limit, size)
 	}

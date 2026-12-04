@@ -43,7 +43,7 @@ func TestLiveReplayChunk(t *testing.T) {
 	}
 	t.Run("oversize and empty", func(t *testing.T) {
 		dst := make([]store.Row, 2)
-		first, second := makeRow(0, liveCheckpointBytes+1), makeRow(1, 0)
+		first, second := makeRow(0, liveReplayWindowBytes+1), makeRow(1, 0)
 		chunk := liveReplayChunk{rows: dst, seen: make([]bool, len(dst))}
 		if err := chunk.add(1, second); err != nil {
 			t.Fatal(err)
@@ -146,7 +146,7 @@ func TestLiveWALReplayWithCaptureBudgetExhausted(t *testing.T) {
 	}
 }
 
-func TestLiveTailFinishesVerifiedFrameAfterSelection(t *testing.T) {
+func TestLiveTailFinishesVerifiedFramesAfterSelection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
@@ -160,17 +160,19 @@ func TestLiveTailFinishesVerifiedFrameAfterSelection(t *testing.T) {
 		t.Helper()
 		requireCheckpointOK(t, owner.wal.Append(encodePackedJourneyBatch(rows), rows))
 	}
-	queued := store.Row{TS: stamp, Line: strings.Repeat("q", 3<<20)}
+	queued := store.Row{TS: stamp, Line: strings.Repeat("q", (3<<20)+(768<<10))}
 	appendRows(queued)
 	appendRows(queued)
-	// A single WAL frame overflows the queue. Its timestamps run backward,
-	// so the checkpoint's order differs from its append order.
+	// Two WAL frames overflow the queue. Timestamps run backward, so the
+	// checkpoint's order differs from append order.
 	gap := []store.Row{
 		{TS: stamp, Line: strings.Repeat("first ", 180_000)},
 		{TS: stamp.Add(-time.Second), Line: strings.Repeat("second ", 160_000)},
 		{TS: stamp.Add(-2 * time.Second), Line: "last \" \\ 雪\r\n"},
 	}
 	appendRows(gap...)
+	nextFrame := store.Row{TS: stamp.Add(-3 * time.Second), Line: strings.Repeat("extra", 150_000)}
+	appendRows(nextFrame)
 	var dst [1]store.Row
 	read := func(want store.Row) {
 		t.Helper()
@@ -184,9 +186,12 @@ func TestLiveTailFinishesVerifiedFrameAfterSelection(t *testing.T) {
 	read(queued)
 	read(queued)
 	read(gap[0])
-	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 5}))
+	if len(s.staged) != 3 || s.staged[2] != nextFrame {
+		t.Fatal("replay did not stage a bounded slice spanning both frames")
+	}
+	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 6}))
 	requireCheckpointOK(t, owner.reclaim(ctx))
-	if len(owner.retired) != 0 || owner.checkpointStatus().Rows != 5 {
+	if len(owner.retired) != 0 || owner.checkpointStatus().Rows != 6 {
 		t.Fatal("WAL replay kept its predecessor pinned during delivery")
 	}
 
@@ -197,6 +202,7 @@ func TestLiveTailFinishesVerifiedFrameAfterSelection(t *testing.T) {
 		t.Fatal("the verified frame was not drained as an append-order prefix")
 	}
 	read(gap[2])
+	read(nextFrame)
 	read(last)
 }
 

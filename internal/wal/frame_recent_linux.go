@@ -8,13 +8,14 @@ import (
 
 const (
 	recentFrameSlots = 64
-	recentFrameBytes = 256 << 10
-	recentCacheBytes = 4 << 20
+	recentFrameBytes = 384 << 10
+	recentCacheBytes = 8 << 20
 )
 
-// The standalone owner retains at most 4 MiB of recently committed, decoded
-// rows. Captures share the slots and never extend their lifetime. The frame
-// metadata verifies the cache key after eviction or a tail replacement.
+// The standalone owner retains up to 8 MiB of recently committed decoded
+// rows, enough for one 32-writer wave of typical bulk frames. Captures share
+// the slots and never extend their lifetime. The frame metadata verifies
+// the key after eviction or a tail replacement.
 type recentFrameCache struct {
 	slots [recentFrameSlots]atomic.Pointer[recentFrameRows]
 	// The writer updates these fields under Log.mu. Readers load the

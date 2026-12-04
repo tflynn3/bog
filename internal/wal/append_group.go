@@ -33,7 +33,7 @@ type groupWrite struct {
 	count  int
 	bytes  int64
 	err    error
-	// Medium groups can send one prefix to disk while the scheduler
+	// Bulk groups can send one prefix to disk while the scheduler
 	// continues collecting the rest. WAL I/O joins it before extending
 	// the write, while the selector and indexes can prepare independently.
 	refill <-chan groupWrite
@@ -48,25 +48,21 @@ func (w *groupWrite) joinRefill() {
 	}
 }
 
-func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
+func (w *groupWrite) writePrefix(l *Log, group []*appendRequest) {
 	defer trace.StartRegion(context.Background(), "wal.write-during-refill").End()
-	if w.count == 0 {
-		l.reserveAppendExtent(group, true)
-	}
-	delta := group[w.count:]
-	w.err = writeGroupFrames(l.f, delta)
+	l.reserveAppendExtent(group, true)
+	w.err = writeGroupFrames(l.f, group)
 	if w.err != nil {
 		return
 	}
-	start := l.offset + w.bytes
-	for _, req := range delta {
+	for _, req := range group {
 		w.bytes += req.frame.End
 	}
 	w.count = len(group)
 	// Reserve the partial page at the end for the next write. Flushing
 	// it now can stall a refill that appends to that same page.
 	page := int64(os.Getpagesize())
-	start -= start % page
+	start := l.offset - l.offset%page
 	end := l.offset + w.bytes
 	end -= end % page
 	if end > start {
@@ -148,29 +144,20 @@ func (l *Log) planGroup(group []*appendRequest, frames []Frame) (captureBoundary
 // The scheduler holds mu. Try the writer fence without blocking checkpoint
 // activation, which takes the same locks in the opposite order.
 func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*appendRequest {
-	if write == nil || l.root == nil || l.s != nil || len(ready) < 2 || write.refill != nil {
+	if write == nil || write.fenced || l.root == nil || l.s != nil || len(ready) < 2 {
 		return nil
 	}
 	group := ready[:appendGroupCount(ready)]
 	var bytes int64
-	for _, req := range group[write.count:] {
+	for _, req := range group {
 		bytes += req.frame.End
 	}
-	// Start writeback with a moderate prefix while the remaining requests
-	// validate. Once held, the fence lets subsequent ready chunks follow
-	// without waiting for group dispatch. Keep each I/O large enough to
-	// amortize the writev and range writeback system calls.
-	refillBytes := int64(minRefillWriteBytes)
-	if write.fenced {
-		refillBytes = 512 << 10
-	}
-	if bytes < refillBytes || !write.fenced && !l.ioMu.TryLock() {
+	// Make the prefix large enough to amortize writev and range writeback.
+	if bytes < minRefillWriteBytes || !l.ioMu.TryLock() {
 		return nil
 	}
 	if _, ok := l.planGroup(group, nil); !ok {
-		if !write.fenced {
-			l.ioMu.Unlock()
-		}
+		l.ioMu.Unlock()
 		return nil
 	}
 	write.fenced = true
@@ -295,13 +282,15 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 	if l.root != nil {
 		walWritten, recordWritten = make(chan struct{}), make(chan struct{})
 	}
-	// A retained group hashes the entire write before its selector can
-	// reach disk. Start syncing the WAL independently for these groups.
-	// Ordinary markers are cheap to stage, so keep their writes together
-	// for the filesystem journal.
+	reuse := l.root != nil && !l.appendSelector.unsupported && l.s == nil &&
+		(len(group) >= 4 || l.appendSelector.spare != "")
+	// A detached selector already has durable inode metadata. For bulk
+	// groups, start WAL sync independently of writing that selector.
+	// Retained groups with substantial hashing use the same overlap.
 	ready := (<-chan struct{})(recordWritten)
-	if digest.sum != nil && digest.count < len(group) && len(group) > 1 &&
-		next-frames[digest.count].Start >= 1<<20 {
+	if reuse && l.appendSelector.spare != "" && next-frames[0].Start >= minExtentGroup ||
+		digest.sum != nil && digest.count < len(group) && len(group) > 1 &&
+			next-frames[digest.count].Start >= minExtentGroup {
 		ready = nil
 	}
 	tailBase := a.TailBase
@@ -314,8 +303,6 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 		// marker while admitted requests finish their indexes and while
 		// the WAL flushes. All three must succeed before selection.
 		staged = make(chan groupRecord, 1)
-		reuse := !l.appendSelector.unsupported && l.s == nil &&
-			(len(group) >= 4 || l.appendSelector.spare != "")
 		go func() {
 			hashGroup(a, digest, group)
 			staged <- l.stageGroupRecord(*a, next, reuse, recordWritten, walWritten)

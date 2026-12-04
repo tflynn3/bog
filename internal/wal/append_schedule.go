@@ -235,6 +235,7 @@ func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBa
 	}
 	if trace.IsEnabled() {
 		req.traceContext = ctx
+		trace.Log(ctx, "ingest.queue", "accepted")
 	}
 	l.queue = append(l.queue, req)
 	l.wakeGroup()
@@ -342,6 +343,11 @@ func (l *Log) run() {
 
 		if trace.IsEnabled() {
 			trace.Logf(context.Background(), "wal.group", "%d", len(group))
+			for _, req := range group {
+				if req.traceContext != nil {
+					trace.Log(req.traceContext, "ingest.queue", "dispatched")
+				}
+			}
 		}
 		operation, err := l.appendGroup(group, digest, write)
 		if err != nil {
@@ -421,8 +427,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	dispatchReady := maxGroup
 	bulk := goal >= 4 && l.queue[0].frame.End >= bulkFrameBytes
 	estimatedBytes := int64(goal) * l.queue[0].frame.End
-	earlyWriteback := bulk && estimatedBytes >= bulkWritebackBytes
-	mediumWriteback := bulk && !earlyWriteback && goal >= 8 && estimatedBytes >= bulkWritebackBytes/2
+	refillWriteback := bulk && (estimatedBytes >= bulkWritebackBytes || goal >= 8 && estimatedBytes >= bulkWritebackBytes/2)
 	if goal >= 8 && !bulk {
 		// A wave of small bodies can arrive across scheduler turns too.
 		// Group the wave so its first receipts do not trigger reads while
@@ -474,35 +479,28 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		}
 		ready := l.queue[:len(l.queue):len(l.queue)]
 		var writable []*appendRequest
-		// Overlap writeback with the remaining preparations once the
-		// ready prefix is large enough. A group that fills immediately
-		// skips coalescing and writes its frames together.
-		if earlyWriteback || mediumWriteback && len(ready) >= (goal+1)/2 && admitted > len(ready) {
-			fenced := write != nil && write.fenced
+		// Overlap one substantial prefix with the remaining preparations.
+		// Keep the scheduler free to dispatch as soon as the group fills,
+		// even if extent allocation or prefix writeback is still in flight.
+		if refillWriteback && len(ready) >= (goal+1)/2 && admitted > len(ready) {
 			writable = l.prepareRefillWrite(write, ready)
-			if len(writable) != 0 && !fenced {
+			if len(writable) != 0 {
 				region.End()
 				write.fence = trace.StartRegion(context.Background(), "wal.writer-fence")
 				region = trace.StartRegion(context.Background(), "wal.coalesce-with-writeback")
 			}
 		}
 		l.mu.Unlock()
-		if len(writable) != 0 && mediumWriteback {
-			// Flush one substantial prefix without pausing the refill.
-			// The writer joins this work before it touches the remaining WAL.
+		if len(writable) != 0 {
+			// The writer joins the prefix before it extends or rolls back
+			// the WAL. Selector staging can proceed concurrently.
 			result := make(chan groupWrite, 1)
 			write.refill = result
 			go func() {
 				var prefix groupWrite
-				prefix.prepare(l, writable)
+				prefix.writePrefix(l, writable)
 				result <- prefix
 			}()
-		} else if len(writable) != 0 {
-			write.prepare(l, writable)
-			if write.err != nil {
-				l.mu.Lock()
-				return digest
-			}
 		}
 		if digest.sum != nil && digest.count < len(ready) {
 			region := trace.StartRegion(context.Background(), "wal.authority-digest-preparation")

@@ -25,19 +25,29 @@ func (f pausedRefillFile) Write(data []byte) (int, error) {
 	return f.file.Write(data)
 }
 
-func TestMediumRefillDispatchesWhilePrefixWrites(t *testing.T) {
-	t.Run("commit", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) { testMediumRefillDispatchesWhilePrefixWrites(t, false) })
-	})
-	t.Run("rollback", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) { testMediumRefillDispatchesWhilePrefixWrites(t, true) })
-	})
+func TestRefillDispatchesWhilePrefixWrites(t *testing.T) {
+	for _, cohort := range []struct {
+		name string
+		size int
+	}{
+		{name: "eight writers", size: 8},
+		{name: "32 writers", size: 32},
+	} {
+		t.Run(cohort.name, func(t *testing.T) {
+			t.Run("commit", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { testRefillDispatchesWhilePrefixWrites(t, cohort.size, false) })
+			})
+			t.Run("rollback", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { testRefillDispatchesWhilePrefixWrites(t, cohort.size, true) })
+			})
+		})
+	}
 }
 
-func testMediumRefillDispatchesWhilePrefixWrites(t *testing.T, failWrite bool) {
+func testRefillDispatchesWhilePrefixWrites(t *testing.T, size int, failWrite bool) {
 	dir := t.TempDir()
 	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
-	group := makeBulkGroup(t, l, 8)
+	group := makeBulkGroup(t, l, size)
 	for _, req := range group {
 		defer req.release()
 	}
@@ -57,7 +67,8 @@ func testMediumRefillDispatchesWhilePrefixWrites(t *testing.T, failWrite bool) {
 	defer writer.Wait()
 	defer resume()
 
-	l.queue, l.appendPeak, l.preparing = group[:4:4], len(group), 4
+	half := size / 2
+	l.queue, l.appendPeak, l.preparing = group[:half:half], size, size-half
 	dispatched := make(chan struct{})
 	done := make(chan error, 1)
 	writer.Go(func() {
@@ -76,7 +87,7 @@ func testMediumRefillDispatchesWhilePrefixWrites(t *testing.T, failWrite bool) {
 			if write.refill != nil {
 				<-write.refill
 			}
-			done <- errors.New("medium refill did not dispatch all frames with a pending prefix")
+			done <- errors.New("refill did not dispatch all frames with a pending prefix")
 			return
 		}
 		_, err := l.appendGroup(ready, digest, write)
@@ -131,8 +142,8 @@ func testMediumRefillDispatchesWhilePrefixWrites(t *testing.T, failWrite bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if captured := mustCapture(t, l); captured.NextOrdinal() != 8000 || captured.FrameCount() != 8 {
-		t.Fatal("commit did not publish all eight complete frames")
+	if captured := mustCapture(t, l); captured.NextOrdinal() != uint64(size*1000) || captured.FrameCount() != size {
+		t.Fatalf("commit did not publish all %d complete frames", size)
 	}
 }
 
@@ -191,7 +202,7 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 					f := l.f.(*os.File)
 					l.f = &groupFile{File: f, failWrite: 3}
 					defer func() { l.f = f }()
-					write.prepare(l, prefix)
+					write.writePrefix(l, prefix)
 					if write.err == nil || write.count != 0 {
 						t.Fatalf("partially written prefix = %d frames, %v", write.count, write.err)
 					}
@@ -201,7 +212,7 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 					}
 					return
 				}
-				write.prepare(l, prefix)
+				write.writePrefix(l, prefix)
 				if write.err != nil || write.count != 4 {
 					t.Fatalf("speculative prefix: %d frames, %v", write.count, write.err)
 				}
@@ -214,30 +225,17 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 				if end, exists, err := committedEnd(l.dir, before.CommittedEnd()+write.bytes); err != nil || !exists || end != before.CommittedEnd() {
 					t.Fatalf("marker after speculative write = %d (%v)", end, err)
 				}
-				l.mu.Lock()
-				prefix = l.prepareRefillWrite(&write, group[:8])
-				l.mu.Unlock()
-				if len(prefix) != 8 {
-					t.Fatalf("extension includes %d frames, want 8", len(prefix))
-				}
 				if test.failSecondChunk {
 					f := l.f.(*os.File)
 					l.f = &groupFile{File: f, failWrite: 3}
 					defer func() { l.f = f }()
 				}
-				write.prepare(l, prefix)
 				if test.failSecondChunk {
-					if write.err == nil || write.count != 4 {
-						t.Fatalf("partial extension = %d complete frames, %v", write.count, write.err)
-					}
 					stage, err := l.appendGroup(group, groupDigest{}, write)
-					if stage != test.failureStage || err != write.err {
+					if stage != test.failureStage || err == nil || errors.Is(err, ErrUncertain) {
 						t.Fatalf("append after a partial extension = %s, %v", stage, err)
 					}
 					return
-				}
-				if write.err != nil || write.count != 8 {
-					t.Fatalf("speculative extension = %d complete frames, %v", write.count, write.err)
 				}
 				if test.failureStage == "wal_sync" {
 					f := l.f

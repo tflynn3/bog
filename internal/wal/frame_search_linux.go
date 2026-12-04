@@ -238,7 +238,7 @@ func (c *Capture) scanLiteral(ctx context.Context, start, end time.Time, literal
 		reader := frameRowReader{input: input}
 		probeCount := uint64(store.RetainedByteGramProbeCount(literal))
 		var probes store.RetainedByteGramProbes
-		match := func(ordinal uint64, row store.Row) error {
+		match := func(ordinal uint64, row store.Row, cached bool) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -254,8 +254,17 @@ func (c *Capture) scanLiteral(ctx context.Context, start, end time.Time, literal
 					return nil
 				}
 			}
+			if cached {
+				// A page can outlive the cache entry. Retain only the
+				// matched text, which is covered by its scan reservation.
+				if err := work.Charge(uint64(len(row.Line))); err != nil {
+					return err
+				}
+				row.Line = strings.Clone(row.Line)
+			}
 			return visit(ordinal, row)
 		}
+		matchDecoded := func(ordinal uint64, row store.Row) error { return match(ordinal, row, false) }
 		err := c.visitLiteralFrames(start, end, work, func(frame *Frame) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -299,13 +308,13 @@ func (c *Capture) scanLiteral(ctx context.Context, start, end time.Time, literal
 					if frame.Ordered && !row.TS.Before(end) {
 						break
 					}
-					if err := match(frame.FirstOrdinal+uint64(first+i), row); err != nil {
+					if err := match(frame.FirstOrdinal+uint64(first+i), row, true); err != nil {
 						return err
 					}
 				}
 				return nil
 			}
-			return reader.scanLiteral(ctx, frame, start, end, work, match)
+			return reader.scanLiteral(ctx, frame, start, end, work, matchDecoded)
 		})
 		if err != nil {
 			return err

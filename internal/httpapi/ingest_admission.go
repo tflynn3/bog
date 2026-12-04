@@ -231,6 +231,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	if a.appendIngestBody(w, r, validatePolicy) {
 		// Return the body buffer and ingress reservations before the empty
 		// receipt can let another connection refill the writer cohort.
+		defer trace.StartRegion(r.Context(), "ingest.receipt").End()
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

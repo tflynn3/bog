@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"bog/internal/store"
 )
@@ -128,5 +129,43 @@ func TestRecentFrameCacheEvictsByBytes(t *testing.T) {
 	c := l.recentRows
 	if c.lookup(&l.frames[0]) != nil || c.count == recentFrameSlots {
 		t.Fatal("byte limit did not evict the oldest frame")
+	}
+}
+
+func TestRecentFrameCacheHoldsBulkWriterWave(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	l.EnableRecentPageRows()
+	wire, want := testBatch(t, strings.Repeat("data ", 19))
+	payload := bytes.Repeat(append(wire, '\n'), 1000)
+	batch, err := store.DecodeOwnedValidatedBatch(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range maxGroup {
+		if err := l.AppendValidated(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view := mustCapture(t, l)
+	for i := range view.lease.frames {
+		if rows := view.lease.recent.lookup(&view.lease.frames[i]); len(rows) != 1000 {
+			t.Fatalf("frame %d: cached %d rows, want 1000", i, len(rows))
+		}
+	}
+	_, shared := batch.Borrow()
+	start := want[0].TS
+	var visited int
+	err = view.ScanRecentPage(t.Context(), start, start.Add(time.Nanosecond), "", nil, nil, func(ordinal uint64, row store.Row) error {
+		if ordinal != uint64(visited) || row != want[0] {
+			t.Fatalf("row %d = %+v, want ordinal %d and row %+v", ordinal, row, visited, want[0])
+		}
+		if unsafe.StringData(row.Line) == unsafe.StringData(shared[visited%len(shared)].Line) {
+			t.Fatal("matched row retained the ingest body")
+		}
+		visited++
+		return nil
+	})
+	if err != nil || visited != maxGroup*1000 {
+		t.Fatalf("scan delivered %d rows: %v", visited, err)
 	}
 }

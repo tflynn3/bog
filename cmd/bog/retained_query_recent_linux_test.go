@@ -31,7 +31,7 @@ func TestRecentRawPageAcrossCheckpointSelection(t *testing.T) {
 	requireCheckpointOK(t, err)
 	defer func() { requireCheckpointOK(t, predecessor.close()) }()
 
-	req := httpapi.PageRequest{Filter: httpapi.PageFilter{Start: stamp, End: outside.TS}, Limit: 4}
+	req := httpapi.PageRequest{Filter: httpapi.PageFilter{Start: stamp, End: outside.TS}, Limit: 500}
 	page := func() httpapi.PageResult {
 		t.Helper()
 		result, err := s.Page(ctx, req, store.NewQueryWork(ctx, httpapi.DefaultQueryWorkBudget))

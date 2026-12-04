@@ -157,6 +157,10 @@ func TestAutomaticCompactionDiskFull(t *testing.T) {
 
 	// Let the automatic worker stage a complete checkpoint, then hold its
 	// selector behind the WAL mutation lock while filling the filesystem.
+	// Pending intake defers selector allocation until selection, so there
+	// is still a write that must acquire space after the guard is staged.
+	intake := s.wal.TrackIngestPreparation()
+	defer intake.Close()
 	gate := s.wal.BeginReplacement()
 	defer func() {
 		if gate != nil {
@@ -217,6 +221,7 @@ func TestAutomaticCompactionDiskFull(t *testing.T) {
 		failure = s.failed
 		return failure != nil
 	})
+	intake.Close()
 	var pathErr *os.PathError
 	if !errors.Is(failure, syscall.ENOSPC) || !errors.As(failure, &pathErr) ||
 		!strings.HasPrefix(filepath.Base(pathErr.Path), ".bog-commit-") || errors.Is(failure, checkpoint.ErrPublicationUncertain) {

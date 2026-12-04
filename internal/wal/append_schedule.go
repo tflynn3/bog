@@ -26,6 +26,7 @@ const (
 type appendRequest struct {
 	preparedBatch
 	needsIndexes bool
+	indexErr     error
 	done         chan error
 	traceContext context.Context
 }
@@ -231,11 +232,12 @@ func (l *Log) run() {
 		// Leave prepared requests available for grouping while a checkpoint
 		// or mapping publication holds the I/O fence. The durable append
 		// rechecks the fence and capacity against the authority it acquires.
-		wait := trace.StartRegion(context.Background(), "wal.writer-lock-wait")
-		if !write.fenced {
+		if !write.fenced && !l.ioMu.TryLock() {
+			l.prepareQueuedIndexes()
+			wait := trace.StartRegion(context.Background(), "wal.writer-lock-wait")
 			l.ioMu.Lock()
+			wait.End()
 		}
-		wait.End()
 		l.mu.Lock()
 		count := l.commitGroupCount(l.queue)
 		if digest.count > count {
@@ -379,16 +381,16 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		}
 		l.mu.Unlock()
 		if len(writable) != 0 {
-			write.prepare(l, writable)
-			if write.err != nil {
-				l.mu.Lock()
-				return digest
-			}
+			write.start(l, writable)
 		}
 		if digest.sum != nil && digest.count < len(ready) {
 			region := trace.StartRegion(context.Background(), "wal.authority-digest-preparation")
 			digest.write(ready[digest.count:])
 			region.End()
+		}
+		var writeDone <-chan groupWrite
+		if write != nil {
+			writeDone = write.pending
 		}
 		select {
 		case <-(*timer).C:
@@ -412,15 +414,33 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			}
 		case <-l.groupWake:
 			l.mu.Lock()
+		case result := <-writeDone:
+			l.mu.Lock()
+			*write = result
+			if write.err != nil {
+				return digest
+			}
 		}
 	}
 	return digest
 }
 
-func (r *appendRequest) prepareIndexes() error {
+// While a replacement owns the writer fence, prepare an admitted prefix
+// using the current immutable projector. The queue stays open to refills.
+// The commit path checks the projector again before installing postings.
+func (l *Log) prepareQueuedIndexes() {
+	l.mu.Lock()
+	count := appendGroupCount(l.queue)
+	prefix, opts := l.queue[:count:count], l.prepareOptions()
+	l.mu.Unlock()
+	defer trace.StartRegion(context.Background(), "wal.prepare-queued-indexes").End()
+	buildGroupIndexes(prefix, opts)
+}
+
+func (r *appendRequest) prepareIndexes() {
 	defer trace.StartRegion(context.Background(), "wal.prepare-indexes").End()
 	r.needsIndexes = false
-	return r.buildIndexes()
+	r.indexErr = r.buildIndexes()
 }
 
 // Bound a commit by both frames and bytes. This lets ordinary 32-writer

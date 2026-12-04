@@ -17,9 +17,10 @@ type appendSelector struct {
 	unsupported bool
 }
 
-func (l *Log) prepareAppendSelector(data []byte, reuse bool) (string, *os.File, error) {
+func (l *Log) prepareAppendSelector(data []byte, reuse bool) (string, *os.File, bool, error) {
 	if !reuse || l.appendSelector.spare == "" {
-		return l.prepareStaged(markerStagePrefix, data)
+		name, f, err := l.prepareStaged(markerStagePrefix, data)
+		return name, f, false, err
 	}
 	name := l.appendSelector.spare
 	l.appendSelector.spare = ""
@@ -29,21 +30,25 @@ func (l *Log) prepareAppendSelector(data []byte, reuse bool) (string, *os.File, 
 		if errors.Is(err, os.ErrPermission) && cleanupErr == nil {
 			// Older stores can have an owner-read-only commit marker.
 			// Replacing it with a new stage remains supported.
-			return l.prepareStaged(markerStagePrefix, data)
+			name, f, err := l.prepareStaged(markerStagePrefix, data)
+			return name, f, false, err
 		}
-		return "", nil, errors.Join(err, cleanupErr)
+		return "", nil, false, errors.Join(err, cleanupErr)
 	}
-	// A recovered ordinary marker may have a different mode. Give its
-	// replacement the same private mode used for freshly staged records.
-	err = f.Chmod(0600)
-	// Both ordinary records have the same fixed size.
+	// Both ordinary records have the same fixed size. Once the spare
+	// has the final private mode, only its data needs another sync.
+	info, err := f.Stat()
+	dataOnly := err == nil && info.Mode() == 0600
+	if err == nil && !dataOnly {
+		err = f.Chmod(0600)
+	}
 	if err == nil {
 		err = writeAll(f, data)
 	}
 	if err != nil {
-		return "", nil, errors.Join(err, f.Close(), l.removeStage(name))
+		return "", nil, false, errors.Join(err, f.Close(), l.removeStage(name))
 	}
-	return name, f, nil
+	return name, f, dataOnly, nil
 }
 
 func exchangeAppendSelector(dir *os.File, stage, selected string) error {

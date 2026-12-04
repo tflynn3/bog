@@ -104,7 +104,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 				CommittedEnd: view.tail.CommittedEnd(), CommittedOrdinal: view.tail.NextOrdinal(),
 			}
 			var selectErr error
-			selected, selectErr = s.prepareCheckpoint(ctx, ticket, generation, point, sequence, predecessor == "", selectAt, prepareTail)
+			selected, selectErr = s.prepareCheckpoint(ctx, ticket, generation, point, sequence, selectAt, prepareTail)
 			if selected {
 				closeErr = selectErr
 				return nil
@@ -131,7 +131,7 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 }
 
 func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replacement, generation checkpoint.PreparedGeneration, point checkpoint.RecoveryPoint,
-	sequence uint64, first bool, selectAt time.Time, prepareTail func(context.Context) (*wal.PreparedReplacement, error),
+	sequence uint64, selectAt time.Time, prepareTail func(context.Context) (*wal.PreparedReplacement, error),
 ) (selected bool, err error) {
 	err = ticket.WithPreparedSuccessor(ctx, s.dir, generation, func(pin func() error, install func() history.Generation) (err error) {
 		// Explicit observation schedules small replacements in a bounded
@@ -145,14 +145,11 @@ func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replac
 			case <-timer.C:
 			}
 		}
-		if !first {
-			pinWait := trace.StartRegion(ctx, "checkpoint.pin-successor")
-			err := pin()
-			pinWait.End()
-			if err != nil {
-				return err
-			}
-			pin = nil
+		pinWait := trace.StartRegion(ctx, "checkpoint.pin-successor")
+		err = pin()
+		pinWait.End()
+		if err != nil {
+			return err
 		}
 		prepared, err := prepareTail(ctx)
 		if err != nil {
@@ -165,21 +162,21 @@ func (s *retained) prepareCheckpoint(ctx context.Context, ticket *history.Replac
 		if err := prepared.CatchUp(ctx); err != nil {
 			return err
 		}
-		selected, err = s.selectCheckpoint(ctx, prepared, point, sequence, pin, install)
+		selected, err = s.selectCheckpoint(ctx, prepared, point, sequence, install)
 		return err
 	})
 	return selected, err
 }
 
 func (s *retained) selectCheckpoint(ctx context.Context, prepared *wal.PreparedReplacement, point checkpoint.RecoveryPoint,
-	sequence uint64, pin func() error, install func() history.Generation,
+	sequence uint64, install func() history.Generation,
 ) (bool, error) {
 	// Catch-up copies only newly committed frames. Allow a few bounded
 	// retries so an append group arriving during one sync does not force
 	// maintenance to rebuild an otherwise ready generation.
 	const maxCatchUps = 4
 	for attempt := 0; ; attempt++ {
-		selected, err := s.publishPreparedCheckpoint(ctx, prepared, pin, install, point, sequence)
+		selected, err := s.publishPreparedCheckpoint(ctx, prepared, install, point, sequence)
 		if !errors.Is(err, wal.ErrReplacementDelta) || attempt == maxCatchUps {
 			return selected, err
 		}
@@ -193,7 +190,7 @@ func (s *retained) selectCheckpoint(ctx context.Context, prepared *wal.PreparedR
 }
 
 func (s *retained) publishPreparedCheckpoint(ctx context.Context, prepared *wal.PreparedReplacement,
-	pin func() error, install func() history.Generation, point checkpoint.RecoveryPoint, sequence uint64,
+	install func() history.Generation, point checkpoint.RecoveryPoint, sequence uint64,
 ) (bool, error) {
 	wait := trace.StartRegion(ctx, "checkpoint.writer-lock-wait")
 	replacement := s.wal.BeginReplacement()
@@ -201,7 +198,7 @@ func (s *retained) publishPreparedCheckpoint(ctx context.Context, prepared *wal.
 	defer replacement.Close()
 	region := trace.StartRegion(ctx, "checkpoint.writer-fence")
 	defer region.End()
-	tail, err := replacement.SelectPrepared(ctx, prepared, pin, s.mu.Lock)
+	tail, err := replacement.SelectPrepared(ctx, prepared, nil, s.mu.Lock)
 	if tail.Drained == nil {
 		if err == nil {
 			err = fmt.Errorf("%w: replacement did not return the predecessor", wal.ErrUncertain)

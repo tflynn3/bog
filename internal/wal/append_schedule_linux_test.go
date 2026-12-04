@@ -101,6 +101,12 @@ func testGroupWritesSelectorBeforeSync(t *testing.T, serial bool) {
 }
 
 func TestDeferredGroupPublishesIndexesAfterSelectorSync(t *testing.T) {
+	t.Run("during WAL sync", func(t *testing.T) { testDeferredGroupPublication(t, false) })
+	t.Run("while waiting for selection", func(t *testing.T) { testDeferredGroupPublication(t, true) })
+}
+
+func testDeferredGroupPublication(t *testing.T, holdFence bool) {
+	t.Helper()
 	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
 	if err := l.EnableEventSearch(t.Context()); err != nil {
 		t.Fatal(err)
@@ -130,11 +136,34 @@ func TestDeferredGroupPublishesIndexesAfterSelectorSync(t *testing.T) {
 		<-release
 		return syncDir()
 	}
+	seekBytes := literalSeekBytes.Load()
+	var releaseFence func()
+	if holdFence {
+		releaseFence = sync.OnceFunc(l.BeginReplacement().Close)
+		defer releaseFence()
+	}
 	l.mu.Lock()
 	l.initCond()
 	l.queue, l.running = group, true
 	l.mu.Unlock()
 	go l.run()
+	if holdFence {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for literalSeekBytes.Load() == seekBytes {
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				t.Fatal("admitted index preparation did not progress while the writer fence was held")
+			}
+		}
+		if before := mustCapture(t, l); before.NextOrdinal() != 0 || before.FrameCount() != 0 {
+			t.Fatal("capture saw private index preparation")
+		}
+		releaseFence()
+	}
 	waitCaptureTest(t, entered)
 	before := mustCapture(t, l)
 	if n, _ := before.EventScanStats(); before.NextOrdinal() != 0 || n != 0 {

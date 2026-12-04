@@ -510,6 +510,12 @@ func (l *Log) installTailAuthority(ctx context.Context, a Authority, guard strin
 	if _, err := l.selectAuthorityWithPrepare(a, prepare); err != nil {
 		return err
 	}
+	return l.installAuthorityGuard(guard)
+}
+
+// The guard may become visible only after the first writable authority is
+// durable. Until then recovery can still fall back to the ordinary WAL.
+func (l *Log) installAuthorityGuard(guard string) error {
 	if guard != "" {
 		if err := renameNoReplace(l.dir, guard, authorityRequired); err != nil {
 			return errors.Join(ErrUncertain, err)

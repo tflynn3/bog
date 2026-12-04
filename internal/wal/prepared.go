@@ -74,11 +74,18 @@ type preparedBatch struct {
 type prepareOptions struct {
 	search, events bool
 	contended      bool
+	bulkFrame      bool
 	projector      *ingest.EventProjector
 	lastRawQuery   *atomic.Int64
 }
 
+// A lone bulk frame can already have been written during group refill.
+// Keep it on the concurrent commit path, which joins and reuses that write.
 func (o prepareOptions) recentRawQuery() bool {
+	return !o.bulkFrame && o.rawQueryActive()
+}
+
+func (o prepareOptions) rawQueryActive() bool {
 	if o.lastRawQuery == nil {
 		return false
 	}
@@ -89,7 +96,7 @@ func (o prepareOptions) recentRawQuery() bool {
 // RecentRawQuery reports whether interactive raw scans have been admitted
 // within the interval used to limit optional append-index work.
 func (l *Log) RecentRawQuery() bool {
-	return (prepareOptions{lastRawQuery: &l.lastRawQuery}).recentRawQuery()
+	return (prepareOptions{lastRawQuery: &l.lastRawQuery}).rawQueryActive()
 }
 
 // Call under mu. The immutable projector can be used after releasing mu.
@@ -174,6 +181,7 @@ func completePreparation(batch preparedBatch) (preparedBatch, error) {
 func prepareFrameHeader(batch *preparedBatch) {
 	f := &batch.frame
 	f.End = frameHeader + int64(len(batch.payload))
+	batch.options.bulkFrame = f.End >= bulkFrameBytes
 	n := uint32(len(batch.payload))
 	binary.LittleEndian.PutUint32(batch.header[:], n)
 	binary.LittleEndian.PutUint32(batch.header[4:], ^n)
@@ -219,7 +227,7 @@ func (batch *preparedBatch) buildIndexes() error {
 	}
 	if batch.options.search {
 		defer trace.StartRegion(context.Background(), "wal.prepare-raw-search").End()
-		recentReader := batch.options.recentRawQuery()
+		recentReader := batch.options.rawQueryActive()
 		// Large, deferred indexes run on the durable writer's path. Even
 		// with cooperative yields, building a gram filter can keep a query
 		// connection waiting to run. Use time pruning and exact WAL scans

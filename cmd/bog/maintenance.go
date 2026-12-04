@@ -19,6 +19,7 @@ type compactionJob struct {
 	cutoff      uint64
 	delay       time.Duration
 	active      bool
+	settle      bool
 	suffixRead  int64
 	observedEnd int64
 }
@@ -48,13 +49,18 @@ type idleObservation struct {
 	activeCooldown time.Duration
 	activeReadEnd  int64
 	activeReadSize int64
+	// A threshold advance can select while newly committed frames still
+	// sit in the suffix. Finish that advance promptly once intake settles.
+	settle bool
 }
 
 // Packing during a dense refill competes for CPU and can make a short
 // checkpoint reverify a long, fast-growing suffix. Wait for a gap or the
 // grace deadline, leaving space for new groups before the rebase watermark.
-func (o *idleObservation) deferBulk(now time.Time, threshold, bulk bool, physical int64, frames int) bool {
-	if !threshold || !bulk || physical >= wal.TailRebaseBytes-wal.MaxTailBytes/8 || frames >= wal.MaxLiveFrames*3/4 {
+// Let a detected burst settle after its final commit when no writes remain.
+func (o *idleObservation) deferBulk(now time.Time, threshold, bulk, draining bool, physical int64, frames int) bool {
+	if !threshold || (!bulk && (!draining || o.bulkSince.IsZero())) ||
+		physical >= wal.TailRebaseBytes-wal.MaxTailBytes/8 || frames >= wal.MaxLiveFrames*3/4 {
 		o.bulkSince = time.Time{}
 		return false
 	}
@@ -83,12 +89,17 @@ func (o *idleObservation) thresholdDue(now time.Time, threshold, deferForBurst b
 func (o *idleObservation) due(now time.Time, ordinal, covered uint64, threshold, pending bool) bool {
 	if ordinal <= covered {
 		o.ordinal, o.since, o.thresholdSince = 0, time.Time{}, time.Time{}
+		o.settle = false
 		return false
 	}
 	if pending || o.since.IsZero() || o.ordinal != ordinal {
 		o.ordinal, o.since = ordinal, now
 	}
-	return threshold || now.Sub(o.since) >= maintenanceIdleInterval
+	wait := maintenanceIdleInterval
+	if o.settle {
+		wait = maintenanceBurstGrace
+	}
+	return threshold || now.Sub(o.since) >= wait
 }
 
 func (o *idleObservation) activeBytes(now time.Time, covered, end, physical int64, frames int, unordered bool) int64 {
@@ -244,6 +255,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 		} else {
 			*idle = idleObservation{}
 		}
+		idle.settle = job.settle
 		s.signalMaintenance()
 		return true
 	}
@@ -302,7 +314,15 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 	groupSmallAdvances := s.policy.archives && s.wal.RecentRawQuery()
 	threshold := idle.thresholdDue(now, physical >= wal.TailRebaseBytes || checkpointDue(c, covered, groupSmallAdvances), deferForBurst)
 	due := idle.due(now, cutoff, s.current.Boundary.NextOrdinal, threshold, pending)
-	if s.policy.archives && idle.deferBulk(now, threshold, bulk, physical, frames) {
+	if trace.IsEnabled() && s.policy.archives && due {
+		trace.Logf(ctx, "checkpoint.due", "covered=%d committed=%d pending=%t bulk=%t threshold=%t settle=%t",
+			s.current.Boundary.NextOrdinal, endOrdinal, pending, bulk, threshold, idle.settle)
+	}
+	if s.policy.archives && idle.deferBulk(now, threshold, active && bulk, active && !pending, physical, frames) {
+		if trace.IsEnabled() && due {
+			trace.Logf(ctx, "checkpoint.defer-bulk", "covered=%d committed=%d tail-bytes=%d frames=%d",
+				s.current.Boundary.NextOrdinal, endOrdinal, physical, frames)
+		}
 		due = false
 	}
 	var suffixRead int64
@@ -337,7 +357,10 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		return compactionJob{}
 	}
 	s.running, s.requested = true, cutoff
-	return compactionJob{cutoff: cutoff, active: cutoff < endOrdinal, suffixRead: suffixRead, observedEnd: end}
+	return compactionJob{
+		cutoff: cutoff, active: cutoff < endOrdinal, suffixRead: suffixRead, observedEnd: end,
+		settle: s.policy.archives && (threshold || idle.settle),
+	}
 }
 
 func activeCheckpointBytes(suffix, physical int64, frames int, sinceLast, cooldown time.Duration, unordered bool) int64 {

@@ -486,3 +486,52 @@ func TestLiveReplayRestartsWithinVerifiedFrame(t *testing.T) {
 		t.Fatalf("resumed range returned %v and advanced to %d", got, scratch.next)
 	}
 }
+
+func TestLiveReplayVerifiesEachFrameInCoalescedRead(t *testing.T) {
+	l := openLiveTestLog(t, t.TempDir())
+	a, ar := testBatch(t, "verified first frame")
+	b, br := testBatch(t, "damaged frame")
+	for _, batch := range []struct {
+		payload []byte
+		rows    []store.Row
+	}{{a, ar}, {b, br}} {
+		if err := l.Append(batch.payload, batch.rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	pin, err := l.Capture(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := pin.Release(); err != nil {
+			t.Error(err)
+		}
+	}()
+	frames := pin.lease.frames
+	tampered := frames[1].Start + frameHeader
+	if n, err := l.f.(*os.File).WriteAt([]byte{'!'}, tampered); n != 1 || err != nil {
+		t.Fatalf("tamper with second frame: wrote %d bytes, %v", n, err)
+	}
+	var scratch LiveReplayScratch
+	var got []store.Row
+	visit := func(_ uint64, row store.Row) (bool, error) {
+		got = append(got, row)
+		return true, nil
+	}
+	err = scratch.Scan(ctx, pin, 0, 2, visit)
+	if err == nil || !strings.Contains(err.Error(), "WAL frame differs from committed frame") || !slices.Equal(got, ar) {
+		t.Fatalf("read %v, error %v; want first frame followed by an integrity error", got, err)
+	}
+	got = nil
+	if err := scratch.ScanCached(ctx, 1, 2, visit); err != nil || len(got) != 0 {
+		t.Fatalf("unverified frame was cached: %v (%v)", got, err)
+	}
+	if n, err := l.f.(*os.File).WriteAt(b[:1], tampered); n != 1 || err != nil {
+		t.Fatalf("restore second frame: wrote %d bytes, %v", n, err)
+	}
+	if err := scratch.Scan(ctx, pin, 1, 2, visit); err != nil || !slices.Equal(got, br) {
+		t.Fatalf("replay after a verified read: %v (%v)", got, err)
+	}
+}

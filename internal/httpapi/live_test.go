@@ -466,6 +466,12 @@ func TestLiveHandlerStalledWrite(t *testing.T) {
 }
 
 func TestLiveHandlerContinuesWhileSocketMakesProgress(t *testing.T) {
+	t.Run("steady reader", func(t *testing.T) { testLiveSocketProgress(t, 0, 110*time.Millisecond) })
+	t.Run("reader resumes", func(t *testing.T) { testLiveSocketProgress(t, 1250*time.Millisecond, 0) })
+}
+
+func testLiveSocketProgress(t *testing.T, pause, perRead time.Duration) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	source := &testLiveSource{make(chan store.Row, 1), make(chan struct{})}
@@ -529,8 +535,14 @@ func TestLiveHandlerContinuesWhileSocketMakesProgress(t *testing.T) {
 	row := store.Row{TS: stamp, Line: strings.Repeat("x", 448<<10)}
 	source.rows <- row
 	wire := make([]byte, len(`data: {"ts":"2026-01-02T00:00:00Z","line":""}`)+len(row.Line)+2)
-	for chunk := range slices.Chunk(wire, 32<<10) {
-		time.Sleep(110 * time.Millisecond)
+	// Observe the first byte before pausing. The socket is already carrying
+	// committed data when the client loses its CPU or stops reading.
+	if _, err := io.ReadFull(reader, wire[:1]); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(pause)
+	for chunk := range slices.Chunk(wire[1:], 32<<10) {
+		time.Sleep(perRead)
 		if _, err := io.ReadFull(reader, chunk); err != nil {
 			t.Fatalf("stream ended while the reader was making progress: %v", err)
 		}
@@ -539,6 +551,12 @@ func TestLiveHandlerContinuesWhileSocketMakesProgress(t *testing.T) {
 	var got store.Row
 	if err := json.Unmarshal([]byte(data), &got); err != nil || !ok || got != row || !strings.HasSuffix(data, "\n\n") {
 		t.Fatalf("inexact SSE frame: got %d line bytes, want %d (%v)", len(got.Line), len(row.Line), err)
+	}
+	source.rows <- store.Row{TS: stamp, Line: "after catch-up"}
+	want := "data: {\"ts\":\"2026-01-02T00:00:00Z\",\"line\":\"after catch-up\"}\n\n"
+	next := make([]byte, len(want))
+	if _, err := io.ReadFull(reader, next); err != nil || string(next) != want {
+		t.Fatalf("tail after catch-up = %q, %v", next, err)
 	}
 	cancel()
 	waitForAdmission(t, source.closed, "progressing stream to release its subscription")

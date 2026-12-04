@@ -53,13 +53,15 @@ func TestIdleObservation(t *testing.T) {
 func TestBulkCheckpointDeferral(t *testing.T) {
 	now := time.Unix(60, 0)
 	for _, tc := range []struct {
-		name            string
-		elapsed         time.Duration
-		threshold, bulk bool
-		physical        int64
-		frames          int
+		name                      string
+		elapsed                   time.Duration
+		threshold, bulk, draining bool
+		physical                  int64
+		frames                    int
+		deferWork                 bool
 	}{
-		{name: "gap between waves", threshold: true},
+		{name: "no recent bulk commit", threshold: true},
+		{name: "final commit is still recent", threshold: true, draining: true, deferWork: true},
 		{name: "no eligible work", bulk: true},
 		{name: "maximum grace elapsed", elapsed: maintenanceBulkGrace, threshold: true, bulk: true},
 		{name: "physical pressure", threshold: true, bulk: true, physical: wal.TailRebaseBytes - wal.MaxTailBytes/8},
@@ -67,13 +69,34 @@ func TestBulkCheckpointDeferral(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var idle idleObservation
-			if !idle.deferBulk(now, true, true, 20<<20, 100) {
+			if !idle.deferBulk(now, true, true, false, 20<<20, 100) {
 				t.Fatal("bulk burst did not defer the first checkpoint")
 			}
-			if idle.deferBulk(now.Add(tc.elapsed), tc.threshold, tc.bulk, tc.physical, tc.frames) {
-				t.Fatal("bulk burst deferred a due checkpoint past its budget")
+			if deferred := idle.deferBulk(now.Add(tc.elapsed), tc.threshold, tc.bulk, tc.draining, tc.physical, tc.frames); deferred != tc.deferWork {
+				t.Fatalf("bulk deferral = %t, want %t", deferred, tc.deferWork)
 			}
 		})
+	}
+}
+
+func TestCheckpointSettlesSmallSuffixAfterThresholdAdvance(t *testing.T) {
+	now := time.Unix(60, 0)
+	idle := idleObservation{settle: true}
+	const covered, head = 100_000, 101_000
+	if idle.due(now, head, covered, false, true) ||
+		idle.due(now.Add(maintenanceBurstGrace), head, covered, false, true) ||
+		idle.due(now.Add(maintenanceBurstGrace+time.Millisecond), head, covered, false, false) {
+		t.Fatal("a pending append did not extend the quiet window")
+	}
+	if !idle.due(now.Add(2*maintenanceBurstGrace), head, covered, false, false) {
+		t.Fatal("small suffix still waits the ordinary idle interval after an advance")
+	}
+	if idle.due(now, head, head, false, false) || idle.settle {
+		t.Fatal("covered head did not clear the follow-up")
+	}
+	if idle.due(now, head+1, head, false, false) ||
+		idle.due(now.Add(maintenanceBurstGrace), head+1, head, false, false) {
+		t.Fatal("the next small burst inherited an old checkpoint's quiet window")
 	}
 }
 

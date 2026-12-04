@@ -219,6 +219,9 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	client := newServiceClient(server.Listener.Addr().String())
+	// The scenario context bounds the deliberately paused delivery and
+	// the concurrent large writes on the same listener.
+	client.http.Timeout = 0
 	appendRows := func(rows []store.Row) {
 		t.Helper()
 		client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(rows)), http.StatusNoContent)

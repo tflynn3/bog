@@ -145,3 +145,49 @@ func TestStandaloneListenerAdmits32IngestWriters(t *testing.T) {
 		})
 	}
 }
+
+func TestStandaloneListenerIngestByteHandoff(t *testing.T) {
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	client, process := startMetricsServer(t, buildVolumeTestBinary(t), privateDataDir(t))
+	client.waitReady(t, process)
+	host := strings.TrimPrefix(client.base, "http://")
+
+	// Two maximum bodies fit the byte budget. Hold both at 100 Continue
+	// so the third has spare handler slots but cannot reserve its body.
+	first := openIngestAdmissionSocket(t, host, store.MaxBatch)
+	second := openIngestAdmissionSocket(t, host, store.MaxBatch)
+	for _, socket := range []ingestAdmissionSocket{first, second} {
+		if err := socket.expect(http.StatusContinue, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := openIngestAdmissionSocket(t, host, store.MaxBatch)
+	if err := refused.expect(http.StatusServiceUnavailable, "busy\n"); err != nil {
+		t.Fatalf("aggregate byte limit: %v", err)
+	}
+
+	write := func(socket ingestAdmissionSocket, row store.Row) {
+		t.Helper()
+		wire := volumePayload(t, row)
+		if _, err := io.WriteString(socket.conn, strings.Repeat("\n", store.MaxBatch-len(wire))+wire); err != nil {
+			t.Fatal(err)
+		}
+		if err := socket.expect(http.StatusNoContent, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	third := openIngestAdmissionSocket(t, host, store.MaxBatch)
+	const marker = "/admission-byte-handoff"
+	want := []store.Row{eventTestRow(0, marker), eventTestRow(1, marker), eventTestRow(2, marker)}
+	write(first, want[0])
+	if err := third.expect(http.StatusContinue, ""); err != nil {
+		t.Fatalf("reservation handoff: %v", err)
+	}
+	write(second, want[1])
+	write(third, want[2])
+	path := metricsQueryBounds + "&contains=" + marker + "&limit=3"
+	got, err := store.DecodeIngest(client.expect(t, http.MethodGet, path, "", http.StatusOK))
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("query after byte handoff: got %v, want %v, decode error %v", got, want, err)
+	}
+}

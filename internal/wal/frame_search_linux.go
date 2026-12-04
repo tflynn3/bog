@@ -160,11 +160,16 @@ func (index *frameTimeIndex) covers(n int) bool {
 // caller also checks the reservation against the pinned view.
 func (l *Log) QueryScanBounds(start, end time.Time) (frameBytes, lineBytes int) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.captures == nil {
-		return l.bounds.forRange(start, end)
+		bounds := l.bounds
+		l.mu.Unlock()
+		return bounds.forRange(start, end)
 	}
-	view := Capture{lease: &captureLease{frames: l.frames, bounds: l.bounds, times: l.captures.times}}
+	// A preflight reads only immutable frame and time-index prefixes. It
+	// needs neither a file pin nor the writer's lock during traversal.
+	lease := captureLease{frames: l.frames, bounds: l.bounds, times: l.captures.times}
+	l.mu.Unlock()
+	view := Capture{lease: &lease}
 	return view.QueryScanBounds(start, end)
 }
 
@@ -286,9 +291,12 @@ func (c *Capture) scanLiteral(ctx context.Context, start, end time.Time, literal
 			}
 			if rows := recent.lookup(frame); rows != nil {
 				defer trace.StartRegion(ctx, "query.wal-recent-rows").End()
-				first := sort.Search(len(rows), func(i int) bool { return !rows[i].TS.Before(start) })
+				first := 0
+				if frame.Ordered {
+					first = sort.Search(len(rows), func(i int) bool { return !rows[i].TS.Before(start) })
+				}
 				for i, row := range rows[first:] {
-					if !row.TS.Before(end) {
+					if frame.Ordered && !row.TS.Before(end) {
 						break
 					}
 					if err := match(frame.FirstOrdinal+uint64(first+i), row); err != nil {

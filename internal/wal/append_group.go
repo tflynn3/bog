@@ -33,6 +33,19 @@ type groupWrite struct {
 	count  int
 	bytes  int64
 	err    error
+	// Medium groups can send one prefix to disk while the scheduler
+	// continues collecting the rest. WAL I/O joins it before extending
+	// the write, while the selector and indexes can prepare independently.
+	refill <-chan groupWrite
+}
+
+func (w *groupWrite) joinRefill() {
+	if w.refill != nil {
+		wait := trace.StartRegion(context.Background(), "wal.refill-write-wait")
+		prefix := <-w.refill
+		wait.End()
+		w.count, w.bytes, w.err, w.refill = prefix.count, prefix.bytes, prefix.err, nil
+	}
 }
 
 func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
@@ -63,13 +76,17 @@ func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
 
 // Complete the physical append and arrange writeback before joining the
 // staged selector. Captures still use the previous durable boundary.
-func (l *Log) writeGroupWAL(write groupWrite, group []*appendRequest, next int64, tailBase int64,
+func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int64, tailBase int64,
 	written chan<- struct{}, ready <-chan struct{},
 ) walGroupIO {
-	remaining := group[write.count:]
-	var err error
-	if len(remaining) != 0 {
-		err = writeGroupFrames(l.f, remaining)
+	write.joinRefill()
+	err := write.err
+	if err == nil {
+		// The selector can stage while we reserve disk blocks and write frames.
+		l.reserveAppendExtent(group)
+		if remaining := group[write.count:]; len(remaining) != 0 {
+			err = writeGroupFrames(l.f, remaining)
+		}
 	}
 	if written != nil {
 		close(written)
@@ -130,7 +147,7 @@ func (l *Log) planGroup(group []*appendRequest, frames []Frame) (captureBoundary
 // The scheduler holds mu. Try the writer fence without blocking checkpoint
 // activation, which takes the same locks in the opposite order.
 func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*appendRequest {
-	if write == nil || l.root == nil || l.s != nil || len(ready) < 2 {
+	if write == nil || l.root == nil || l.s != nil || len(ready) < 2 || write.refill != nil {
 		return nil
 	}
 	group := ready[:appendGroupCount(ready)]
@@ -162,8 +179,11 @@ func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*a
 func (l *Log) appendGroup(group []*appendRequest, digest groupDigest, write groupWrite) (_ string, err error) {
 	// Rollback also covers failures discovered after a prefix has been
 	// written during refill, before authority preparation starts.
-	dirty := write.count != 0 || write.err != nil
+	dirty := write.count != 0 || write.err != nil || write.refill != nil
 	defer func() {
+		// A failed preflight can return before the WAL worker starts.
+		// Join in that case before truncating or releasing the requests.
+		write.joinRefill()
 		if dirty && err != nil && !errors.Is(err, ErrUncertain) {
 			err = l.rollback(err)
 		}
@@ -208,13 +228,12 @@ func (l *Log) appendGroup(group []*appendRequest, digest groupDigest, write grou
 		}
 		a.CommittedEnd, a.CommittedOrdinal = boundary.end, boundary.nextOrdinal
 	}
-	l.reserveAppendExtent(group)
 	dirty = true
 	var operation string
 	if l.root != nil && len(group) == 1 && l.serialForRawReads.Load() && group[0].options.recentRawQuery() {
 		operation, err = l.commitSerialGroup(&a, digest, tail, events, frames, group, boundary.end)
 	} else {
-		operation, err = l.commitConcurrentGroup(&a, digest, tail, events, frames, group, boundary.end, write)
+		operation, err = l.commitConcurrentGroup(&a, digest, tail, events, frames, group, boundary.end, &write)
 	}
 	if err != nil {
 		return operation, err
@@ -268,7 +287,7 @@ func (l *Log) publishAppendGroup(a Authority, sum hash.Cloner, boundary captureB
 // Join the staged marker, WAL sync, and index preparation on every path.
 // The caller publishes only on success.
 func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *captureFile, events *eventTailWriter,
-	frames []Frame, group []*appendRequest, next int64, write groupWrite,
+	frames []Frame, group []*appendRequest, next int64, write *groupWrite,
 ) (string, error) {
 	synced := make(chan walGroupIO, 1)
 	var walWritten, recordWritten chan struct{}

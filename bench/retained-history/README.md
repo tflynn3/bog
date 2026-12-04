@@ -260,6 +260,9 @@ Trace-region sums can include concurrent work. The final-row SSE lag by batch
 is measured from the client receipt of the ingest response through the
 client receipt of the last SSE row, with arrivals before the receipt
 counted at zero.
-The trace summary joins ingest refusals and terminal WAL stages to the
-client's peer address and batch number when the visibility probe runs
-in-process. Keep the binary and fixture hashes with each result.
+For the in-process visibility probe, the trace summary joins ingest
+refusals and terminal WAL stages to client peers and batch numbers.
+Its ordinal timeline follows the first late or missing row, or the first
+queue overflow when all rows arrive on time. It includes the complete 204,
+queue or verified replay, encoding, socket flush, and client receipt
+where observed. Keep the binary and fixture hashes with each result.

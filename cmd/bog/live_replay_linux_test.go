@@ -203,7 +203,15 @@ func TestLiveTailFinishesVerifiedFramesAfterSelection(t *testing.T) {
 	}
 	read(gap[2])
 	read(nextFrame)
-	read(last)
+	// The post-gap append stays queued while the detached WAL window
+	// drains, even if checkpoint selection moved its replay predecessors.
+	var records [1][]byte
+	n, err := s.NextBatchWithJSON(ctx, dst[:], records[:])
+	requireCheckpointOK(t, err)
+	if n != 1 || dst[0] != last || len(records[0]) != 0 {
+		t.Fatalf("expected the queued row after checkpoint handoff, got %d rows, exact match %t, replay JSON %t",
+			n, dst[0] == last, len(records[0]) != 0)
+	}
 }
 
 func TestLiveTailReplaysRepeatedGapsAcrossCheckpoints(t *testing.T) {
@@ -256,6 +264,7 @@ func TestLiveTailReplaysRepeatedGapsAcrossCheckpoints(t *testing.T) {
 	}
 
 	first := store.Row{TS: stamp, Line: "fast path before overflow"}
+	between := store.Row{TS: stamp.Add(-2 * time.Hour), Line: "commit while the first replay is in flight"}
 	last := store.Row{TS: stamp.Add(-time.Hour), Line: "commit after replay"}
 	const batchRows = 1000
 	const waveRows = 5 * batchRows
@@ -278,7 +287,7 @@ func TestLiveTailReplaysRepeatedGapsAcrossCheckpoints(t *testing.T) {
 			backlog[i].Line = fmt.Sprintf("plain row=%04d %s", i, padding)
 		}
 	}
-	want := append([]store.Row{first}, backlog...)
+	want := slices.Concat([]store.Row{first}, backlog[:waveRows], []store.Row{between}, backlog[waveRows:])
 	backlogRead := make(chan struct{})
 	result := make(chan error, 1)
 	drain.Go(func() {
@@ -335,13 +344,14 @@ func TestLiveTailReplaysRepeatedGapsAcrossCheckpoints(t *testing.T) {
 	waitPackedCondition(t, ctx, func() bool {
 		return owner.budget.Usage().InUse[checkpoint.LiveCaptures] == 0
 	})
+	appendRows([]store.Row{between})
 	for batch := range slices.Chunk(backlog[waveRows:], batchRows) {
 		appendRows(batch)
 	}
 	// Select another generation while the first replay delivery is held.
 	// Commits beyond that replay horizon form another gap covering both
 	// the successor checkpoint and its remaining WAL suffix.
-	publish(2+waveRows+4*batchRows, firstGeneration)
+	publish(3+waveRows+4*batchRows, firstGeneration)
 	close(resumeReplay)
 	select {
 	case <-backlogRead:

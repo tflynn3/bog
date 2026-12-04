@@ -139,7 +139,7 @@ func TestLiveRegistrationDuringCommit(t *testing.T) {
 	}
 }
 
-func TestLiveReplayOverflowDrainsCommittedSuffixBeforeQueueing(t *testing.T) {
+func TestLiveReplayOverflowQueuesBehindFixedGap(t *testing.T) {
 	l := openLiveTestLog(t, t.TempDir())
 	s, err := l.SubscribeLiveWithReplay()
 	if err != nil {
@@ -170,14 +170,17 @@ func TestLiveReplayOverflowDrainsCommittedSuffixBeforeQueueing(t *testing.T) {
 	check(0, 0, largeRows...)
 	check(1, 0, largeRows...)
 
-	// A new commit fits the queue but belongs to the contiguous disk
-	// suffix until the consumer catches up.
+	// A new commit before the consumer takes the gap belongs to its
+	// contiguous disk range.
 	p, r := testBatch(t, "committed across the gap")
 	appendRows(p, r)
 	check(2, 4)
-	for range 3 {
+	for range 2 {
 		appendRows(largePayload, largeRows)
 	}
+	appendRows(p, r)                    // A small batch fits behind the two large ones.
+	appendRows(largePayload, largeRows) // The queue overflows again at ordinal 7.
+	appendRows(p, r)                    // Do not create small holes inside the second gap.
 
 	entered, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
@@ -191,14 +194,19 @@ func TestLiveReplayOverflowDrainsCommittedSuffixBeforeQueueing(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- l.Append(p, r) }()
 	waitCaptureTest(t, entered)
-	// The group at the durability fence does not belong to the gap.
-	check(4, 7)
+	// The producer can drain the next queued prefix immediately after
+	// replay. The group at the durability fence does not belong to its
+	// next gap.
+	check(4, 0, largeRows...)
+	check(5, 0, largeRows...)
+	check(6, 0, r...)
+	check(7, 9)
 	resume()
 	if err := waitCaptureTest(t, done); err != nil {
 		t.Fatal(err)
 	}
 	l.syncDir = syncDir
-	check(7, 8)
+	check(9, 0, r...)
 
 	pin, err := s.CaptureReplayWAL(ctx, 2)
 	if err != nil || pin == nil {
@@ -206,8 +214,8 @@ func TestLiveReplayOverflowDrainsCommittedSuffixBeforeQueueing(t *testing.T) {
 	}
 	var scratch LiveReplayScratch
 	var replay []store.Row
-	for _, from := range []uint64{2, 6} {
-		if err := scratch.Scan(ctx, pin, from, from+1, func(_ uint64, row store.Row) (bool, error) {
+	for _, from := range []uint64{2, 7} {
+		if err := scratch.Scan(ctx, pin, from, from+2, func(_ uint64, row store.Row) (bool, error) {
 			replay = append(replay, row)
 			return true, nil
 		}); err != nil {
@@ -217,42 +225,22 @@ func TestLiveReplayOverflowDrainsCommittedSuffixBeforeQueueing(t *testing.T) {
 	if err := pin.Release(); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(replay, []store.Row{largeRows[0], largeRows[0]}) {
-		t.Fatal("the capture did not contain both missed rows")
+	if !slices.Equal(replay, []store.Row{largeRows[0], r[0], largeRows[0], r[0]}) {
+		t.Fatal("the capture did not contain both complete replay gaps")
 	}
 
-	// Reaching the frontier restores queueing even if the idle read is
-	// canceled. A new commit must then wake the next reader normally.
-	waitCtx, stop := context.WithCancel(ctx)
-	defer stop()
-	doneWait := make(chan error, 1)
-	go func() {
-		_, _, err := s.NextReplayBatch(waitCtx, 8, dst[:])
-		doneWait <- err
-	}()
-	tick := time.NewTicker(time.Millisecond)
-	defer tick.Stop()
-	for {
-		l.mu.Lock()
-		caughtUp := !s.overflow
-		l.mu.Unlock()
-		if caughtUp {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-tick.C:
-		}
-	}
+	// An idle read at the frontier remains cancelable. A new commit
+	// must then wake the next reader normally.
+	waitCtx, stop := context.WithTimeout(ctx, 25*time.Millisecond)
+	_, _, err = s.NextReplayBatch(waitCtx, 10, dst[:])
 	stop()
-	if err := waitCaptureTest(t, doneWait); !errors.Is(err, context.Canceled) {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("caught-up read returned %v, want cancellation", err)
 	}
 	appendRows(p, r)
-	check(8, 0, r...)
+	check(10, 0, r...)
 	s.Close()
-	if _, _, err := s.NextReplayBatch(ctx, 9, dst[:]); !errors.Is(err, io.EOF) {
+	if _, _, err := s.NextReplayBatch(ctx, 11, dst[:]); !errors.Is(err, io.EOF) {
 		t.Fatalf("closed subscriber: %v", err)
 	}
 }

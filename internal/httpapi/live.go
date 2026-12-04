@@ -164,6 +164,7 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 	var pending []store.Row
 	var pendingJSON [][]byte
 	var encoder liveRowEncoder
+	var encodedRows int
 	next := sub.NextBatch
 	if source, ok := sub.(liveJSONSubscription); ok {
 		records = make([][]byte, len(rows))
@@ -201,6 +202,10 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 			buffer = make([]byte, 0, liveBufferBytes)
 		}
 		wire, n, err := encoder.appendBatch(ctx, buffer, pending, pendingJSON)
+		if err == nil && trace.IsEnabled() {
+			encodedRows += n
+			trace.Logf(ctx, "tail.encoded", "encoded-rows=%d rows=%d wire=%d", encodedRows, n, len(wire))
+		}
 		select {
 		case <-ctx.Done():
 			return

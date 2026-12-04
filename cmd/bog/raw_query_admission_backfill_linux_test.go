@@ -204,6 +204,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		t.Fatalf("tail did not become ready: %s %q, scan: %v; close: %v", res.Status, scan.Text(), scan.Err(), res.Body.Close())
 	}
 	arrivals := make([]time.Time, len(rows))
+	appendOrder := make([]int, 0, len(rows))
 	tailComplete, tailDone := make(chan struct{}), make(chan struct{})
 	var tailErr error
 	witness := store.Row{TS: epoch, Line: "after full backfill tail delivery"}
@@ -241,6 +242,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 				}
 				previous = i
 				arrivals[i] = time.Now()
+				appendOrder = append(appendOrder, i)
 				if trace.IsEnabled() && (i%batchRows == 0 || i%batchRows == batchRows-1) {
 					trace.Logf(ctx, "backfill.client-tail", "batch=%d row=%d ordinal=%d", i/batchRows, i%batchRows, seedRows+received)
 				}
@@ -268,6 +270,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 
 	type observation struct {
 		probeWait, dispatch, firstByte, delivery, full time.Duration
+		lag                                            time.Duration
 		completed                                      time.Time
 	}
 	type samplePoint struct {
@@ -367,7 +370,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 						full := now.Sub(start)
 						*samples = append(*samples, observation{
 							probeWait: start.Sub(acks[b]), dispatch: dispatch, firstByte: max(0, firstByte-dispatch),
-							delivery: max(0, full-firstByte), full: full, completed: now,
+							delivery: max(0, full-firstByte), full: full, lag: now.Sub(acks[b]), completed: now,
 						})
 						sampleMu.Unlock()
 					}
@@ -442,11 +445,13 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	select {
 	case <-tailComplete:
 	case <-tailDone:
-		t.Fatalf("tail stopped before catching up: %v", tailErr)
+		t.Errorf("tail stopped before catching up: %v", tailErr)
 	case <-timer.C:
-		t.Fatal("tail did not deliver every row within three seconds of the last receipt")
+		stopTail()
+		<-tailDone
+		t.Errorf("tail did not deliver every row within three seconds of the last receipt: %v", tailErr)
 	}
-	if !bulkBackfill {
+	if !bulkBackfill && !t.Failed() {
 		_, err = request(ctx, http.MethodPost, "/ingest", encodeCheckpointBatch(t, []store.Row{witness}), http.StatusNoContent)
 		requireCheckpointOK(t, err)
 		select {
@@ -456,18 +461,34 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 			t.Fatal("tail did not deliver the first row appended after catch-up")
 		}
 	}
-	late := 0
-	for i, at := range arrivals {
-		if at.Sub(acks[i/batchRows]) > time.Second {
+	late := len(rows) - len(appendOrder)
+	worstLag := time.Duration(0)
+	firstLate, firstWaveLate := false, false
+	for offset, i := range appendOrder {
+		lag := max(0, arrivals[i].Sub(acks[i/batchRows]))
+		worstLag = max(worstLag, lag)
+		if lag > time.Second {
 			late++
-			if i < writers*batchRows {
-				t.Fatalf("first-wave tail row %d arrived %v after acknowledgment", i, at.Sub(acks[i/batchRows]))
+			if !firstLate {
+				firstLate = true
+				t.Logf("first late tail row: append ordinal %d, batch %d row %d, lag %s",
+					seedRows+offset, i/batchRows, i%batchRows, lag)
+				trace.Logf(ctx, "backfill.first-late-tail", "ordinal=%d batch=%d row=%d lag_ns=%d",
+					seedRows+offset, i/batchRows, i%batchRows, lag.Nanoseconds())
+			}
+			if i < writers*batchRows && !firstWaveLate {
+				firstWaveLate = true
+				t.Errorf("first-wave tail row %d arrived %s after acknowledgment", i, lag)
 			}
 		}
 	}
-	t.Logf("tail delivered %d of %d rows within one second of acknowledgment", len(rows)-late, len(rows))
+	if len(appendOrder) < len(rows) {
+		t.Logf("first missing tail row: append ordinal %d", seedRows+len(appendOrder))
+		trace.Logf(ctx, "backfill.first-missing-tail", "ordinal=%d", seedRows+len(appendOrder))
+	}
+	t.Logf("tail delivered %d of %d rows within one second of acknowledgment, maximum observed lag %v", len(rows)-late, len(rows), worstLag)
 	if late*100 > len(rows) {
-		t.Errorf("tail delivered %d of %d rows late", late, len(rows))
+		t.Errorf("%d of %d tail rows were late or missing", late, len(rows))
 	}
 	if latencyCheck {
 		body, err := request(ctx, http.MethodGet, "/metrics", nil, http.StatusOK)
@@ -512,7 +533,8 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 			t.Errorf("%s returned no complete results during intake", surface.name)
 		}
 		full := p95(surface.samples, func(o observation) time.Duration { return o.full })
-		t.Logf("%s p95: ACK to probe start %v, request dispatch %v, request to first byte %v, response delivery %v, round trip %v", surface.name,
+		t.Logf("%s p95: ACK to full result %v, ACK to probe start %v, request dispatch %v, request to first byte %v, response delivery %v, round trip %v", surface.name,
+			p95(surface.samples, func(o observation) time.Duration { return o.lag }),
 			p95(surface.samples, func(o observation) time.Duration { return o.probeWait }),
 			p95(surface.samples, func(o observation) time.Duration { return o.dispatch }),
 			p95(surface.samples, func(o observation) time.Duration { return o.firstByte }),

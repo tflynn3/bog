@@ -123,8 +123,8 @@ func (s *LiveSubscription) NextBatch(ctx context.Context, dst []store.Row) (int,
 
 // NextReplayBatch drains consecutive rows starting at next, or returns the
 // exclusive end of the gap starting there. The next call starts after the
-// rows delivered or replayed. A later commit can enqueue while a gap is being
-// replayed, but cannot add rows inside the reported gap.
+// rows delivered or replayed. Once a gap is reported, subsequent commits
+// can enqueue behind it without changing the replay range.
 func (s *LiveSubscription) NextReplayBatch(ctx context.Context, next uint64, dst []store.Row) (n int, through uint64, err error) {
 	if !s.replay || next < s.start {
 		return 0, 0, errors.New("invalid WAL live replay position")
@@ -151,6 +151,11 @@ func (s *LiveSubscription) nextBatch(ctx context.Context, next uint64, dst []sto
 			boundary := s.log.committed.nextOrdinal
 			if s.head != nil {
 				boundary = s.head.first + uint64(s.row)
+			} else if next <= boundary {
+				// Seal the gap at the durable frontier while holding the
+				// publication lock. Subsequent commits can queue behind it
+				// while the consumer replays this fixed range.
+				s.overflow = false
 			}
 			if next != boundary {
 				s.log.mu.Unlock()
@@ -159,19 +164,13 @@ func (s *LiveSubscription) nextBatch(ctx context.Context, next uint64, dst []sto
 				}
 				return 0, 0, errors.New("WAL live replay skipped queued ordinals")
 			}
-			if s.head == nil {
-				// The cursor has reached the durable frontier. Resume queueing
-				// under the publication lock so no append can fall between
-				// ending replay and waiting for the next notification.
-				s.overflow = false
-			}
 		} else if s.overflow {
 			s.log.mu.Unlock()
 			return 0, 0, ErrLiveOverflow
 		}
 		if s.head != nil {
 			drain := trace.StartRegion(ctx, "tail.queue-drain")
-			n := s.drain(next, dst)
+			n := s.drain(dst)
 			s.log.mu.Unlock()
 			drain.End()
 			if s.replay && trace.IsEnabled() {
@@ -191,13 +190,10 @@ func (s *LiveSubscription) nextBatch(ctx context.Context, next uint64, dst []sto
 
 // drain holds Log.mu. A partial head stays fully charged while it shares
 // backing with the current delivery.
-func (s *LiveSubscription) drain(next uint64, dst []store.Row) int {
+func (s *LiveSubscription) drain(dst []store.Row) int {
 	n, bytes := 0, 0
 	for n < len(dst) && s.head != nil {
 		batch := s.head
-		if s.replay && batch.first+uint64(s.row) != next+uint64(n) {
-			break
-		}
 		start := s.row
 		rows := batch.rows[start:]
 		take := len(rows)
@@ -276,9 +272,8 @@ func (l *Log) publishLive(group []*appendRequest) {
 		size := req.liveBytes
 		for s := range l.live {
 			if s.err != nil || s.overflow {
-				// Once a replay subscriber falls behind, retaining additional
-				// decoded rows competes with replay and ingest for heap. Leave
-				// one contiguous suffix on disk until it catches up.
+				// Keep one contiguous gap on disk until the consumer drains
+				// the queued prefix and takes the gap's exclusive end.
 				continue
 			}
 			if size > maxLiveQueueBytes-s.queued-s.inFlight {

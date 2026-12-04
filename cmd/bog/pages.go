@@ -63,6 +63,14 @@ func (v *retainedView) close() error {
 // the WAL mutex as soon as the boundary and matching inode are captured so
 // append publication can proceed during catalog admission.
 func (s *retained) pinLocked(ctx context.Context) (*retainedView, error) {
+	tail, authority, err := s.capturePageTail(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.pinCapturedTailLocked(ctx, tail, authority)
+}
+
+func (s *retained) capturePageTail(ctx context.Context) (*wal.Capture, wal.Authority, error) {
 	var tail *wal.Capture
 	var authority wal.Authority
 	walPin := trace.StartRegion(ctx, "query.wal-pin")
@@ -71,9 +79,12 @@ func (s *retained) pinLocked(ctx context.Context) (*retainedView, error) {
 		return nil
 	})
 	walPin.End()
-	if err != nil {
-		return nil, err
-	}
+	return tail, authority, err
+}
+
+// The caller holds s.mu and has checked that the tail belongs to the
+// installed publication. This method consumes the tail pin.
+func (s *retained) pinCapturedTailLocked(ctx context.Context, tail *wal.Capture, authority wal.Authority) (*retainedView, error) {
 	point := checkpoint.RecoveryPoint{
 		Generation: [32]byte(s.current.ID), CoveredOffset: s.current.Boundary.CoveredOffset,
 		NextOrdinal: s.current.Boundary.NextOrdinal, CommittedEnd: tail.CommittedEnd(),
@@ -94,6 +105,37 @@ func (s *retained) pinLocked(ctx context.Context) (*retainedView, error) {
 	}
 	return &retainedView{recoveryView: recoveryView{s: s, input: tail, point: point, name: s.manifest},
 		tail: tail, reader: reader, projector: s.projector}, nil
+}
+
+// A raw page needs only the committed rows, so it can take the WAL pin
+// without blocking other users of s.mu while append publication holds
+// the WAL mutex. Pair the pins only if checkpoint selection stayed put.
+func (s *retained) pinRawPage(ctx context.Context) (*retainedView, error) {
+	tail, authority, err := s.capturePageTail(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.pinRawPageTail(ctx, tail, authority)
+}
+
+func (s *retained) pinRawPageTail(ctx context.Context, tail *wal.Capture, authority wal.Authority) (*retainedView, error) {
+	s.lockPagePins(ctx)
+	if authority.Sequence == s.ordinal {
+		v, err := s.pinCapturedTailLocked(ctx, tail, authority)
+		s.mu.Unlock()
+		return v, err
+	}
+	s.mu.Unlock()
+
+	// A checkpoint replaced this tail before the catalog pin. Drop it
+	// and take both pins under s.mu once, even if selection is busy.
+	defer trace.StartRegion(ctx, "query.repin-after-selection").End()
+	err := tail.Release()
+	s.signalPinRelease()
+	if err != nil {
+		return nil, err
+	}
+	return s.pin(ctx)
 }
 
 func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
@@ -121,12 +163,12 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 		return scanBound(req.Limit, 0, 0)
 	}
 	historyBound := trace.StartRegion(ctx, "query.preflight-history-bound")
-	// A checkpoint between the WAL and history samples can count covered
-	// data twice. Page rechecks the pinned view before allocating.
+	// These samples can span a checkpoint or miss a later append. Page
+	// rechecks the bounds on the pinned view before allocating.
 	line = max(line, s.current.MaxLineBytes)
 	restarts := s.catalog.ScanRestartBytes(start, end)
-	s.mu.Unlock()
 	historyBound.End()
+	s.mu.Unlock()
 	return scanBound(req.Limit, frame, line) + restarts
 }
 

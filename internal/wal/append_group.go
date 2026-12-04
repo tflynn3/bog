@@ -50,7 +50,15 @@ func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
 		w.bytes += req.frame.End
 	}
 	w.count = len(group)
-	w.err = l.startGroupWriteback(start, l.offset+w.bytes)
+	// Reserve the partial page at the end for the next write. Flushing
+	// it now can stall a refill that appends to that same page.
+	page := int64(os.Getpagesize())
+	start -= start % page
+	end := l.offset + w.bytes
+	end -= end % page
+	if end > start {
+		w.err = l.startGroupWriteback(start, end)
+	}
 }
 
 // Complete the physical append and arrange writeback before joining the
@@ -70,7 +78,14 @@ func (l *Log) writeGroupWAL(write groupWrite, group []*appendRequest, next int64
 		return walGroupIO{"wal_write", err}
 	}
 	start, end := l.offset+write.bytes, next-tailBase
-	if end-start >= bulkWritebackBytes {
+	// A small final slice still benefits from early writeback when the
+	// preceding pages were sent during refill. Keep the larger threshold
+	// for a group that did not start any I/O while it was filling.
+	threshold := int64(bulkWritebackBytes)
+	if write.count != 0 {
+		threshold = bulkFrameBytes
+	}
+	if end-start >= threshold {
 		if err := l.startGroupWriteback(start, end); err != nil {
 			return walGroupIO{"wal_write", err}
 		}

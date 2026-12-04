@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"bog/internal/store"
 )
@@ -80,6 +81,8 @@ func TestStandaloneIngestSlotHandoff(t *testing.T) {
 				}
 				switch action {
 				case "release":
+					// A filesystem commit can outlast a short scheduling turn.
+					time.Sleep(10 * time.Millisecond)
 					<-api.slots
 				case "cancel":
 					cancel()
@@ -94,6 +97,16 @@ func TestStandaloneIngestSlotHandoff(t *testing.T) {
 				<-api.slots
 			})
 		})
+	}
+}
+
+func TestCanceledStandaloneIngestLeavesSlotAvailable(t *testing.T) {
+	api := newIngestAdmissionTestAPI(1, 1<<20, func(context.Context, store.ValidatedBatch) error { return nil })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/ingest", strings.NewReader(admissionBatch))
+	if api.acquireIngestSlot(request) || len(api.slots) != 0 {
+		t.Fatal("canceled request reserved a slot")
 	}
 }
 

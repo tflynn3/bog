@@ -47,6 +47,7 @@ type Log struct {
 	groupWake  chan struct{}
 	appendPeak int
 	committing int
+	bulkCommit bool
 	lastGroup  time.Time
 	lastBulk   time.Time // last successful commit of a bulk group
 	running    bool

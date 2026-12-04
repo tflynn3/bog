@@ -62,7 +62,7 @@ func TestBulkCheckpointDeferral(t *testing.T) {
 		{name: "gap between waves", threshold: true},
 		{name: "no eligible work", bulk: true},
 		{name: "maximum grace elapsed", elapsed: maintenanceBulkGrace, threshold: true, bulk: true},
-		{name: "physical pressure", threshold: true, bulk: true, physical: wal.TailRebaseBytes - wal.MaxTailBytes/8},
+		{name: "physical pressure", threshold: true, bulk: true, physical: wal.TailRebaseBytes},
 		{name: "frame pressure", threshold: true, bulk: true, frames: 3 * wal.MaxLiveFrames / 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,6 +74,10 @@ func TestBulkCheckpointDeferral(t *testing.T) {
 				t.Fatal("bulk burst deferred a due checkpoint past its budget")
 			}
 		})
+	}
+	var idle idleObservation
+	if !idle.deferBulk(now, true, true, wal.TailRebaseBytes-1, 100) {
+		t.Fatal("started packing during a bulk commit below the rebase watermark")
 	}
 }
 

@@ -317,6 +317,7 @@ func (l *Log) run() {
 			l.queue = nil
 		}
 		l.committing = len(group)
+		l.bulkCommit = len(group) >= 4 && group[0].frame.End >= bulkFrameBytes
 		if trace.IsEnabled() {
 			trace.Logf(context.Background(), "wal.dispatch", "ready=%d reading=%d preparing=%d peak=%d",
 				len(group), l.receiving, l.preparing, l.appendPeak)
@@ -352,9 +353,10 @@ func (l *Log) run() {
 		}
 		l.committing = 0
 		l.lastGroup = outcome.At
-		if err == nil && len(group) >= 4 && group[0].frame.End >= bulkFrameBytes {
+		if err == nil && l.bulkCommit {
 			l.lastBulk = outcome.At
 		}
+		l.bulkCommit = false
 		l.mu.Unlock()
 		l.ioMu.Unlock()
 		write.fence.End()
@@ -576,7 +578,7 @@ func (l *Log) IntakeActivity(now time.Time) (pending, bulk bool) {
 	defer l.mu.Unlock()
 	const refillHorizon = 2 * refillWindow
 	pending = l.admittedAppends()+l.committing != 0
-	bulk = now.Sub(l.lastBulk) < refillHorizon && l.appendPeak >= 4
+	bulk = l.bulkCommit || now.Sub(l.lastBulk) < refillHorizon && l.appendPeak >= 4
 	return pending, bulk
 }
 

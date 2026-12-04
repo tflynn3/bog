@@ -54,7 +54,7 @@ type idleObservation struct {
 // checkpoint reverify a long, fast-growing suffix. Wait for a gap or the
 // grace deadline, leaving space for new groups before the rebase watermark.
 func (o *idleObservation) deferBulk(now time.Time, threshold, bulk bool, physical int64, frames int) bool {
-	if !threshold || !bulk || physical >= wal.TailRebaseBytes-wal.MaxTailBytes/8 || frames >= wal.MaxLiveFrames*3/4 {
+	if !threshold || !bulk || physical >= wal.TailRebaseBytes || frames >= wal.MaxLiveFrames*3/4 {
 		o.bulkSince = time.Time{}
 		return false
 	}

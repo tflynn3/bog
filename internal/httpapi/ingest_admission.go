@@ -70,19 +70,27 @@ type ingestByteWaiter struct {
 	granted bool
 }
 
-const ingestByteWait = time.Second
+const (
+	ingestByteWait = time.Second
+	// A slot can be held through a grouped file and directory sync.
+	// Let a short commit finish before refusing a known-length refill.
+	ingestSlotWait = 25 * time.Millisecond
+)
 
 // Leave a short, bounded queue for known-length uploads. A refill can
 // overlap the completion of another connection, but slow uploads still
 // exhaust the active slots and get a prompt overload response.
 func (a *API) acquireIngestSlot(r *http.Request) bool {
 	ctx := r.Context()
+	b := a.standaloneIngest
+	if b != nil && ctx.Err() != nil {
+		return false
+	}
 	select {
 	case a.slots <- struct{}{}:
 		return true
 	default:
 	}
-	b := a.standaloneIngest
 	if b == nil || r.ContentLength < 0 || r.ContentLength > store.MaxBatch {
 		return false
 	}
@@ -93,8 +101,7 @@ func (a *API) acquireIngestSlot(r *http.Request) bool {
 		return false
 	}
 	defer trace.StartRegion(ctx, "ingest.slot-wait").End()
-	const slotWait = 2 * time.Millisecond
-	timer := time.NewTimer(slotWait)
+	timer := time.NewTimer(ingestSlotWait)
 	defer timer.Stop()
 	select {
 	case a.slots <- struct{}{}:

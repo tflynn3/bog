@@ -190,14 +190,14 @@ type commonLogFields struct {
 }
 
 func parseCommonLog(line string) (commonLogFields, bool) {
-	return parseCommonLogWithStamp(line, nil)
-}
-
-func parseCommonLogWithStamp(line string, dates *eventStamp) (commonLogFields, bool) {
 	host, identity, ok := commonLogWord(line)
 	if !ok {
 		return commonLogFields{}, false
 	}
+	return parseCommonLogFields(host, identity, nil)
+}
+
+func parseCommonLogFields(host, identity string, dates *eventStamp) (commonLogFields, bool) {
 	_, user, ok := commonLogWord(identity)
 	if !ok {
 		return commonLogFields{}, false
@@ -267,7 +267,14 @@ func validCommonLogMethod(s string) bool {
 }
 
 func mapCommonLog(line string, dates *eventStamp) (eventFields, bool) {
-	fields, ok := parseCommonLogWithStamp(line, dates)
+	host, identity, ok := commonLogWord(line)
+	// OCSF requires a source IP. Reject tokens that cannot be IPv4 or
+	// IPv6 before parsing the remaining fields. The request field parser
+	// separately supports CLF hostnames.
+	if !ok || !strings.Contains(host, ".") && !strings.Contains(host, ":") {
+		return eventFields{}, false
+	}
+	fields, ok := parseCommonLogFields(host, identity, dates)
 	if !ok {
 		return eventFields{}, false
 	}

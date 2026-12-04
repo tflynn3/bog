@@ -93,6 +93,60 @@ func TestFrameScanBoundsArePinnedAndUseHalfOpenTime(t *testing.T) {
 	}
 }
 
+func TestQueryScanBoundsLimitsUnrelatedWALFrames(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Microsecond)
+	large := strings.Repeat("unrelated payload ", 8<<10)
+	// Use reverse append order so the bound must account for multiple
+	// time runs and exclude the large frame at the exact upper bound.
+	appendFrameSearchRows(t, l, store.Row{TS: end, Line: large})
+	appendFrameSearchRows(t, l, store.Row{TS: start, Line: "hit"})
+	pinned := mustCapture(t, l)
+	appendFrameSearchRows(t, l, store.Row{TS: start, Line: large})
+	cases := []struct {
+		name  string
+		bound func(time.Time, time.Time) (int, int)
+		start time.Time
+		end   time.Time
+		line  int
+	}{
+		{"pinned narrow", pinned.QueryScanBounds, start, end, len("hit")},
+		{"pinned upper bound", pinned.QueryScanBounds, end, end.Add(time.Nanosecond), len(large)},
+		{"pinned gap", pinned.QueryScanBounds, start.Add(time.Nanosecond), end, 0},
+		{"preflight after new commit", l.QueryScanBounds, start, end, len(large)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, line := tc.bound(tc.start, tc.end)
+			if (frame == 0) != (tc.line == 0) || line != tc.line {
+				t.Fatalf("query bounds = (%d, %d), want line bound %d", frame, line, tc.line)
+			}
+		})
+	}
+}
+
+func TestQueryScanBoundsFallsBackWhenPlanningExhaustsBudget(t *testing.T) {
+	ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	lease := &captureLease{}
+	var previous *Frame
+	for i := range 200 {
+		at, size, line := ts, 128, 64
+		if i == 199 {
+			at, size, line = ts.Add(time.Second), 2<<20, 1<<20
+		}
+		start := int64(i) * 128
+		f := Frame{Start: start, End: start + int64(size), MinTime: at, MaxTime: at, Ordered: true, MaxLineBytes: line}
+		lease.bounds.add(f, previous)
+		lease.frames = append(lease.frames, f)
+		previous = &lease.frames[i]
+	}
+	frame, line := (&Capture{lease: lease}).QueryScanBounds(ts, ts.Add(time.Nanosecond))
+	if frame != lease.bounds.frameBytes || line != lease.bounds.lineBytes {
+		t.Fatalf("partial planning returned (%d,%d), want conservative bounds %+v", frame, line, lease.bounds)
+	}
+}
+
 func TestFrameTimeIndexPrunesBackfillOverflowAcrossCaptures(t *testing.T) {
 	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	var lease captureLease

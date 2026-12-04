@@ -155,6 +155,46 @@ func (index *frameTimeIndex) covers(n int) bool {
 	return count == n
 }
 
+// QueryScanBounds refines the reservation for a time window against the
+// current WAL. A capture can advance before the query starts, so the
+// caller also checks the reservation against the pinned view.
+func (l *Log) QueryScanBounds(start, end time.Time) (frameBytes, lineBytes int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.captures == nil {
+		return l.bounds.forRange(start, end)
+	}
+	view := Capture{lease: &captureLease{frames: l.frames, bounds: l.bounds, times: l.captures.times}}
+	return view.QueryScanBounds(start, end)
+}
+
+// QueryScanBounds considers only overlapping frame metadata. An unrelated
+// large frame can otherwise make several narrow reads contend for the entire
+// scan pool. Stop after bounded planning work and retain the conservative
+// reservation whenever the full window could not be checked.
+func (c *Capture) QueryScanBounds(start, end time.Time) (frameBytes, lineBytes int) {
+	maxFrame, maxLine := c.ScanBoundsInRange(start, end)
+	if maxFrame == 0 || maxFrame <= 64<<10 && maxLine <= 256 ||
+		!c.lease.bounds.minTime.Before(start) && c.lease.bounds.maxTime.Before(end) {
+		return maxFrame, maxLine
+	}
+	work := store.NewQueryWork(context.Background(), 128)
+	err := c.visitLiteralFrames(start, end, work, func(f *Frame) error {
+		if err := work.Charge(1); err != nil {
+			return err
+		}
+		if !f.MaxTime.Before(start) && f.MinTime.Before(end) {
+			frameBytes = max(frameBytes, int(f.End-f.Start-frameHeader))
+			lineBytes = max(lineBytes, f.MaxLineBytes)
+		}
+		return nil
+	})
+	if err != nil {
+		return maxFrame, maxLine
+	}
+	return frameBytes, lineBytes
+}
+
 // ScanLiteral visits original rows matching a case-sensitive substring in
 // [start, end) and strictly after the optional (timestamp, ordinal) position.
 // An empty literal includes every eligible row. Ordered captures visit in

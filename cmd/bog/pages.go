@@ -109,7 +109,7 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 		return scanBound(req.Limit, 0, 0)
 	}
 	start, end := req.Filter.Start, req.Filter.End
-	frame, line := s.wal.ScanBoundsInRange(start, end)
+	frame, line := s.wal.QueryScanBounds(start, end)
 	restarts := s.catalog.ScanRestartBytes(start, end)
 	return scanBound(req.Limit, frame, max(line, s.current.MaxLineBytes)) + restarts
 }
@@ -125,7 +125,7 @@ func (v *retainedView) scanBound(limit int) uint64 {
 
 func (v *retainedView) pageScanBound(req httpapi.PageRequest) uint64 {
 	start, end := req.Filter.Start, req.Filter.End
-	frame, line := v.tail.ScanBoundsInRange(start, end)
+	frame, line := v.tail.QueryScanBounds(start, end)
 	n := scanBound(req.Limit, frame, max(line, v.reader.Generation().MaxLineBytes)) + v.reader.ScanRestartBytes(start, end)
 	if v.original != nil {
 		original := v.original.pageScanBound(req)

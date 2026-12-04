@@ -592,6 +592,8 @@ func TestLiveReplayCompactRecordsPreserveOrdinalsAndLine(t *testing.T) {
 		{` {"ts": "2026-01-02T00:00:00.010000Z", "line": "two\r\nlines"}` + "\n", false},
 		{`{"ts":"2026-01-02T00:00:00.010000Z","line":"needs canonical time"}` + "\n", true},
 		{`{"ts": "2026-01-02T00:00:00.000000Z", "line": "fixed-width zero\t<"}` + "\n", true},
+		{`{"ts":"2026-01-02T00:00:00.000000001+00:00","line":"positive zero offset"}` + "\n", true},
+		{`{"ts": "2026-01-02T00:00:00.000000000-00:00", "line": "negative zero offset"}` + "\n", true},
 		{`{"ts":"2026-01-02T00:00:00Z","line":"two\r\nlines and <tag>&雪"}` + "\n", true},
 		{`{"ts":"2026-01-02T01:00:00+01:00","line":"offset"}` + "\n", false},
 		{`{"ts":"2026-01-02T00:00:00Z","line":"<tag>&雪\u2028"}` + "\n", true},
@@ -599,7 +601,7 @@ func TestLiveReplayCompactRecordsPreserveOrdinalsAndLine(t *testing.T) {
 		{`{"ts":"2026-01-02T00:00:00Z","line":"paired \uD83D\uDE00"}` + "\n", false},
 		{`{"ts":"2026-01-02T00:00:00\u005a","line":"escaped timestamp"}` + "\n", false},
 		{`{"line":"odd field order","ts":"2026-01-02T00:00:00Z"}` + "\n", false},
-		{"\n \t\n" + `{"ts":"2026-01-02T00:00:00Z","line":"missing final newline"}`, false},
+		{"\n \t\n" + `{"ts":"2026-01-02T00:00:00Z","line":"missing final newline"}`, true},
 	}
 	var want []store.Row
 	for _, input := range inputs {
@@ -665,23 +667,63 @@ func TestLiveReplayCompactRecordsPreserveOrdinalsAndLine(t *testing.T) {
 	}
 }
 
-func TestLiveReplayCompactsMixedEnvelopeWindow(t *testing.T) {
-	const canonical = `{"ts":"2026-01-02T00:00:00.000001Z","line":"quoted \"text\""}` + "\n"
-	const padded = `{"ts": "2026-01-02T00:00:00.010000Z", "line": "line\u003c\r\n"}` + "\n"
-	const normalized = `{"ts":"2026-01-02T00:00:00.01Z","line":"line\u003c\r\n"}` + "\n"
-	input := []byte(canonical + padded + canonical)
-	if _, err := store.Decode(input); err != nil {
+func TestLiveReplayCompactsAroundUncommonRecordsInSameFrame(t *testing.T) {
+	const canonical = `{"ts":"2026-01-02T00:00:00.000001Z","line":"quoted \"text\""}`
+	const padded = `{"ts": "2026-01-02T00:00:00.010000+00:00", "line": "line\u003c\r\n"}`
+	const normalized = `{"ts":"2026-01-02T00:00:00.01Z","line":"line\u003c\r\n"}`
+	const odd = `{"line":"odd field order","ts":"2026-01-02T00:00:00Z"}`
+	const surrogate = `{"ts":"2026-01-02T00:00:00Z","line":"legacy \ud800"}`
+	input := canonical + "\n\n" + padded + "\n" + odd + "\r\n" + surrogate + "\n\t\n" + canonical
+	wantWire := []string{canonical, normalized, "", "", canonical}
+	payload := []byte(input)
+	want, err := store.Decode(payload)
+	if err != nil {
 		t.Fatal(err)
 	}
+	l := openLiveTestLog(t, t.TempDir())
+	if err := l.Append(payload, want); err != nil {
+		t.Fatal(err)
+	}
+	c := mustCapture(t, l)
 	var scratch LiveReplayScratch
-	want := canonical + normalized + canonical
-	if got := scratch.compactWire(input); string(got) != want {
-		t.Errorf("compact mixed records = %q, want %q", got, want)
+	next := uint64(0)
+	ctx := t.Context()
+	verify := func(ordinal uint64, record LiveReplayRecord) {
+		t.Helper()
+		if ordinal != next || ordinal >= uint64(len(want)) {
+			t.Fatalf("ordinal = %d, want %d", ordinal, next)
+		}
+		if got := string(record.JSON); got != wantWire[ordinal] {
+			t.Errorf("ordinal %d JSON = %q, want %q", ordinal, got, wantWire[ordinal])
+		}
+		row := record.Row
+		if len(record.JSON) != 0 {
+			if err := json.Unmarshal(record.JSON, &row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if row != want[ordinal] {
+			t.Errorf("ordinal %d = %+v, want %+v", ordinal, row, want[ordinal])
+		}
 	}
-	if string(input) != canonical+padded+canonical {
-		t.Fatal("compaction mutated verified frame backing")
+	end := uint64(len(want))
+	err = scratch.ScanRecords(ctx, c, next, end, true, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
+		verify(ordinal, record)
+		if ordinal == 1 {
+			return false, nil
+		}
+		next++
+		return true, nil
+	})
+	if err := errors.Join(err, c.Release()); err != nil {
+		t.Fatal(err)
 	}
-	if got := scratch.compactWire([]byte(canonical)); string(got) != canonical {
-		t.Errorf("following canonical record = %q, want %q", got, canonical)
+	err = scratch.ScanCachedRecords(ctx, next, end, true, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
+		verify(ordinal, record)
+		next++
+		return true, nil
+	})
+	if err != nil || next != end {
+		t.Fatalf("detached replay ended at %d, want %d (%v)", next, end, err)
 	}
 }

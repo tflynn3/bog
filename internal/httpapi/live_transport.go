@@ -15,7 +15,7 @@ const (
 	// Renew the socket deadline after each flushed piece of a delivery.
 	// One prepared delivery can take several writes on a small TCP window.
 	liveWriteBytes     = 64 << 10
-	liveFastWriteBytes = 128 << 10
+	liveFastWriteBytes = 256 << 10
 	// Limit how many bytes must fit in a backed-up socket before delivery
 	// can acknowledge progress and renew its deadline.
 	liveSlowWriteBytes = 8 << 10

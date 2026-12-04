@@ -16,8 +16,10 @@ const liveReplayDecodeBytes = 256 << 10
 // rows from one decode window. It keeps no capture or file reference.
 type LiveReplayScratch struct {
 	data        []byte
-	wire        []byte
 	rewrite     []byte
+	record      []byte
+	wireEnd     int
+	wireClean   bool
 	pending     []store.Row
 	pendingAt   int
 	fingerprint frameFingerprint
@@ -98,7 +100,8 @@ func (s *LiveReplayScratch) ScanRecords(ctx context.Context, c *Capture, from, t
 			}
 			if s.next != next || s.first != f.FirstOrdinal || s.end != f.NextOrdinal || s.fingerprint != f.fingerprint {
 				s.end = 0
-				s.wire = nil
+				s.record = nil
+				s.wireEnd = 0
 				clear(s.pending)
 				s.pending = s.pending[:0]
 				s.pendingAt = 0
@@ -150,14 +153,11 @@ func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, compa
 		if err := ctx.Err(); err != nil {
 			return decoded, wire, err
 		}
-		if len(s.wire) != 0 {
-			record, remaining, _ := bytes.Cut(s.wire, []byte{'\n'})
-			accepted, err := visit(s.next, LiveReplayRecord{JSON: record})
+		if len(s.record) != 0 {
+			accepted, err := s.visitWire(s.record, visit)
 			if err != nil || !accepted {
 				return decoded, wire, err
 			}
-			s.next++
-			s.wire = remaining
 			continue
 		}
 		if s.pendingAt < len(s.pending) {
@@ -178,13 +178,40 @@ func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, compa
 		// Decode each physical window once. Stopping VisitDecodedRecords at
 		// every delivery would revalidate UTF-8 in the rest of the frame and
 		// decode the first refused row again on the next call.
-		data := liveReplayDecodeWindow(s.data[s.offset:])
-		if compact && len(data) <= liveReplayDecodeBytes {
-			if s.wire = s.compactWire(data); len(s.wire) != 0 {
-				wire += uint64(len(data))
-				s.offset += len(data)
-				continue
+		rest := s.data[s.offset:]
+		var data []byte
+		if compact {
+			if s.offset >= s.wireEnd {
+				window := liveReplayDecodeWindow(rest)
+				s.wireEnd = s.offset + len(window)
+				s.wireClean = len(window) <= liveReplayDecodeBytes &&
+					bytes.IndexByte(window, '\r') < 0 && !liveWireHasSurrogate(window)
 			}
+			data = s.data[s.offset:s.wireEnd]
+			if len(data) <= liveReplayDecodeBytes {
+				first, remaining, _ := bytes.Cut(data, []byte{'\n'})
+				stamp, line, canonical := liveRecordFields(first, s.wireClean)
+				if stamp != nil {
+					if !canonical {
+						s.rewrite = appendLiveRecord(s.rewrite[:0], stamp, line)
+						first = s.rewrite
+					}
+					size := len(data) - len(remaining)
+					wire += uint64(size)
+					s.offset += size
+					accepted, err := s.visitWire(first, visit)
+					if err != nil || !accepted {
+						return decoded, wire, err
+					}
+					continue
+				}
+				// Decode only the run of uncommon records. Keep the batch
+				// decoder's shared string backing within that run.
+				data = liveReplayDecodeRun(data, len(first), s.wireClean)
+			}
+		}
+		if data == nil {
+			data = liveReplayDecodeWindow(rest)
 		}
 		stopped := false
 		err := store.VisitDecodedRecords(data, func(row store.Row, _ int, raw []byte) error {
@@ -223,63 +250,75 @@ func (s *LiveReplayScratch) scanFrame(ctx context.Context, through uint64, compa
 	return decoded, wire, ctx.Err()
 }
 
-// compactWire borrows a verified window as-is when possible. It normalizes
-// common JSON field spacing and UTC fractional seconds without decoding the
-// log string or allocating per frame. The fingerprint binds the bytes to
-// records that already passed the WAL decoder.
-func (s *LiveReplayScratch) compactWire(data []byte) []byte {
+func (s *LiveReplayScratch) visitWire(record []byte, visit liveReplayVisitor) (bool, error) {
+	accepted, err := visit(s.next, LiveReplayRecord{JSON: record})
+	if err != nil || !accepted {
+		s.record = record
+		return accepted, err
+	}
+	s.next++
+	s.record = nil
+	return true, nil
+}
+
+// liveRecordFields recognizes the common envelopes after the complete frame
+// fingerprint has established that the record already passed WAL decoding.
+// stamp excludes the zone and any redundant fractional digits. line includes
+// the closing quote and brace, so normalization never touches the log text.
+func liveRecordFields(record []byte, clean bool) (stamp, line []byte, canonical bool) {
 	const prefix, separator = `{"ts":"`, `","line":"`
 	const spacedPrefix, spacedSeparator = `{"ts": "`, `", "line": "`
-	if data[len(data)-1] != '\n' || bytes.IndexByte(data, '\r') >= 0 || liveWireHasSurrogate(data) {
-		return nil
+	sep := separator
+	fields, compact := bytes.CutPrefix(record, []byte(prefix))
+	if !compact {
+		var ok bool
+		fields, ok = bytes.CutPrefix(record, []byte(spacedPrefix))
+		if !ok {
+			return nil, nil, false
+		}
+		sep = spacedSeparator
 	}
-	rewriting := false
-	for rest := data; len(rest) != 0; {
-		offset := len(data) - len(rest)
+	raw, line, ok := bytes.Cut(fields, []byte(sep))
+	if !ok || len(raw) < 20 || len(raw) > 35 || bytes.IndexByte(raw, '\\') >= 0 ||
+		!bytes.HasSuffix(line, []byte(`"}`)) || !clean && (bytes.IndexByte(line, '\r') >= 0 || liveWireHasSurrogate(line)) {
+		return nil, nil, false
+	}
+	end := len(raw) - 1
+	utc := raw[end] == 'Z'
+	if !utc {
+		if !bytes.HasSuffix(raw, []byte("+00:00")) && !bytes.HasSuffix(raw, []byte("-00:00")) {
+			return nil, nil, false
+		}
+		end = len(raw) - len("+00:00")
+	}
+	for end > 20 && raw[end-1] == '0' {
+		end--
+	}
+	if end == 20 {
+		end = 19
+	}
+	return raw[:end], line, compact && utc && end == len(raw)-1
+}
+
+func appendLiveRecord(dst, stamp, line []byte) []byte {
+	dst = append(dst, `{"ts":"`...)
+	dst = append(dst, stamp...)
+	dst = append(dst, `Z","line":"`...)
+	return append(dst, line...)
+}
+
+// Find the end of consecutive records that need decoding. The first record
+// has already failed the fast path, and data ends at a physical line boundary.
+func liveReplayDecodeRun(data []byte, first int, clean bool) []byte {
+	if first == len(data) {
+		return data
+	}
+	for rest := data[first+1:]; len(rest) != 0; {
 		record, next, _ := bytes.Cut(rest, []byte{'\n'})
-		sep := separator
-		fields, compact := bytes.CutPrefix(record, []byte(prefix))
-		if !compact {
-			var ok bool
-			fields, ok = bytes.CutPrefix(record, []byte(spacedPrefix))
-			if !ok {
-				return nil
-			}
-			sep = spacedSeparator
-		}
-		stamp, line, ok := bytes.Cut(fields, []byte(sep))
-		if !ok || len(stamp) < 20 || len(stamp) > 30 || stamp[len(stamp)-1] != 'Z' ||
-			bytes.IndexByte(stamp, '\\') >= 0 || !bytes.HasSuffix(line, []byte(`"}`)) {
-			return nil
-		}
-		end := len(stamp) - 1
-		for end > 20 && stamp[end-1] == '0' {
-			end--
-		}
-		if end == 20 {
-			end = 19
-		}
-		if !compact || end != len(stamp)-1 {
-			if !rewriting {
-				if cap(s.rewrite) < len(data) {
-					s.rewrite = make([]byte, 0, liveReplayDecodeBytes)
-				}
-				s.rewrite = append(s.rewrite[:0], data[:offset]...)
-				rewriting = true
-			}
-			s.rewrite = append(s.rewrite, prefix...)
-			s.rewrite = append(s.rewrite, stamp[:end]...)
-			s.rewrite = append(s.rewrite, 'Z')
-			s.rewrite = append(s.rewrite, separator...)
-			s.rewrite = append(s.rewrite, line...)
-			s.rewrite = append(s.rewrite, '\n')
-		} else if rewriting {
-			s.rewrite = append(s.rewrite, rest[:len(rest)-len(next)]...)
+		if stamp, _, _ := liveRecordFields(record, clean); stamp != nil {
+			return data[:len(data)-len(rest)]
 		}
 		rest = next
-	}
-	if rewriting {
-		return s.rewrite
 	}
 	return data
 }

@@ -116,7 +116,13 @@ func (s *retainedLive) replay(ctx context.Context, dst []store.Row, records [][]
 	if len(s.walStaged) != 0 {
 		n, bytes := 0, 0
 		for _, record := range s.walStaged[:min(len(dst), len(s.walStaged))] {
-			size := liveReplayRecordBytes(record)
+			size := liveRowCharge + len(record.Row.Line)
+			if len(record.JSON) != 0 {
+				// The staging window has already charged the record's
+				// metadata and backing. Here bound the actual SSE bytes
+				// so prepared JSON can fill the transport buffer.
+				size = len(record.JSON) + len("data: \n\n")
+			}
 			if n != 0 && size > liveReplayBytes-bytes {
 				break
 			}

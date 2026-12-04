@@ -57,6 +57,29 @@ func TestLiveReplayChunk(t *testing.T) {
 	})
 }
 
+func TestLiveReplayFillsDeliveryWithPreparedJSON(t *testing.T) {
+	ctx := t.Context()
+	record := []byte(`{"ts":"2026-01-02T00:00:00Z","line":"` + strings.Repeat("x", 256) + `"}`)
+	size := len(record) + len("data: \n\n")
+	want := liveReplayBytes / size
+	staged := make([]wal.LiveReplayRecord, want+1)
+	for i := range staged {
+		staged[i].JSON = record
+	}
+	s := retainedLive{walStaged: staged}
+	rows, records := make([]store.Row, len(staged)), make([][]byte, len(staged))
+	n, err := s.replay(ctx, rows, records)
+	requireCheckpointOK(t, err)
+	if n != want || len(s.walStaged) != 1 {
+		t.Fatalf("delivery = %d, staged = %d, want %d and 1", n, len(s.walStaged), want)
+	}
+	for i, got := range records[:n] {
+		if !bytes.Equal(got, record) {
+			t.Fatalf("delivery row %d lost its prepared JSON", i)
+		}
+	}
+}
+
 func TestLiveReplayCaptureAdmissionCancellation(t *testing.T) {
 	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
 	resource := checkpoint.LiveCaptures

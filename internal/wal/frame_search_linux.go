@@ -286,9 +286,12 @@ func (c *Capture) scanLiteral(ctx context.Context, start, end time.Time, literal
 			}
 			if rows := recent.lookup(frame); rows != nil {
 				defer trace.StartRegion(ctx, "query.wal-recent-rows").End()
-				first := sort.Search(len(rows), func(i int) bool { return !rows[i].TS.Before(start) })
+				first := 0
+				if frame.Ordered {
+					first = sort.Search(len(rows), func(i int) bool { return !rows[i].TS.Before(start) })
+				}
 				for i, row := range rows[first:] {
-					if !row.TS.Before(end) {
+					if frame.Ordered && !row.TS.Before(end) {
 						break
 					}
 					if err := match(frame.FirstOrdinal+uint64(first+i), row); err != nil {

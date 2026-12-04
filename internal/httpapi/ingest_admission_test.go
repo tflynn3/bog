@@ -82,7 +82,7 @@ func TestStandaloneIngestSlotHandoff(t *testing.T) {
 				switch action {
 				case "release":
 					// A filesystem commit can outlast a short scheduling turn.
-					time.Sleep(10 * time.Millisecond)
+					time.Sleep(3 * ingestSlotWait / 4)
 					<-api.slots
 				case "cancel":
 					cancel()

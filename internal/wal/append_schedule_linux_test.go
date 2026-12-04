@@ -513,6 +513,53 @@ func TestBulkGroupDispatchesWithoutWaitingForSlowPeers(t *testing.T) {
 	})
 }
 
+func TestBulkGroupGivesProgressOneMoreGrace(t *testing.T) {
+	for _, reachesTarget := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}
+			l := &Log{queue: make([]*appendRequest, 20), preparing: 12, appendPeak: maxGroup}
+			for i := range l.queue {
+				l.queue[i] = req
+			}
+			add := func(n int) {
+				l.mu.Lock()
+				for range n {
+					l.queue = append(l.queue, req)
+				}
+				l.preparing -= n
+				l.wakeGroup()
+				l.mu.Unlock()
+			}
+			elapsed := make(chan time.Duration, 1)
+			go func() {
+				var timer *time.Timer
+				l.mu.Lock()
+				start := time.Now()
+				l.coalesce(&timer, nil)
+				l.mu.Unlock()
+				elapsed <- time.Since(start)
+			}()
+			synctest.Wait()
+			time.Sleep(refillGrace / 2)
+			add(4)
+			time.Sleep(refillGrace)
+			select {
+			case at := <-elapsed:
+				t.Fatalf("advancing refill dispatched after %v", at)
+			default:
+			}
+			want := 2 * refillGrace
+			if reachesTarget {
+				add(4)
+				want = 3 * refillGrace / 2
+			}
+			if got := <-elapsed; got != want {
+				t.Fatalf("dispatch after %v with %d ready, want %v", got, len(l.queue), want)
+			}
+		})
+	}
+}
+
 func TestLargeBatchRefillKeepsWritersTogether(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		req := &appendRequest{preparedBatch: preparedBatch{frame: Frame{End: 128 << 10}}}

@@ -3,6 +3,7 @@ package wal
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -533,7 +534,8 @@ func TestLiveReplayDecodesEachWindowOnce(t *testing.T) {
 	// the verified window for single-row reads must decode every record once.
 	decoded := firstRecordBytes
 	for i, want := range rows {
-		n, err := scratch.scanFrame(t.Context(), uint64(i+1), func(ordinal uint64, row store.Row) (bool, error) {
+		n, _, err := scratch.scanFrame(t.Context(), uint64(i+1), false, func(ordinal uint64, record LiveReplayRecord) (bool, error) {
+			row := record.Row
 			if ordinal != uint64(i) || row != want {
 				t.Fatalf("ordinal %d: received %d, exact match %t", i, ordinal, row == want)
 			}
@@ -549,5 +551,80 @@ func TestLiveReplayDecodesEachWindowOnce(t *testing.T) {
 	}
 	if scratch.next != end || decoded != recordBytes {
 		t.Fatalf("replayed through %d with %d decoded bytes, want %d and %d", scratch.next, decoded, end, recordBytes)
+	}
+}
+
+func TestLiveReplayCompactRecordsPreserveOrdinalsAndLine(t *testing.T) {
+	l := openLiveTestLog(t, t.TempDir())
+	inputs := []struct {
+		wire    string
+		compact bool
+	}{
+		{`{"ts":"2026-01-02T00:00:00.001Z","line":"quoted \"text\" and a slash \\"}` + "\n", true},
+		{` {"ts": "2026-01-02T00:00:00.010000Z", "line": "two\r\nlines"}` + "\n", false},
+		{`{"ts":"2026-01-02T00:00:00.010000Z","line":"needs canonical time"}` + "\n", false},
+		{`{"ts":"2026-01-02T00:00:00Z","line":"two\r\nlines and <tag>&雪"}` + "\n", true},
+		{`{"ts":"2026-01-02T01:00:00+01:00","line":"offset"}` + "\n", false},
+		{`{"ts":"2026-01-02T00:00:00Z","line":"<tag>&雪\u2028"}` + "\n", false},
+		{`{"ts":"2026-01-02T00:00:00Z","line":"legacy unpaired \ud800"}` + "\n", false},
+		{`{"line":"odd field order","ts":"2026-01-02T00:00:00Z"}` + "\n", false},
+		{"\n \t\n" + `{"ts":"2026-01-02T00:00:00Z","line":"missing final newline"}`, false},
+	}
+	var want []store.Row
+	for _, input := range inputs {
+		data := []byte(input.wire)
+		rows, err := store.Decode(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Append(data, rows); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, rows...)
+	}
+	ctx := t.Context()
+	end := uint64(len(want))
+	var scratch LiveReplayScratch
+	c := mustCapture(t, l)
+	var records []LiveReplayRecord
+	visit := func(ordinal uint64, record LiveReplayRecord) (bool, error) {
+		if ordinal != uint64(len(records)) {
+			return false, errors.New("replay ordinal differs from delivery position")
+		}
+		records = append(records, record)
+		return true, nil
+	}
+	// Leave the first verified record in scratch when the consumer runs
+	// out of space. Resume it after releasing the only storage pin.
+	err := scratch.ScanRecords(ctx, c, 0, end, true, func(uint64, LiveReplayRecord) (bool, error) {
+		return false, nil
+	})
+	if err := errors.Join(err, c.Release()); err != nil {
+		t.Fatal(err)
+	}
+	if err := scratch.ScanCachedRecords(ctx, 0, end, true, visit); err != nil {
+		t.Fatal(err)
+	}
+	c = mustCapture(t, l)
+	err = scratch.ScanRecords(ctx, c, 1, end, true, visit)
+	if err := errors.Join(err, c.Release()); err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != len(inputs) {
+		t.Fatalf("got %d records, want %d", len(records), len(inputs))
+	}
+	for i, record := range records {
+		got := record.Row
+		if (record.JSON != "") != inputs[i].compact {
+			t.Fatalf("record %d compact=%t, want %t", i, record.JSON != "", inputs[i].compact)
+		}
+		if record.JSON != "" {
+			if err := json.Unmarshal([]byte(record.JSON), &got); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got != want[i] {
+			t.Errorf("ordinal %d got %+v, want %+v", i, got, want[i])
+		}
 	}
 }

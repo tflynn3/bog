@@ -206,8 +206,16 @@ func TestLiveWireBatchesPreserveRecordBoundaries(t *testing.T) {
 	}
 	var encoder liveRowEncoder
 	buffer := make([]byte, 0, liveBufferBytes)
+	records := make([]string, len(rows))
+	wireRow, err := json.Marshal(rows[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	records[2] = string(wireRow)
+	decoded := slices.Clone(rows)
+	decoded[2] = store.Row{} // A verified JSON record needs no decoded row.
 	for _, want := range [][]store.Row{rows[:1], rows[1:2], rows[2:]} {
-		wire, n, err := encoder.appendBatch(t.Context(), buffer, rows)
+		wire, n, err := encoder.appendBatch(t.Context(), buffer, decoded, records)
 		if err != nil || n != len(want) {
 			t.Fatalf("encoded %d rows, want %d: %v", n, len(want), err)
 		}
@@ -222,11 +230,11 @@ func TestLiveWireBatchesPreserveRecordBoundaries(t *testing.T) {
 				t.Fatalf("invalid row %d: SSE prefix=%t time=%s line bytes=%d error=%v", i, ok, got.TS, len(got.Line), err)
 			}
 		}
-		rows = rows[n:]
+		decoded, records = decoded[n:], records[n:]
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, n, err := encoder.appendBatch(ctx, buffer, []store.Row{{TS: stamp}}); n != 0 || !errors.Is(err, context.Canceled) {
+	if _, n, err := encoder.appendBatch(ctx, buffer, []store.Row{{TS: stamp}}, nil); n != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled encoder consumed %d rows, error=%v", n, err)
 	}
 }

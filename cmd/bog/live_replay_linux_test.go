@@ -186,7 +186,7 @@ func TestLiveTailFinishesVerifiedFramesAfterSelection(t *testing.T) {
 	read(queued)
 	read(queued)
 	read(gap[0])
-	if len(s.staged) != 3 || s.staged[2] != nextFrame {
+	if len(s.walStaged) != 3 || s.walStaged[2].Row != nextFrame {
 		t.Fatal("replay did not stage a bounded slice spanning both frames")
 	}
 	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 6}))
@@ -227,7 +227,7 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	client := newServiceClient(server.Listener.Addr().String())
 	appendRows := func(rows []store.Row) {
 		t.Helper()
-		client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(rows)), http.StatusNoContent)
+		client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, rows)), http.StatusNoContent)
 	}
 	stamp := packedJourneyStart
 	appendRows([]store.Row{{TS: stamp, Line: "before subscribing"}})
@@ -270,6 +270,14 @@ func TestLiveTailReplaysRepeatedOverflowAcrossCheckpoints(t *testing.T) {
 	backlog[42] = backlog[41]
 	backlog[43].TS = time.Time{}
 	backlog[2*batchRows].TS = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	// Leave one overflowed batch per wave in the WAL as plain ASCII.
+	// Exercise verified wire records and decoded checkpoint records on
+	// the same HTTP stream, including the switch back to queued delivery.
+	for _, batch := range []int{4, 9} {
+		for i := batch * batchRows; i < (batch+1)*batchRows; i++ {
+			backlog[i].Line = fmt.Sprintf("plain row=%04d %s", i, padding)
+		}
+	}
 	want := append([]store.Row{first}, backlog...)
 	backlogRead := make(chan struct{})
 	result := make(chan error, 1)

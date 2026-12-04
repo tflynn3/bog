@@ -168,6 +168,9 @@ func (s *LiveSubscription) nextBatch(ctx context.Context, next uint64, dst []sto
 			n := s.drain(next, dst)
 			s.log.mu.Unlock()
 			drain.End()
+			if s.replay && trace.IsEnabled() {
+				trace.Logf(ctx, "tail.queued-range", "from=%d through=%d", next, next+uint64(n))
+			}
 			return n, 0, nil
 		}
 		s.log.mu.Unlock()
@@ -261,6 +264,9 @@ func (l *Log) publishLive(group []*appendRequest) {
 		first -= uint64(len(req.rows))
 	}
 	for _, req := range group {
+		if req.traceContext != nil && trace.IsEnabled() {
+			trace.Logf(req.traceContext, "wal.live-published", "from=%d through=%d", first, first+uint64(len(req.rows)))
+		}
 		size := req.liveBytes
 		for s := range l.live {
 			if s.err != nil || (!s.replay && s.overflow) {

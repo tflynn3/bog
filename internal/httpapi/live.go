@@ -26,6 +26,12 @@ type LiveSubscription interface {
 	Close()
 }
 
+// A subscription may return complete, canonical JSON objects from verified
+// storage. For each nonempty record, the corresponding decoded row is unused.
+type liveJSONSubscription interface {
+	NextBatchWithJSON(context.Context, []store.Row, []string) (int, error)
+}
+
 const (
 	liveBatchRows = 4096
 	// A typical full drain fits into one buffer even with SSE framing.
@@ -154,17 +160,29 @@ func streamLiveRows(ctx context.Context, w io.Writer, stream *http.ResponseContr
 func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan []byte, prepared chan<- liveDelivery) {
 	defer close(prepared)
 	var rows [liveBatchRows]store.Row
+	var records []string
 	var pending []store.Row
+	var pendingJSON []string
 	var encoder liveRowEncoder
+	next := sub.NextBatch
+	if source, ok := sub.(liveJSONSubscription); ok {
+		records = make([]string, len(rows))
+		next = func(ctx context.Context, dst []store.Row) (int, error) {
+			return source.NextBatchWithJSON(ctx, dst, records[:len(dst)])
+		}
+	}
 	for {
 		var buffer []byte
+		wait := trace.StartRegion(ctx, "tail.wait-buffer")
 		select {
 		case <-ctx.Done():
+			wait.End()
 			return
 		case buffer = <-available:
 		}
+		wait.End()
 		if len(pending) == 0 {
-			n, err := sub.NextBatch(ctx, rows[:])
+			n, err := next(ctx, rows[:])
 			if err != nil {
 				if ctx.Err() == nil && err != io.EOF {
 					select {
@@ -175,11 +193,14 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 				return
 			}
 			pending = rows[:n]
+			if records != nil {
+				pendingJSON = records[:n]
+			}
 		}
 		if buffer == nil {
 			buffer = make([]byte, 0, liveBufferBytes)
 		}
-		wire, n, err := encoder.appendBatch(ctx, buffer, pending)
+		wire, n, err := encoder.appendBatch(ctx, buffer, pending, pendingJSON)
 		select {
 		case <-ctx.Done():
 			return
@@ -190,6 +211,10 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 		}
 		clear(pending[:n])
 		pending = pending[n:]
+		if pendingJSON != nil {
+			clear(pendingJSON[:n])
+			pendingJSON = pendingJSON[n:]
+		}
 	}
 }
 
@@ -203,19 +228,31 @@ type liveRowEncoder struct {
 
 // Encode a bounded group of complete frames before writing to the socket.
 // A large first row can grow past the buffer and is written on its own.
-func (e *liveRowEncoder) appendBatch(ctx context.Context, dst []byte, rows []store.Row) ([]byte, int, error) {
+func (e *liveRowEncoder) appendBatch(ctx context.Context, dst []byte, rows []store.Row, records []string) ([]byte, int, error) {
 	defer trace.StartRegion(ctx, "tail.encode").End()
 	for i, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
 		remaining := cap(dst) - len(dst)
-		if i != 0 && (remaining < liveRecordOverhead || len(row.Line) > (remaining-liveRecordOverhead)/6) {
-			return dst, i, nil
-		}
-		wire, err := e.appendRow(dst, row)
-		if err != nil {
-			return nil, 0, err
+		var wire []byte
+		if records != nil && records[i] != "" {
+			record := records[i]
+			if i != 0 && len(record)+len("data: \n\n") > remaining {
+				return dst, i, nil
+			}
+			wire = append(dst, "data: "...)
+			wire = append(wire, record...)
+			wire = append(wire, '\n', '\n')
+		} else {
+			if i != 0 && (remaining < liveRecordOverhead || len(row.Line) > (remaining-liveRecordOverhead)/6) {
+				return dst, i, nil
+			}
+			var err error
+			wire, err = e.appendRow(dst, row)
+			if err != nil {
+				return nil, 0, err
+			}
 		}
 		if cap(wire) > liveBufferBytes {
 			return wire, i + 1, nil

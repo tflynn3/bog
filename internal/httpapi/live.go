@@ -23,6 +23,11 @@ type LiveSubscription interface {
 
 const liveBatchRows = 4096
 
+// Retained replay uses smaller deliveries so an encoded prefix can reach the
+// writer sooner. Within the same byte budget, two more slots let replay stage
+// successive windows while a flush waits for TCP progress.
+const liveReplayBufferBytes = liveFastWriteBytes
+
 // LiveBatchVisitor accepts a decoded row or a verified JSON object for that
 // row. A nonempty object replaces the decoded row and is borrowed only
 // until the call returns. Returning false leaves the row for the next
@@ -115,19 +120,27 @@ func newLiveHandler(lifetime context.Context, subscribe func() (LiveSubscription
 }
 
 type liveDelivery struct {
-	wire, buffer []byte
-	rows         int
-	err          error
-	stage        string
+	wire, buffer     []byte
+	oversizedFlushed chan struct{}
+	rows             int
+	err              error
+	stage            string
 }
 
 func streamLiveRows(ctx context.Context, w io.Writer, transport *liveTransport, sub LiveSubscription) {
 	ctx, cancel := context.WithCancel(ctx)
-	available := make(chan []byte, 2)
-	available <- nil
-	available <- nil
-	prepared := make(chan liveDelivery, 1)
-	go prepareLiveRows(ctx, sub, available, prepared)
+	source, visits := sub.(liveVisitingSubscription)
+	bufferBytes := liveBufferBytes
+	if visits {
+		bufferBytes = liveReplayBufferBytes
+	}
+	bufferCount := 2 * liveBufferBytes / bufferBytes
+	available := make(chan []byte, bufferCount)
+	for range bufferCount {
+		available <- nil
+	}
+	prepared := make(chan liveDelivery, bufferCount-1)
+	go prepareLiveRows(ctx, sub, source, bufferBytes, available, prepared)
 	defer func() {
 		cancel()
 		// Join the producer before the handler closes the subscription.
@@ -178,21 +191,23 @@ func streamLiveRows(ctx context.Context, w io.Writer, transport *liveTransport, 
 			trace.Logf(ctx, "tail.delivery", "flushed-rows=%d rows=%d wire=%d", flushedRows, batch.rows, flushed)
 		}
 		available <- batch.buffer
+		if batch.oversizedFlushed != nil {
+			close(batch.oversizedFlushed)
+		}
 	}
 }
 
 // One producer owns the subscription cursor and its scratch. It takes a
-// buffer before reading storage, so a blocked socket can leave at most one
-// other delivery staged. NextBatch releases all pins before encoding, and
-// the writer returns a buffer only after its complete frames are flushed.
-func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan []byte, prepared chan<- liveDelivery) {
+// buffer before reading storage, so only a fixed number of deliveries can
+// wait on a blocked socket. The subscription releases pins before delivery.
+// The writer returns a buffer after its complete frames are flushed.
+func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisitingSubscription, bufferBytes int, available <-chan []byte, prepared chan<- liveDelivery) {
 	defer close(prepared)
 	var pending []store.Row
 	var encoder liveRowEncoder
 	var encodedRows int
-	source, visits := sub.(liveVisitingSubscription)
 	var rows []store.Row
-	if !visits {
+	if source == nil {
 		rows = make([]store.Row, liveBatchRows)
 	}
 	for {
@@ -209,16 +224,20 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 		var n int
 		var err error
 		stage := "read"
-		if visits {
+		if source != nil {
 			n, err = source.VisitLiveBatch(ctx, liveBatchRows, func(row store.Row, record []byte) (bool, error) {
+				if len(wire) >= bufferBytes {
+					return false, nil
+				}
 				if buffer == nil {
-					buffer = make([]byte, 0, liveBufferBytes)
+					buffer = make([]byte, 0, bufferBytes)
 					wire = buffer
 				}
 				next, accepted, err := encoder.appendFrame(wire, row, record)
-				wire = next
 				if err != nil {
 					stage = "encode"
+				} else if accepted {
+					wire = next
 				}
 				return accepted, err
 			})
@@ -232,29 +251,53 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, available <-chan
 			if err == nil {
 				stage = "encode"
 				if buffer == nil {
-					buffer = make([]byte, 0, liveBufferBytes)
+					buffer = make([]byte, 0, bufferBytes)
 				}
 				wire, n, err = encoder.appendBatch(ctx, buffer, pending, nil)
 				clear(pending[:n])
 				pending = pending[n:]
 			}
 		}
-		if ctx.Err() != nil || err == io.EOF {
+		if ctx.Err() != nil {
 			return
 		}
-		if n == 0 && err == nil {
+		if (n == 0 || len(wire) == 0) && err == nil {
 			err = io.ErrNoProgress
 		}
-		if err == nil && trace.IsEnabled() {
-			encodedRows += n
-			trace.Logf(ctx, "tail.encoded", "encoded-rows=%d rows=%d wire=%d", encodedRows, n, len(wire))
+		if n != 0 && len(wire) != 0 {
+			if trace.IsEnabled() {
+				encodedRows += n
+				trace.Logf(ctx, "tail.encoded", "encoded-rows=%d rows=%d wire=%d", encodedRows, n, len(wire))
+			}
+			delivery := liveDelivery{wire: wire, buffer: buffer, rows: n}
+			if source != nil && len(wire) > bufferBytes {
+				// Keep at most one oversized replay frame in flight. The
+				// extra slots are for ordinary bounded deliveries.
+				delivery.oversizedFlushed = make(chan struct{})
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case prepared <- delivery:
+			}
+			if delivery.oversizedFlushed != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-delivery.oversizedFlushed:
+				}
+			}
 		}
-		select {
-		case <-ctx.Done():
+		if err == io.EOF {
 			return
-		case prepared <- liveDelivery{wire: wire, buffer: buffer, rows: n, err: err, stage: stage}:
 		}
 		if err != nil {
+			// A source may report an error after visiting a verified prefix.
+			// Deliver the complete frames before terminating the stream.
+			select {
+			case <-ctx.Done():
+			case prepared <- liveDelivery{err: err, stage: stage}:
+			}
 			return
 		}
 	}

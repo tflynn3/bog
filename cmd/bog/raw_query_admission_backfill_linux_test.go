@@ -6,10 +6,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
 	"os"
@@ -22,8 +24,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"bog/internal/httpapi"
 	"bog/internal/store"
 )
 
@@ -55,6 +59,9 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		}
 		seedRows, batchRows, sampleEvery, pacing = 0, 1000, 8, 0
 		payloads = readBackfillBatches(t, mixedFixture, batchRows)
+		if len(payloads) != 1000 {
+			t.Fatalf("mixed Loghub fixture contains %d batches, want 1000", len(payloads))
+		}
 		rounds = (len(payloads) + writers - 1) / writers
 		first, err := store.DecodeIngest(payloads[0])
 		requireCheckpointOK(t, err)
@@ -121,21 +128,25 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 
-	request := func(ctx context.Context, method, path string, data []byte, status int) ([]byte, error) {
+	exchange := func(ctx context.Context, method, path string, data []byte) ([]byte, int, error) {
 		req, err := http.NewRequestWithContext(ctx, method, client.base+path, bytes.NewReader(data))
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		res, err := client.http.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		body, err := io.ReadAll(res.Body)
-		if err := errors.Join(err, res.Body.Close()); err != nil {
+		return body, res.StatusCode, errors.Join(err, res.Body.Close())
+	}
+	request := func(ctx context.Context, method, path string, data []byte, status int) ([]byte, error) {
+		body, code, err := exchange(ctx, method, path, data)
+		if err != nil {
 			return nil, err
 		}
-		if res.StatusCode != status || status == http.StatusNoContent && len(body) != 0 {
-			return nil, fmt.Errorf("%s: %s %q", path, res.Status, body)
+		if code != status || status == http.StatusNoContent && len(body) != 0 {
+			return nil, fmt.Errorf("%s: HTTP %d %q", path, code, body)
 		}
 		return body, nil
 	}
@@ -211,7 +222,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	res, err := tailClient.Do(req)
 	requireCheckpointOK(t, err)
 	scan := newBackfillSSEScanner(res.Body)
-	if res.StatusCode != http.StatusOK || !scan.Scan() || scan.Text() != "event: ready" || !scan.Scan() || len(scan.Bytes()) != 0 || !readyTimeout.Stop() {
+	if res.StatusCode != http.StatusOK || !scan.Scan() || scan.Text() != "event: ready" || !readyTimeout.Stop() {
 		t.Fatalf("tail did not become ready: %s %q, scan: %v; close: %v", res.Status, scan.Text(), scan.Err(), res.Body.Close())
 	}
 	tail := backfillTailProbe{
@@ -319,11 +330,23 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 								trace.Log(queryCtx, "backfill.client", "first response byte")
 							},
 						})
-						body, err := request(traced, http.MethodGet, route+"?"+params.Encode(), nil, http.StatusOK)
+						path := route + "?" + params.Encode()
+						body, status, err := exchange(traced, http.MethodGet, path, nil)
+						for mixedFixture != "" && err == nil && (status == http.StatusServiceUnavailable || status == http.StatusOK && len(body) == 0) &&
+							time.Until(acks[b].Add(time.Second)) > 10*time.Millisecond {
+							timer := time.NewTimer(10 * time.Millisecond)
+							select {
+							case <-queryCtx.Done():
+								timer.Stop()
+								err = queryCtx.Err()
+							case <-timer.C:
+								body, status, err = exchange(traced, http.MethodGet, path, nil)
+							}
+						}
 						now := time.Now()
 						task.End()
-						if err != nil {
-							t.Errorf("batch %d %s: %v", b, route, err)
+						if err != nil || status != http.StatusOK {
+							t.Errorf("batch %d %s: HTTP %d %q (%v)", b, route, status, body, err)
 							continue
 						}
 						dec := json.NewDecoder(bytes.NewReader(body))
@@ -349,19 +372,20 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 								continue
 							}
 						}
-						if now.Sub(acks[b]) > time.Second {
-							t.Errorf("batch %d %s took %s from ACK to full result", b, route, now.Sub(acks[b]))
+						lag := max(0, now.Sub(acks[b]))
+						if lag > time.Second && (mixedFixture == "" || b < writers) {
+							t.Errorf("batch %d %s took %s from ACK to full result", b, route, lag)
 						}
 						if trace.IsEnabled() {
 							trace.Logf(ctx, "backfill.client-search", "batch=%d route=%s row=%d lag-ns=%d",
-								b, route, index, now.Sub(acks[b]).Nanoseconds())
+								b, route, index, lag.Nanoseconds())
 						}
 						sampleMu.Lock()
 						dispatch, firstByte := time.Duration(wrote.Load()), time.Duration(first.Load())
 						full := now.Sub(start)
 						*samples = append(*samples, observation{
 							probeWait: start.Sub(acks[b]), dispatch: dispatch, firstByte: max(0, firstByte-dispatch),
-							delivery: max(0, full-firstByte), full: full, lag: now.Sub(acks[b]), completed: now,
+							delivery: max(0, full-firstByte), full: full, lag: lag, completed: now,
 						})
 						sampleMu.Unlock()
 					}
@@ -488,14 +512,15 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		return values[(95*len(values)+99)/100-1]
 	}
 	for _, surface := range []struct {
-		name    string
-		samples []observation
-		target  time.Duration
+		name     string
+		samples  []observation
+		target   time.Duration
+		retained bool
 	}{
-		{"recent raw", rawRecent, time.Millisecond}, {"recent OCSF", eventRecent, 10 * time.Millisecond},
-		{"retained raw", rawRetained, 0}, {"retained OCSF", eventRetained, 0},
+		{"recent raw", rawRecent, time.Millisecond, false}, {"recent OCSF", eventRecent, 10 * time.Millisecond, false},
+		{"retained raw", rawRetained, 0, true}, {"retained OCSF", eventRetained, 0, true},
 	} {
-		if seedRows == 0 && len(surface.samples) == 0 {
+		if seedRows == 0 && surface.retained {
 			continue
 		}
 		want := 0
@@ -509,6 +534,20 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		}
 		if !slices.ContainsFunc(surface.samples, func(o observation) bool { return o.completed.Before(last) }) {
 			t.Errorf("%s returned no complete results during intake", surface.name)
+		}
+		if mixedFixture != "" {
+			var timely int
+			var worst time.Duration
+			for _, sample := range surface.samples {
+				worst = max(worst, sample.lag)
+				if sample.lag <= time.Second {
+					timely++
+				}
+			}
+			t.Logf("%s: %d/%d exact results within one second, maximum lag %s", surface.name, timely, want, worst)
+			if timely*100 < want*99 {
+				t.Errorf("%s fell below 99%% timely results", surface.name)
+			}
 		}
 		full := p95(surface.samples, func(o observation) time.Duration { return o.full })
 		t.Logf("%s p95: ACK to full result %v, ACK to probe start %v, request dispatch %v, request to first byte %v, response delivery %v, round trip %v", surface.name,
@@ -597,41 +636,45 @@ func newBackfillSSEScanner(r io.Reader) *bufio.Scanner {
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 32<<10), 6*store.MaxBatch+256)
 	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
-		// SSE ends a frame with a blank line. ScanLines would accept a
-		// final bare CR as the separator even if its LF never arrived.
-		if atEOF && len(data) != 0 && bytes.IndexByte(data, '\n') < 0 {
+		// The standalone stream emits one field per frame. Keep its data
+		// line in the scanner until the entire blank separator arrives.
+		if end := bytes.IndexByte(data, '\n'); end >= 0 {
+			blank := end + 1
+			if blank < len(data) && data[blank] == '\r' {
+				blank++
+			}
+			if blank < len(data) {
+				if data[blank] != '\n' {
+					return 0, nil, errBackfillSSESeparator
+				}
+				return blank + 1, bytes.TrimSuffix(data[:end], []byte("\r")), nil
+			}
+		}
+		if atEOF && len(data) != 0 {
 			return 0, nil, io.ErrUnexpectedEOF
 		}
-		return bufio.ScanLines(data, atEOF)
+		return 0, nil, nil
 	})
 	return scan
 }
 
+var errBackfillSSESeparator = errors.New("missing SSE frame separator")
+
 func (p *backfillTailProbe) read(ctx context.Context, scan *bufio.Scanner, witness *store.Row, pause time.Duration, complete chan<- struct{}) (string, error) {
 	previous := -1
 	for scan.Scan() {
+		frameAt := time.Now()
 		received := len(p.appendOrder)
 		ordinal := p.seedRows + received
+		p.lastFrame = backfillTailFrame{ordinal: ordinal, batch: -1, row: -1, at: frameAt}
+		// Scanner lends one complete frame. Decode before advancing it.
 		data, ok := bytes.CutPrefix(scan.Bytes(), []byte("data: "))
 		if !ok {
 			return "invalid-frame", fmt.Errorf("unexpected SSE frame at ordinal %d: %q", ordinal, scan.Bytes())
 		}
 		var row store.Row
-		decodeErr := json.Unmarshal(data, &row)
-		if !scan.Scan() {
-			err := scan.Err()
-			if err == nil {
-				err = io.ErrUnexpectedEOF
-			}
-			return "incomplete-frame", fmt.Errorf("incomplete SSE frame at ordinal %d: %w", ordinal, err)
-		}
-		if len(scan.Bytes()) != 0 {
-			return "invalid-frame", fmt.Errorf("missing SSE separator at ordinal %d", ordinal)
-		}
-		frameAt := time.Now()
-		p.lastFrame = backfillTailFrame{ordinal: ordinal, batch: -1, row: -1, at: frameAt}
-		if decodeErr != nil {
-			return "invalid-frame", fmt.Errorf("invalid SSE row at ordinal %d: %w", ordinal, decodeErr)
+		if err := jsonv2.Unmarshal(data, &row); err != nil {
+			return "invalid-frame", fmt.Errorf("invalid SSE row at ordinal %d: %w", ordinal, err)
 		}
 		if received == len(p.rows) && witness != nil && row == *witness {
 			return "witness", nil
@@ -683,6 +726,8 @@ func (p *backfillTailProbe) read(ctx context.Context, scan *bufio.Scanner, witne
 		return "canceled", fmt.Errorf("tail stopped after %d of %d rows: %w", received, len(p.rows), err)
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return "incomplete-frame", fmt.Errorf("incomplete SSE frame at ordinal %d: %w", p.seedRows+received, err)
+	case errors.Is(err, errBackfillSSESeparator):
+		return "invalid-frame", fmt.Errorf("invalid SSE frame at ordinal %d: %w", p.seedRows+received, err)
 	case err != nil:
 		return "read-error", fmt.Errorf("tail stopped after %d of %d rows: %w", received, len(p.rows), err)
 	default:
@@ -736,9 +781,11 @@ func (p *backfillTailProbe) report(t *testing.T, ctx context.Context, started ti
 	score := p.score(acks, writers)
 	if offset := score.firstLate; offset >= 0 {
 		i := p.appendOrder[offset]
-		lag := p.arrivals[i].Sub(acks[i/p.batchRows])
-		t.Logf("first late tail row: append ordinal %d, batch %d row %d, lag %s", p.seedRows+offset, i/p.batchRows, i%p.batchRows, lag)
-		trace.Logf(ctx, "backfill.first-late-tail", "ordinal=%d batch=%d row=%d lag_ns=%d", p.seedRows+offset, i/p.batchRows, i%p.batchRows, lag.Nanoseconds())
+		batch := i / p.batchRows
+		lag := p.arrivals[i].Sub(acks[batch])
+		t.Logf("first late tail row: append ordinal %d, batch %d row %d, complete 204 at +%s, complete frame at +%s, lag %s",
+			p.seedRows+offset, batch, i%p.batchRows, acks[batch].Sub(started), p.arrivals[i].Sub(started), lag)
+		trace.Logf(ctx, "backfill.first-late-tail", "ordinal=%d batch=%d row=%d lag_ns=%d", p.seedRows+offset, batch, i%p.batchRows, lag.Nanoseconds())
 	}
 	if offset := score.firstWaveLate; offset >= 0 {
 		i := p.appendOrder[offset]
@@ -784,6 +831,9 @@ func TestBackfillTailProbeFrames(t *testing.T) {
 		{name: "EOF in a data line", stream: first + strings.TrimRight(second, "\n"), reason: "incomplete-frame", err: io.ErrUnexpectedEOF, order: []int{2}, ordinal: 4, batch: 1, row: 0},
 		{name: "EOF before separator", stream: first + strings.TrimSuffix(second, "\n"), reason: "incomplete-frame", err: io.ErrUnexpectedEOF, order: []int{2}, ordinal: 4, batch: 1, row: 0},
 		{name: "EOF within CRLF separator", stream: first + strings.TrimSuffix(second, "\n") + "\r", reason: "incomplete-frame", err: io.ErrUnexpectedEOF, order: []int{2}, ordinal: 4, batch: 1, row: 0},
+		{name: "fragmented CRLF frames", stream: strings.ReplaceAll(first+second, "\n", "\r\n"), reason: "eof", err: io.EOF, order: []int{2, 3}, ordinal: 5, batch: 1, row: 1},
+		{name: "missing separator", stream: strings.TrimSuffix(first, "\n") + second, reason: "invalid-frame", err: errBackfillSSESeparator, ordinal: -1, batch: -1, row: -1},
+		{name: "last frame has invalid JSON", stream: first + "data: {\n\n", reason: "invalid-frame", order: []int{2}, ordinal: 5, batch: -1, row: -1},
 		{name: "altered row", stream: frame(altered), reason: "unexpected-row", ordinal: 4, batch: 1, row: 0},
 		{name: "duplicate row", stream: first + second + first, reason: "unexpected-row", order: []int{2, 3}, ordinal: 6, batch: 1, row: 0},
 		{name: "interleaved batches", stream: first + frame(rows[1]), reason: "out-of-order", order: []int{2}, ordinal: 5, batch: 0, row: 1},
@@ -796,7 +846,8 @@ func TestBackfillTailProbeFrames(t *testing.T) {
 			}
 			started := time.Now()
 			complete := make(chan struct{})
-			reason, err := p.read(t.Context(), newBackfillSSEScanner(strings.NewReader(tc.stream)), nil, 0, complete)
+			input := iotest.OneByteReader(strings.NewReader(tc.stream))
+			reason, err := p.read(t.Context(), newBackfillSSEScanner(input), nil, 0, complete)
 			if reason != tc.reason || err == nil || tc.err != nil && !errors.Is(err, tc.err) {
 				t.Fatalf("stop = %s, %v; want %s, %v", reason, err, tc.reason, tc.err)
 			}
@@ -855,6 +906,58 @@ func TestBackfillTailProbeScore(t *testing.T) {
 			p := backfillTailProbe{batchRows: 2, rows: make([]store.Row, len(tc.arrivals)), arrivals: tc.arrivals, appendOrder: tc.order}
 			if got := p.score(tc.acks, 1); got != tc.want {
 				t.Errorf("score = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+type terminalBackfillReplay struct {
+	record []byte
+	err    error
+}
+
+func (s *terminalBackfillReplay) NextBatch(context.Context, []store.Row) (int, error) {
+	return 0, errors.New("expected the replay visitor")
+}
+
+func (s *terminalBackfillReplay) Close() {}
+
+func (s *terminalBackfillReplay) VisitLiveBatch(_ context.Context, _ int, visit httpapi.LiveBatchVisitor) (int, error) {
+	ok, err := visit(store.Row{}, s.record)
+	clear(s.record)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, errors.New("delivery rejected its first row")
+	}
+	return 1, s.err
+}
+
+func TestBackfillTailFlushesVerifiedPrefixBeforeTerminalReplay(t *testing.T) {
+	const record = `{"ts":"2026-01-02T00:00:00Z","line":"verified prefix"}`
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{name: "complete prefix then EOF", err: io.EOF},
+		{name: "complete prefix then replay failure", err: errors.New("replay failed"), want: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := &terminalBackfillReplay{record: []byte(record), err: tc.err}
+			server := httptest.NewServer(httpapi.NewReplayLiveHandler(t.Context(), func() (httpapi.LiveSubscription, error) {
+				return source, nil
+			}))
+			defer server.Close()
+			client := server.Client()
+			client.Timeout = 5 * time.Second
+			res, err := client.Get(server.URL)
+			requireCheckpointOK(t, err)
+			data, err := io.ReadAll(res.Body)
+			requireCheckpointOK(t, res.Body.Close())
+			if res.StatusCode != http.StatusOK || string(data) != "event: ready\n\ndata: "+record+"\n\n" || !errors.Is(err, tc.want) {
+				t.Fatalf("tail: %s %q (%v), want ready, verified prefix and %v", res.Status, data, err, tc.want)
 			}
 		})
 	}

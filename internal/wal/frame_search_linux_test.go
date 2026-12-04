@@ -57,6 +57,42 @@ func scanSearchTest(c *Capture, literal string) ([]store.Row, error) {
 	return rows, err
 }
 
+func TestFrameScanBoundsArePinnedAndUseHalfOpenTime(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	next := base.Add(time.Second)
+	initial := mustCapture(t, l)
+	appendFrameSearchRows(t, l, store.Row{TS: next, Line: "live"})
+	first := mustCapture(t, l)
+	appendFrameSearchRows(t, l, store.Row{TS: base, Line: "backfill"})
+	last := mustCapture(t, l)
+	for _, tc := range []struct {
+		name       string
+		start, end time.Time
+		capture    *Capture
+		want       bool
+	}{
+		{"empty capture", base, next.Add(time.Nanosecond), initial, false},
+		{"empty window", next, next, first, false},
+		{"exclusive end", base, next, first, false},
+		{"inclusive start", next, next.Add(time.Nanosecond), first, true},
+		{"late append in newer capture", base, next, last, true},
+		{"later than tail", next.Add(time.Nanosecond), next.Add(time.Second), last, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, line := tc.capture.ScanBoundsInRange(tc.start, tc.end)
+			if (frame != 0) != tc.want || (line != 0) != tc.want {
+				t.Fatalf("range bounds = %d bytes frame, %d bytes line, want overlap %v", frame, line, tc.want)
+			}
+			if tc.capture == last {
+				if f, n := l.ScanBoundsInRange(tc.start, tc.end); f != frame || n != line {
+					t.Fatalf("preflight = (%d,%d), captured = (%d,%d)", f, n, frame, line)
+				}
+			}
+		})
+	}
+}
+
 func TestFrameTimeIndexPrunesBackfillOverflowAcrossCaptures(t *testing.T) {
 	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	var lease captureLease

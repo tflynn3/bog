@@ -33,6 +33,70 @@ func newIngestAdmissionTestAPI(slots int, bytes uint64, appendBatch admissionApp
 	return api
 }
 
+type ingestReceiptWriter struct {
+	*httptest.ResponseRecorder
+	onReceipt func()
+}
+
+func (w ingestReceiptWriter) WriteHeader(code int) {
+	w.ResponseRecorder.WriteHeader(code)
+	if code == http.StatusNoContent {
+		w.onReceipt()
+	}
+}
+
+func TestStandaloneIngestReleasesAdmissionBeforeReceipt(t *testing.T) {
+	charge := standaloneIngestCharge(len(admissionBatch)+1, true)
+	api := newIngestAdmissionTestAPI(1, charge, func(context.Context, store.ValidatedBatch) error { return nil })
+	req := func() *http.Request {
+		return httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(admissionBatch))
+	}
+	first := httptest.NewRecorder()
+	next := httptest.NewRecorder()
+	api.ServeHTTP(ingestReceiptWriter{first, func() { api.ServeHTTP(next, req()) }}, req())
+	for _, r := range []*httptest.ResponseRecorder{first, next} {
+		if r.Code != http.StatusNoContent || r.Body.Len() != 0 {
+			t.Fatalf("receipt = %d %q, want empty 204", r.Code, r.Body)
+		}
+	}
+}
+
+func TestStandaloneIngestSlotHandoff(t *testing.T) {
+	for _, action := range []string{"release", "cancel", "timeout"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := newIngestAdmissionTestAPI(1, 1<<20, func(context.Context, store.ValidatedBatch) error { return nil })
+				request := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(admissionBatch))
+				if !api.acquireIngestSlot(request) {
+					t.Fatal("initial slot refused")
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				waiting := make(chan bool, 1)
+				go func() { waiting <- api.acquireIngestSlot(request.WithContext(ctx)) }()
+				synctest.Wait()
+				if api.acquireIngestSlot(request) {
+					t.Fatal("request bypassed the active slot and wait queue")
+				}
+				switch action {
+				case "release":
+					<-api.slots
+				case "cancel":
+					cancel()
+				}
+				if got := <-waiting; got != (action == "release") {
+					t.Fatalf("slot acquisition = %v after %s", got, action)
+				}
+				<-api.slots
+				if len(api.standaloneIngest.slotWaiters) != 0 || !api.acquireIngestSlot(request) {
+					t.Fatal("slot or waiter leaked")
+				}
+				<-api.slots
+			})
+		})
+	}
+}
+
 func TestStandaloneIngestCharge(t *testing.T) {
 	for _, size := range []int{1, 64<<10 - 1, 64 << 10, 256 << 10, 256<<10 + 1, store.MaxBatch + 1} {
 		plain := standaloneIngestCharge(size, false)

@@ -406,4 +406,12 @@ func (l *Log) ScanBounds() (frameBytes, lineBytes int) {
 	return l.bounds.frameBytes, l.bounds.lineBytes
 }
 
+// ScanBoundsInRange estimates an uncaptured range without taking a file pin.
+// Consumers must check their reservation against the captured view.
+func (l *Log) ScanBoundsInRange(start, end time.Time) (frameBytes, lineBytes int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.bounds.forRange(start, end)
+}
+
 func (c *Capture) Ordered() bool { return !c.lease.bounds.unordered }

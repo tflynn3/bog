@@ -201,3 +201,81 @@ func TestBulkMarkerExchangeAndUncertainDirectorySync(t *testing.T) {
 		t.Fatalf("private predecessor survived recovery: %v", err)
 	}
 }
+
+func TestAppendSelectorReusesDetachedInodeAcrossRecordSizes(t *testing.T) {
+	l := openFrameSearchTestLog(t, t.TempDir(), recoverOrdinarySearchTest)
+	// Make the private predecessor longer than the next record. This also
+	// exercises a replacement generation or ordinary-to-retained transition.
+	const target = "selector.test"
+	previous := []byte("an independently selected predecessor record")
+	if err := l.root.WriteFile(target, previous, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{
+		[]byte("first successor"), []byte("short"), bytes.Repeat([]byte("longer"), 120), []byte("final"),
+	} {
+		name, f, dataOnly, err := l.prepareAppendSelector(data, !l.appendSelector.unsupported)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := l.syncGroupRecord(groupRecord{name: name, target: target, reuse: !l.appendSelector.unsupported, dataOnly: dataOnly}, f)
+		if record.err != nil {
+			t.Fatal(record.err)
+		}
+		if now, err := l.root.ReadFile(target); err != nil || !bytes.Equal(now, previous) {
+			t.Fatalf("staging changed selected record to %q: %v", now, err)
+		}
+		if stage, err := l.selectGroupRecord(record); err != nil {
+			t.Fatalf("select at %s: %v", stage, err)
+		}
+		if now, err := l.root.ReadFile(target); err != nil || !bytes.Equal(now, data) {
+			t.Fatalf("selected record = %q, want %q: %v", now, data, err)
+		}
+		previous = data
+	}
+}
+
+func TestBulkAppendRecoversSelectedSuffixAfterSelectorReuse(t *testing.T) {
+	dir := t.TempDir()
+	l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
+	appendSearchLine(t, l, "covered")
+	before := mustCapture(t, l)
+	cutoff := before.CommittedEnd()
+	a := Authority{Generation: strings.Repeat("a", 64), CoveredOffset: cutoff, NextOrdinal: 1,
+		CommittedEnd: cutoff, CommittedOrdinal: 1}
+	if _, err := l.Activate(t.Context(), a, before); err != nil {
+		t.Fatal(err)
+	}
+	selected := mustCapture(t, l)
+	for range 2 {
+		group := makeBulkGroup(t, l, 8)
+		l.ioMu.Lock()
+		stage, err := l.appendGroup(group, groupDigest{}, groupWrite{})
+		l.ioMu.Unlock()
+		for _, req := range group {
+			req.release()
+		}
+		if err != nil {
+			t.Fatalf("append at %s: %v", stage, err)
+		}
+	}
+	const want = 16001
+	current := mustCapture(t, l)
+	if current.NextOrdinal() != want || selected.NextOrdinal() != 1 {
+		t.Fatalf("current ordinal %d, held ordinal %d", current.NextOrdinal(), selected.NextOrdinal())
+	}
+	if !l.appendSelector.unsupported && l.appendSelector.spare == "" {
+		t.Fatal("grouped retained appends did not detach a selector")
+	}
+	closeLog(t, l)
+	reopened := openFrameSearchTestLog(t, dir, func(l *Log) error {
+		authority, err := l.ReadAuthority()
+		if err != nil {
+			return err
+		}
+		return l.OpenSelected(authority, func(*Capture) error { return nil })
+	})
+	if got := mustCapture(t, reopened).NextOrdinal(); got != want {
+		t.Fatalf("recovered %d rows, want ordinal %d", got, want)
+	}
+}

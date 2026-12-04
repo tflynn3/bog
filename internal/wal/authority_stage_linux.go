@@ -8,18 +8,18 @@ import (
 	"unsafe"
 )
 
-// A bulk ordinary WAL writer can reuse the retired commit marker's inode
-// after a durable exchange. Runtime views pin the WAL and copy its bounds.
-// They never pin the moving bog.commit marker. The detached inode's private
-// name is ignored by recovery. ioMu protects ownership of that name.
+// A grouped WAL writer can reuse a retired selector's inode after a durable
+// exchange. Runtime views pin the WAL and copy the selected bounds. The
+// detached inode's private name is ignored by recovery and owned under ioMu.
 type appendSelector struct {
 	spare       string
 	unsupported bool
 }
 
-func (l *Log) prepareAppendSelector(data []byte, reuse bool) (string, *os.File, error) {
+func (l *Log) prepareAppendSelector(data []byte, reuse bool) (string, *os.File, bool, error) {
 	if !reuse || l.appendSelector.spare == "" {
-		return l.prepareStaged(markerStagePrefix, data)
+		name, f, err := l.prepareStaged(markerStagePrefix, data)
+		return name, f, false, err
 	}
 	name := l.appendSelector.spare
 	l.appendSelector.spare = ""
@@ -29,21 +29,41 @@ func (l *Log) prepareAppendSelector(data []byte, reuse bool) (string, *os.File, 
 		if errors.Is(err, os.ErrPermission) && cleanupErr == nil {
 			// Older stores can have an owner-read-only commit marker.
 			// Replacing it with a new stage remains supported.
-			return l.prepareStaged(markerStagePrefix, data)
+			name, f, err := l.prepareStaged(markerStagePrefix, data)
+			return name, f, false, err
 		}
-		return "", nil, errors.Join(err, cleanupErr)
+		return "", nil, false, errors.Join(err, cleanupErr)
 	}
-	// A recovered ordinary marker may have a different mode. Give its
-	// replacement the same private mode used for freshly staged records.
-	err = f.Chmod(0600)
-	// Both ordinary records have the same fixed size.
+	info, err := f.Stat()
+	private := err == nil && info.Mode() == 0600
+	if err == nil && !private {
+		err = f.Chmod(0600)
+	}
 	if err == nil {
 		err = writeAll(f, data)
 	}
-	if err != nil {
-		return "", nil, errors.Join(err, f.Close(), l.removeStage(name))
+	// Retained authorities vary in length, including on replacement or
+	// when transitioning from an ordinary marker to a retained selector.
+	if err == nil && info.Size() > int64(len(data)) {
+		err = f.Truncate(int64(len(data)))
 	}
-	return name, f, nil
+	if err != nil {
+		return "", nil, false, errors.Join(err, f.Close(), l.removeStage(name))
+	}
+	return name, f, private, nil
+}
+
+func syncFileData(f *os.File) error {
+	for {
+		err := syscall.Fdatasync(int(f.Fd()))
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return &os.PathError{Op: "fdatasync", Path: f.Name(), Err: err}
+		}
+		return nil
+	}
 }
 
 func exchangeAppendSelector(dir *os.File, stage, selected string) error {

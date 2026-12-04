@@ -41,6 +41,11 @@ type IngestPreparation struct {
 func (l *Log) TrackIngestPreparation() *IngestPreparation {
 	l.mu.Lock()
 	l.receiving++
+	// Observe a refill while its requests are still reading. Validation
+	// can finish on different processors before the first one queues.
+	if l.running {
+		l.appendPeak = max(l.appendPeak, l.admittedAppends()+l.committing)
+	}
 	l.wakeGroup()
 	l.mu.Unlock()
 	return &IngestPreparation{log: l, active: true}
@@ -103,11 +108,13 @@ func (l *Log) AppendValidatedContext(ctx context.Context, batch store.ValidatedB
 
 func (l *Log) appendValidated(ctx context.Context, batch store.ValidatedBatch, preparation *IngestPreparation) error {
 	payload, _ := batch.Borrow()
+	admission := trace.StartRegion(ctx, "wal.prepare-admission")
 	opts, err := l.beginPreparationContext(ctx, preparation, int64(len(payload))+frameHeader)
+	admission.End()
 	if err != nil {
 		return err
 	}
-	region := trace.StartRegion(context.Background(), "wal.prepare")
+	region := trace.StartRegion(ctx, "wal.prepare")
 	prepared, err := prepareValidatedFrames(batch, opts)
 	deferIndexes := prepared.frame.End >= deferredIndexFrameBytes
 	if err == nil && !deferIndexes {
@@ -180,10 +187,10 @@ func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBa
 		err = ctx.Err()
 	}
 	if err != nil {
-		batch.release()
 		l.cond.Broadcast()
 		l.wakeGroup()
 		l.mu.Unlock()
+		batch.release()
 		return err
 	}
 	req := &appendRequest{preparedBatch: batch, needsIndexes: deferIndexes, done: make(chan error, 1)}
@@ -222,20 +229,19 @@ func (l *Log) run() {
 			l.mu.Unlock()
 			return
 		}
-		region := trace.StartRegion(context.Background(), "wal.coalesce")
 		var write groupWrite
 		digest := l.coalesce(&timer, &write)
-		region.End()
 		l.mu.Unlock()
 
 		// Leave prepared requests available for grouping while a checkpoint
 		// or mapping publication holds the I/O fence. The durable append
 		// rechecks the fence and capacity against the authority it acquires.
-		wait := trace.StartRegion(context.Background(), "wal.writer-lock-wait")
 		if !write.fenced {
+			wait := trace.StartRegion(context.Background(), "wal.writer-lock-wait")
 			l.ioMu.Lock()
+			wait.End()
+			write.fence = trace.StartRegion(context.Background(), "wal.writer-fence")
 		}
-		wait.End()
 		l.mu.Lock()
 		count := l.commitGroupCount(l.queue)
 		if digest.count > count {
@@ -250,8 +256,8 @@ func (l *Log) run() {
 		}
 		l.committing = len(group)
 		if trace.IsEnabled() {
-			trace.Logf(context.Background(), "wal.dispatch", "ready=%d preparing=%d peak=%d",
-				len(group), l.preparing+l.receiving, l.appendPeak)
+			trace.Logf(context.Background(), "wal.dispatch", "ready=%d reading=%d preparing=%d peak=%d",
+				len(group), l.receiving, l.preparing, l.appendPeak)
 		}
 		l.cond.Broadcast()
 		l.mu.Unlock()
@@ -259,7 +265,6 @@ func (l *Log) run() {
 		if trace.IsEnabled() {
 			trace.Logf(context.Background(), "wal.group", "%d", len(group))
 		}
-		fence := trace.StartRegion(context.Background(), "wal.writer-fence")
 		operation, err := l.appendGroup(group, digest, write)
 		if err != nil {
 			l.extent = appendExtent{}
@@ -289,8 +294,8 @@ func (l *Log) run() {
 			l.lastBulk = outcome.At
 		}
 		l.mu.Unlock()
-		fence.End()
 		l.ioMu.Unlock()
+		write.fence.End()
 		// Published artifacts now belong to the captured file. Drop
 		// private buffers and hand off receipts outside the writer fence.
 		for _, req := range group {
@@ -299,6 +304,9 @@ func (l *Log) run() {
 			}
 			req.release()
 			req.done <- err
+		}
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "wal.receipts", "count=%d operation=%s", len(group), operation)
 		}
 		for _, req := range discarded {
 			if req.traceContext != nil {
@@ -316,12 +324,19 @@ func (l *Log) run() {
 // grace period within the same absolute deadline.
 // The caller holds mu. A speculative prefix returns with ioMu held.
 func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDigest) {
+	region := trace.StartRegion(context.Background(), "wal.coalesce")
+	defer func() { region.End() }()
 	goal := min(max(l.appendPeak, l.admittedAppends()), maxGroup)
 	if !l.shouldCoalesce(goal) {
 		return digest
 	}
 	if l.groupWake == nil {
 		l.groupWake = make(chan struct{}, 1)
+	} else {
+		select {
+		case <-l.groupWake:
+		default:
+		}
 	}
 	grace, window := groupWindow, groupWindow
 	dispatchReady := maxGroup
@@ -355,6 +370,9 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		grace = groupWindow
 	}
 	start := time.Now()
+	if trace.IsEnabled() && !l.lastGroup.IsZero() {
+		trace.Logf(context.Background(), "wal.refill", "since_previous=%s goal=%d ready=%d", start.Sub(l.lastGroup), goal, len(l.queue))
+	}
 	if *timer == nil {
 		*timer = time.NewTimer(grace)
 	} else {
@@ -374,8 +392,16 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		}
 		ready := l.queue[:len(l.queue):len(l.queue)]
 		var writable []*appendRequest
+		// Overlap writeback with the remaining preparations once the
+		// ready prefix is large enough. A group that fills immediately
+		// skips coalescing and writes its frames together.
 		if bulk {
 			writable = l.prepareRefillWrite(write, ready)
+			if len(writable) != 0 {
+				region.End()
+				write.fence = trace.StartRegion(context.Background(), "wal.writer-fence")
+				region = trace.StartRegion(context.Background(), "wal.coalesce-with-writeback")
+			}
 		}
 		l.mu.Unlock()
 		if len(writable) != 0 {

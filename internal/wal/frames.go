@@ -227,12 +227,25 @@ func (c *Capture) ScanBounds() (frameBytes, lineBytes int) {
 	return c.lease.bounds.frameBytes, c.lease.bounds.lineBytes
 }
 
+// ScanBoundsInRange describes the scratch needed by this capture for the
+// half-open window. A disjoint range needs no frame read.
+func (c *Capture) ScanBoundsInRange(start, end time.Time) (frameBytes, lineBytes int) {
+	return c.lease.bounds.forRange(start, end)
+}
+
 type frameBounds struct {
 	frameBytes, lineBytes int
 	minTime, maxTime      time.Time
 	unordered             bool
 	eventFrames           int
 	eventRowBytes         int
+}
+
+func (b *frameBounds) forRange(start, end time.Time) (frameBytes, lineBytes int) {
+	if b.frameBytes == 0 || !start.Before(end) || b.maxTime.Before(start) || !b.minTime.Before(end) {
+		return 0, 0
+	}
+	return b.frameBytes, b.lineBytes
 }
 
 func (b *frameBounds) add(frame Frame, previous *Frame) {

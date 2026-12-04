@@ -94,3 +94,49 @@ func TestRawQueryScanReservationAcrossArchivePublication(t *testing.T) {
 		})
 	}
 }
+
+func TestRawQueryScanReservationWhenBackfillEntersRange(t *testing.T) {
+	s := openRawLiteralTestStorage(t)
+	ctx := t.Context()
+	start, end := packedJourneyStart, packedJourneyStart.Add(time.Microsecond)
+	appendRow := func(row store.Row) {
+		t.Helper()
+		rows := []store.Row{row}
+		requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, rows), rows))
+	}
+	// Keep a large frame in the WAL outside the requested range, then
+	// publish a matching frame after HTTP has reserved its scan bytes.
+	appendRow(store.Row{TS: end, Line: strings.Repeat("outside ", 10000)})
+	row := store.Row{TS: start, Line: strings.Repeat("backfill ", 10000)}
+	req := httpapi.PageRequest{Limit: 2, Filter: httpapi.PageFilter{Start: start, End: end}}
+	initial := s.PageScanBytes(req)
+	var appended bool
+	source := rawQueryPreflightSource{s, func() {
+		if appended {
+			t.Fatal("unexpected second scan reservation")
+		}
+		appended = true
+		appendRow(row)
+		if bound := s.PageScanBytes(req); bound <= initial {
+			t.Fatalf("matching frame bound = %d, want more than disjoint bound %d", bound, initial)
+		}
+	}}
+	a := httpapi.NewWithPageSourceAndQueryResources(source, s, httpapi.DefaultQueryMaxResponseBytes,
+		1, httpapi.DefaultQueryWorkBudget, httpapi.DefaultQueryResourceLimits())
+	t.Cleanup(func() {
+		drain, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		requireCheckpointOK(t, a.Close(drain))
+	})
+	params := url.Values{"start": {start.Format(time.RFC3339Nano)}, "end": {end.Format(time.RFC3339Nano)}, "limit": {"2"}}
+	out := httptest.NewRecorder()
+	a.ServeHTTP(out, httptest.NewRequestWithContext(ctx, http.MethodGet, "/query?"+params.Encode(), nil))
+	if out.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", out.Code, out.Body.String())
+	}
+	rows, err := store.Decode(out.Body.Bytes())
+	requireCheckpointOK(t, err)
+	if !appended || !slices.Equal(rows, []store.Row{row}) || len(s.views) != 0 {
+		t.Fatalf("got %d rows and %d outstanding views, want the exact backfill row", len(rows), len(s.views))
+	}
+}

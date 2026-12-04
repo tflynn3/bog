@@ -51,14 +51,17 @@ type StandaloneIngestLimits struct {
 func (a *API) ConfigureStandaloneIngest(limits StandaloneIngestLimits) {
 	a.slots = make(chan struct{}, limits.Requests)
 	a.ingestBytes = nil
-	a.standaloneIngest = &ingestByteAdmission{limit: limits.Bytes}
+	a.standaloneIngest = &ingestByteAdmission{
+		limit: limits.Bytes, slotWaiters: make(chan struct{}, max(1, limits.Requests/4)),
+	}
 }
 
 type ingestByteAdmission struct {
-	mu      sync.Mutex
-	limit   uint64
-	used    uint64
-	waiters list.List // *ingestByteWaiter, in arrival order
+	slotWaiters chan struct{}
+	mu          sync.Mutex
+	limit       uint64
+	used        uint64
+	waiters     list.List // *ingestByteWaiter, in arrival order
 }
 
 type ingestByteWaiter struct {
@@ -68,6 +71,42 @@ type ingestByteWaiter struct {
 }
 
 const ingestByteWait = time.Second
+
+// Leave a short, bounded queue for known-length uploads. A refill can
+// overlap the completion of another connection, but slow uploads still
+// exhaust the active slots and get a prompt overload response.
+func (a *API) acquireIngestSlot(r *http.Request) bool {
+	ctx := r.Context()
+	select {
+	case a.slots <- struct{}{}:
+		return true
+	default:
+	}
+	b := a.standaloneIngest
+	if b == nil || r.ContentLength < 0 || r.ContentLength > store.MaxBatch {
+		return false
+	}
+	select {
+	case b.slotWaiters <- struct{}{}:
+		defer func() { <-b.slotWaiters }()
+	default:
+		return false
+	}
+	defer trace.StartRegion(ctx, "ingest.slot-wait").End()
+	const slotWait = 2 * time.Millisecond
+	timer := time.NewTimer(slotWait)
+	defer timer.Stop()
+	select {
+	case a.slots <- struct{}{}:
+		if ctx.Err() == nil {
+			return true
+		}
+		<-a.slots
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return false
+}
 
 // Only requests with a known length can wait for bytes. The handler slot
 // bounds the number of waiters and the deadline bounds how long they can
@@ -169,17 +208,27 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		}
 		defer admission.Release()
 	}
-	select {
-	case a.slots <- struct{}{}:
-		defer func() { <-a.slots }()
-	default:
-		trace.Log(r.Context(), "ingest.admission", "handler slots full")
-		http.Error(w, "busy", http.StatusServiceUnavailable)
-		return
+	if a.appendIngestBody(w, r, validatePolicy) {
+		// Return the body buffer and ingress reservations before the empty
+		// receipt can let another connection refill the writer cohort.
+		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validatePolicy func(context.Context, []store.Row) error) bool {
+	if !a.acquireIngestSlot(r) {
+		stage := "handler slots full"
+		if r.Context().Err() != nil {
+			stage = "handler admission canceled"
+		}
+		trace.Log(r.Context(), "ingest.refused", stage)
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return false
+	}
+	defer func() { <-a.slots }()
 	if r.ContentLength > store.MaxBatch {
 		http.Error(w, "batch too large", http.StatusRequestEntityTooLarge)
-		return
+		return false
 	}
 	limit := int64(store.MaxBatch + 1)
 	if r.ContentLength >= 0 {
@@ -193,9 +242,9 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		reserved := b.reserve(r.Context(), charge, r.ContentLength >= 0)
 		admit.End()
 		if !reserved {
-			trace.Log(r.Context(), "ingest.admission", "byte reservation refused")
+			trace.Log(r.Context(), "ingest.refused", "byte reservation refused")
 			http.Error(w, "busy", http.StatusServiceUnavailable)
-			return
+			return false
 		}
 		defer b.release(charge)
 	} else {
@@ -210,9 +259,9 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 			charge *= 8
 		}
 		if err := reserved.grow(charge); err != nil {
-			trace.Log(r.Context(), "ingest.admission", "byte reservation refused")
+			trace.Log(r.Context(), "ingest.refused", "byte reservation refused")
 			http.Error(w, "busy", http.StatusServiceUnavailable)
-			return
+			return false
 		}
 		defer reserved.release()
 	}
@@ -241,15 +290,15 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	bodyRead.End()
 	if len(b) > store.MaxBatch {
 		http.Error(w, "batch too large", http.StatusRequestEntityTooLarge)
-		return
+		return false
 	}
 	if err != nil || (r.ContentLength >= 0 && int64(len(b)) != r.ContentLength) {
 		http.Error(w, "incomplete body", http.StatusBadRequest)
-		return
+		return false
 	}
 	if a.standaloneIngest != nil && r.Context().Err() != nil {
 		http.Error(w, "WAL unavailable", http.StatusServiceUnavailable)
-		return
+		return false
 	}
 	var batch store.ValidatedBatch
 	var rows []store.Row
@@ -265,7 +314,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	decode.End()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		return false
 	}
 	if trace.IsEnabled() && canAppendValidated {
 		bounds := batch.Bounds()
@@ -274,7 +323,7 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	if validatePolicy != nil {
 		if err := validatePolicy(r.Context(), rows); err != nil {
 			http.Error(w, "ingest policy unavailable", http.StatusServiceUnavailable)
-			return
+			return false
 		}
 	}
 	appendRegion := trace.StartRegion(r.Context(), "ingest.append")
@@ -289,12 +338,12 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 	if isUncertainAppend(err) {
 		trace.Log(r.Context(), "ingest.refused", "authority uncertain")
 		a.fatal()
-		return
+		return false
 	}
 	if errors.Is(err, syscall.ENOSPC) {
 		trace.Log(r.Context(), "ingest.refused", "disk full")
 		http.Error(w, "disk full", http.StatusServiceUnavailable)
-		return
+		return false
 	}
 	if err != nil {
 		stage := "WAL unavailable"
@@ -305,9 +354,9 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 		}
 		trace.Log(r.Context(), "ingest.refused", stage)
 		http.Error(w, "WAL unavailable", http.StatusServiceUnavailable)
-		return
+		return false
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return true
 }
 
 func readIngestBody(body io.Reader, limit int64, b []byte) ([]byte, error) {

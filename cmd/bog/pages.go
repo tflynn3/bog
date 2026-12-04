@@ -48,6 +48,19 @@ type retainedView struct {
 	original  *retainedView
 	offset    uint64         // Original member's frozen ordinal boundary.
 	wire      wal.WholeFrame // Borrowed by an ordinary response through capture release.
+	pagePlan  rawPagePlan    // Set before registration and immutable for resumes.
+}
+
+// The plan belongs to one pinned window. Limits and cursor positions can
+// change between pages without admitting frames or segments outside it.
+type rawPagePlan struct {
+	start, end  time.Time
+	frame, line int
+	restarts    uint64
+}
+
+func (p rawPagePlan) bytes(limit int) uint64 {
+	return scanBound(limit, p.frame, p.line) + p.restarts
 }
 
 func (v *retainedView) close() error {
@@ -102,32 +115,37 @@ func (s *retained) PageScanBytes(req httpapi.PageRequest) uint64 {
 	}
 	ctx := context.Background()
 	start, end := req.Filter.Start, req.Filter.End
-	var frame, line int
-	if req.Capture == "" {
-		// WAL planning takes its own metadata snapshot. Keep its lock
-		// wait and frame traversal out of the retained critical section.
-		walBound := trace.StartRegion(ctx, "query.preflight-wal-bound")
-		frame, line = s.wal.QueryScanBounds(start, end)
-		walBound.End()
-	}
-	wait := trace.StartRegion(ctx, "query.preflight-lock-wait")
-	s.mu.Lock()
-	wait.End()
 	if req.Capture != "" {
+		wait := trace.StartRegion(ctx, "query.preflight-lock-wait")
+		s.mu.Lock()
+		wait.End()
 		defer s.mu.Unlock()
-		if v := s.views[req.Capture]; v != nil {
-			return v.pageScanBound(req)
+		if v := s.views[req.Capture]; v != nil && !v.released {
+			return v.pageScanBound(req, 0)
 		}
 		return scanBound(req.Limit, 0, 0)
 	}
-	historyBound := trace.StartRegion(ctx, "query.preflight-history-bound")
-	// A checkpoint between the WAL and history samples can count covered
-	// data twice. Page rechecks the pinned view before allocating.
-	line = max(line, s.current.MaxLineBytes)
-	restarts := s.catalog.ScanRestartBytes(start, end)
+
+	// Sample the WAL independently of checkpoint activation.
+	walBound := trace.StartRegion(ctx, "query.preflight-wal-bound")
+	frame, line := s.wal.QueryScanBounds(start, end)
+	walBound.End()
+	wait := trace.StartRegion(ctx, "query.preflight-lock-wait")
+	s.mu.Lock()
+	generation := s.current
 	s.mu.Unlock()
+	wait.End()
+
+	bound := scanBound(req.Limit, frame, max(line, generation.MaxLineBytes))
+	if generation.RestartBytes == 0 && generation.ArchiveCount == 0 {
+		return bound
+	}
+	// The catalog synchronizes its metadata read. A checkpoint can advance
+	// between samples, so Page validates the charge on the paired capture.
+	historyBound := trace.StartRegion(ctx, "query.preflight-history-bound")
+	restarts := s.catalog.ScanRestartBytes(start, end)
 	historyBound.End()
-	return scanBound(req.Limit, frame, line) + restarts
+	return bound + restarts
 }
 
 func (v *retainedView) scanBound(limit int) uint64 {
@@ -139,15 +157,45 @@ func (v *retainedView) scanBound(limit int) uint64 {
 	return n
 }
 
-func (v *retainedView) pageScanBound(req httpapi.PageRequest) uint64 {
+func (v *retainedView) localPagePlan(req httpapi.PageRequest, reserved uint64) rawPagePlan {
 	start, end := req.Filter.Start, req.Filter.End
-	frame, line := v.tail.QueryScanBounds(start, end)
-	n := scanBound(req.Limit, frame, max(line, v.reader.Generation().MaxLineBytes)) + v.reader.ScanRestartBytes(start, end)
-	if v.original != nil {
-		original := v.original.pageScanBound(req)
-		return pairedPageScanBytes(req.Limit, n, original)
+	if v.pagePlan.start.Equal(start) && v.pagePlan.end.Equal(end) && start.Before(end) {
+		return v.pagePlan
 	}
-	return n
+	generation := v.reader.Generation()
+	frame, line := v.tail.ScanBoundsInRange(start, end)
+	plan := rawPagePlan{
+		start: start, end: end, frame: frame, line: max(line, generation.MaxLineBytes),
+		restarts: generation.RestartBytes,
+	}
+	if generation.ArchiveCount == 0 && plan.bytes(req.Limit) <= reserved {
+		return plan
+	}
+	plan.restarts = v.reader.ScanRestartBytes(start, end)
+	// If the reservation already covers the entire possible WAL scratch,
+	// avoid another walk of the frame index. Refine before asking for more.
+	if plan.bytes(req.Limit) > reserved {
+		frame, line = v.tail.QueryScanBounds(start, end)
+		plan.frame, plan.line = frame, max(line, generation.MaxLineBytes)
+	}
+	return plan
+}
+
+func (v *retainedView) pageScanBound(req httpapi.PageRequest, reserved uint64) uint64 {
+	memberBudget := reserved
+	if v.original != nil {
+		memberBudget -= min(reserved, pairedPageScanBytes(req.Limit, 0, 0))
+	}
+	plan := v.localPagePlan(req, memberBudget)
+	if req.Capture == "" {
+		v.pagePlan = plan
+	}
+	bound := plan.bytes(req.Limit)
+	if v.original != nil {
+		original := v.original.pageScanBound(req, memberBudget)
+		return pairedPageScanBytes(req.Limit, bound, original)
+	}
+	return bound
 }
 
 func (v *retainedView) localScanBound(limit int) uint64 {

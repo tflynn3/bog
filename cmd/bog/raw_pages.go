@@ -64,7 +64,7 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 	// the pinned view before allocating any frame, merge or result backing.
 	if req.ScanBytes != 0 || req.GrowScan != nil {
 		region := trace.StartRegion(ctx, "query.pinned-scan-bound")
-		need := v.pageScanBound(req)
+		need := v.pageScanBound(req, req.ScanBytes)
 		region.End()
 		if need > req.ScanBytes {
 			if req.GrowScan == nil {

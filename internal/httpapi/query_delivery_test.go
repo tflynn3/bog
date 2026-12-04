@@ -87,6 +87,58 @@ func TestOrdinaryQueryHoldsCaptureAndBytesThroughFlush(t *testing.T) {
 	}
 }
 
+type directReleasePageSource struct {
+	*resourcePageSource
+}
+
+func (s directReleasePageSource) Page(ctx context.Context, req PageRequest, work *store.QueryWork) (PageResult, error) {
+	page, err := s.resourcePageSource.Page(ctx, req, work)
+	if err == nil && req.AllowDirectRelease && page.Capture != "" {
+		id := page.Capture
+		page.Capture = ""
+		page.ReleaseTransient = func() error { return s.Release(id) }
+	}
+	return page, err
+}
+
+func TestOrdinaryQueryDirectRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		budget   uint64
+		status   int
+		flushErr error
+	}{
+		{name: "delivered", budget: 512, status: http.StatusOK},
+		{name: "delivery failed", budget: 512, status: http.StatusOK, flushErr: io.ErrClosedPipe},
+		{name: "response refused", budget: 1, status: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newResourcePageSource()
+			source.transient = true
+			a := NewWithPageSourceAndQueryResources(directReleasePageSource{source}, nil, 512, 1, 32768,
+				QueryResourceLimits{tc.budget, fixtureScanBytes, 1})
+			a.initResources().sharedCaptures = make(chan struct{}, 1)
+			closeRetirementTestAPI(t, a)
+			w := &openingWriter{ResponseRecorder: httptest.NewRecorder()}
+			var flushed bool
+			w.flush = func() error {
+				flushed = true
+				if source.pinned() != 1 || len(a.initResources().sharedCaptures) != 1 {
+					t.Fatal("direct capture and admission slot must stay held during delivery")
+				}
+				return tc.flushErr
+			}
+			a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, queryBounds+"&limit=1", nil))
+			if w.Code != tc.status || flushed != (tc.status == http.StatusOK) {
+				t.Fatalf("status=%d flushed=%v, want status=%d", w.Code, flushed, tc.status)
+			}
+			if source.pinned() != 0 || source.releases.Load() != 1 || len(a.initResources().sharedCaptures) != 0 {
+				t.Fatal("direct capture or admission slot leaked")
+			}
+		})
+	}
+}
+
 func TestOpeningCaptureDeliveryOutcome(t *testing.T) {
 	for _, backend := range queryBackends {
 		t.Run(backend.name, func(t *testing.T) {

@@ -43,7 +43,12 @@ func openStandaloneRetained(ctx context.Context, path string, verify func(*retai
 			return fenceVolumeOperation(root, path, "", "upgrade verification")
 		}
 	}
-	return recoverRetainedWithOwner(ctx, owner, retainedBudget(false), check, verify, projector, policy)
+	s, err := recoverRetainedWithOwner(ctx, owner, retainedBudget(false), check, verify, projector, policy)
+	if err != nil {
+		return nil, err
+	}
+	s.wal.EnableRecentPageRows()
+	return s, nil
 }
 
 func recoverRetainedOwner(ctx context.Context, owner *wal.DirectoryOwner, budget *checkpoint.Budget,

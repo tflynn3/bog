@@ -223,20 +223,21 @@ func (a *API) ingestBatch(w http.ResponseWriter, r *http.Request, admission Proj
 }
 
 func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validatePolicy func(context.Context, []store.Row) error) bool {
+	if r.ContentLength > store.MaxBatch {
+		http.Error(w, "batch too large", http.StatusRequestEntityTooLarge)
+		return false
+	}
 	if !a.acquireIngestSlot(r) {
 		stage := "handler slots full"
 		if r.Context().Err() != nil {
 			stage = "handler admission canceled"
 		}
 		trace.Log(r.Context(), "ingest.refused", stage)
+		a.traceIngestAdmission(r.Context(), 0)
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return false
 	}
 	defer func() { <-a.slots }()
-	if r.ContentLength > store.MaxBatch {
-		http.Error(w, "batch too large", http.StatusRequestEntityTooLarge)
-		return false
-	}
 	limit := int64(store.MaxBatch + 1)
 	if r.ContentLength >= 0 {
 		limit = min(limit, r.ContentLength+1)
@@ -250,6 +251,7 @@ func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validateP
 		admit.End()
 		if !reserved {
 			trace.Log(r.Context(), "ingest.refused", "byte reservation refused")
+			a.traceIngestAdmission(r.Context(), charge)
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 			return false
 		}
@@ -364,6 +366,18 @@ func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validateP
 		return false
 	}
 	return true
+}
+
+func (a *API) traceIngestAdmission(ctx context.Context, charge uint64) {
+	b := a.standaloneIngest
+	if b == nil || !trace.IsEnabled() {
+		return
+	}
+	b.mu.Lock()
+	used, waiters := b.used, b.waiters.Len()
+	b.mu.Unlock()
+	trace.Logf(ctx, "ingest.admission-state", "handlers=%d/%d slot_waiters=%d/%d bytes=%d/%d byte_waiters=%d charge=%d",
+		len(a.slots), cap(a.slots), len(b.slotWaiters), cap(b.slotWaiters), used, b.limit, waiters, charge)
 }
 
 func readIngestBody(body io.Reader, limit int64, b []byte) ([]byte, error) {

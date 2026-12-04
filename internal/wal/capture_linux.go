@@ -101,6 +101,7 @@ type captureLease struct {
 	eventEnd int64
 	bounds   frameBounds
 	times    frameTimeIndex
+	recent   *recentFrameCache
 	released bool // protected by file.mu
 }
 
@@ -159,7 +160,7 @@ func (l *Log) captureLocked() *Capture {
 	f.mu.Unlock()
 	return &Capture{lease: &captureLease{
 		file: f, boundary: l.committed, sequence: l.authority.Sequence, frames: l.frames, bounds: l.bounds, times: f.times,
-		events: events, eventEnd: eventEnd,
+		events: events, eventEnd: eventEnd, recent: l.recentRows,
 	}}
 }
 

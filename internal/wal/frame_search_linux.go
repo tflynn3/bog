@@ -204,6 +204,21 @@ func (c *Capture) QueryScanBounds(start, end time.Time) (frameBytes, lineBytes i
 func (c *Capture) ScanLiteral(ctx context.Context, start, end time.Time, literal string, after *store.TailPosition,
 	work *store.QueryWork, visit func(uint64, store.Row) error,
 ) error {
+	return c.scanLiteral(ctx, start, end, literal, after, work, visit, nil)
+}
+
+// ScanRecentPage uses published, immutable rows for narrow page lookups
+// when their captured frames are still in the cache. All other frames use
+// the same verified scan as ScanLiteral.
+func (c *Capture) ScanRecentPage(ctx context.Context, start, end time.Time, literal string, after *store.TailPosition,
+	work *store.QueryWork, visit func(uint64, store.Row) error,
+) error {
+	return c.scanLiteral(ctx, start, end, literal, after, work, visit, c.lease.recent)
+}
+
+func (c *Capture) scanLiteral(ctx context.Context, start, end time.Time, literal string, after *store.TailPosition,
+	work *store.QueryWork, visit func(uint64, store.Row) error, recent *recentFrameCache,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -268,6 +283,19 @@ func (c *Capture) ScanLiteral(ctx context.Context, start, end time.Time, literal
 			}
 			if err := work.Charge(uint64(frame.End-frame.Start+4095)/4096, frame.NextOrdinal-frame.FirstOrdinal); err != nil {
 				return err
+			}
+			if rows := recent.lookup(frame); rows != nil {
+				defer trace.StartRegion(ctx, "query.wal-recent-rows").End()
+				first := sort.Search(len(rows), func(i int) bool { return !rows[i].TS.Before(start) })
+				for i, row := range rows[first:] {
+					if !row.TS.Before(end) {
+						break
+					}
+					if err := match(frame.FirstOrdinal+uint64(first+i), row); err != nil {
+						return err
+					}
+				}
+				return nil
 			}
 			return reader.scanLiteral(ctx, frame, start, end, work, match)
 		})

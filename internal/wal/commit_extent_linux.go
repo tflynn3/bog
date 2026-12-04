@@ -13,7 +13,7 @@ import (
 const (
 	appendExtentBytes = 8 << 20
 	fallocateKeepSize = 1
-	minExtentGroup    = 2 << 20
+	minExtentGroup    = 1 << 20
 )
 
 type appendExtent struct {

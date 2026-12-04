@@ -96,7 +96,10 @@ func (l *Log) writeGroupWAL(write groupWrite, group []*appendRequest, next int64
 	return walGroupIO{"wal_sync", l.syncGroupWAL()}
 }
 
-const bulkWritebackBytes = 512 << 10
+// For a medium group, a single writev followed by fdatasync lets the
+// filesystem allocate and flush the extent together. Split writeback pays
+// for extra writes and can contend with the append on the same inode.
+const bulkWritebackBytes = 2 << 20
 
 // planGroup checks admission against the selected WAL while ioMu excludes
 // replacement. If requested, it assigns logical offsets and ordinals.
@@ -141,7 +144,7 @@ func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*a
 	// amortize the writev and range writeback system calls.
 	refillBytes := int64(256 << 10)
 	if write.fenced {
-		refillBytes = bulkWritebackBytes
+		refillBytes = 512 << 10
 	}
 	if bytes < refillBytes || !write.fenced && !l.ioMu.TryLock() {
 		return nil
@@ -240,6 +243,7 @@ func (l *Log) publishAppendGroup(a Authority, sum hash.Cloner, boundary captureB
 	l.committed = boundary
 	if l.s == nil {
 		for i, frame := range frames {
+			l.recentRows.publish(&frame, group[i])
 			if frame.search != nil {
 				tail.search.attach(frame.search)
 				group[i].frame.search = nil

@@ -20,7 +20,11 @@ func (v *retainedView) scanPageTail(ctx context.Context, req httpapi.PageRequest
 	}
 	ordered := v.tail.Ordered()
 	q := req.Filter
-	err := v.tail.ScanLiteral(ctx, q.Start, q.End, q.Contains, position, work, func(ordinal uint64, row store.Row) error {
+	scan := v.tail.ScanLiteral
+	if q.Contains == "" && req.Limit <= 16 && !req.Snapshot && req.Capture == "" {
+		scan = v.tail.ScanRecentPage
+	}
+	err := scan(ctx, q.Start, q.End, q.Contains, position, work, func(ordinal uint64, row store.Row) error {
 		candidate := checkpoint.BlockRow{Row: row, Ordinal: ordinal}
 		if ordered {
 			return tail.addOrdered(candidate, req.Limit)

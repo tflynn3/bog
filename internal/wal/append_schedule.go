@@ -178,6 +178,17 @@ func (l *Log) beginPreparationContext(ctx context.Context, preparation *IngestPr
 		trace.Log(ctx, "ingest.wal-admission", "canceled before preparation")
 		return prepareOptions{}, err
 	}
+	// The committed extent can rule out this individual append before
+	// building its private frame and indexes. A group must still recheck
+	// admission under the writer fence because the boundary can advance.
+	room := l.tailRoom()
+	if l.s == nil && (len(l.frames) >= MaxLiveFrames || frameBytes > room) {
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "wal.capacity", "frames=%d/%d remaining_bytes=%d requested_bytes=%d",
+				len(l.frames), MaxLiveFrames, room, frameBytes)
+		}
+		return prepareOptions{}, ErrCapacity
+	}
 	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= writerIdle {
 		l.appendPeak = 0
 	}
@@ -405,6 +416,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	grace, window := groupWindow, groupWindow
 	dispatchReady := maxGroup
 	bulk := goal >= 4 && l.queue[0].frame.End >= bulkFrameBytes
+	earlyWriteback := bulk && int64(goal)*l.queue[0].frame.End >= bulkWritebackBytes
 	if goal >= 8 && !bulk {
 		// A wave of small bodies can arrive across scheduler turns too.
 		// Group the wave so its first receipts do not trigger reads while
@@ -459,7 +471,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		// Overlap writeback with the remaining preparations once the
 		// ready prefix is large enough. A group that fills immediately
 		// skips coalescing and writes its frames together.
-		if bulk {
+		if earlyWriteback {
 			fenced := write != nil && write.fenced
 			writable = l.prepareRefillWrite(write, ready)
 			if len(writable) != 0 && !fenced {
@@ -542,7 +554,7 @@ func (l *Log) commitGroupCount(queue []*appendRequest) int {
 		// No request can fit. Return the entire group to capacity waiters.
 		return count
 	}
-	room := int64(MaxTailBytes) - l.offset + max(0, int64(len(magic))-l.authority.TailBase)
+	room := l.tailRoom()
 	if queue[0].frame.End > room {
 		// Refuse consecutive requests that cannot fit individually, and
 		// leave the first smaller request to be considered in order.
@@ -561,6 +573,11 @@ func (l *Log) commitGroupCount(queue []*appendRequest) int {
 		room -= req.frame.End
 	}
 	return count
+}
+
+// Call under either Log.mu or the writer fence.
+func (l *Log) tailRoom() int64 {
+	return int64(MaxTailBytes) - l.offset + max(0, int64(len(magic))-l.authority.TailBase)
 }
 
 // AppendPending reports admitted body reads, preparation, or publication.

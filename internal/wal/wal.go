@@ -57,6 +57,7 @@ type Log struct {
 	offset     int64
 	committed  captureBoundary // protected by mu after recovery
 	captures   *captureFile
+	recentRows *recentFrameCache
 	live       map[*LiveSubscription]struct{}
 	poisoned   error
 	closed     bool
@@ -113,6 +114,11 @@ func (l *Log) Close() error {
 	l.cond.Broadcast()
 	for l.running || l.preparing != 0 || l.replacing {
 		l.cond.Wait()
+	}
+	if l.recentRows != nil {
+		for i := range l.recentRows.slots {
+			l.recentRows.slots[i].Store(nil)
+		}
 	}
 	l.mu.Unlock()
 

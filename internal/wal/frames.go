@@ -26,6 +26,7 @@ type Frame struct {
 	MaxLineBytes              int
 	Ordered                   bool
 	shortEventTimes           bool
+	recentSlot                uint8 // one-based slot in the owner's optional page cache
 	// Bind cached metadata to the verified header and payload.
 	fingerprint   frameFingerprint
 	eventBase     int64

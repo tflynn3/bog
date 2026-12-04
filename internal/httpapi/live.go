@@ -23,10 +23,11 @@ type LiveSubscription interface {
 
 const liveBatchRows = 4096
 
-// Retained replay uses smaller deliveries so an encoded prefix can reach the
-// writer sooner. Within the same byte budget, two more slots let replay stage
-// successive windows while a flush waits for TCP progress.
-const liveReplayBufferBytes = liveFastWriteBytes
+// Bound an ordinary replay delivery to one initial socket write quantum.
+// A previously fast socket can slow down during a write, before the
+// transport can shrink its chunks. Smaller deliveries let it observe that
+// progress and renew the deadline sooner. The pool keeps the same byte cap.
+const liveReplayBufferBytes = liveWriteBytes
 
 // LiveBatchVisitor accepts a decoded row or a verified JSON object for that
 // row. A nonempty object replaces the decoded row and is borrowed only
@@ -223,8 +224,13 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 		wire := buffer[:0]
 		var n int
 		var err error
+		var encodeSamples int
+		var encodeTime time.Duration
 		stage := "read"
 		if source != nil {
+			tracing := trace.IsEnabled()
+			var visited int
+			region := trace.StartRegion(ctx, "tail.visit")
 			n, err = source.VisitLiveBatch(ctx, liveBatchRows, func(row store.Row, record []byte) (bool, error) {
 				if len(wire) >= bufferBytes {
 					return false, nil
@@ -233,7 +239,18 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 					buffer = make([]byte, 0, bufferBytes)
 					wire = buffer
 				}
+				var encodeStart time.Time
+				if tracing {
+					if visited%64 == 0 {
+						encodeStart = time.Now()
+					}
+					visited++
+				}
 				next, accepted, err := encoder.appendFrame(wire, row, record)
+				if !encodeStart.IsZero() {
+					encodeSamples++
+					encodeTime += time.Since(encodeStart)
+				}
 				if err != nil {
 					stage = "encode"
 				} else if accepted {
@@ -241,6 +258,7 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 				}
 				return accepted, err
 			})
+			region.End()
 		} else {
 			if len(pending) == 0 {
 				n, err = sub.NextBatch(ctx, rows)
@@ -267,7 +285,8 @@ func prepareLiveRows(ctx context.Context, sub LiveSubscription, source liveVisit
 		if n != 0 && len(wire) != 0 {
 			if trace.IsEnabled() {
 				encodedRows += n
-				trace.Logf(ctx, "tail.encoded", "encoded-rows=%d rows=%d wire=%d", encodedRows, n, len(wire))
+				trace.Logf(ctx, "tail.encoded", "encoded-rows=%d rows=%d wire=%d encode-samples=%d sampled-encode-ns=%d",
+					encodedRows, n, len(wire), encodeSamples, encodeTime.Nanoseconds())
 			}
 			delivery := liveDelivery{wire: wire, buffer: buffer, rows: n}
 			if source != nil && len(wire) > bufferBytes {

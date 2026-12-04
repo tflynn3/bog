@@ -77,6 +77,38 @@ func TestBulkCheckpointDeferral(t *testing.T) {
 	}
 }
 
+func TestInteractiveCheckpointWaitsForLargerTail(t *testing.T) {
+	s, err := openRetained(t.TempDir())
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		requireCheckpointOK(t, s.close(ctx))
+	})
+	data := make([]byte, 3<<20)
+	line := copy(data, `{"ts":"2025-01-01T00:00:00Z","line":"backfill"}`)
+	for i := line; i < len(data); i++ {
+		data[i] = '\n'
+	}
+	batch, err := store.DecodeBorrowedValidatedBatch(data)
+	requireCheckpointOK(t, err)
+	check := func(appends int, interactiveDue bool) {
+		t.Helper()
+		for range appends {
+			requireCheckpointOK(t, s.AppendValidatedContext(t.Context(), batch))
+		}
+		capture, err := s.wal.Capture(t.Context())
+		requireCheckpointOK(t, err)
+		defer func() { requireCheckpointOK(t, capture.Release()) }()
+		covered := s.current.Boundary.CoveredOffset
+		if !checkpointDue(capture, covered, false) || checkpointDue(capture, covered, true) != interactiveDue {
+			t.Fatalf("checkpoint due at %d bytes, interactive should be %t", capture.CommittedEnd()-covered, interactiveDue)
+		}
+	}
+	check(6, false)
+	check(5, true)
+}
+
 func TestIdleCheckpointPinAndRestart(t *testing.T) {
 	dir := t.TempDir()
 	s, err := openRetained(dir)

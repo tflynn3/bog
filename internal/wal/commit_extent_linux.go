@@ -13,6 +13,7 @@ import (
 const (
 	appendExtentBytes = 8 << 20
 	fallocateKeepSize = 1
+	minExtentGroup    = 2 << 20
 )
 
 type appendExtent struct {
@@ -31,7 +32,10 @@ func (l *Log) reserveAppendExtent(group []*appendRequest) {
 	for _, req := range group {
 		end += req.frame.End
 	}
-	if end-l.offset < 1<<20 || end > MaxTailBytes {
+	// Leave smaller groups to delayed allocation. Preallocation on
+	// those groups adds unwritten-extent conversion to the sync path
+	// even when the filesystem can allocate the whole write directly.
+	if end-l.offset < minExtentGroup || end > MaxTailBytes {
 		return
 	}
 	if l.extent.file != disk {

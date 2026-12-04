@@ -97,13 +97,17 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 		select {
 		case <-progress:
 			if !time.Now().Before(deadline) {
+				trace.Log(ctx, "ingest.checkpoint-wait", "capacity deadline")
 				return err
 			}
 		case <-ctx.Done():
+			trace.Log(ctx, "ingest.checkpoint-wait", "request canceled")
 			return ctx.Err()
 		case <-s.done:
+			trace.Log(ctx, "ingest.checkpoint-wait", "maintenance stopped")
 			return err
 		case <-retry.C:
+			trace.Log(ctx, "ingest.checkpoint-wait", "capacity deadline")
 			return err
 		}
 	}

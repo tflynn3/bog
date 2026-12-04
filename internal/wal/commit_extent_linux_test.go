@@ -15,7 +15,7 @@ func TestBulkExtentPreservesPhysicalWALBoundary(t *testing.T) {
 	payload, _ := testBatch(t, "original bulk row")
 	// Exercise the disk optimization with a mixture of records and legal
 	// blank input. Give each request a full, separately durable WAL frame.
-	payload = append(payload, bytes.Repeat([]byte{'\n'}, 320<<10)...)
+	payload = append(payload, bytes.Repeat([]byte{'\n'}, 560<<10)...)
 	batch, err := store.DecodeValidatedBatch(payload)
 	if err != nil {
 		t.Fatal(err)

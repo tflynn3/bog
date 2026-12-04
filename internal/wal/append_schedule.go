@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"runtime/trace"
 	"time"
 
@@ -25,9 +26,15 @@ const (
 
 type appendRequest struct {
 	preparedBatch
-	needsIndexes bool
-	done         chan error
-	traceContext context.Context
+	needsIndexes     bool
+	preparingIndexes chan indexPreparation
+	done             chan error
+	traceContext     context.Context
+}
+
+type indexPreparation struct {
+	batch preparedBatch
+	err   error
 }
 
 // IngestPreparation tracks an admitted handler until it enters WAL preparation
@@ -140,19 +147,23 @@ func (l *Log) beginPreparationContext(ctx context.Context, preparation *IngestPr
 		// Retain the smaller preparation bound for their posting scratch.
 		limit /= 2
 	}
-	var stop func() bool
-	for l.preparing+len(l.queue) >= limit && l.admissionError() == nil && ctx.Err() == nil {
-		if stop == nil && ctx.Done() != nil {
+	if l.preparing+len(l.queue) >= limit {
+		wait := trace.StartRegion(ctx, "wal.prepare-slot-wait")
+		var stop func() bool
+		if ctx.Done() != nil {
 			stop = context.AfterFunc(ctx, func() {
 				l.mu.Lock()
 				l.cond.Broadcast()
 				l.mu.Unlock()
 			})
 		}
-		l.cond.Wait()
-	}
-	if stop != nil {
-		stop()
+		for l.preparing+len(l.queue) >= limit && l.admissionError() == nil && ctx.Err() == nil {
+			l.cond.Wait()
+		}
+		if stop != nil {
+			stop()
+		}
+		wait.End()
 	}
 	// Keep the request counted while waiting for a slot, and transfer the
 	// count under the same lock so coalescing sees exactly one preparation.
@@ -160,9 +171,11 @@ func (l *Log) beginPreparationContext(ctx context.Context, preparation *IngestPr
 		l.wakeGroup()
 	}
 	if err := l.admissionError(); err != nil {
+		trace.Log(ctx, "ingest.wal-admission", "owner closed or fenced")
 		return prepareOptions{}, err
 	}
 	if err := ctx.Err(); err != nil {
+		trace.Log(ctx, "ingest.wal-admission", "canceled before preparation")
 		return prepareOptions{}, err
 	}
 	if !l.running && l.preparing == 0 && time.Since(l.lastGroup) >= writerIdle {
@@ -194,6 +207,17 @@ func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBa
 		return err
 	}
 	req := &appendRequest{preparedBatch: batch, needsIndexes: deferIndexes, done: make(chan error, 1)}
+	// Bulk requests already own a bounded intake slot. Let the submitting
+	// handler prepare private indexes while the writer refills or writes
+	// the group. On small processor budgets the group worker schedules this
+	// work alongside the syncs and leaves room for interactive reads.
+	var indexes chan indexPreparation
+	if deferIndexes && batch.frame.End >= bulkFrameBytes && batch.options.contended &&
+		(batch.options.search || batch.options.events) && runtime.GOMAXPROCS(0) >= 4 {
+		indexes = make(chan indexPreparation, 1)
+		req.preparingIndexes = indexes
+		req.needsIndexes = false
+	}
 	if trace.IsEnabled() {
 		req.traceContext = ctx
 	}
@@ -204,7 +228,45 @@ func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBa
 		go l.run()
 	}
 	l.mu.Unlock()
+	if indexes != nil {
+		region := trace.StartRegion(ctx, "wal.prepare-indexes-ahead")
+		indexed, err := prepareBatchIndexes(batch)
+		region.End()
+		indexes <- indexPreparation{indexed, err}
+	}
 	return <-req.done
+}
+
+// Only the writer consumes preparation. Copy the derived fields individually
+// because concurrent WAL and selector workers borrow the header and payload.
+func (r *appendRequest) takeIndexes() error {
+	if r.preparingIndexes == nil {
+		return nil
+	}
+	wait := trace.StartRegion(context.Background(), "wal.wait-prepared-indexes")
+	result := <-r.preparingIndexes
+	wait.End()
+	r.preparingIndexes = nil
+	if result.err != nil {
+		return result.err
+	}
+	b := result.batch
+	r.frame.search, r.frame.requests = b.frame.search, b.frame.requests
+	r.frame.shortEventTimes = b.frame.shortEventTimes
+	r.frame.eventIPs, r.frame.eventRowBytes = b.frame.eventIPs, b.frame.eventRowBytes
+	r.postings, r.options.events = b.postings, b.options.events
+	return nil
+}
+
+func (r *appendRequest) release() {
+	// A refused group can leave before it needs indexes. Join outstanding
+	// preparation before the handler may recycle the borrowed request data.
+	if r.preparingIndexes != nil {
+		result := <-r.preparingIndexes
+		r.preparingIndexes = nil
+		result.batch.release()
+	}
+	r.preparedBatch.release()
 }
 
 // admissionError is called under mu. Preserve the uncertainty cause for queued
@@ -396,8 +458,9 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 		// ready prefix is large enough. A group that fills immediately
 		// skips coalescing and writes its frames together.
 		if bulk {
+			fenced := write != nil && write.fenced
 			writable = l.prepareRefillWrite(write, ready)
-			if len(writable) != 0 {
+			if len(writable) != 0 && !fenced {
 				region.End()
 				write.fence = trace.StartRegion(context.Background(), "wal.writer-fence")
 				region = trace.StartRegion(context.Background(), "wal.coalesce-with-writeback")

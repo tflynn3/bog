@@ -36,17 +36,19 @@ func makeBulkGroup(t *testing.T, l *Log, size int) []*appendRequest {
 func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 	for _, test := range []struct {
 		name, failureStage string
+		failSecondChunk    bool
 	}{
 		{name: "select whole group"},
 		{name: "roll back a sync failure", failureStage: "wal_sync"},
 		{name: "roll back a partial prefix", failureStage: "wal_write"},
+		{name: "roll back a partial extension", failureStage: "wal_write", failSecondChunk: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
 			l := openFrameSearchTestLog(t, dir, recoverOrdinarySearchTest)
 			appendSearchLine(t, l, "seed")
 			before := mustCapture(t, l)
-			group := makeBulkGroup(t, l, 8)
+			group := makeBulkGroup(t, l, 12)
 			defer func() {
 				for _, req := range group {
 					req.release()
@@ -61,7 +63,7 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 					t.Fatal("bulk prefix did not get the writer fence")
 				}
 				defer l.ioMu.Unlock()
-				if test.failureStage == "wal_write" {
+				if test.failureStage == "wal_write" && !test.failSecondChunk {
 					f := l.f.(*os.File)
 					l.f = &groupFile{File: f, failWrite: 3}
 					defer func() { l.f = f }()
@@ -88,6 +90,31 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 				if end, exists, err := committedEnd(l.dir, before.CommittedEnd()+write.bytes); err != nil || !exists || end != before.CommittedEnd() {
 					t.Fatalf("marker after speculative write = %d (%v)", end, err)
 				}
+				l.mu.Lock()
+				prefix = l.prepareRefillWrite(&write, group[:8])
+				l.mu.Unlock()
+				if len(prefix) != 8 {
+					t.Fatalf("extension includes %d frames, want 8", len(prefix))
+				}
+				if test.failSecondChunk {
+					f := l.f.(*os.File)
+					l.f = &groupFile{File: f, failWrite: 3}
+					defer func() { l.f = f }()
+				}
+				write.prepare(l, prefix)
+				if test.failSecondChunk {
+					if write.err == nil || write.count != 4 {
+						t.Fatalf("partial extension = %d complete frames, %v", write.count, write.err)
+					}
+					stage, err := l.appendGroup(group, groupDigest{}, write)
+					if stage != test.failureStage || err != write.err {
+						t.Fatalf("append after a partial extension = %s, %v", stage, err)
+					}
+					return
+				}
+				if write.err != nil || write.count != 8 {
+					t.Fatalf("speculative extension = %d complete frames, %v", write.count, write.err)
+				}
 				if test.failureStage == "wal_sync" {
 					f := l.f
 					l.f = &eventSyncFailure{file: f}
@@ -100,7 +127,7 @@ func TestRefillWriteDoesNotAdvanceCapture(t *testing.T) {
 				}
 			}
 			commit()
-			want := uint64(8001)
+			want := uint64(12001)
 			if test.failureStage != "" {
 				want = 1
 				if got, err := l.f.Seek(0, io.SeekEnd); err != nil || got != before.CommittedEnd() {

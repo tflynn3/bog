@@ -121,6 +121,28 @@ func TestDeferredGroupPublishesIndexesAfterSelectorSync(t *testing.T) {
 		}
 		group[i] = &appendRequest{preparedBatch: prepared, needsIndexes: true, done: make(chan error, 1)}
 	}
+	// The first request prepared ahead using the active mapping. Delay its
+	// result until the data sync starts. The other request needs the
+	// fenced fallback because it entered before event search was enabled.
+	first := group[0]
+	l.mu.Lock()
+	first.options = l.prepareOptions()
+	l.mu.Unlock()
+	first.needsIndexes = false
+	indexes := make(chan indexPreparation, 1)
+	first.preparingIndexes = indexes
+	indexed := first.preparedBatch
+	syncing := make(chan struct{})
+	notifySync := sync.OnceFunc(func() { close(syncing) })
+	l.f = beforeSyncFile{l.f, func() error {
+		notifySync()
+		return nil
+	}}
+	sendIndexes := sync.OnceFunc(func() {
+		b, err := prepareBatchIndexes(indexed)
+		indexes <- indexPreparation{b, err}
+	})
+	defer sendIndexes()
 	entered, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
 	defer resume()
@@ -135,6 +157,11 @@ func TestDeferredGroupPublishesIndexesAfterSelectorSync(t *testing.T) {
 	l.queue, l.running = group, true
 	l.mu.Unlock()
 	go l.run()
+	waitCaptureTest(t, syncing)
+	if before := mustCapture(t, l); before.NextOrdinal() != 0 {
+		t.Fatal("capture saw synced data before private indexes completed")
+	}
+	sendIndexes()
 	waitCaptureTest(t, entered)
 	before := mustCapture(t, l)
 	if n, _ := before.EventScanStats(); before.NextOrdinal() != 0 || n != 0 {

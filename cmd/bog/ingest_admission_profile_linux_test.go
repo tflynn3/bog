@@ -13,9 +13,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime/trace"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,7 +82,8 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 			ready.Done()
 			<-barrier
 			for i := writer; i < len(batches); i += writers {
-				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+ingestPath, bytes.NewReader(batches[i]))
+				ctx := traceBackfillUpload(t.Context(), i, len(batches[i]))
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+ingestPath, bytes.NewReader(batches[i]))
 				if err != nil {
 					t.Errorf("batch %d: %v", i, err)
 					return
@@ -135,6 +138,17 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func traceBackfillUpload(ctx context.Context, batch, size int) context.Context {
+	if !trace.IsEnabled() {
+		return ctx
+	}
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(conn httptrace.GotConnInfo) {
+			trace.Logf(ctx, "backfill.client-ingest", "peer=%s batch=%d bytes=%d", conn.Conn.LocalAddr(), batch, size)
+		},
+	})
 }
 
 func waitBackfillVictoriaRows(t *testing.T, client *http.Client, base string, want int, timeout time.Duration) {
@@ -197,10 +211,21 @@ func readBackfillBatches(t *testing.T, path string, batchRows int) [][]byte {
 
 func traceBackfillListener(t *testing.T) string {
 	t.Helper()
-	cfg, err := parseFlags([]string{"-ocsf=true"}, io.Discard)
+	executable, err := os.Executable()
 	requireCheckpointOK(t, err)
-	s, err := openRetained(privateDataDir(t))
+	digest, err := exec.CommandContext(t.Context(), "sha256sum", executable).Output()
 	requireCheckpointOK(t, err)
+	fields := strings.Fields(string(digest))
+	if len(fields) < 2 {
+		t.Fatalf("invalid executable digest %q", digest)
+	}
+	t.Logf("trace responder SHA-256 %s", fields[0])
+	trace.Log(t.Context(), "backfill.responder", fields[0])
+	cfg, err := parseFlags([]string{"-ocsf=true", "-data-dir", privateDataDir(t)}, io.Discard)
+	requireCheckpointOK(t, err)
+	storage, err := openServingStorage(t.Context(), cfg, nil)
+	requireCheckpointOK(t, err)
+	s := storage.active
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
@@ -208,7 +233,7 @@ func traceBackfillListener(t *testing.T) string {
 	})
 	probe, err := s.root.Open(".")
 	requireCheckpointOK(t, err)
-	h, api := newReadyHandler(t.Context(), cfg, s, probe, false)
+	h, api := newStorageHandler(t.Context(), cfg, storage, probe, false)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()

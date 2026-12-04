@@ -24,7 +24,7 @@ type groupDigest struct {
 	count     int
 }
 
-// groupWrite holds a speculative prefix of an admitted bulk group. The
+// groupWrite holds the written prefix of an admitted bulk group. The
 // writer fence stays held until selection or rollback, and captures still
 // see only the previous committed boundary.
 type groupWrite struct {
@@ -37,16 +37,20 @@ type groupWrite struct {
 
 func (w *groupWrite) prepare(l *Log, group []*appendRequest) {
 	defer trace.StartRegion(context.Background(), "wal.write-during-refill").End()
-	l.reserveAppendExtent(group)
-	w.err = writeGroupFrames(l.f, group)
+	if w.count == 0 {
+		l.reserveAppendExtent(group)
+	}
+	delta := group[w.count:]
+	w.err = writeGroupFrames(l.f, delta)
 	if w.err != nil {
 		return
 	}
-	for _, req := range group {
+	start := l.offset + w.bytes
+	for _, req := range delta {
 		w.bytes += req.frame.End
 	}
 	w.count = len(group)
-	w.err = l.startGroupWriteback(l.offset, l.offset+w.bytes)
+	w.err = l.startGroupWriteback(start, l.offset+w.bytes)
 }
 
 // Complete the physical append and arrange writeback before joining the
@@ -108,19 +112,29 @@ func (l *Log) planGroup(group []*appendRequest, frames []Frame) (captureBoundary
 // The scheduler holds mu. Try the writer fence without blocking checkpoint
 // activation, which takes the same locks in the opposite order.
 func (l *Log) prepareRefillWrite(write *groupWrite, ready []*appendRequest) []*appendRequest {
-	if write == nil || write.fenced || l.root == nil || l.s != nil || len(ready) < 4 {
+	if write == nil || l.root == nil || l.s != nil || len(ready) < 2 {
 		return nil
 	}
 	group := ready[:appendGroupCount(ready)]
 	var bytes int64
-	for _, req := range group {
+	for _, req := range group[write.count:] {
 		bytes += req.frame.End
 	}
-	if bytes < bulkWritebackBytes || !l.ioMu.TryLock() {
+	// Start writeback with a moderate prefix while the remaining requests
+	// validate. Once held, the fence lets subsequent ready chunks follow
+	// without waiting for group dispatch. Keep each I/O large enough to
+	// amortize the writev and range writeback system calls.
+	refillBytes := int64(256 << 10)
+	if write.fenced {
+		refillBytes = bulkWritebackBytes
+	}
+	if bytes < refillBytes || !write.fenced && !l.ioMu.TryLock() {
 		return nil
 	}
 	if _, ok := l.planGroup(group, nil); !ok {
-		l.ioMu.Unlock()
+		if !write.fenced {
+			l.ioMu.Unlock()
+		}
 		return nil
 	}
 	write.fenced = true
@@ -191,8 +205,12 @@ func (l *Log) appendGroup(group []*appendRequest, digest groupDigest, write grou
 	return "commit", nil
 }
 
-// The selector is durable. Publish the raw extent, derived indexes and live
-// notifications to the same capture boundary before releasing any request.
+// Only the writer fence can select a group. It joins the WAL data sync,
+// private selector sync and derived index preparation before replacing the
+// selector and syncing its directory. Even when a handler finished its
+// indexes during refill, that work carries no selected offset or ordinal.
+// Publish the raw extent, matching indexes and live notifications to the
+// same capture boundary before releasing any request.
 func (l *Log) publishAppendGroup(a Authority, sum hash.Cloner, boundary captureBoundary, tail *captureFile, events *eventTailWriter,
 	frames []Frame, group []*appendRequest,
 ) {
@@ -257,7 +275,8 @@ func (l *Log) commitConcurrentGroup(a *Authority, digest groupDigest, tail *capt
 		// marker while admitted requests finish their indexes and while
 		// the WAL flushes. All three must succeed before selection.
 		staged = make(chan groupRecord, 1)
-		reuse := !l.appendSelector.unsupported && l.s == nil && len(group) >= 4
+		reuse := !l.appendSelector.unsupported && l.s == nil &&
+			(len(group) >= 4 || l.appendSelector.spare != "")
 		go func() {
 			hashGroup(a, digest, group)
 			staged <- l.stageGroupRecord(*a, next, reuse, recordWritten, walWritten)
@@ -355,6 +374,9 @@ func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Fr
 	count := 0
 	var offset int64
 	for i, req := range group {
+		if err := req.takeIndexes(); err != nil {
+			return err
+		}
 		f := &frames[i]
 		if tail != nil && tail.search != nil {
 			f.search, f.requests = req.frame.search, req.frame.requests
@@ -525,10 +547,12 @@ func (l *Log) stageGroupRecord(a Authority, offset int64, reuse bool, written ch
 	if record.err != nil {
 		return record
 	}
-	// Finish both writes before either sync begins so the filesystem
-	// can make them durable in one journal transaction. The staged
-	// record remains private until both syncs succeed.
-	<-walWritten
+	// A new inode can share the WAL's metadata transaction. A detached
+	// selector already has a durable inode and can flush its data while
+	// the WAL write is still in flight.
+	if !record.dataOnly {
+		<-walWritten
+	}
 	return l.syncGroupRecord(record, f)
 }
 

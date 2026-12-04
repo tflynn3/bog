@@ -387,15 +387,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 				if b >= len(payloads) {
 					return
 				}
-				ingestCtx := ctx
-				if trace.IsEnabled() {
-					ingestCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-						GotConn: func(conn httptrace.GotConnInfo) {
-							trace.Logf(ctx, "backfill.client-ingest", "peer=%s batch=%d bytes=%d",
-								conn.Conn.LocalAddr(), b, len(payloads[b]))
-						},
-					})
-				}
+				ingestCtx := traceBackfillUpload(ctx, b, len(payloads[b]))
 				if _, err := request(ingestCtx, http.MethodPost, "/ingest", payloads[b], http.StatusNoContent); err != nil {
 					t.Errorf("batch %d (%d bytes): %v", b, len(payloads[b]), err)
 					return

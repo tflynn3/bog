@@ -14,9 +14,14 @@ import (
 )
 
 func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (result httpapi.PageResult, err error) {
+	if !req.Snapshot && req.Capture == "" {
+		return s.pageWithPin(ctx, req, work, nil)
+	}
 	return s.pageWithPin(ctx, req, work, s.pinLocked)
 }
 
+// A supplied pin function runs under s.mu. The ordinary single-owner path
+// uses nil so it can take its WAL pin before locking s.mu.
 func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork, pin func(context.Context) (*retainedView, error)) (result httpapi.PageResult, err error) {
 	if err := work.Charge(1); err != nil {
 		return result, err
@@ -27,19 +32,25 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 	}
 	s.wal.ObserveRawQuery()
 	region := trace.StartRegion(ctx, "query.pin")
-	s.mu.Lock()
 	var v *retainedView
-	if req.Capture == "" {
-		v, err = pin(ctx)
+	if pin == nil {
+		v, err = s.pinRawPage(ctx)
 	} else {
-		v = s.views[req.Capture]
-		if v == nil || v.released {
-			err = httpapi.ErrCaptureExpired
+		wait := trace.StartRegion(ctx, "query.pin-lock-wait")
+		s.mu.Lock()
+		wait.End()
+		if req.Capture == "" {
+			v, err = pin(ctx)
 		} else {
-			v.refs++
+			v = s.views[req.Capture]
+			if v == nil || v.released {
+				err = httpapi.ErrCaptureExpired
+			} else {
+				v.refs++
+			}
 		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	region.End()
 	if err != nil {
 		if errors.Is(err, checkpoint.ErrExhausted) {

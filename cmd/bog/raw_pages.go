@@ -96,8 +96,11 @@ func (v *retainedView) page(ctx context.Context, req httpapi.PageRequest, after 
 	if v.original != nil {
 		return v.mergedPage(ctx, req, after, work)
 	}
+	// The archive adapter sets Snapshot to select the pinned scan path even
+	// for ordinary HTTP queries. LastPositionOnly still identifies queries
+	// that cannot issue a cursor and therefore need no replay certification.
 	var cache *rawLiteralCache
-	if !req.Snapshot && req.Capture == "" && after == nil && v.s != nil {
+	if (!req.Snapshot || req.LastPositionOnly) && req.Capture == "" && after == nil && v.s != nil {
 		cache = &v.s.rawLiterals
 	}
 	// A wire-frame probe only pays when a whole frame can fit. Tiny

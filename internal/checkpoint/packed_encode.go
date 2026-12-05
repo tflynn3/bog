@@ -239,8 +239,15 @@ func (e *packedEncoder) encodePlannedVersion(ctx context.Context, rows []BlockRo
 		return nil, err
 	}
 	if e.z == nil {
+		level := zstd.SpeedDefault
+		if archive {
+			// Sealed archives keep the same bytes through offload. Spend
+			// more effort on their independent pages without changing
+			// the restart window or the on-disk format.
+			level = zstd.SpeedBetterCompression
+		}
 		z, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(packedRestartBytes),
-			zstd.WithLowerEncoderMem(true), zstd.WithEncoderCRC(false))
+			zstd.WithLowerEncoderMem(true), zstd.WithEncoderCRC(false), zstd.WithEncoderLevel(level))
 		if err != nil {
 			return nil, err
 		}

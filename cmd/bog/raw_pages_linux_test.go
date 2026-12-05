@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,5 +170,160 @@ func TestRawPagesCertifyOpeningAcrossCheckpoint(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRawPagesAcrossRemotePlacement(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "archive-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "archive-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "archive-token")
+	t.Setenv("AWS_REGION", "us-east-1")
+	objects := &archiveObjectServer{t: t, objects: make(map[string][]byte)}
+	server := httptest.NewServer(objects)
+	t.Cleanup(server.Close)
+	dir := privateDataDir(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	open := func(disableOCSF bool) (*retained, http.Handler, func()) {
+		t.Helper()
+		cfg := config{
+			dir: dir, archiveURL: server.URL + "/logs/test", ocsfDisabled: disableOCSF,
+			maxResponseBytes: httpapi.DefaultQueryMaxResponseBytes, queryConcurrency: httpapi.DefaultQueryConcurrency,
+			queryWorkBudget: defaultRetainedQueryWork,
+		}
+		storage, err := openServingStorage(ctx, cfg, nil)
+		requireCheckpointOK(t, err)
+		s := storage.active
+		closeStorage := func() error {
+			drain, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			return s.close(drain)
+		}
+		probe, err := s.root.Open(".")
+		if err != nil {
+			t.Fatal(errors.Join(err, closeStorage()))
+		}
+		handler, api := newStorageHandler(ctx, cfg, storage, probe, false)
+		shut := sync.OnceFunc(func() {
+			drain, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			if err := errors.Join(api.Close(drain), probe.Close(), closeStorage()); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(shut)
+		return s, handler, shut
+	}
+	s, handler, shut := open(false)
+	start := packedJourneyStart
+	cutoff := start.Add(time.Second)
+	end := cutoff.Add(time.Second)
+	ssh := store.Row{TS: start, Line: "Jan 2 00:00:00 edge sshd[42]: Accepted password for reader from 192.0.2.8 port 2222 ssh2"}
+	audit := store.Row{TS: start, Line: `type=USER_CMD cmd="stat /srv/reader" auid=1000 addr=192.0.2.8 res=success`}
+	failed := store.Row{TS: cutoff, Line: strings.Replace(ssh.Line, "Accepted", "Failed", 1)}
+	excluded := store.Row{TS: end, Line: "reader outside range"}
+	cold := []store.Row{ssh, ssh, audit}
+	ordered := append(slices.Clone(cold), ssh, failed)
+	requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, cold), cold))
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: uint64(len(cold))}))
+
+	bounds := url.Values{
+		"start": {start.Format(time.RFC3339Nano)}, "end": {end.Format(time.RFC3339Nano)},
+	}
+	raw := func(method string, params url.Values, status int, body []byte) string {
+		t.Helper()
+		w := eventRequest(t, handler, method, "/query?"+params.Encode())
+		if w.Code != status || !bytes.Equal(w.Body.Bytes(), body) {
+			t.Fatalf("%s %s = %d %q, want %d %q", method, params.Encode(), w.Code, w.Body.Bytes(), status, body)
+		}
+		return w.Header().Get("Bog-Next-Cursor")
+	}
+	query := url.Values{"start": bounds["start"], "end": bounds["end"], "contains": {"reader"}}
+	raw(http.MethodGet, query, http.StatusOK, encodeCheckpointBatch(t, cold))
+	query.Set("contains", "absent reader")
+	raw(http.MethodGet, query, http.StatusOK, nil)
+	s.rawLiterals.mu.Lock()
+	cached := len(s.rawLiterals.entries)
+	s.rawLiterals.mu.Unlock()
+	if cached != 2 {
+		t.Fatalf("local hit and miss produced %d cache entries", cached)
+	}
+	query.Set("contains", "reader")
+	query.Set("limit", "1")
+	query.Set("page", "1")
+	held := raw(http.MethodGet, query, http.StatusOK, encodeCheckpointBatch(t, cold[:1]))
+	if held == "" {
+		t.Fatal("missing local cursor")
+	}
+	query.Del("page")
+	query.Del("limit")
+
+	offload := "/archive/offload?before=" + url.QueryEscape(cutoff.Format(time.RFC3339Nano))
+	w := eventRequest(t, handler, http.MethodPost, offload)
+	if w.Code != http.StatusOK || w.Body.String() != "{\"new_rows\":3,\"archived_rows\":3}\n" {
+		t.Fatalf("offload = %d %q", w.Code, w.Body.Bytes())
+	}
+	late := []store.Row{ssh, failed, excluded}
+	requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, late), late))
+	raw(http.MethodGet, query, http.StatusOK, encodeCheckpointBatch(t, ordered))
+	raw(http.MethodGet, query, http.StatusOK, encodeCheckpointBatch(t, ordered))
+	objects.mu.Lock()
+	objects.corrupt = true
+	objects.mu.Unlock()
+	if next := raw(http.MethodGet, query, http.StatusServiceUnavailable, []byte("archive unavailable\n")); next != "" {
+		t.Fatal("failed verification returned a cursor")
+	}
+	query.Set("start", cutoff.Format(time.RFC3339Nano))
+	raw(http.MethodGet, query, http.StatusOK, encodeCheckpointBatch(t, []store.Row{failed}))
+	query.Set("start", start.Format(time.RFC3339Nano))
+	query.Set("cursor", held)
+	for range 2 {
+		if next := raw(http.MethodGet, query, http.StatusOK, encodeCheckpointBatch(t, cold[1:])); next != "" {
+			t.Fatal("held local capture included a later append")
+		}
+	}
+	raw(http.MethodDelete, query, http.StatusNoContent, nil)
+	query.Del("cursor")
+	objects.mu.Lock()
+	objects.corrupt = false
+	objects.mu.Unlock()
+	shut()
+
+	for _, disabled := range []bool{false, true} {
+		_, handler, shut = open(disabled)
+		query.Set("limit", "1")
+		query.Set("page", "1")
+		for i, row := range ordered {
+			if i > 0 && query.Get("cursor") == "" {
+				t.Fatalf("cursor walk stopped before row %d", i)
+			}
+			next := raw(http.MethodGet, query, http.StatusOK, encodeCheckpointBatch(t, []store.Row{row}))
+			query.Del("page")
+			query.Set("cursor", next)
+		}
+		if query.Get("cursor") != "" {
+			t.Fatal("terminal page produced a cursor")
+		}
+		query.Del("cursor")
+		query.Del("limit")
+		events := "/events?class_uid=3002&user.name=reader&status_id="
+		for _, tc := range []struct {
+			status string
+			rows   []store.Row
+		}{{"1", []store.Row{ssh, ssh, ssh}}, {"2", []store.Row{failed}}} {
+			w := eventRequest(t, handler, http.MethodGet, events+tc.status+"&"+bounds.Encode())
+			if disabled {
+				if w.Code != http.StatusForbidden {
+					t.Fatalf("disabled events = %d %q", w.Code, w.Body.Bytes())
+				}
+			} else {
+				requireEvents(t, w, tc.rows...)
+			}
+		}
+		if !disabled {
+			process := "/events?class_uid=1007&process.cmd_line=" + url.QueryEscape("stat /srv/reader")
+			requireEvents(t, eventRequest(t, handler, http.MethodGet, process+"&"+bounds.Encode()), audit)
+		}
+		shut()
 	}
 }

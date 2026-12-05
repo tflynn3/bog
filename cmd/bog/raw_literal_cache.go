@@ -89,6 +89,14 @@ func (c *rawLiteralCache) finish(key rawLiteralKey, entry *rawLiteralEntry) {
 }
 
 func (v *retainedView) scanPageHistory(ctx context.Context, q history.Query, visit func(checkpoint.BlockRow) error, work *store.QueryWork, cache *rawLiteralCache) error {
+	if cache != nil && v.point.NextOrdinal == 0 {
+		// No retained rows can contribute to this capture. Leave the
+		// bounded cache available for queries against a checkpoint.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return work.Charge()
+	}
 	// An empty literal caches every retained row in the window under the
 	// same fill limits. The caller scans the captured WAL suffix separately.
 	if cache == nil || q.After != nil || len(q.Contains) > rawLiteralMaxKeyBytes {

@@ -438,6 +438,7 @@ func TestRawPagesMixedTierBinary(t *testing.T) {
 	if reads() <= before {
 		t.Fatal("opening the mixed-tier capture did not read the object store")
 	}
+	walk(held, ssh, audit, ssh, failed)
 	// The intervening append belongs before failed in timestamp order, but only in fresh captures.
 	appendRows(backfill)
 	waitCoverage(p, 9)
@@ -498,4 +499,114 @@ func TestRawPagesMixedTierBinary(t *testing.T) {
 		t.Fatalf("disabled event query: body = %q, headers = %v", body, h)
 	}
 	stop(p)
+}
+func TestRawPagesMergeMatchesFromOverlappingLocalRuns(t *testing.T) {
+	ctx := t.Context()
+	s := openRawLiteralTestStorage(t)
+	start := packedJourneyStart
+	tie := start.Add(2 * time.Microsecond)
+	end := start.Add(time.Millisecond)
+	const literal = "candidate-42"
+	before := store.Row{TS: start, Line: literal + " before"}
+	first := store.Row{TS: tie, Line: literal + " first"}
+	duplicate := store.Row{TS: tie, Line: literal + " duplicate"}
+	decoy := store.Row{TS: tie, Line: "CANDIDATE-42"}
+	after := store.Row{TS: tie.Add(time.Nanosecond), Line: literal + " later"}
+	excluded := store.Row{TS: end, Line: literal + " exclusive end"}
+
+	// The small blocks have no derived raw pages. Their overlapping
+	// ranges require the resident archive merge to honor append order.
+	cold := []store.Row{first, duplicate, after}
+	requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, cold), cold))
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 3}))
+	late := []store.Row{before, decoy, duplicate, excluded}
+	requireCheckpointOK(t, s.AppendContext(ctx, encodeCheckpointBatch(t, late), late))
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 7}))
+	if count := s.checkpointStatus().ArchiveCount; count != 2 {
+		t.Fatalf("archive runs = %d, want 2", count)
+	}
+
+	api := httpapi.NewWithPageSourceAndQueryResources(s, s, httpapi.DefaultQueryMaxResponseBytes,
+		httpapi.DefaultQueryConcurrency, httpapi.DefaultQueryWorkBudget, httpapi.DefaultQueryResourceLimits())
+	t.Cleanup(func() {
+		drain, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		requireCheckpointOK(t, api.Close(drain))
+	})
+	for _, tc := range []struct {
+		name       string
+		start, end time.Time
+		contains   string
+		rows       []store.Row
+	}{
+		{"literal", start, end, literal, []store.Row{before, first, duplicate, duplicate, after}},
+		{"time only", tie, after.TS, "", []store.Row{first, duplicate, decoy, duplicate}},
+		{"empty literal result", start, end, literal + "-absent", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := url.Values{
+				"start": {tc.start.Format(time.RFC3339Nano)}, "end": {tc.end.Format(time.RFC3339Nano)},
+				"page": {"1"}, "limit": {"1"},
+			}
+			if tc.contains != "" {
+				params.Set("contains", tc.contains)
+			}
+			for i := range max(1, len(tc.rows)) {
+				w := eventRequest(t, api, http.MethodGet, "/query?"+params.Encode())
+				var want []byte
+				if len(tc.rows) != 0 {
+					want = encodeCheckpointBatch(t, tc.rows[i:i+1])
+				}
+				next := w.Header().Get("Bog-Next-Cursor")
+				if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), want) || (next != "") != (i+1 < len(tc.rows)) {
+					t.Fatalf("page %d = %d %q with cursor %q, want 200 %q", i, w.Code, w.Body.Bytes(), next, want)
+				}
+				params.Del("page")
+				params.Set("cursor", next)
+			}
+		})
+	}
+}
+
+func TestRawPagesCacheSkipsEmptyCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	s := openRawLiteralTestStorage(t)
+	api := httpapi.NewWithPageSourceAndQueryResources(s, s, httpapi.DefaultQueryMaxResponseBytes,
+		httpapi.DefaultQueryConcurrency, httpapi.DefaultQueryWorkBudget, httpapi.DefaultQueryResourceLimits())
+	t.Cleanup(func() {
+		drain, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		requireCheckpointOK(t, api.Close(drain))
+	})
+	row := store.Row{TS: packedJourneyStart, Line: "raw cache café"}
+	body := encodeCheckpointBatch(t, []store.Row{row})
+	requireCheckpointOK(t, s.AppendContext(ctx, body, []store.Row{row}))
+	query := func(literal string, want []byte) {
+		t.Helper()
+		params := url.Values{
+			"start":    {row.TS.Format(time.RFC3339Nano)},
+			"end":      {row.TS.Add(time.Second).Format(time.RFC3339Nano)},
+			"contains": {literal},
+		}
+		got := eventRequest(t, api, http.MethodGet, "/query?"+params.Encode())
+		if got.Code != http.StatusOK || !bytes.Equal(got.Body.Bytes(), want) {
+			t.Fatalf("query %q = %d %q, want 200 %q", literal, got.Code, got.Body.Bytes(), want)
+		}
+	}
+	entries := func() int {
+		s.rawLiterals.mu.Lock()
+		defer s.rawLiterals.mu.Unlock()
+		return len(s.rawLiterals.entries)
+	}
+	query("café", body)
+	query("CAFÉ", nil)
+	if n := entries(); n != 0 {
+		t.Fatalf("WAL-only queries used %d cache entries", n)
+	}
+	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: 1}))
+	query("café", body)
+	query("CAFÉ", nil)
+	if n := entries(); n != 2 {
+		t.Fatalf("checkpoint queries used %d cache entries, want 2", n)
+	}
 }

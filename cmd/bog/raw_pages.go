@@ -13,11 +13,30 @@ import (
 	"bog/internal/store"
 )
 
-func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (result httpapi.PageResult, err error) {
+func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (httpapi.PageResult, error) {
+	if !req.Snapshot && req.Capture == "" {
+		return s.pageWithNewCapture(ctx, req, work, s.pinRawPage)
+	}
 	return s.pageWithPin(ctx, req, work, s.pinLocked)
 }
 
-func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork, pin func(context.Context) (*retainedView, error)) (result httpapi.PageResult, err error) {
+// pageWithPin runs the fresh pin function under s.mu for snapshot and paired
+// volume captures.
+func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork, pin func(context.Context) (*retainedView, error)) (httpapi.PageResult, error) {
+	return s.pageWithNewCapture(ctx, req, work, func(ctx context.Context) (*retainedView, error) {
+		s.lockPagePins(ctx)
+		defer s.mu.Unlock()
+		return pin(ctx)
+	})
+}
+
+func (s *retained) lockPagePins(ctx context.Context) {
+	wait := trace.StartRegion(ctx, "query.pin-lock-wait")
+	s.mu.Lock()
+	wait.End()
+}
+
+func (s *retained) pageWithNewCapture(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork, pin func(context.Context) (*retainedView, error)) (result httpapi.PageResult, err error) {
 	if err := work.Charge(1); err != nil {
 		return result, err
 	}
@@ -27,19 +46,19 @@ func (s *retained) pageWithPin(ctx context.Context, req httpapi.PageRequest, wor
 	}
 	s.wal.ObserveRawQuery()
 	region := trace.StartRegion(ctx, "query.pin")
-	s.mu.Lock()
 	var v *retainedView
 	if req.Capture == "" {
 		v, err = pin(ctx)
 	} else {
+		s.lockPagePins(ctx)
 		v = s.views[req.Capture]
 		if v == nil || v.released {
 			err = httpapi.ErrCaptureExpired
 		} else {
 			v.refs++
 		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	region.End()
 	if err != nil {
 		if errors.Is(err, checkpoint.ErrExhausted) {

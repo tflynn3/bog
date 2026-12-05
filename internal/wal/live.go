@@ -199,9 +199,19 @@ func (s *LiveSubscription) nextBatch(ctx context.Context, next uint64, dst []sto
 		}
 		if s.head != nil {
 			drain := trace.StartRegion(ctx, "tail.queue-drain")
-			n := s.drain(dst)
+			first, start := s.head, s.row
+			n := s.drain(len(dst))
 			s.log.mu.Unlock()
 			drain.End()
+			// Only links inside the selected range are immutable. The writer
+			// can extend the last batch's next link after we release mu.
+			for copied := 0; ; {
+				copied += copy(dst[copied:n], first.rows[start:])
+				if copied == n {
+					break
+				}
+				first, start = first.next, 0
+			}
 			if s.replay && trace.IsEnabled() {
 				trace.Logf(ctx, "tail.queued-range", "from=%d through=%d", next, next+uint64(n))
 			}
@@ -217,22 +227,22 @@ func (s *LiveSubscription) nextBatch(ctx context.Context, next uint64, dst []sto
 	}
 }
 
-// drain holds Log.mu. A partial head stays fully charged while it shares
-// backing with the current delivery.
-func (s *LiveSubscription) drain(dst []store.Row) int {
+// drain selects a prefix under Log.mu. A partial head stays fully charged
+// while it shares backing with the current delivery.
+func (s *LiveSubscription) drain(limit int) int {
 	n, bytes := 0, 0
-	for n < len(dst) && s.head != nil {
+	for n < limit && s.head != nil {
 		batch := s.head
 		start := s.row
 		rows := batch.rows[start:]
 		take := len(rows)
-		if start == 0 && take <= len(dst)-n && batch.rowBytes <= maxLiveDrainBytes-bytes {
+		if start == 0 && take <= limit-n && batch.rowBytes <= maxLiveDrainBytes-bytes {
 			// Whole batches are common during refill. Use the charge from
 			// preparation to avoid walking every line under the commit lock.
 			bytes += batch.rowBytes
 		} else {
 			take = 0
-			for _, row := range rows[:min(len(rows), len(dst)-n)] {
+			for _, row := range rows[:min(len(rows), limit-n)] {
 				size := liveRowBytes + len(row.Line)
 				if n+take != 0 && size > maxLiveDrainBytes-bytes {
 					break
@@ -241,7 +251,6 @@ func (s *LiveSubscription) drain(dst []store.Row) int {
 				take++
 			}
 		}
-		copy(dst[n:], rows[:take])
 		n += take
 		if take != len(rows) {
 			s.row += take

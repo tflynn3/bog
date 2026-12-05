@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"bog/internal/history"
 	"bog/internal/httpapi"
 	"bog/internal/store"
 )
@@ -326,4 +329,173 @@ func TestRawPagesAcrossRemotePlacement(t *testing.T) {
 		}
 		shut()
 	}
+}
+
+func TestRawPagesMixedTierBinary(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "archive-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "archive-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "archive-token")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	objects := &archiveObjectServer{t: t, objects: make(map[string][]byte)}
+	server := httptest.NewServer(objects)
+	t.Cleanup(server.Close)
+	binary := buildVolumeTestBinary(t)
+	dir := privateDataDir(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+	defer cancel()
+	addr, client := startupTestAddress(t)
+	client.http.Timeout = 3 * time.Second
+	start := func(ocsf bool) *child {
+		t.Helper()
+		boot, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "",
+			"-archive-url="+server.URL+"/logs/test", "-ocsf="+strconv.FormatBool(ocsf))
+		waitForCrashTestHealth(t, boot, client, p, addr.Port)
+		client.expectResponseContext(t, boot, http.MethodGet, "/ready", "", http.StatusOK)
+		return p
+	}
+	stop := func(p *child) {
+		t.Helper()
+		if err := p.signalAndWait(t, syscall.SIGTERM, 5*time.Second); err != nil {
+			t.Fatalf("shutdown: %v: %s", err, p.logs.String())
+		}
+	}
+	waitCoverage := func(p *child, rows uint64) {
+		t.Helper()
+		wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		if got := waitForCrashCheckpoint(t, wait, client, p, rows); got != rows {
+			t.Fatalf("checkpoint covers %d rows, want %d", got, rows)
+		}
+	}
+	appendRows := func(rows ...store.Row) {
+		t.Helper()
+		_, body := client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, rows)), http.StatusNoContent)
+		if len(body) != 0 {
+			t.Fatalf("nonempty ingest receipt: %q", body)
+		}
+	}
+
+	begin := packedJourneyStart
+	second := begin.Add(time.Second)
+	end := second.Add(time.Second)
+	ssh := store.Row{TS: begin, Line: "Jan 2 00:00:00 edge sshd[42]: Accepted password for arch84 from 192.0.2.8 port 2222 ssh2"}
+	audit := store.Row{TS: begin, Line: `type=USER_CMD cmd="stat /srv/arch84" auid=1000 addr=192.0.2.8 res=success`}
+	failed := store.Row{TS: second, Line: strings.Replace(ssh.Line, "Accepted", "Failed", 1)}
+	backfill := store.Row{TS: begin.Add(time.Nanosecond), Line: " \tarch84 \\\"café\"\r\n "}
+
+	p := start(true)
+	appendRows(ssh, ssh, audit)
+	waitCoverage(p, 3)
+	offload := "/archive/offload?before=" + url.QueryEscape(second.Format(time.RFC3339Nano))
+	offloadClient := serviceClient{base: client.base, http: &http.Client{Timeout: 12 * time.Second, Transport: client.http.Transport}}
+	_, body := offloadClient.expectResponseContext(t, ctx, http.MethodPost, offload, "", http.StatusOK)
+	var receipt history.ArchiveReceipt
+	requireCheckpointOK(t, json.Unmarshal(body, &receipt))
+	if receipt.NewRows != 3 || receipt.ArchivedRows != 3 {
+		t.Fatalf("offload receipt = %+v, want 3 new and 3 archived rows", receipt)
+	}
+	stop(p)
+	p = start(true)
+	appendRows(ssh, failed, store.Row{TS: begin.Add(-time.Nanosecond), Line: "arch84 before start"},
+		store.Row{TS: end, Line: "arch84 at end"}, store.Row{TS: begin, Line: "ARCH84 case mismatch"})
+
+	bounds := "start=" + url.QueryEscape(begin.Format(time.RFC3339Nano)) + "&end=" + url.QueryEscape(end.Format(time.RFC3339Nano))
+	query := "/query?" + bounds + "&contains=arch84&limit=1"
+	resume := func(cursor string) string { return query + "&cursor=" + url.QueryEscape(cursor) }
+	raw := func(path string, more bool, want ...store.Row) string {
+		t.Helper()
+		h, body := client.expectResponseContext(t, ctx, http.MethodGet, path, "", http.StatusOK)
+		if encoded := encodeCheckpointBatch(t, want); !bytes.Equal(body, encoded) {
+			t.Fatalf("%s: raw body = %q, want %q", path, body, encoded)
+		}
+		next := h.Get("Bog-Next-Cursor")
+		if (next != "") != more || h.Get("Content-Length") != strconv.Itoa(len(body)) ||
+			h.Get("Content-Type") != "application/x-ndjson" {
+			t.Fatalf("%s: unexpected framing for %d bytes: %v", path, len(body), h)
+		}
+		return next
+	}
+	walk := func(cursor string, want ...store.Row) {
+		t.Helper()
+		for i, row := range want {
+			next := raw(resume(cursor), i+1 < len(want), row)
+			if next == cursor {
+				t.Fatalf("cursor did not advance after row %d", i)
+			}
+			cursor = next
+		}
+	}
+	reads := func() int {
+		objects.mu.Lock()
+		defer objects.mu.Unlock()
+		return objects.getCount
+	}
+	before := reads()
+	held := raw(query+"&page=1", true, ssh)
+	if reads() <= before {
+		t.Fatal("opening the mixed-tier capture did not read the object store")
+	}
+	// The intervening append belongs before failed in timestamp order, but only in fresh captures.
+	appendRows(backfill)
+	waitCoverage(p, 9)
+	for range 2 {
+		walk(held, ssh, audit, ssh, failed)
+	}
+
+	for _, tc := range []struct {
+		name, method, path string
+		status             int
+		body, allow        string
+	}{
+		{"post", http.MethodPost, "/query", http.StatusMethodNotAllowed, "", "GET, DELETE"},
+		{"missing cursor", http.MethodDelete, "/query", http.StatusBadRequest, "invalid cursor\n", ""},
+		{"malformed cursor", http.MethodGet, resume("bad"), http.StatusBadRequest, "invalid cursor\n", ""},
+		{"different literal", http.MethodGet, strings.Replace(resume(held), "contains=arch84", "contains=ARCH84", 1), http.StatusBadRequest, "invalid cursor\n", ""},
+		{"retire", http.MethodDelete, resume(held), http.StatusNoContent, "", ""},
+		{"retire again", http.MethodDelete, resume(held), http.StatusNoContent, "", ""},
+		{"retired cursor", http.MethodGet, resume(held), http.StatusGone, "query capture expired\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, body := client.expectResponseContext(t, ctx, tc.method, tc.path, "", tc.status)
+			if string(body) != tc.body || h.Get("Allow") != tc.allow || h.Get("Bog-Next-Cursor") != "" {
+				t.Fatalf("body = %q, headers = %v, want body %q, Allow %q and no cursor", body, h, tc.body, tc.allow)
+			}
+		})
+	}
+	raw("/query?"+bounds+"&contains=absentarch84", false)
+	first := raw(query+"&page=1", true, ssh)
+	walk(first, ssh, audit, ssh, backfill, failed)
+
+	events := "/events?" + bounds
+	sshEvents := events + "&class_uid=3002&user.name=arch84&status_id="
+	for _, tc := range []struct {
+		path string
+		rows []store.Row
+	}{
+		{sshEvents + "1", []store.Row{ssh, ssh, ssh}},
+		{sshEvents + "2", []store.Row{failed}},
+		{events + "&class_uid=1007&process.cmd_line=stat%20%2Fsrv%2Farch84&actor.user.uid=1000", []store.Row{audit}},
+	} {
+		h, body := client.expectResponseContext(t, ctx, http.MethodGet, tc.path, "", http.StatusOK)
+		if h.Get("Content-Type") != "application/x-ndjson" || h.Get("Bog-Next-Cursor") != "" {
+			t.Fatalf("%s: unexpected event headers %v", tc.path, h)
+		}
+		requireEventRows(t, bytes.NewReader(body), tc.rows...)
+	}
+
+	stop(p)
+	p = start(false)
+	h, body := client.expectResponseContext(t, ctx, http.MethodGet, resume(first), "", http.StatusBadRequest)
+	if string(body) != "invalid cursor\n" || h.Get("Bog-Next-Cursor") != "" {
+		t.Fatalf("previous issuer's cursor: body = %q, headers = %v", body, h)
+	}
+	walk(raw(query+"&page=1", true, ssh), ssh, audit, ssh, backfill, failed)
+	h, body = client.expectResponseContext(t, ctx, http.MethodGet, sshEvents+"1", "", http.StatusForbidden)
+	if string(body) != "OCSF disabled\n" || h.Get("Bog-Next-Cursor") != "" {
+		t.Fatalf("disabled event query: body = %q, headers = %v", body, h)
+	}
+	stop(p)
 }

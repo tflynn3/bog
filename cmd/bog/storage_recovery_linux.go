@@ -105,6 +105,13 @@ func recoverRetained(ctx context.Context, budget *checkpoint.Budget, verify func
 		s.wal = w
 		s.root, s.dir = w.Directory()
 		s.publisher = policy.publisher(s.root, s.dir, budget)
+		var archive history.ArchiveStore
+		if policy.archive != nil {
+			archive = policy.archive
+		}
+		if err := s.catalog.ConfigureArchive(s.dir, archive); err != nil {
+			return err
+		}
 		if err := s.recover(ctx, verify != nil); err != nil {
 			return errors.Join(err, s.catalog.Close())
 		}
@@ -260,6 +267,15 @@ func (s *retained) anyEntries(names ...string) (bool, error) {
 	return found, nil
 }
 
+func (s *retained) recoverCheckpointPublication(ctx context.Context, view *recoveryView) error {
+	if s.policy.archive == nil {
+		return s.publisher.RecoverRecoveryView(ctx, func() (checkpoint.RecoveryView, error) { return view, nil })
+	}
+	return s.publisher.RecoverPlacedRecoveryView(ctx, view, func(m *checkpoint.Manifest, id [32]byte) error {
+		return s.catalog.ValidatePlacedCheckpoint(ctx, s.dir, *m, history.GenerationID(id))
+	})
+}
+
 func (s *retained) recoverSelected(ctx context.Context, a wal.Authority, allowCopy bool) error {
 	open := s.wal.OpenSelected
 	if allowCopy {
@@ -273,7 +289,7 @@ func (s *retained) recoverSelected(ctx context.Context, a wal.Authority, allowCo
 		view := &recoveryView{s: s, name: checkpoint.GenerationManifestName(point.Generation), input: c, point: point}
 		switch err := checkpoint.CheckPublication(s.dir); {
 		case errors.Is(err, checkpoint.ErrPublicationUncertain):
-			if err := s.publisher.RecoverRecoveryView(ctx, func() (checkpoint.RecoveryView, error) { return view, nil }); err != nil {
+			if err := s.recoverCheckpointPublication(ctx, view); err != nil {
 				return err
 			}
 		case err != nil:

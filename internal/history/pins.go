@@ -77,6 +77,9 @@ func (g *generation) registerPin(ctx context.Context) (noSpace bool, err error) 
 		return errors.Is(err, syscall.ENOSPC), err
 	}
 	for _, s := range g.segments {
+		if s.remote != nil {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}

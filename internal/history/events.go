@@ -515,10 +515,20 @@ func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end ti
 		return n
 	}
 	var restarts uint64
+	var remote bool
 	var lineBytes, recordBytes int
 	for i := range g.segments {
 		s := &g.segments[i]
 		if s.hi.Before(start) || !s.lo.Before(end) {
+			continue
+		}
+		if s.remote != nil {
+			remote = true
+			restarts = max(restarts, s.block.RestartBytes())
+			lineBytes = max(lineBytes, s.maxLineBytes)
+			if keepRuns {
+				n += s.block.RestartBytes() + 1152
+			}
 			continue
 		}
 		events := mapping.segment(s, i)
@@ -535,6 +545,9 @@ func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end ti
 	}
 	// One raw line, including reconstruction and legacy projection copies,
 	// and one typed record, including temporary text-table read buffers.
+	if remote {
+		n += ArchiveRangeSize + checkpoint.PackedScratchBytes
+	}
 	return n + restarts + 4*uint64(lineBytes) + 3*uint64(recordBytes)
 }
 
@@ -579,6 +592,7 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 	}
 	mapping := r.mapping
 	r.mu.Unlock()
+	var remote *remoteEventScan
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -588,6 +602,15 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		}
 		s := &g.segments[i]
 		if s.hi.Before(start) || !s.lo.Before(end) {
+			continue
+		}
+		if s.remote != nil {
+			if remote == nil {
+				remote = &remoteEventScan{cache: archiveReadCache{ctx: ctx}, scratch: checkpoint.NewIndexedBlockScratch(work)}
+			}
+			if err := visit(remote.eventRun(s)); err != nil {
+				return err
+			}
 			continue
 		}
 		events := mapping.segment(s, i)

@@ -83,10 +83,12 @@ func (g *generation) scanRestartBytes(start, end time.Time) uint64 {
 	}
 	var total uint64
 	archiveHeads := 0
+	remote := false
 	for i := range g.segments {
 		s := &g.segments[i]
 		if !s.hi.Before(start) && s.lo.Before(end) {
-			if g.boundedArchiveScan() && s.archiveRows != 0 {
+			if s.remote != nil || g.boundedArchiveScan() && s.archiveRows != 0 {
+				remote = remote || s.remote != nil
 				archiveHeads++
 			} else {
 				total += s.block.RestartBytes()
@@ -94,6 +96,9 @@ func (g *generation) scanRestartBytes(start, end time.Time) uint64 {
 		}
 	}
 	total += archiveScanBytes(archiveHeads)
+	if remote {
+		total += ArchiveRangeSize
+	}
 	if total != 0 && g.info.PackedRows != 0 {
 		total += checkpoint.PackedScratchBytes
 	}
@@ -179,6 +184,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 
 	var h scanHeap
 	var archived archiveScanCursor
+	remote := archiveReadCache{ctx: ctx}
 	bounded := g.boundedArchiveScan()
 	grams, gramCount := archiveGrams(q.Contains)
 	// All cursors share probes, allocated when the first index needs them.
@@ -226,7 +232,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				continue
 			}
 		}
-		if bounded && s.archiveRows != 0 {
+		if s.remote != nil || bounded && s.archiveRows != 0 {
 			key := lower
 			if s.lo.After(key.Time) {
 				key = Position{Time: s.lo}
@@ -247,7 +253,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			continue
 		}
 		c := new(cursor)
-		if err := c.start(ctx, s, g.dir, lower, strict, end, q.Contains, &probes, probeCount, longWork, work, decodeScratch(s)); err != nil {
+		if err := c.start(ctx, s, g.dir, lower, strict, end, q.Contains, &probes, probeCount, longWork, work, decodeScratch(s), nil); err != nil {
 			return err
 		}
 		if c.ready {
@@ -269,7 +275,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			}
 			if !head.archiveReady {
 				c = &archived.cursor
-				if err := c.start(ctx, s, g.dir, lower, strict, end, q.Contains, &probes, probeCount, longWork, work, decodeScratch(s)); err != nil {
+				if err := c.start(ctx, s, g.dir, lower, strict, end, q.Contains, &probes, probeCount, longWork, work, decodeScratch(s), &remote); err != nil {
 					return err
 				}
 				if c.ready {
@@ -281,7 +287,12 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				continue
 			}
 			var err error
-			c, err = archived.resume(head, g.dir, work, decodeScratch(s))
+			if s.remote != nil {
+				err = archived.resumeRemote(head, &remote, work, decodeScratch(s))
+				c = &archived.cursor
+			} else {
+				c, err = archived.resume(head, g.dir, work, decodeScratch(s))
+			}
 			if err != nil {
 				return err
 			}
@@ -342,9 +353,9 @@ type cursor struct {
 }
 
 func (c *cursor) start(ctx context.Context, s *segment, dir *os.File, lower Position, strict bool, end time.Time,
-	literal string, probes *searchProbes, probeCount, longWork uint64, work *store.QueryWork, scratch *checkpoint.BlockScratch,
+	literal string, probes *searchProbes, probeCount, longWork uint64, work *store.QueryWork, scratch *checkpoint.BlockScratch, remote *archiveReadCache,
 ) error {
-	*c = cursor{source: segmentSource{seg: s, dir: dir, page: c.source.page[:0]}}
+	*c = cursor{source: segmentSource{seg: s, dir: dir, page: c.source.page[:0], remote: remote}}
 	if err := work.Charge(uint64(bits.Len(uint(len(s.points))))); err != nil {
 		return err
 	}
@@ -425,10 +436,14 @@ type segmentSource struct {
 	pinned     *os.File
 	pageOffset int64
 	page       []byte
+	remote     *archiveReadCache
 }
 
 func (c *segmentSource) ReadAt(b []byte, offset int64) (int, error) {
-	size := c.seg.stat.Size()
+	if c.seg.remote != nil {
+		return c.remote.read(c.seg.remote, b, offset)
+	}
+	size := c.seg.encodedSize()
 	if offset < 0 || int64(len(b)) > size-offset {
 		return 0, io.ErrUnexpectedEOF
 	}
@@ -475,6 +490,9 @@ func (s *segment) readAt(dir *os.File, b []byte, offset int64) (err error) {
 }
 
 func (s *segment) checkIdentity(dir *os.File) error {
+	if s.remote != nil {
+		return nil
+	}
 	same, err := sameNamedFile(dir, s.name, s.stat)
 	if err != nil {
 		return segmentError(s.name, err)

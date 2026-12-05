@@ -14,6 +14,8 @@ import (
 
 func writeQueryError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, store.ErrArchiveUnavailable):
+		http.Error(w, store.ErrArchiveUnavailable.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, store.ErrQueryWorkExhausted):
 		if observed, ok := w.(*searchResponseWriter); ok {
 			observed.workBudgetExhausted = true

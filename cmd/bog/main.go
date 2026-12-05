@@ -20,6 +20,7 @@ import (
 type config struct {
 	dir, additionalDir, addr           string
 	projectConfig                      string
+	archiveURL                         string
 	backupInterval                     time.Duration
 	maxResponseBytes, queryConcurrency int
 	queryWorkBudget                    uint64
@@ -52,6 +53,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&c.projectConfig, "project-config", "", "private JSON account and project configuration")
 	fs.StringVar(&c.dir, "data-dir", ".", "existing data directory")
+	fs.StringVar(&c.archiveURL, "archive-url", "", "path-style HTTP(S) S3 bucket and prefix for sealed runs")
 	fs.StringVar(&c.additionalDir, "additional-data-dir", "", "additional local data directory for new writes (empty on first registration)")
 	fs.BoolVar(&c.checkStorage, "check-storage", false, "check Linux storage prerequisites and exit")
 	c.upgrade.register(fs)
@@ -79,6 +81,9 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	}
 	if err := validateProjectFlags(fs, c.projectConfig, c.addr); err != nil {
 		return c, err
+	}
+	if c.archiveURL != "" && (c.projectConfig != "" || c.additionalDir != "" || c.checkStorage || c.upgrade.exportStopped) {
+		return c, errors.New("archive-url requires standalone serving with one data directory")
 	}
 	if c.upgrade.receipt != "" && c.projectConfig == "" {
 		return c, errors.New("upgrade-receipt requires -project-config")
@@ -203,7 +208,15 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 	capacity := capacityEnabled(listener)
 	background, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
-	patternSource := startPatterns(background, storage.source, nil)
+	var patternSource servingSearchSource
+	var waitPatterns func(context.Context) error
+	if storage.active.policy.archive != nil {
+		patterns := newArchivePatternRuntime(background, storage.source)
+		patternSource, waitPatterns = patterns, patterns.learner.Wait
+	} else {
+		patterns := startPatterns(background, storage.source, nil)
+		patternSource, waitPatterns = patterns, patterns.learner.Wait
+	}
 	handler, api := newStorageHandlerForSource(background, c, storage, patternSource, probe, capacity, fileFollowErrorsSnapshot(followers))
 	if !capacity && storage.original == nil {
 		storage.active.bulkHeapLimit = c.bulkHeapLimit
@@ -224,7 +237,7 @@ func serveStorage(process context.Context, c config, storage *servingStorage, ve
 		},
 		wait: followers.wait,
 		close: func(ctx context.Context) error {
-			apiErr := errors.Join(patternSource.learner.Wait(ctx), api.Close(ctx))
+			apiErr := errors.Join(waitPatterns(ctx), api.Close(ctx))
 			probeErr := probe.Close()
 			if apiErr != nil || ctx.Err() != nil {
 				return errors.Join(apiErr, probeErr, ctx.Err())

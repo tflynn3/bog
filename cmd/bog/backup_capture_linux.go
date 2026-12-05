@@ -9,6 +9,7 @@ import (
 
 	"bog/internal/backup"
 	"bog/internal/checkpoint"
+	"bog/internal/history"
 	"bog/internal/wal"
 )
 
@@ -16,6 +17,20 @@ type backupRecoveryView struct{ *recoveryView }
 
 func (v backupRecoveryView) Point() backup.RecoveryPoint {
 	return backup.RecoveryPoint(v.recoveryView.Point())
+}
+
+type archiveBackupView struct {
+	backupRecoveryView
+	ctx    context.Context
+	reader *history.Reader
+}
+
+func (v archiveBackupView) OpenSegment(name string) (io.ReadCloser, error) {
+	remote, err := v.reader.OpenArchivedSegment(v.ctx, name)
+	if remote != nil || err != nil {
+		return remote, err
+	}
+	return v.recoveryView.OpenSegment(name)
 }
 
 func (s *retained) exportBackup(ctx context.Context, destination string) (receipt backup.Receipt, err error) {
@@ -36,7 +51,12 @@ func (s *retained) exportBackup(ctx context.Context, destination string) (receip
 	if err := prepareBackupCapture(ctx, view); err != nil {
 		return backup.Receipt{}, err
 	}
-	return backup.ExportRecoveryViewWithReceipt(ctx, backupRecoveryView{&view.recoveryView}, destination, wal.MaxTailBytes)
+	local := backupRecoveryView{&view.recoveryView}
+	var source backup.RecoveryView = local
+	if s.policy.archive != nil {
+		source = archiveBackupView{backupRecoveryView: local, ctx: ctx, reader: view.reader}
+	}
+	return backup.ExportRecoveryViewWithReceipt(ctx, source, destination, wal.MaxTailBytes)
 }
 
 func prepareBackupCapture(ctx context.Context, view *retainedView) error {

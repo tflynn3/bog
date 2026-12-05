@@ -163,13 +163,13 @@ func (r *Reader) scanWatchOrdinals(ctx context.Context, q Query, from, through u
 }
 
 func (s *segment) scanWatchOrdinals(ctx context.Context, dir *os.File, q Query, from, through uint64, work *store.QueryWork, options WatchScanOptions, visit func(checkpoint.BlockRow) error) (err error) {
-	f, err := s.openCaptured(dir)
+	source, closeSource, err := s.cursorSource(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, f.Close()) }()
+	defer func() { err = errors.Join(err, closeSource()) }()
 	scratch := options.Scratch
-	source := segmentSource{seg: s, dir: dir, pinned: f, page: scratch.page[:0]}
+	source.page = scratch.page[:0]
 	defer func() { scratch.page = source.page[:0] }()
 	ranges := s.watch
 	if len(ranges) == 0 {
@@ -278,7 +278,7 @@ func (r *Reader) WatchNeighbors(ctx context.Context, q Query, through uint64, an
 			if err != nil {
 				return err
 			}
-			err = s.withWatchCursor(g.dir, point, func(cur checkpoint.BlockCursor) error {
+			err = s.withWatchCursor(ctx, g.dir, point, func(cur checkpoint.BlockCursor) error {
 				for !cur.AtEnd() {
 					if err := work.Charge(1); err != nil {
 						return err
@@ -317,7 +317,7 @@ func (r *Reader) WatchNeighbors(ctx context.Context, q Query, through uint64, an
 			if found.segment == nil {
 				continue
 			}
-			if err := found.segment.withWatchCursor(g.dir, found.point, func(cur checkpoint.BlockCursor) error {
+			if err := found.segment.withWatchCursor(ctx, g.dir, found.point, func(cur checkpoint.BlockCursor) error {
 				if err := work.Charge(1); err != nil {
 					return err
 				}
@@ -346,15 +346,12 @@ func (s *segment) watchSeek(lower Position, work *store.QueryWork) (checkpoint.B
 	return s.points[max(0, i-1)].position, nil
 }
 
-func (s *segment) withWatchCursor(dir *os.File, point checkpoint.BlockPosition, scan func(checkpoint.BlockCursor) error) (err error) {
-	f, err := s.openCaptured(dir)
+func (s *segment) withWatchCursor(ctx context.Context, dir *os.File, point checkpoint.BlockPosition, scan func(checkpoint.BlockCursor) error) (err error) {
+	source, closeSource, err := s.cursorSource(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	// Reuse the ordinary segment read-ahead without reopening the file for
-	// every page of a narrow seek.
-	source := segmentSource{seg: s, dir: dir, pinned: f}
+	defer func() { err = errors.Join(err, closeSource()) }()
 	return scan(s.block.Cursor(&source, point))
 }
 

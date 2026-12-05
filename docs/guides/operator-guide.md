@@ -56,7 +56,7 @@ failures as incomplete searches, not evidence of absent records.
 
 ## Release stewardship
 
-When upgrading or sizing through v8.2.0, check the actual workload rather than
+When upgrading or sizing through v8.3.0, check the actual workload rather than
 assuming a fixed compression ratio or search latency. Packed checkpoints keep
 original lines available for raw search and recovery, while event sidecars are
 derived and may need rebuilding. Search and ingestion continue across retained
@@ -67,3 +67,10 @@ Exact matching still checks original lines, and performance depends on the
 workload. Follow the
 [packed checkpoint guide](packed-checkpoints.md) for counters and the
 [storage guide](storage-operations.md) for disk headroom and recovery.
+
+The v8.3.0 backfill work defers the initial checkpoint during sustained bulk
+intake, subject to WAL pressure and a settled or quiet durable head. Monitor
+receipts, live tail, query results, and checkpoint coverage separately: a 204
+confirms a durable batch, while checkpoint coverage can follow later. The
+[release benchmark guide](benchmark-release.md) records the limits of the
+available parity evidence.

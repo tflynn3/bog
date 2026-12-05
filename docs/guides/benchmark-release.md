@@ -1,6 +1,6 @@
 # Linux benchmark and release stewardship
 
-Use this guide to record a reproducible comparison and to distinguish a developer benchmark from release qualification. It covers the shipped line through v8.2.0 (`aec6c294`); later experiments are labeled separately in their evidence.
+Use this guide to record a reproducible comparison and to distinguish a developer benchmark from release qualification. It covers the shipped line through v8.3.0 (`6142cc36`); experiments are labeled by candidate and environment.
 
 ## Before comparing
 
@@ -12,7 +12,7 @@ Use this guide to record a reproducible comparison and to distinguish a develope
 | Kernel, native architecture, CPU allocation, `GOMAXPROCS`, memory and swap limits, filesystem and mount, free space and cache state | Storage, throttling and cache differences can dominate a result. Record concurrent load and use fresh data directories. |
 | Receipts, errors, exact result counts, checkpoint coverage, sample counts and timing boundaries | Throughput or latency without completed work and correctness evidence is not a qualification result. |
 
-The [retained-history runner](../../bench/retained-history/README.md) describes the live and legacy fixtures, cgroup requirements, profile test and mixed Loghub generator. Its [8.3 backfill evidence](../../bench/retained-history/evidence/8.3-backfill.md) is later developer evidence, not a v8.2 release claim. For example, one local eight-writer comparison records the unshifted corpus hash `74506c99456e685f62381259f6e9b46638117b3bedb0368f1966084f752dee13`, timed fixture hash `a1bfd517cfa404587c5298a0f19971dcb8506cf939ab872b8447396d6abd2d43`, and VictoriaLogs v1.55.0 executable hash `e7eedf479c1c3bc31a015989961e2d8ac10cc8716dfa0f31e67c2406195244a9`. Its 2.237–2.322 million durable rows/s versus 2.897–3.058 million buffered rows/s does not establish parity. Use the linked evidence for the candidate and run-specific context, not these hashes as universal fixture identifiers.
+The [retained-history runner](../../bench/retained-history/README.md) describes the live and legacy fixtures, cgroup requirements, profile test and mixed Loghub generator. The [8.3 backfill evidence](../../bench/retained-history/evidence/8.3-backfill.md) records fixture hashes, receipts, coverage, latency and paired measurements. The v8.3 commit reports 2,789,591 durable Bog rows/s versus 2,926,648 buffered VictoriaLogs rows/s in its four-processor eight-writer local run. That run clears the 2.2 million rows/s local floor but does not establish comparator parity; GCP qualification also remained open. These results are specific to the measured binaries, host and workload, and the two acknowledgments have different durability semantics.
 
 ## Reproduce on a managed Pod
 

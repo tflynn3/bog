@@ -19,6 +19,10 @@ const blockPayload = MaxBlockSize - blockHeaderSize
 // full block limit.
 const packedBlockTarget = 2 << 20
 
+// Larger sealed runs amortize their templates and indexes. Leave headroom
+// below the block limit for the archive pipeline's two decoded runs.
+const sealedBlockTarget = 3 << 20
+
 // Start the two-block pipeline once an advance is large enough to keep
 // both stages busy. The WAL decoder and staged-file ledger each retain a
 // single owner, even on active advances below the parallel WAL read threshold.
@@ -56,6 +60,9 @@ func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(
 	target := blockPayload
 	if a.pub.packed && (builder.archives || len(m.Segments) < MaxSegments/2) {
 		target = packedBlockTarget
+	}
+	if builder.archives && a.pub.archivePacking {
+		target = sealedBlockTarget
 	}
 	flush := func() error {
 		if len(run) == 0 {

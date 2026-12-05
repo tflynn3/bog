@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"runtime/trace"
 	"slices"
 	"sort"
 	"time"
@@ -112,7 +113,7 @@ func (g *generation) scanRestartBytes(start, end time.Time) uint64 {
 	}
 	if rawPages {
 		// A mixed scan can hold the page decoder alongside block scratch.
-		total += checkpoint.PackedScratchBytes
+		total += checkpoint.PackedScratchBytes + rawPageBytes
 	}
 	return total
 }
@@ -210,8 +211,24 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	pageProbes := rawPageProbes{literal: q.Contains}
 	probes := &pageProbes.ranges
 	var pageSignature uint64
-	var pageScratch rawPageMergeScratch
+	var pageScratch rawPageMergeCache
 	defer pageScratch.release()
+	var selectedPages, candidatePages, candidateRows, exactRuns, exactRows, indexedRuns, indexedRows int
+	tracing := trace.IsEnabled()
+	if tracing {
+		defer func() {
+			trace.Logf(ctx, "query.raw-heap", "pages=%d candidate_pages=%d candidate_rows=%d inflations=%d inflated_bytes=%d exact_runs=%d exact_rows=%d indexed_runs=%d indexed_rows=%d",
+				selectedPages, candidatePages, candidateRows, pageScratch.inflations, pageScratch.inflatedBytes, exactRuns, exactRows, indexedRuns, indexedRows)
+		}()
+	}
+	advanceRaw := func(c *rawPageCursor) (bool, error) {
+		prior := c.page
+		ready, err := c.advance(ctx, lower, strict, end, *probes, pageSignature, work)
+		if tracing && ready && c.page != prior {
+			candidatePages++
+		}
+		return ready, err
+	}
 	var scratch *checkpoint.BlockScratch
 	decodeScratch := func(s *segment) *checkpoint.BlockScratch {
 		if scratch == nil && s.block.Info.DictionaryRows != 0 {
@@ -272,7 +289,8 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 					}
 				}
 				c := &rawPageCursor{source: rawPageSource{s, pages}, rangeID: -1}
-				ready, err := c.advance(ctx, lower, strict, end, *probes, pageSignature, work)
+				selectedPages += len(pages)
+				ready, err := advanceRaw(c)
 				if err != nil {
 					return err
 				}
@@ -314,6 +332,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			continue
 		}
 		c := new(cursor)
+		exactRuns++
 		if err := c.start(ctx, s, g.dir, lower, strict, end, &pageProbes, work, decodeScratch(s), nil); err != nil {
 			return err
 		}
@@ -337,13 +356,14 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			if err != nil {
 				return err
 			}
+			candidateRows++
 			if bytes.Contains(line, needle) {
 				row := checkpoint.BlockRow{Row: store.Row{TS: raw.key.Time, Line: string(line)}, Ordinal: raw.key.Ordinal}
 				if err := visit(row); err != nil {
 					return err
 				}
 			}
-			ready, err := raw.advance(ctx, lower, strict, end, *probes, pageSignature, work)
+			ready, err := advanceRaw(raw)
 			if err != nil {
 				return err
 			}
@@ -368,8 +388,10 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				c = &archived.cursor
 				var err error
 				if head.indexed {
+					indexedRuns++
 					err = c.startRemoteSearch(ctx, s, &indexed, &rawSearch, lower, strict, end, work, decodeScratch(s))
 				} else {
+					exactRuns++
 					err = c.start(ctx, s, g.dir, lower, strict, end, &pageProbes, work, decodeScratch(s), &remote)
 				}
 				if err != nil {
@@ -394,6 +416,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			}
 		}
 		if s := head.pending; s != nil {
+			exactRuns++
 			c = &cursor{source: segmentSource{seg: s, dir: g.dir}}
 			c.decoder = s.block.Cursor(&c.source, s.block.Start())
 			h[0] = scanHead{active: c}
@@ -412,6 +435,13 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			line := overflow[:c.lineLen]
 			if err := c.decoder.ReadLine(line); err != nil {
 				return segmentError(c.source.seg.name, err)
+			}
+			if tracing {
+				if head.indexed {
+					indexedRows++
+				} else {
+					exactRows++
+				}
 			}
 			if bytes.Contains(line, needle) {
 				row := checkpoint.BlockRow{Row: store.Row{TS: c.key.Time, Line: string(line)}, Ordinal: c.key.Ordinal}

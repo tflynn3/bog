@@ -351,11 +351,17 @@ func TestRetainedViewRetirement(t *testing.T) {
 func TestArchiveCursorRetainsCoveredRunInodes(t *testing.T) {
 	setRemoteArchiveTestEnv(t)
 	binary, dir := buildVolumeTestBinary(t), privateDataDir(t)
-	objects := &archiveObjectServer{t: t, objects: make(map[string][]byte)}
+	stored, release := make(chan struct{}), make(chan struct{})
+	objects := &archiveObjectServer{
+		t: t, objects: make(map[string][]byte), requestedRanges: make(map[string]map[string]bool),
+		holdReply: release, stored: stored,
+	}
 	server := httptest.NewServer(objects)
 	// Register before starting Bog so failure cleanup reaps the client before
 	// the object server waits for in-flight requests to finish.
 	t.Cleanup(server.Close)
+	releasePUT := sync.OnceFunc(func() { close(release) })
+	defer releasePUT()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	addr, client := startupTestAddress(t)
@@ -391,75 +397,137 @@ func TestArchiveCursorRetainsCoveredRunInodes(t *testing.T) {
 			t.Fatalf("ingest returned a nonempty 204: %q", body)
 		}
 	}
+	const firstCheckpoint = "first covering checkpoint"
 	status := waitArchiveCheckpoint(t, ctx, client, uint64(len(rows)), 15*time.Second)
-	covered := make(map[string]struct{})
-	entries, err := os.ReadDir(dir)
-	requireCheckpointOK(t, err)
-	// This fresh database has no earlier immutable history. Exclude the
-	// same-prefix derived files when enumerating the selected run names.
-	const segmentPrefix = "bog-segment-"
-	for _, entry := range entries {
-		name := entry.Name()
-		if suffix, ok := strings.CutPrefix(name, segmentPrefix); ok && len(suffix) == 32 &&
-			strings.Trim(suffix, "0123456789abcdef") == "" {
-			covered[name] = struct{}{}
+	// Use the first complete du even if maintenance changes the allocation
+	// before the stat walk finishes.
+	baseline := sampleArchiveAllocation(t, ctx, dir, firstCheckpoint, 3*time.Second, nil)
+	runs := traceArchiveCheckpoint(t, dir, firstCheckpoint, status).Segments
+	covered := localArchiveFiles(baseline, runs)
+	for _, run := range runs {
+		if covered[run.Name].blocks == 0 {
+			t.Fatalf("checkpoint run %s is missing or unallocated", run.Name)
 		}
 	}
-	if _, ok := covered[status.OldestArchiveID]; !ok || uint64(len(covered)) != status.ArchiveCount {
-		t.Fatalf("observed runs %v disagree with /checkpointz %+v", covered, status)
+	if baseline.du <= 0 {
+		t.Fatalf("invalid checkpoint baseline: %d bytes", baseline.du)
 	}
-	initial := waitRetirementAllocation(t, ctx, dir, covered, "checkpoint visible", 3*time.Second, nil)
-	// The first status receipt can precede reclamation of the ordinary WAL.
-	// Record it separately so a transient WAL cannot be mistaken for run loss.
-	settling, finishSettling := context.WithTimeout(ctx, 3*time.Second)
-	defer finishSettling()
-	waitPackedCondition(t, settling, func() bool {
-		return archiveCheckStatus(t, settling, client).OrdinaryWALRetired
-	})
-	baseline := waitRetirementAllocation(t, ctx, dir, covered, "before offload", 3*time.Second, nil)
-	if len(baseline.runs) != len(covered) || !maps.Equal(initial.runs, baseline.runs) {
-		t.Fatalf("covered runs changed before offload: initial %v, baseline %v", initial.runs, baseline.runs)
+	logRetirementAllocation(t, firstCheckpoint, baseline, runs)
+	samplePinned := func(phase string) int64 {
+		t.Helper()
+		sample := sampleArchiveAllocation(t, ctx, dir, phase, 3*time.Second, nil)
+		logRetirementAllocation(t, phase, sample, runs)
+		if got := localArchiveFiles(sample, runs); !maps.Equal(covered, got) {
+			t.Errorf("%s: covered inodes changed: checkpoint %+v, current %+v", phase, covered, got)
+		}
+		return sample.du
 	}
 
 	const limit = 1000
 	filter := remoteArchiveBounds(stamp, cutoff.AddDate(0, 0, 1)) + "&limit=1000"
 	token := requireRetirementPage(t, ctx, client, "/query?page=1&"+filter, true, rows[:limit]...)
+	streamClient := client
+	streamClient.http = &http.Client{Transport: client.http.Transport}
+	t.Cleanup(streamClient.http.CloseIdleConnections)
+	tail := openRemoteArchiveTail(t, ctx, streamClient)
+	samplePinned("before offload")
+
 	offload, finishOffload := context.WithTimeout(ctx, 20*time.Second)
-	defer finishOffload()
-	offloadClient := client
-	offloadClient.http = &http.Client{Transport: client.http.Transport}
-	_, body := offloadClient.expectResponseContext(t, offload, http.MethodPost, remoteArchiveOffloadPath(cutoff), "", http.StatusOK)
-	checkArchiveReceipt(t, body, history.ArchiveReceipt{NewRows: uint64(len(rows)), ArchivedRows: uint64(len(rows))})
-	objectCounts := objects.counts()
-	var terminal string
-	var terminalRows []store.Row
-	for offset := limit; offset < len(rows); offset += limit {
-		path := "/query?cursor=" + url.QueryEscape(token) + "&" + filter
-		end := min(offset+limit, len(rows))
-		next := requireRetirementPage(t, ctx, client, path, end < len(rows), rows[offset:end]...)
-		if next == "" {
-			terminal, terminalRows = path, rows[offset:end]
-		} else {
-			token = next
+	req, err := http.NewRequestWithContext(offload, http.MethodPost, client.base+remoteArchiveOffloadPath(cutoff), nil)
+	if err != nil {
+		finishOffload()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	defer func() {
+		finishOffload()
+		<-done
+	}()
+	var offloadStatus int
+	var body []byte
+	var offloadErr error
+	go func() {
+		defer close(done)
+		resp, err := streamClient.http.Do(req)
+		if err != nil {
+			offloadErr = err
+			return
 		}
+		offloadStatus = resp.StatusCode
+		body, err = io.ReadAll(resp.Body)
+		offloadErr = errors.Join(err, resp.Body.Close())
+	}()
+	select {
+	case <-stored:
+	case <-done:
+		t.Fatalf("offload ended before the first PUT was held: status %d, body %q, error %v", offloadStatus, body, offloadErr)
+	case <-offload.Done():
+		t.Fatal("offload did not reach the first PUT")
 	}
-	pinned := waitRetirementAllocation(t, ctx, dir, covered, "after terminal page", 3*time.Second, nil)
-	if !maps.Equal(baseline.runs, pinned.runs) || 4*pinned.total < baseline.total {
-		t.Fatalf("terminal page changed the pinned runs or allocation: baseline %+v, terminal %+v", baseline, pinned)
+	samplePinned("held PUT before hot ingest")
+	hot := store.Row{TS: cutoff, Line: "hot"}
+	ingestStarted := time.Now()
+	ingestArchiveTestRow(t, ctx, client, hot)
+	ack := time.Now()
+	tail(hot)
+	t.Logf("held PUT: hot ACK after %s, SSE read %s after ACK", ack.Sub(ingestStarted), time.Since(ack))
+	samplePinned("held PUT after hot ACK and SSE")
+	if got := objects.counts(); got != (archiveObjectCounts{count: 1, puts: 1}) {
+		t.Fatalf("while the first PUT reply was held: S3 traffic %+v, want one stored PUT and no range reads", got)
 	}
-	if 4*pinned.total < initial.total {
-		t.Logf("25%% of the first checkpoint sample exceeds pinned allocation with every covered inode intact: initial %d, pinned %d",
-			initial.total, pinned.total)
+	select {
+	case <-done:
+		t.Fatalf("offload ended while the first PUT reply was held: status %d, body %q, error %v", offloadStatus, body, offloadErr)
+	default:
 	}
-	requireRetirementPage(t, ctx, client, terminal, false, terminalRows...)
+	releasePUT()
+	select {
+	case <-done:
+		requireCheckpointOK(t, offloadErr)
+		if offloadStatus != http.StatusOK {
+			t.Fatalf("offload returned %d: %s", offloadStatus, body)
+		}
+	case <-offload.Done():
+		t.Fatal("offload did not finish after the PUT reply")
+	}
+	checkArchiveReceipt(t, body, history.ArchiveReceipt{NewRows: uint64(len(rows)), ArchivedRows: uint64(len(rows))})
+	objects.requireVerifiedRuns(runs)
+	objectCounts := objects.counts()
+	terminalOffset := (len(rows) - 1) / limit * limit
+	for offset := limit; offset < terminalOffset; offset += limit {
+		path := "/query?cursor=" + url.QueryEscape(token) + "&" + filter
+		token = requireRetirementPage(t, ctx, client, path, true, rows[offset:offset+limit]...)
+	}
+	terminal := "/query?cursor=" + url.QueryEscape(token) + "&" + filter
+	readTerminal := func() []byte {
+		t.Helper()
+		header, body := client.expectResponseContext(t, ctx, http.MethodGet, terminal, "", http.StatusOK)
+		if len(header.Values("Bog-Next-Cursor")) != 0 {
+			t.Fatalf("terminal page issued a cursor: %v", header.Values("Bog-Next-Cursor"))
+		}
+		return body
+	}
+	terminalBody := readTerminal()
+	requireRawEventRows(t, bytes.NewReader(terminalBody), rows[terminalOffset:])
+	terminalBytes := samplePinned("after terminal page")
+	if replay := readTerminal(); !bytes.Equal(replay, terminalBody) {
+		t.Fatal("terminal replay changed the response bytes")
+	}
+	replayBytes := samplePinned("after terminal replay")
+	if 4*min(terminalBytes, replayBytes) < baseline.du {
+		t.Errorf("pinned allocation below 25%% of first checkpoint: baseline %d bytes, terminal %d bytes, replay %d bytes",
+			baseline.du, terminalBytes, replayBytes)
+	}
 	if got := objects.counts(); got != objectCounts {
 		t.Fatalf("pinned cursor accessed S3: before %+v, after %+v", objectCounts, got)
 	}
 	retire := "/query?cursor=" + url.QueryEscape(token)
 	requireRetirementResponse(t, ctx, client, http.MethodDelete, retire, http.StatusNoContent, "")
-	waitRetirementAllocation(t, ctx, dir, covered, "after cursor DELETE", 8*time.Second, func(sample retirementAllocation) bool {
-		return len(sample.runs) == 0 && 4*sample.total < baseline.total
+	const afterDelete = "after cursor DELETE"
+	retired := sampleArchiveAllocation(t, ctx, dir, afterDelete, 8*time.Second, func(sample archiveAllocationSample) bool {
+		return sample.du == sample.statBytes && 4*sample.du < baseline.du && len(localArchiveFiles(sample, runs)) == 0
 	})
+	logRetirementAllocation(t, afterDelete, retired, runs)
 	requireRetirementResponse(t, ctx, client, http.MethodDelete, retire, http.StatusNoContent, "")
 	requireRetirementResponse(t, ctx, client, http.MethodGet, terminal, http.StatusGone, "query capture expired\n")
 	stopArchiveCheck(t, p)
@@ -470,41 +538,34 @@ type retirementRun struct {
 	blocks        int64 // Linux st_blocks counts 512-byte units.
 }
 
-type retirementAllocation struct {
-	total int64
-	runs  map[string]retirementRun
-}
-
-func waitRetirementAllocation(t *testing.T, ctx context.Context, dir string, covered map[string]struct{}, phase string,
-	timeout time.Duration, accept func(retirementAllocation) bool,
-) retirementAllocation {
+func logRetirementAllocation(t *testing.T, phase string, sample archiveAllocationSample, runs []checkpoint.Segment) {
 	t.Helper()
-	names := slices.Sorted(maps.Keys(covered))
-	var sample retirementAllocation
-	waitArchiveAllocation(t, ctx, dir, phase, timeout, func(total int64) bool {
-		sample = retirementAllocation{total: total, runs: make(map[string]retirementRun, len(names))}
-		for _, name := range names {
-			info, statErr := os.Lstat(filepath.Join(dir, name))
-			if errors.Is(statErr, os.ErrNotExist) {
-				continue
-			}
-			requireCheckpointOK(t, statErr)
-			if !info.Mode().IsRegular() {
-				t.Fatalf("covered run %s is not a regular file", name)
-			}
-			stat := info.Sys().(*syscall.Stat_t)
-			sample.runs[name] = retirementRun{device: uint64(stat.Dev), inode: stat.Ino, blocks: stat.Blocks}
-		}
-		return accept == nil || accept(sample)
-	})
-	for _, name := range names {
-		if run, ok := sample.runs[name]; ok {
-			t.Logf("%s: run %s device %d inode %d blocks %d", phase, name, run.device, run.inode, run.blocks)
-		} else {
-			t.Logf("%s: run %s reclaimed", phase, name)
+	local := localArchiveFiles(sample, runs)
+	var runBlocks, localSidecarBlocks, remoteSidecarBlocks int64
+	for _, run := range runs {
+		runBlocks += local[run.Name].blocks
+	}
+	for _, file := range local {
+		localSidecarBlocks += file.blocks
+	}
+	localSidecarBlocks -= runBlocks
+	for name, file := range sample.files {
+		if _, _, ok := strings.Cut(name, ".remote-search-"); ok {
+			remoteSidecarBlocks += file.blocks
 		}
 	}
-	return sample
+	ordinary := make(map[string]retirementRun)
+	var ordinaryBlocks int64
+	for _, name := range []string{"bog.wal", "bog.commit"} {
+		if file, ok := sample.files[name]; ok {
+			ordinary[name] = file
+			ordinaryBlocks += file.blocks
+		}
+	}
+	attributed := 512 * (runBlocks + localSidecarBlocks + remoteSidecarBlocks + ordinaryBlocks)
+	t.Logf("%s: covered run blocks %d, local sidecar blocks %d, remote index blocks %d, ordinary WAL blocks %d, other allocated bytes %d",
+		phase, runBlocks, localSidecarBlocks, remoteSidecarBlocks, ordinaryBlocks, sample.statBytes-attributed)
+	t.Logf("%s: covered runs and local sidecars %+v, ordinary WAL %+v", phase, local, ordinary)
 }
 
 func TestCheckpointOrdinaryQueriesAtCaptureCapacity(t *testing.T) {

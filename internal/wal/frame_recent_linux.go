@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"sort"
 	"sync/atomic"
 
 	"bog/internal/store"
@@ -70,4 +71,28 @@ func (c *recentFrameCache) lookup(frame *Frame) []store.Row {
 		return nil
 	}
 	return entry.rows
+}
+
+// replay returns the cached suffix of the frame containing from, capped at
+// through. The writer may skip frames that exceed the cache's byte budget,
+// so finding a later entry alone does not establish coverage. Call under
+// Log.mu, which keeps the ring stable during the lookup.
+func (c *recentFrameCache) replay(from, through uint64) []store.Row {
+	if c == nil || c.count == 0 {
+		return nil
+	}
+	oldest := (c.next + recentFrameSlots - c.count) % recentFrameSlots
+	index := sort.Search(c.count, func(i int) bool {
+		entry := c.slots[(oldest+i)%recentFrameSlots].Load()
+		return from < entry.first+uint64(len(entry.rows))
+	})
+	if index == c.count {
+		return nil
+	}
+	entry := c.slots[(oldest+index)%recentFrameSlots].Load()
+	if from < entry.first {
+		return nil
+	}
+	end := min(through-entry.first, uint64(len(entry.rows)))
+	return entry.rows[from-entry.first : end : end]
 }

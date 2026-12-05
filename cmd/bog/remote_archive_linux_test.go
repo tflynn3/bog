@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,7 @@ type archiveObjectServer struct {
 	t                  *testing.T
 	mu                 sync.Mutex
 	objects            map[string][]byte
+	requestedRanges    map[string]map[string]bool
 	putCount, getCount int
 	bytes              atomic.Uint64
 	putTime, rangeTime time.Duration
@@ -119,6 +121,14 @@ func (s *archiveObjectServer) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			s.t.Errorf("invalid range %s", r.Header.Get("Range"))
 			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 			return
+		}
+		if s.requestedRanges != nil {
+			s.mu.Lock()
+			if s.requestedRanges[r.URL.Path] == nil {
+				s.requestedRanges[r.URL.Path] = make(map[string]bool)
+			}
+			s.requestedRanges[r.URL.Path][r.Header.Get("Range")] = true
+			s.mu.Unlock()
 		}
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", first, last, len(b)))
 		w.Header().Set("Content-Length", strconv.Itoa(last-first+1))
@@ -493,9 +503,12 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	setRemoteArchiveTestEnv(t)
 	binary, dir := buildVolumeTestBinary(t), privateDataDir(t)
 	stored, release := make(chan struct{}), make(chan struct{})
-	objects := &archiveObjectServer{t: t, objects: make(map[string][]byte), holdReply: release, stored: stored}
+	objects := &archiveObjectServer{
+		t: t, objects: make(map[string][]byte), requestedRanges: make(map[string]map[string]bool),
+		holdReply: release, stored: stored,
+	}
 	server := httptest.NewServer(objects)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	releasePut := sync.OnceFunc(func() { close(release) })
 	defer releasePut()
 
@@ -542,23 +555,19 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 		}
 	}
 	status := waitArchiveCheckpoint(t, ctx, client, uint64(len(rows)), 15*time.Second)
-	// Use the first du reading as the denominator, even when a concurrent
-	// maintenance pass changes allocation before the detailed stat sample.
-	baseline, err := archiveAllocatedBytes(ctx, dir)
-	requireCheckpointOK(t, err)
-	manifest := traceArchiveCheckpoint(t, dir, "checkpoint baseline", status)
-	covered := make(map[string]struct{}, len(manifest.Segments))
+	// Keep the first complete du after the covering response. A concurrent
+	// maintenance pass can change allocation before the stat walk finishes.
+	baseline := sampleArchiveAllocation(t, ctx, dir, "first covering checkpoint", 3*time.Second, nil)
+	logArchiveAllocationChanges(t, "first covering checkpoint", nil, baseline.files)
+	manifest := traceArchiveCheckpoint(t, dir, "first covering checkpoint", status)
+	covered := localArchiveFiles(baseline, manifest.Segments)
 	for _, run := range manifest.Segments {
-		covered[run.Name] = struct{}{}
+		if covered[run.Name].blocks == 0 {
+			t.Fatalf("checkpoint run %s is missing or unallocated", run.Name)
+		}
 	}
-	original := waitRetirementAllocation(t, ctx, dir, covered, "checkpoint baseline", 3*time.Second, nil)
-	if len(original.runs) != len(covered) {
-		t.Fatalf("checkpoint listed %d runs, found %d original inodes", len(covered), len(original.runs))
-	}
-	t.Logf("first checkpoint du = %d bytes", baseline)
-	sidecars := archiveLocalSidecars(t, dir, covered)
-	if baseline <= 0 {
-		t.Fatalf("invalid checkpoint baseline: %d bytes", baseline)
+	if baseline.du <= 0 {
+		t.Fatalf("invalid checkpoint baseline: %d bytes", baseline.du)
 	}
 
 	const limit = 1000
@@ -570,6 +579,11 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 		t.Fatal("opening page did not issue a cursor")
 	}
 	tail := openRemoteArchiveTail(t, ctx, client)
+	beforeOffload := sampleArchiveAllocation(t, ctx, dir, "before offload", 3*time.Second, nil)
+	logArchiveAllocationChanges(t, "first covering checkpoint to offload", baseline.files, beforeOffload.files)
+	if got := localArchiveFiles(beforeOffload, manifest.Segments); !maps.Equal(covered, got) {
+		t.Errorf("covered files changed before offload: checkpoint %+v, before offload %+v", covered, got)
+	}
 	offloadCtx, abortOffload := context.WithTimeout(ctx, 20*time.Second)
 	offload := remoteArchiveOffloadPath(cutoff)
 	req, err := http.NewRequestWithContext(offloadCtx, http.MethodPost, client.base+offload, nil)
@@ -617,6 +631,7 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	case <-offloadCtx.Done():
 		t.Fatal("offload did not complete after PUT reply")
 	}
+	objects.requireVerifiedRuns(manifest.Segments)
 	afterOffload := objects.counts()
 	var terminalPath string
 	for offset := limit; offset < len(rows); offset += limit {
@@ -635,14 +650,14 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 			terminalPath = path
 		}
 	}
+	pinned := sampleArchiveAllocation(t, ctx, dir, "after terminal page", 3*time.Second, nil)
+	logArchiveAllocationChanges(t, "before offload to terminal page", beforeOffload.files, pinned.files)
 	traceArchiveCheckpoint(t, dir, "after terminal page", archiveCheckStatus(t, ctx, client))
-	pinned := waitRetirementAllocation(t, ctx, dir, covered, "after terminal page", 3*time.Second, nil)
-	if !maps.Equal(original.runs, pinned.runs) || 4*pinned.total < baseline {
-		t.Fatalf("terminal page did not retain the original inodes and 25%% of %d bytes: original %+v, terminal %+v",
-			baseline, original, pinned)
+	if got := localArchiveFiles(pinned, manifest.Segments); !maps.Equal(covered, got) {
+		t.Errorf("terminal page changed covered files: checkpoint %+v, terminal %+v", covered, got)
 	}
-	if got := archiveLocalSidecars(t, dir, covered); !maps.Equal(sidecars, got) {
-		t.Fatalf("terminal page changed the original run sidecars: baseline %+v, terminal %+v", sidecars, got)
+	if 4*pinned.du < baseline.du {
+		t.Errorf("pinned allocation %d bytes is below 25%% of first checkpoint baseline %d bytes", pinned.du, baseline.du)
 	}
 	_, body = request(http.MethodGet, terminalPath, "", http.StatusOK)
 	requireRawEventRows(t, bytes.NewReader(body), rows[(len(rows)-1)/limit*limit:])
@@ -654,9 +669,11 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	if len(body) != 0 || header.Get("Bog-Next-Cursor") != "" {
 		t.Fatalf("cursor DELETE response: %q, %v", body, header)
 	}
-	waitRetirementAllocation(t, ctx, dir, covered, "after cursor DELETE", 8*time.Second, func(sample retirementAllocation) bool {
-		return len(sample.runs) == 0 && 4*sample.total < baseline && len(archiveLocalSidecars(t, dir, covered)) == 0
+	retired := sampleArchiveAllocation(t, ctx, dir, "after cursor DELETE", 8*time.Second, func(sample archiveAllocationSample) bool {
+		return sample.du == sample.statBytes && 4*sample.du < baseline.du &&
+			len(localArchiveFiles(sample, manifest.Segments)) == 0
 	})
+	logArchiveAllocationChanges(t, "terminal page to cursor DELETE", pinned.files, retired.files)
 	traceArchiveCheckpoint(t, dir, "after cursor DELETE", archiveCheckStatus(t, ctx, client))
 	requireRetirementResponse(t, ctx, client, http.MethodDelete, retirePath, http.StatusNoContent, "")
 	requireRetirementResponse(t, ctx, client, http.MethodGet, terminalPath, http.StatusGone, "query capture expired\n")
@@ -673,22 +690,17 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	stopArchiveCheck(t, p)
 }
 
-func archiveLocalSidecars(t *testing.T, dir string, covered map[string]struct{}) map[string]retirementRun {
-	t.Helper()
-	sidecars := make(map[string]retirementRun)
-	for run := range covered {
-		for _, suffix := range []string{".raw-index", ".projected", ".events", ".event-directory"} {
-			name := run + suffix
-			info, err := os.Lstat(filepath.Join(dir, name))
-			if errors.Is(err, os.ErrNotExist) {
-				continue
+func localArchiveFiles(sample archiveAllocationSample, runs []checkpoint.Segment) map[string]retirementRun {
+	files := make(map[string]retirementRun)
+	for _, run := range runs {
+		for _, suffix := range []string{"", ".raw-index", ".projected", ".events", ".event-directory"} {
+			name := run.Name + suffix
+			if file, ok := sample.files[name]; ok {
+				files[name] = file
 			}
-			requireCheckpointOK(t, err)
-			stat := info.Sys().(*syscall.Stat_t)
-			sidecars[name] = retirementRun{device: uint64(stat.Dev), inode: stat.Ino, blocks: stat.Blocks}
 		}
 	}
-	return sidecars
+	return files
 }
 
 func traceArchiveCheckpoint(t *testing.T, dir, phase string, status checkpointStatus) *checkpoint.Manifest {
@@ -722,31 +734,126 @@ func traceArchiveCheckpoint(t *testing.T, dir, phase string, status checkpointSt
 		t.Fatalf("%s: could not read the selected manifest %s", phase, selected)
 	}
 	authority := envelope.Payload
-	if status.Rows == manifest.NextOrdinal && (manifest.Segments[0].Name != status.OldestArchiveID ||
+	if status.Rows == manifest.NextOrdinal && (len(manifest.Segments) == 0 || manifest.Segments[0].Name != status.OldestArchiveID ||
 		uint64(len(manifest.Segments)-manifest.LegacySegments) != status.ArchiveCount) {
 		t.Fatalf("%s: selected %s disagrees with checkpoint status %+v", phase, selected, status)
 	}
-	entries, err := os.ReadDir(dir)
-	requireCheckpointOK(t, err)
-	var retiredWAL, otherManifests []string
-	for _, entry := range entries {
-		name := entry.Name()
-		switch {
-		case strings.HasPrefix(name, "bog.wal") && name != authority.Tail:
-			info, err := entry.Info()
-			if errors.Is(err, os.ErrNotExist) {
-				continue // Maintenance removed this predecessor after ReadDir.
-			}
-			requireCheckpointOK(t, err)
-			retiredWAL = append(retiredWAL, fmt.Sprintf("%s=%d", name, info.Sys().(*syscall.Stat_t).Blocks*512))
-		case strings.HasPrefix(name, "bog-checkpoint-") && name != selected:
-			otherManifests = append(otherManifests, name)
+	t.Logf("%s: /checkpointz %+v, selected manifest %s rows=%d, durable rows=%d, active WAL %s",
+		phase, status, selected, authority.NextOrdinal, authority.CommittedOrdinal, authority.Tail)
+	return manifest
+}
+
+type archiveAllocationSample struct {
+	du, statBytes int64
+	files         map[string]retirementRun
+}
+
+func sampleArchiveAllocation(t *testing.T, ctx context.Context, dir, phase string, timeout time.Duration,
+	accept func(archiveAllocationSample) bool,
+) archiveAllocationSample {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	started := time.Now()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		allocated, duErr := archiveAllocatedBytes(ctx, dir)
+		files, statBytes, vanished, err := readArchiveFileAllocations(dir)
+		requireCheckpointOK(t, err)
+		sample := archiveAllocationSample{du: allocated, statBytes: statBytes, files: files}
+		if duErr == nil && (accept == nil || accept(sample)) {
+			t.Logf("%s after %s: du %d bytes, stat %d bytes, vanished during walk %v",
+				phase, time.Since(started), allocated, statBytes, vanished)
+			return sample
+		}
+		if accept == nil {
+			t.Logf("%s: incomplete du sample: %v (stat %d bytes, vanished during walk %v)", phase, duErr, statBytes, vanished)
+		}
+		select {
+		case <-ctx.Done():
+			logArchiveAllocationChanges(t, phase+" (last sample)", nil, files)
+			t.Fatalf("%s after %s: du %d bytes (%v), stat %d bytes, vanished during walk %v",
+				phase, time.Since(started), allocated, duErr, statBytes, vanished)
+		case <-ticker.C:
 		}
 	}
-	t.Logf("%s: /checkpointz rows=%d ordinary WAL retired=%t, selected manifest=%s rows=%d, durable rows=%d, active WAL=%s, predecessor WAL bytes=%v, other manifests=%v",
-		phase, status.Rows, status.OrdinaryWALRetired, selected, authority.NextOrdinal, authority.CommittedOrdinal,
-		authority.Tail, retiredWAL, otherManifests)
-	return manifest
+}
+
+func readArchiveFileAllocations(dir string) (map[string]retirementRun, int64, []string, error) {
+	files := make(map[string]retirementRun)
+	type fileID struct{ device, inode uint64 }
+	seen := make(map[fileID]struct{})
+	var total int64
+	var vanished []string
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		name, relErr := filepath.Rel(dir, path)
+		if relErr != nil {
+			return relErr
+		}
+		var info fs.FileInfo
+		if err == nil {
+			info, err = entry.Info()
+		}
+		if errors.Is(err, fs.ErrNotExist) && name != "." {
+			vanished = append(vanished, name)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		file := retirementRun{device: uint64(stat.Dev), inode: stat.Ino, blocks: stat.Blocks}
+		files[name] = file
+		id := fileID{file.device, file.inode}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			total += file.blocks * 512
+		}
+		return nil
+	})
+	return files, total, vanished, err
+}
+
+func TestArchiveFileAllocationsWithStagingLink(t *testing.T) {
+	dir := t.TempDir()
+	stage := filepath.Join(dir, "stage")
+	requireCheckpointOK(t, os.Mkdir(stage, 0700))
+	staged, selected := filepath.Join(stage, "run"), filepath.Join(dir, "run")
+	requireCheckpointOK(t, os.WriteFile(staged, make([]byte, 4096), 0600))
+	requireCheckpointOK(t, os.Link(staged, selected))
+	stagedName := filepath.Join("stage", "run")
+	for _, wantLink := range []bool{true, false} {
+		files, total, vanished, err := readArchiveFileAllocations(dir)
+		requireCheckpointOK(t, err)
+		du, err := archiveAllocatedBytes(t.Context(), dir)
+		requireCheckpointOK(t, err)
+		link, present := files[stagedName]
+		run := files["run"]
+		if total != du || len(vanished) != 0 || run.blocks == 0 || present != wantLink || (present && link != run) {
+			t.Fatalf("staging link expected %t: du %d, stat %d, vanished %v, files %v", wantLink, du, total, vanished, files)
+		}
+		if wantLink {
+			requireCheckpointOK(t, os.Remove(staged))
+		}
+	}
+}
+
+func logArchiveAllocationChanges(t *testing.T, phase string, before, after map[string]retirementRun) {
+	t.Helper()
+	for _, name := range slices.Sorted(maps.Keys(before)) {
+		if _, ok := after[name]; !ok {
+			t.Logf("%s: removed %s %+v", phase, name, before[name])
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(after)) {
+		file := after[name]
+		if old, ok := before[name]; !ok {
+			t.Logf("%s: added %s %+v", phase, name, file)
+		} else if old != file {
+			t.Logf("%s: changed %s from %+v to %+v", phase, name, old, file)
+		}
+	}
 }
 
 func waitArchiveAllocation(t *testing.T, ctx context.Context, dir, phase string, timeout time.Duration, accept func(int64) bool) int64 {
@@ -788,6 +895,32 @@ func (s *archiveObjectServer) counts() archiveObjectCounts {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return archiveObjectCounts{len(s.objects), s.putCount, s.getCount}
+}
+
+func (s *archiveObjectServer) requireVerifiedRuns(runs []checkpoint.Segment) {
+	s.t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.objects) != len(runs) {
+		s.t.Fatalf("offload stored %d objects, want %d runs", len(s.objects), len(runs))
+	}
+	var ranges, verifiedBytes int64
+	for _, run := range runs {
+		path := "/logs/test/" + run.SHA256
+		if size := len(s.objects[path]); int64(size) != run.Size {
+			s.t.Fatalf("object for %s has %d bytes, want %d", run.Name, size, run.Size)
+		}
+		for first := int64(0); first < run.Size; first += history.ArchiveRangeSize {
+			limit := min(first+history.ArchiveRangeSize, run.Size)
+			interval := fmt.Sprintf("bytes=%d-%d", first, limit-1)
+			if !s.requestedRanges[path][interval] {
+				s.t.Fatalf("receipt for %s omitted range verification %s", run.Name, interval)
+			}
+			ranges++
+			verifiedBytes += limit - first
+		}
+	}
+	s.t.Logf("offload verified %d ranges covering %d bytes in %d immutable objects", ranges, verifiedBytes, len(runs))
 }
 
 func remoteArchiveBounds(start, end time.Time) string {
@@ -838,7 +971,7 @@ func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
 	stored, release := make(chan struct{}), make(chan struct{})
 	objects := &archiveObjectServer{t: t, objects: make(map[string][]byte), holdReply: release, stored: stored}
 	server := httptest.NewServer(objects)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	defer close(release)
 	setFailures := func(putStatus, readStatus int, corrupt bool) {
 		objects.mu.Lock()
@@ -863,15 +996,13 @@ func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
 		assertServiceReadiness(t, body, true, "ready", "")
 		return p
 	}
-	stop := func(p *child) {
-		t.Helper()
-		if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
-			t.Fatalf("stop Bog: %v\n%s", err, p.logs.String())
-		}
-	}
 	request := func(method, path string, status int) (http.Header, []byte) {
 		t.Helper()
-		reqCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		timeout := 3 * time.Second
+		if method == http.MethodPost {
+			timeout = 12 * time.Second
+		}
+		reqCtx, stop := context.WithTimeout(ctx, timeout)
 		defer stop()
 		return client.expectResponseContext(t, reqCtx, method, path, "", status)
 	}
@@ -890,7 +1021,7 @@ func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
 	offload := remoteArchiveOffloadPath(cutoff)
 	requireReceipt := func(path string, want history.ArchiveReceipt) {
 		t.Helper()
-		_, body := client.expectResponseContext(t, ctx, http.MethodPost, path, "", http.StatusOK)
+		_, body := request(http.MethodPost, path, http.StatusOK)
 		checkArchiveReceipt(t, body, want)
 	}
 	requireRaw := func(path string, want ...store.Row) {
@@ -971,7 +1102,20 @@ func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
 	}
 	requireUnavailable(http.MethodPost, offload)
 	requireRaw(raw, cold, hot)
-	beforeRetry := stats()
+
+	// The interrupted upload still owns the immutable object key. Until the
+	// stored bytes verify, its local run must remain the selected placement.
+	beforeCorruption := stats()
+	setFailures(0, 0, true)
+	requireUnavailable(http.MethodPost, offload)
+	afterCorruption := stats()
+	if afterCorruption.count != 1 || afterCorruption.puts <= beforeCorruption.puts || afterCorruption.reads <= beforeCorruption.reads {
+		t.Fatalf("retry did not verify the corrupt stored object: before %+v, after %+v", beforeCorruption, afterCorruption)
+	}
+	requireRaw(raw, cold, hot)
+	if got := stats(); got != afterCorruption {
+		t.Fatalf("failed verification changed the selected placement: before local query %+v, after %+v", afterCorruption, got)
+	}
 
 	setFailures(0, 0, false)
 	header, body := request(http.MethodGet, "/query?page=1&limit=1&"+all, http.StatusOK)
@@ -982,8 +1126,8 @@ func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
 	}
 	requireReceipt(offload, history.ArchiveReceipt{NewRows: 1, ArchivedRows: 1})
 	afterRetry := stats()
-	if afterRetry.count != 1 || afterRetry.reads <= beforeRetry.reads {
-		t.Fatalf("retry did not verify the original immutable object: before %+v, after %+v", beforeRetry, afterRetry)
+	if afterRetry.count != 1 || afterRetry.puts <= afterCorruption.puts || afterRetry.reads <= afterCorruption.reads {
+		t.Fatalf("retry did not verify the original immutable object: before %+v, after %+v", afterCorruption, afterRetry)
 	}
 	requireReceipt(offload, history.ArchiveReceipt{ArchivedRows: 1})
 	if got := stats(); got != afterRetry {
@@ -1027,8 +1171,13 @@ func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
 		{corrupt: true},
 	} {
 		setFailures(0, fault.status, fault.corrupt)
-		requireUnavailable(http.MethodGet, raw)
-		requireUnavailable(http.MethodGet, events)
+		for _, path := range []string{raw, events} {
+			beforeQuery := stats()
+			requireUnavailable(http.MethodGet, path)
+			if got := stats(); got.reads <= beforeQuery.reads {
+				t.Fatalf("%s did not read an archive range with fault %+v: before %+v, after %+v", path, fault, beforeQuery, got)
+			}
+		}
 		beforeHotQuery := stats()
 		requireRaw("/query?"+bounds(cutoff, hot2.TS), hot)
 		if got := stats(); got != beforeHotQuery {
@@ -1039,7 +1188,7 @@ func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
 	requireRaw(raw, cold, hot, hot2)
 	_, body = request(http.MethodGet, events, http.StatusOK)
 	requireEventRows(t, bytes.NewReader(body), cold)
-	stop(p)
+	stopArchiveCheck(t, p)
 }
 
 func killArchiveChild(t *testing.T, p *child) {

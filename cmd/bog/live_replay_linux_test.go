@@ -4,19 +4,27 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"bog/internal/checkpoint"
+	"bog/internal/history"
+	"bog/internal/httpapi"
 	"bog/internal/store"
 	"bog/internal/wal"
 )
@@ -290,6 +298,287 @@ func TestLiveTailFinishesVerifiedFramesAfterSelection(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("queued delivery = %d rows, want 1", n)
 	}
+}
+
+func TestLiveTailReplaysOffloadedGap(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "archive-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "archive-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "archive-token")
+	t.Setenv("AWS_REGION", "us-east-1")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	objects := &archiveObjectServer{t: t, objects: make(map[string][]byte)}
+	reading, resumeRead := make(chan struct{}), make(chan struct{})
+	var holdRead atomic.Bool
+	objectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && holdRead.CompareAndSwap(true, false) {
+			close(reading)
+			select {
+			case <-resumeRead:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		objects.ServeHTTP(w, r)
+	}))
+	t.Cleanup(objectServer.Close)
+	cfg := config{
+		dir: privateDataDir(t), archiveURL: objectServer.URL + "/logs/test",
+		maxResponseBytes: httpapi.DefaultQueryMaxResponseBytes, queryConcurrency: httpapi.DefaultQueryConcurrency,
+		queryWorkBudget: defaultRetainedQueryWork,
+	}
+	open := func() (*retained, http.Handler, func()) {
+		t.Helper()
+		storage, err := openServingStorage(ctx, cfg, nil)
+		requireCheckpointOK(t, err)
+		owner := storage.active
+		probe, err := owner.root.Open(".")
+		if err != nil {
+			closeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			t.Fatal(errors.Join(err, owner.close(closeCtx)))
+		}
+		lifetime, stop := context.WithCancel(ctx)
+		handler, api := newStorageHandler(lifetime, cfg, storage, probe, false)
+		shutdown := sync.OnceFunc(func() {
+			stop()
+			closeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			if err := errors.Join(api.Close(closeCtx), probe.Close(), owner.close(closeCtx)); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(shutdown)
+		return owner, handler, shutdown
+	}
+	owner, handler, shutdown := open()
+	paused, resumeWrite := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tail" {
+			w = &livePauseWriter{ResponseWriter: w, ctx: r.Context(), paused: paused, resume: resumeWrite}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	client := newServiceClient(server.Listener.Addr().String())
+	ingest := func(rows ...store.Row) time.Time {
+		t.Helper()
+		_, body := client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(rows)), http.StatusNoContent)
+		if len(body) != 0 {
+			t.Fatalf("ingest receipt body has %d bytes", len(body))
+		}
+		return time.Now()
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/tail", nil)
+	requireCheckpointOK(t, err)
+	response, err := server.Client().Do(request)
+	requireCheckpointOK(t, err)
+	closeTail := sync.OnceFunc(func() {
+		if err := response.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	defer closeTail()
+	reader := bufio.NewReader(response.Body)
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("tail response = %s %v", response.Status, response.Header)
+	}
+	for _, want := range []string{"event: ready\n", "\n"} {
+		got, err := reader.ReadString('\n')
+		if err != nil || got != want {
+			t.Fatalf("tail ready = %q, %v, want %q", got, err, want)
+		}
+	}
+	marker := store.Row{TS: eventEpoch, Line: "before the replay gap"}
+	ingest(marker)
+	select {
+	case <-paused:
+	case <-ctx.Done():
+		t.Fatal("tail did not pause after the first delivery")
+	}
+	currentTail := func() wal.FileIdentity {
+		t.Helper()
+		capture, err := owner.wal.Capture(ctx)
+		requireCheckpointOK(t, err)
+		id := capture.Identity()
+		requireCheckpointOK(t, capture.Release())
+		return id
+	}
+	previous := currentTail()
+	const batchRows, archivedBatches = 600, 6
+	backlog := make([]store.Row, (archivedBatches+1)*batchRows)
+	padding := strings.Repeat("x", 3000)
+	random := rand.NewChaCha8([32]byte{84, 4})
+	var noise [1500]byte
+	for i := range backlog {
+		text := padding
+		if i < batchRows {
+			if n, err := random.Read(noise[:]); err != nil || n != len(noise) {
+				t.Fatalf("generate fixture padding: %d bytes, %v", n, err)
+			}
+			text = hex.EncodeToString(noise[:])
+		}
+		backlog[i] = store.Row{TS: eventEpoch.Add(-time.Duration(i+1) * time.Millisecond),
+			Line: fmt.Sprintf("gap %04d \\雪\r\n %s", i, text)}
+	}
+	coldIndex := archivedBatches*batchRows - 3
+	cold := eventTestRow(1, "/target")
+	cold.TS = backlog[coldIndex].TS
+	backlog[coldIndex] = cold
+	// Include equal timestamps and a true duplicate inside the archive gap.
+	backlog[archivedBatches*batchRows-1] = backlog[archivedBatches*batchRows-2]
+	for batch := range slices.Chunk(backlog, batchRows) {
+		ingest(batch...)
+	}
+	if !owner.wal.LiveReplayPending() {
+		t.Fatal("the stalled tail did not overflow its bounded queue")
+	}
+	const cutoff = 1 + archivedBatches*batchRows
+	requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: cutoff}))
+	if currentTail() == previous {
+		t.Fatal("checkpoint did not replace the WAL inode")
+	}
+	manifestWire, _, err := owner.readManifest(owner.manifest)
+	requireCheckpointOK(t, err)
+	manifest, _, err := checkpoint.DecodeManifest(manifestWire)
+	requireCheckpointOK(t, err)
+	values := url.Values{"before": {eventEpoch.Add(time.Second).Format(time.RFC3339Nano)}}
+	offloadClient := client
+	offloadClient.http = &http.Client{Timeout: 5 * time.Second, Transport: client.http.Transport}
+	_, body := offloadClient.expectResponseContext(t, ctx, http.MethodPost, "/archive/offload?"+values.Encode(), "", http.StatusOK)
+	var receipt history.ArchiveReceipt
+	requireCheckpointOK(t, json.Unmarshal(body, &receipt))
+	if receipt.NewRows != cutoff || receipt.ArchivedRows != cutoff {
+		t.Fatalf("offload receipt = %+v, want %d rows", receipt, cutoff)
+	}
+	requireCheckpointOK(t, owner.reclaim(ctx))
+	for _, run := range manifest.Segments {
+		if _, err := os.Stat(filepath.Join(cfg.dir, run.Name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("offloaded run %s still local: %v", run.Name, err)
+		}
+	}
+	// The first timestamp-ordered record is the run's last append ordinal.
+	// A replay window needing just that record should leave later ranges alone.
+	first := manifest.Segments[0]
+	if first.ArchiveRows < 2 || int(first.ArchiveRows) > len(backlog) {
+		t.Fatalf("unexpected first run extent: %d rows", first.ArchiveRows)
+	}
+	ordinal := uint64(first.ArchiveRows) - 1
+	objects.mu.Lock()
+	getsBefore := objects.getCount
+	objects.mu.Unlock()
+	narrow := retainedLive{owner: owner, next: ordinal, through: ordinal + 1}
+	requireCheckpointOK(t, narrow.stageReplayCheckpoint(ctx))
+	if !slices.Equal(narrow.staged, []store.Row{backlog[ordinal-1]}) {
+		t.Fatal("narrow replay did not recover the exact archived ordinal")
+	}
+	objects.mu.Lock()
+	gets := objects.getCount - getsBefore
+	objects.mu.Unlock()
+	ranges := (int(first.Size) + history.ArchiveRangeSize - 1) / history.ArchiveRangeSize
+	if gets == 0 || gets >= ranges {
+		t.Fatalf("one-row replay fetched %d ranges from a %d-range run", gets, ranges)
+	}
+	t.Logf("narrow replay fetched %d of %d archived ranges", gets, ranges)
+	objects.mu.Lock()
+	objects.corrupt = true
+	objects.mu.Unlock()
+	invalid := retainedLive{owner: owner, next: ordinal, through: ordinal + 1}
+	if err := invalid.stageReplayCheckpoint(ctx); !errors.Is(err, store.ErrArchiveUnavailable) || len(invalid.staged) != 0 {
+		t.Fatalf("corrupt replay staged %d rows, error %v", len(invalid.staged), err)
+	}
+	objects.mu.Lock()
+	objects.corrupt = false
+	objects.mu.Unlock()
+	if used := owner.budget.Usage().InUse[checkpoint.LiveCaptures]; used != 0 {
+		t.Fatalf("completed and rejected replay left %d history captures", used)
+	}
+
+	hot := eventTestRow(2, "/target")
+	stopRow := store.Row{TS: eventEpoch.Add(3 * time.Second), Line: "after catch-up"}
+	want := slices.Concat([]store.Row{marker}, backlog, []store.Row{hot, stopRow})
+	hotVisible := make(chan time.Time, 1)
+	streamResult := make(chan error, 1)
+	var drain sync.WaitGroup
+	drain.Go(func() {
+		for i, row := range want {
+			got, err := readLiveReplayRow(reader)
+			if err != nil || got != row {
+				streamResult <- fmt.Errorf("SSE ordinal %d: timestamp %v, %d line bytes, exact match %t, read error %v",
+					i, got.TS, len(got.Line), got == row, err)
+				return
+			}
+			if i == len(want)-2 {
+				hotVisible <- time.Now()
+			}
+		}
+		streamResult <- nil
+	})
+	defer func() {
+		closeTail()
+		drain.Wait()
+	}()
+	holdRead.Store(true)
+	close(resumeWrite)
+	select {
+	case <-reading:
+	case err := <-streamResult:
+		t.Fatalf("stream stopped before reaching the offloaded replay gap: %v", err)
+	case <-ctx.Done():
+		t.Fatal("tail did not reach the offloaded replay gap")
+	}
+	ack := ingest(hot)
+	const hotBounds = "start=2026-01-02T00:00:01Z&end=2026-01-02T00:00:03Z"
+	const hotQuery = "/query?" + hotBounds
+	const hotEvents = "/events?class_uid=4002&http_request.url.path=/target&" + hotBounds
+	checkHot := func(h http.Handler) {
+		t.Helper()
+		raw := eventRequest(t, h, http.MethodGet, hotQuery)
+		if raw.Code != http.StatusOK {
+			t.Fatalf("hot raw query = %d %q", raw.Code, raw.Body)
+		}
+		requireRawEventRows(t, raw.Body, []store.Row{hot})
+		requireEvents(t, eventRequest(t, h, http.MethodGet, hotEvents), hot)
+	}
+	checkHot(handler)
+	close(resumeRead)
+	select {
+	case visible := <-hotVisible:
+		t.Logf("ACK to SSE through the held archive gap: %s", visible.Sub(ack))
+	case err := <-streamResult:
+		t.Fatalf("stream stopped before the hot receipt became visible: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	ingest(stopRow)
+	requireCheckpointOK(t, <-streamResult)
+	drain.Wait()
+	closeTail()
+	server.Close()
+	shutdown()
+
+	_, recovered, _ := open()
+	// The query order differs from the SSE order. Page through the whole
+	// ledger after restart to reconcile every acknowledged row on both tiers.
+	slices.SortStableFunc(want, func(a, b store.Row) int { return a.TS.Compare(b.TS) })
+	values = url.Values{"start": {eventEpoch.Add(-time.Minute).Format(time.RFC3339Nano)},
+		"end": {eventEpoch.Add(time.Minute).Format(time.RFC3339Nano)}, "limit": {"600"}, "page": {"1"}}
+	for batch := range slices.Chunk(want, 600) {
+		result := eventRequest(t, recovered, http.MethodGet, "/query?"+values.Encode())
+		if result.Code != http.StatusOK {
+			t.Fatalf("recovered query = %d %q", result.Code, result.Body)
+		}
+		requireRawEventRows(t, result.Body, batch)
+		values.Del("page")
+		values.Set("cursor", result.Header().Get("Bog-Next-Cursor"))
+	}
+	if values.Get("cursor") != "" {
+		t.Fatal("recovered query has a continuation past the acknowledged ledger")
+	}
+	checkHot(recovered)
+	values = url.Values{"start": {cold.TS.Format(time.RFC3339Nano)},
+		"end": {cold.TS.Add(time.Millisecond).Format(time.RFC3339Nano)}, "class_uid": {"4002"}}
+	requireEvents(t, eventRequest(t, recovered, http.MethodGet, "/events?"+values.Encode()), cold)
 }
 
 func TestLiveTailReplaysRepeatedGapsAcrossCheckpoints(t *testing.T) {

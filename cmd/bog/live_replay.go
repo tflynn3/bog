@@ -230,7 +230,7 @@ func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
 		pin.End()
 		s.owner.signalMaintenance()
 	}()
-	end, err := reader.LiveOrdinalEnd(s.next, through)
+	end, remote, err := reader.LiveOrdinalEnd(s.next, through)
 	if err != nil {
 		return err
 	}
@@ -252,9 +252,17 @@ func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
 	if trace.IsEnabled() {
 		options.LiveStats = &stats
 	}
-	err = reader.ScanWatchOrdinals(ctx, s.next, end, options, func(row checkpoint.BlockRow) error {
+	add := func(row checkpoint.BlockRow) error {
 		return chunk.add(row.Ordinal, row.Row)
-	})
+	}
+	if remote {
+		err = reader.ScanRemoteLiveOrdinals(ctx, s.next, end, options, func(row checkpoint.BlockRow) (bool, error) {
+			err := add(row)
+			return chunk.count == len(chunk.rows), err
+		})
+	} else {
+		err = reader.ScanWatchOrdinals(ctx, s.next, end, options, add)
+	}
 	if options.LiveStats != nil {
 		trace.Logf(ctx, "tail.replay-checkpoint-bytes", "from=%d through=%d decoded=%d copied=%d emitted=%d",
 			s.next, chunk.through(), stats.DecodedBytes, stats.CopiedBytes, chunk.count)

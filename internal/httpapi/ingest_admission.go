@@ -324,9 +324,12 @@ func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validateP
 		http.Error(w, "incomplete body", http.StatusBadRequest)
 		return false
 	}
-	if a.standaloneIngest != nil && r.Context().Err() != nil {
-		http.Error(w, "WAL unavailable", http.StatusServiceUnavailable)
-		return false
+	if a.standaloneIngest != nil {
+		if err := r.Context().Err(); err != nil {
+			trace.Logf(r.Context(), "ingest.refused", "before decode: %v", err)
+			http.Error(w, "WAL unavailable", http.StatusServiceUnavailable)
+			return false
+		}
 	}
 	var batch store.ValidatedBatch
 	var rows []store.Row
@@ -383,6 +386,9 @@ func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validateP
 			stage = "request canceled"
 		}
 		trace.Log(r.Context(), "ingest.refused", stage)
+		if trace.IsEnabled() {
+			trace.Logf(r.Context(), "ingest.append-error", "%v", err)
+		}
 		http.Error(w, "WAL unavailable", http.StatusServiceUnavailable)
 		return false
 	}

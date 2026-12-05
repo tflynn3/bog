@@ -32,7 +32,9 @@ const maintenanceIdleInterval = 2 * time.Second
 const maintenanceBurstGrace = 50 * time.Millisecond
 const maintenanceActiveInterval = 100 * time.Millisecond
 const maintenanceBulkGrace = 1250 * time.Millisecond
-const maintenanceBulkQuiet = 25 * time.Millisecond
+
+// Allow clients time to refill after receiving a durable group on a busy CPU.
+const maintenanceBulkQuiet = 100 * time.Millisecond
 const maintenanceLiveReplayGrace = time.Second
 
 // Small advances reread the remaining suffix. Bound each reread and charge
@@ -339,11 +341,14 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		if settled || finishedBulk {
 			active, due = false, true
 		}
-		// The initial cutover must copy the surviving WAL. An installed
-		// generation can reuse its tail during short advances, including
-		// the gaps between bulk groups of a continuing refill.
+		// The initial cutover must copy the surviving WAL. Once bulk
+		// intake starts, keep collecting toward the full head while the
+		// writers make progress. A quiet or settled head, or pressure on
+		// the bounded WAL, ends this deferral. Later advances can reuse
+		// their WAL inode and only need a short grace during bulk intake.
 		bulkActive := active && (initial || threshold && intake.Bulk)
 		deferring := idle.deferBulk(now, bulkActive, intake.Bulk, pressure)
+		deferring = deferring || initial && !idle.bulkSince.IsZero()
 		if active && !pressure && (deferring || !intake.Pending) {
 			due = false
 		}

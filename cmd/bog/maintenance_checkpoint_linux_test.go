@@ -215,9 +215,12 @@ func TestBulkCheckpointSealsWholeHeadAfterRefill(t *testing.T) {
 	// is now between groups, so this WAL observation alone reports no bulk.
 	_, release := s.PrepareIngest()
 	defer release()
-	idle := idleObservation{bulkSince: time.Now()}
-	if job := s.nextCompaction(ctx, false, &idle); job.cutoff != 0 {
-		t.Fatalf("started a partial checkpoint during refill: %+v", job)
+	var idle idleObservation
+	for _, elapsed := range []time.Duration{0, 2 * maintenanceBulkGrace} {
+		idle.bulkSince = time.Now().Add(-elapsed)
+		if job := s.nextCompaction(ctx, false, &idle); job.cutoff != 0 {
+			t.Fatalf("started a partial checkpoint after %s of refill: %+v", elapsed, job)
+		}
 	}
 
 	release()

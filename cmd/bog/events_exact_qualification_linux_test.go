@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -91,6 +92,116 @@ func TestRetainedBulkEventWindow(t *testing.T) {
 			requireEvents(t, eventRequest(t, h, http.MethodGet, target), want...)
 		})
 	}
+}
+
+func TestRetainedExactEventLookupAcrossCaptures(t *testing.T) {
+	dir := t.TempDir()
+	s, h := eventServer(t, dir, 8<<20)
+	rows := exactEventRows(0, 4096)
+	post := func(batch []store.Row) {
+		t.Helper()
+		if w := eventRequest(t, h, http.MethodPost, "/ingest", batch...); w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+			t.Fatalf("ingest = %d %q", w.Code, w.Body)
+		}
+	}
+	for batch := range slices.Chunk(rows, 512) {
+		post(batch)
+	}
+	requireCheckpointOK(t, s.compact(t.Context(), compactionJob{cutoff: uint64(len(rows))}))
+	ssh, audit := rows[42], rows[43]
+	tail := store.Row{TS: ssh.TS, Line: strings.Replace(ssh.Line, "sshd[42]", "sshd[9000]", 1)}
+	post([]store.Row{tail})
+	bounds := "&" + o3Bounds(eventEpoch, rows[len(rows)-1].TS.Add(time.Millisecond)).Encode()
+	cases := []struct {
+		query string
+		want  []store.Row
+	}{
+		{"class_uid=3002&user.name=u42&status_id=1", []store.Row{ssh, tail}},
+		{"class_uid=3002&src_endpoint.ip=2001%3ADB8%3A%3A2b&user.name=u42", []store.Row{ssh, tail}},
+		{"class_uid=3002&user.name=u42&status_id=2", nil},
+		{"class_uid=3002&user.name=U42", nil},
+		{"class_uid=1007&process.cmd_line=echo+job43&actor.user.uid=1001", []store.Row{audit}},
+		{"class_uid=1007&process.cmd_line=echo+job43&actor.user.uid=1002", nil},
+		{"class_uid=1007&process.cmd_line=Echo+job43", nil},
+	}
+	read := func(t *testing.T, query string, want []store.Row) {
+		t.Helper()
+		requireEvents(t, eventRequest(t, h, http.MethodGet, "/events?limit=4&"+query+bounds), want...)
+	}
+	for _, tc := range cases {
+		read(t, tc.query, tc.want)
+	}
+	t.Run("concurrent captures", func(t *testing.T) {
+		for _, name := range []string{"first reader", "second reader"} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				for range 3 {
+					for _, tc := range cases {
+						read(t, tc.query, tc.want)
+					}
+				}
+			})
+		}
+	})
+
+	key, ok := (ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "u42"}}).ExactFieldKey()
+	if !ok {
+		t.Fatal("expected an exact SSH key")
+	}
+	view, err := s.pin(t.Context())
+	requireCheckpointOK(t, err)
+	scratch := history.AcquireEventCandidateScratch()
+	work := store.NewQueryWork(t.Context(), 3)
+	err = view.reader.ExactFieldEventRuns(t.Context(), eventEpoch, tail.TS.Add(time.Millisecond), key, work, scratch,
+		func(ingest.EventRun) error { return errors.New("lookup exceeded work without stopping") })
+	scratch.Release()
+	requireCheckpointOK(t, view.closeOneShot(s))
+	if !errors.Is(err, store.ErrQueryWorkExhausted) {
+		t.Fatalf("warm lookup with insufficient work = %v", err)
+	}
+
+	reject := func(query string) {
+		t.Helper()
+		w := eventRequest(t, h, http.MethodGet, "/events?limit=4&"+query+bounds)
+		if w.Code != http.StatusInternalServerError || w.Body.String() != "query failed\n" || w.Header().Get("Bog-Next-Cursor") != "" {
+			t.Fatalf("changed file for %s = %d %q %v", query, w.Code, w.Body, w.Header())
+		}
+	}
+	manifest := selectedCheckpointManifest(t, s)
+	if len(manifest.Segments) != 1 {
+		t.Fatalf("want one packed segment, got %d", len(manifest.Segments))
+	}
+	segment := filepath.Join(dir, manifest.Segments[0].Name)
+	requireCheckpointOK(t, os.Truncate(segment, 0))
+	reject(cases[0].query)
+	reject(cases[1].query)
+	// Field verification can reject the retained candidate before loading
+	// its original. A changed sidecar must still fail that lookup.
+	read(t, cases[2].query, nil)
+	requireCheckpointOK(t, os.Truncate(segment+".events", 0))
+	reject(cases[2].query)
+}
+
+func TestExactEventLoghubIntakeTrace(t *testing.T) {
+	if os.Getenv("BOG_O3_LOGHUB") == "" {
+		t.Skip("set BOG_O3_LOGHUB to the frozen Loghub fixture")
+	}
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	rows := readO3Loghub(t)
+	_, objects := startLiveArchiveObjects(t)
+	base := startTraceBackfillListener(t, privateDataDir(t), "-archive-url", objects.URL+"/logs/test")
+	client := serviceClient{base: base, http: &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{MaxIdleConnsPerHost: 8},
+	}}
+	t.Cleanup(client.http.CloseIdleConnections)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	intake, maxPOST := o3Seed(t, ctx, client, rows, 1000)
+	checkpointStarted := time.Now()
+	o3Checkpoint(t, ctx, client, len(rows))
+	t.Logf("intake %s, slowest POST %s, checkpoint %s after intake, %d rows",
+		intake, maxPOST, time.Since(checkpointStarted), len(rows))
 }
 
 func TestExactEventHTTPQualification(t *testing.T) {

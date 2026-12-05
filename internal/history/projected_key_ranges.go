@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math/bits"
+	"os"
 	"sort"
 	"time"
 
@@ -19,6 +20,18 @@ type projectedKeyRange struct {
 	key          uint64
 	first, count int
 }
+
+type eventLookupPage struct {
+	stat os.FileInfo
+	at   int64
+}
+
+// These pages are shared by nearby exact lookups and fit in 256 KiB of
+// page data on 64-bit hosts. They keep no segment or mapping alive.
+var (
+	eventKeyRangePages  = eventCache[eventLookupPage, *[postingPageRows]projectedKeyRange]{limit: 32}
+	eventReferencePages = eventCache[eventLookupPage, *[postingPageRows]int]{limit: 32}
+)
 
 func appendKeyRange(dst []byte, r, prev projectedKeyRange) []byte {
 	dst = binary.AppendUvarint(dst, r.key-prev.key)
@@ -224,7 +237,18 @@ func (p projectedPostings) exactRange(key uint64) (projectedKeyRange, error) {
 		return projectedKeyRange{}, err
 	}
 	s := p.scratch
-	if s.rangeStat != p.index.stat || s.rangePage != page {
+	ranges := s.keyRanges[:page.count]
+	cacheKey := eventLookupPage{p.index.stat, page.offset}
+	if s.rangeStat == p.index.stat && s.rangePage == page {
+		if err := p.index.checkCachedIdentity(); err != nil {
+			return projectedKeyRange{}, err
+		}
+	} else if cached, ok := eventKeyRangePages.get(cacheKey); ok {
+		if err := p.index.checkCachedIdentity(); err != nil {
+			return projectedKeyRange{}, err
+		}
+		ranges = cached[:page.count]
+	} else {
 		s.rangeStat = nil
 		data, err := s.posts.decodeFrame(p.index.readAt, page)
 		if err != nil {
@@ -239,16 +263,61 @@ func (p projectedPostings) exactRange(key uint64) (projectedKeyRange, error) {
 			}
 			s.keyRanges[i], prev = next, next
 		}
+		if len(in.data) != 0 {
+			return projectedKeyRange{}, errProjectionFrame
+		}
 		s.rangeStat, s.rangePage = p.index.stat, page
-	} else if err := p.index.checkCachedIdentity(); err != nil {
-		return projectedKeyRange{}, err
+		cached := s.keyRanges
+		eventKeyRangePages.remember(cacheKey, &cached)
 	}
-	ranges := s.keyRanges[:page.count]
 	j := sort.Search(len(ranges), func(i int) bool { return ranges[i].key >= key })
 	if j == len(ranges) || ranges[j].key != key {
 		return projectedKeyRange{}, nil
 	}
 	return ranges[j], nil
+}
+
+// exactRowAt avoids decoding shared posting pages for narrow ranges from
+// different captures. Ordinals here refer to rows in this verified sidecar.
+func (p projectedPostings) exactRowAt(at int) (int, error) {
+	s := p.scratch
+	page := s.postPage
+	if s.postIndex == p.index && at >= page.first && at < page.first+page.count {
+		ref, err := p.postingReference(page, at)
+		return ref.row, err
+	}
+	// Charge the page the serial reader would have to load. Looking up its
+	// metadata also bounds and validates the page-relative position.
+	page, err := p.postingPageAt(at)
+	if err != nil {
+		return 0, err
+	}
+	key := eventLookupPage{p.index.stat, page.offset}
+	if cached, ok := eventReferencePages.get(key); ok {
+		if err := chargeProjectionPage(p.work, page); err != nil {
+			return 0, err
+		}
+		if err := p.index.checkCachedIdentity(); err != nil {
+			return 0, err
+		}
+		return cached[at-page.first], nil
+	}
+	ref, err := p.postingReference(page, at)
+	if err != nil {
+		return 0, err
+	}
+	var rows [postingPageRows]int
+	if p.index.dense {
+		for i := range page.count {
+			rows[i] = s.dense[i].row
+		}
+	} else {
+		for i := range page.count {
+			rows[i] = s.refs[i].row
+		}
+	}
+	eventReferencePages.remember(key, &rows)
+	return ref.row, nil
 }
 
 // Prepare a run confined to the verified range. A long range still seeks to
@@ -282,11 +351,20 @@ func (p projectedPostings) restrictToRange(run *ingest.EventRun, r projectedKeyR
 		return lo, nil
 	}
 	read := func(i int) (ingest.Posting, error) {
-		ref, err := p.referenceAt(r.first + i)
+		at := r.first + i
+		var row int
+		var err error
+		if !p.scanRange && r.count <= eventTimeCandidates {
+			row, err = p.exactRowAt(at)
+		} else {
+			var ref densePostingRef
+			ref, err = p.referenceAt(at)
+			row = ref.row
+		}
 		if err != nil {
 			return ingest.Posting{}, err
 		}
-		return p.resolvePosting(projectedPosting{r.key, ref.row}, true)
+		return p.resolvePosting(projectedPosting{r.key, row}, true)
 	}
 	run.ReadPosting = read
 	run.ReadCandidate = func(i int, key uint64, work *store.QueryWork) (ingest.Posting, error) {

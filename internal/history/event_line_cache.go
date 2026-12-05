@@ -3,7 +3,6 @@ package history
 import (
 	"crypto/sha256"
 	"io"
-	"sync"
 
 	"bog/internal/checkpoint"
 	"bog/internal/ingest"
@@ -144,16 +143,14 @@ const (
 )
 
 type eventLineKey struct {
-	digest  [sha256.Size]byte
-	posting ingest.Posting
+	digest       [sha256.Size]byte
+	ordinal      uint64
+	seconds      int64
+	nanos        uint32
+	offset, skip uint32
 }
 
-var retainedEventLines struct {
-	mu    sync.Mutex
-	lines map[eventLineKey]store.Row
-	order [eventLineCacheEntries]eventLineKey
-	next  int
-}
+var retainedEventLines = eventCache[eventLineKey, store.Row]{limit: eventLineCacheEntries}
 
 func (r *eventLineReader) loadExact(s eventSegmentSource, p ingest.Posting, work *store.QueryWork) (store.Row, error) {
 	if p.Key&ingest.SourceIPKeyBit == 0 {
@@ -166,11 +163,11 @@ func (r *eventLineReader) loadCached(s eventSegmentSource, p ingest.Posting, wor
 	if s.seg.block.Info.DictionaryRows == 0 {
 		return r.load(s, p, work)
 	}
-	key := eventLineKey{s.seg.digest, p}
-	cache := &retainedEventLines
-	cache.mu.Lock()
-	row, ok := cache.lines[key]
-	cache.mu.Unlock()
+	// An original has the same identity under every posting key and
+	// mapping. Keep the raw locator, time and ordinal that readEventLine
+	// verifies, without the projection-only key and row number.
+	key := eventLineKey{s.seg.digest, p.Ordinal, p.Seconds, p.Nanos, p.Offset, p.Aux}
+	row, ok := retainedEventLines.get(key)
 	if ok {
 		if err := work.Charge(1, uint64(len(row.Line))); err != nil {
 			return store.Row{}, err
@@ -186,18 +183,6 @@ func (r *eventLineReader) loadCached(s eventSegmentSource, p ingest.Posting, wor
 	if err != nil || len(row.Line) > eventLineCacheBytes {
 		return row, err
 	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if _, exists := cache.lines[key]; !exists {
-		if cache.lines == nil {
-			cache.lines = make(map[eventLineKey]store.Row, eventLineCacheEntries)
-		}
-		if len(cache.lines) == len(cache.order) {
-			delete(cache.lines, cache.order[cache.next])
-		}
-		cache.lines[key] = row
-		cache.order[cache.next] = key
-		cache.next = (cache.next + 1) % len(cache.order)
-	}
+	retainedEventLines.remember(key, row)
 	return row, nil
 }

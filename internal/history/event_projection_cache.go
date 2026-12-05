@@ -25,19 +25,48 @@ type eventProjectionValue struct {
 	textWork uint64
 }
 
-var retainedEventProjections struct {
+// eventCache holds immutable values with no references to capture-owned
+// readers. Its callers validate the captured file before using a hit.
+type eventCache[K comparable, V any] struct {
+	limit int
 	mu    sync.Mutex
-	rows  map[eventProjectionKey]eventProjectionValue
-	order [eventProjectionCacheEntries]eventProjectionKey
+	items map[K]V
+	order []K
 	next  int
 }
 
+func (c *eventCache[K, V]) get(key K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	value, ok := c.items[key]
+	return value, ok
+}
+
+func (c *eventCache[K, V]) remember(key K, value V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.items[key]; ok {
+		return
+	}
+	if c.items == nil {
+		c.items = make(map[K]V, c.limit)
+		c.order = make([]K, 0, c.limit)
+	}
+	if len(c.order) < c.limit {
+		c.order = append(c.order, key)
+	} else {
+		delete(c.items, c.order[c.next])
+		c.order[c.next] = key
+		c.next = (c.next + 1) % c.limit
+	}
+	c.items[key] = value
+}
+
+var retainedEventProjections = eventCache[eventProjectionKey, eventProjectionValue]{limit: eventProjectionCacheEntries}
+
 func (p projectedPostings) cachedProjection(id int, work *store.QueryWork) (projectedRow, bool, error) {
-	cache := &retainedEventProjections
 	key := eventProjectionKey{p.index.stat, id}
-	cache.mu.Lock()
-	value, ok := cache.rows[key]
-	cache.mu.Unlock()
+	value, ok := retainedEventProjections.get(key)
 	if !ok {
 		return projectedRow{}, false, nil
 	}
@@ -61,20 +90,6 @@ func (p projectedPostings) rememberProjection(id int, row projectedRow) {
 	if bytes > eventProjectionCacheBytes {
 		return
 	}
-	cache := &retainedEventProjections
 	key := eventProjectionKey{p.index.stat, id}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if _, exists := cache.rows[key]; exists {
-		return
-	}
-	if cache.rows == nil {
-		cache.rows = make(map[eventProjectionKey]eventProjectionValue, eventProjectionCacheEntries)
-	}
-	if len(cache.rows) == len(cache.order) {
-		delete(cache.rows, cache.order[cache.next])
-	}
-	cache.rows[key] = eventProjectionValue{row, work}
-	cache.order[cache.next] = key
-	cache.next = (cache.next + 1) % len(cache.order)
+	retainedEventProjections.remember(key, eventProjectionValue{row, work})
 }

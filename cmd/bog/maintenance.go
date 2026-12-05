@@ -327,8 +327,9 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		c.CommittedEnd()-covered < 2*checkpointBytes && frames < checkpointFrames
 	// Keep small time-seekable tails together while serving interactive
 	// searches. Packing and successor validation then run less often
-	// between paced ingest waves. Idle and rebase still apply.
-	interactive := s.policy.archives && s.wal.RecentRawQuery()
+	// between paced ingest waves. Unordered tails use the lower threshold
+	// because cursor certification can revisit the same frames on each page.
+	interactive := s.policy.archives && !unordered && s.wal.RecentRawQuery()
 	threshold := idle.thresholdDue(now, pressure || checkpointDue(c, covered, interactive), deferForBurst)
 	due := idle.due(now, cutoff, coveredOrdinal, threshold, intake.Pending)
 	if s.policy.archives && endOrdinal > coveredOrdinal {
@@ -349,7 +350,9 @@ func (s *retained) nextCompaction(ctx context.Context, manual bool, idle *idleOb
 		bulkActive := active && (initial || threshold && intake.Bulk)
 		deferring := idle.deferBulk(now, bulkActive, intake.Bulk, pressure)
 		deferring = deferring || initial && !idle.bulkSince.IsZero()
-		if active && !pressure && (deferring || !intake.Pending) {
+		// A serial writer can be between requests when we sample it. Keep
+		// an unordered tail eligible for a bounded advance in that gap.
+		if active && !pressure && (deferring || !unordered && !intake.Pending) {
 			due = false
 		}
 		if due && !active && !pressure {

@@ -103,21 +103,19 @@ func (g *generation) registerPin(ctx context.Context) (noSpace bool, err error) 
 	return false, nil
 }
 
-func (g *generation) releasePin() (err error) {
+func (g *generation) releasePin() error {
 	if g.publicationLock != nil {
 		return g.publicationLock.Close()
 	}
-	defer func() { err = errors.Join(err, g.pin.Close()) }()
 	lock, err := checkpoint.LockPublication(g.dir, false)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		// Leave the record for a later exclusive reclamation pass.
-		return nil
+		return g.pin.Close()
 	}
 	if err != nil {
-		return err
+		return errors.Join(err, g.pin.Close())
 	}
-	defer func() { err = errors.Join(err, lock.Close()) }()
-	return unlinkPin(g.dir, g.pin.Name())
+	return errors.Join(unlinkPin(g.dir, g.pin.Name()), g.pin.Close(), lock.Close())
 }
 
 // PromoteStartupPin installs the regular pin before releasing the publication
@@ -171,7 +169,7 @@ func RecoverPins(ctx context.Context, pinned *os.File) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	if err := protectPinned(ctx, dir, nil, nil); err != nil {
+	if _, err := protectPinned(ctx, dir, nil, nil); err != nil {
 		return err
 	}
 	return dir.Sync()
@@ -180,60 +178,64 @@ func RecoverPins(ctx context.Context, pinned *os.File) (err error) {
 // protectPinned holds the publication lock exclusively. New pins and graceful
 // unlinks cannot race the directory walk. A pin that drains during the walk
 // can only cause a segment to be conservatively retained until the next call.
-func protectPinned(ctx context.Context, dir *os.File, candidates map[string]os.FileInfo, protected map[string]bool) error {
+func protectPinned(ctx context.Context, dir *os.File, candidates map[string]os.FileInfo, protected map[string]bool) (dirty bool, err error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return dirty, err
 		}
 		names, err := dir.Readdirnames(64)
 		for _, name := range names {
 			if err := ctx.Err(); err != nil {
-				return err
+				return dirty, err
 			}
 			switch {
 			case isPinName(name, pinStagePrefix):
 				if err := unlinkPin(dir, name); err != nil {
-					return err
+					return dirty, err
 				}
+				dirty = true
 			case isPinName(name, pinPrefix):
-				if err := protectPin(ctx, dir, name, candidates, protected); err != nil {
-					return err
+				removed, err := protectPin(ctx, dir, name, candidates, protected)
+				dirty = dirty || removed
+				if err != nil {
+					return dirty, err
 				}
 			}
 		}
 		if errors.Is(err, io.EOF) {
-			return nil
+			return dirty, nil
 		}
 		if err != nil {
-			return err
+			return dirty, err
 		}
 	}
 }
 
-func protectPin(ctx context.Context, dir *os.File, name string, candidates map[string]os.FileInfo, protected map[string]bool) (err error) {
+func protectPin(ctx context.Context, dir *os.File, name string, candidates map[string]os.FileInfo, protected map[string]bool) (removed bool, err error) {
 	f, info, err := openRegular(dir, name)
 	if err != nil {
-		return fmt.Errorf("%w: open generation pin: %w", ErrIntegrity, err)
+		return false, fmt.Errorf("%w: open generation pin: %w", ErrIntegrity, err)
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err == nil {
-		return unlinkPin(dir, name)
+		err = unlinkPin(dir, name)
+		return err == nil, err
 	}
 	if !errors.Is(err, syscall.EWOULDBLOCK) {
-		return &os.PathError{Op: "lock generation pin", Path: name, Err: err}
+		return false, &os.PathError{Op: "lock generation pin", Path: name, Err: err}
 	}
 
 	size := info.Size()
 	if size < int64(pinOverhead) || size > int64(maxPinSize) || (size-int64(pinOverhead))%int64(segmentNameSize) != 0 {
-		return corrupt(name, "invalid generation pin size")
+		return false, corrupt(name, "invalid generation pin size")
 	}
 	var magic [len(pinMagic)]byte
 	if err := readExactAt(f, magic[:], 0); err != nil {
-		return segmentError(name, err)
+		return false, segmentError(name, err)
 	}
 	if string(magic[:]) != pinMagic {
-		return corrupt(name, "invalid generation pin version")
+		return false, corrupt(name, "invalid generation pin version")
 	}
 	sum := sha256.New()
 	_, _ = sum.Write(magic[:])
@@ -241,17 +243,17 @@ func protectPin(ctx context.Context, dir *os.File, name string, candidates map[s
 	end := size - sha256.Size
 	for at := int64(len(magic)); at < end; {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		data := batch[:min(int64(len(batch)), end-at)]
 		if err := readExactAt(f, data, at); err != nil {
-			return segmentError(name, err)
+			return false, segmentError(name, err)
 		}
 		_, _ = sum.Write(data)
 		for names := data; len(names) != 0; names = names[segmentNameSize:] {
 			segmentName := string(names[:segmentNameSize])
 			if !validSegmentName(segmentName) {
-				return corrupt(name, "invalid generation pin segment")
+				return false, corrupt(name, "invalid generation pin segment")
 			}
 			if _, retired := candidates[segmentName]; retired {
 				protected[segmentName] = true
@@ -261,10 +263,10 @@ func protectPin(ctx context.Context, dir *os.File, name string, candidates map[s
 	}
 	var expected [sha256.Size]byte
 	if err := readExactAt(f, expected[:], end); err != nil {
-		return segmentError(name, err)
+		return false, segmentError(name, err)
 	}
 	if [sha256.Size]byte(sum.Sum(nil)) != expected {
-		return corrupt(name, "invalid generation pin checksum")
+		return false, corrupt(name, "invalid generation pin checksum")
 	}
-	return nil
+	return false, nil
 }

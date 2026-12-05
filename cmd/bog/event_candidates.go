@@ -115,12 +115,13 @@ func (v *retainedView) retainedEventCursors(ctx context.Context, req httpapi.Eve
 	if v.s.policy.archive != nil && v.reader.RemoteOverlap(req.Start, req.End) {
 		ctx = history.WithRemoteEventFilter(ctx, filter)
 	}
-	if filter.SourceIP == "" {
-		if key, ok := filter.ExactFieldKey(); ok {
-			return v.reader.ExactFieldEventRuns(ctx, req.Start, req.End, key, work, scratch, func(run ingest.EventRun) error {
-				return v.visitEventRun(ctx, req, work, key, run, visit)
-			})
-		}
+	// A user or command lookup can use the exact retained range even
+	// when the caller also supplies an address. The final check applies
+	// both predicates, including when an archive must reproject originals.
+	if key, ok := filter.ExactFieldKey(); ok {
+		return v.reader.ExactFieldEventRuns(ctx, req.Start, req.End, key, work, scratch, func(run ingest.EventRun) error {
+			return v.visitEventRun(ctx, req, work, key, run, visit)
+		})
 	}
 	key := filter.IndexKey()
 	add := func(run ingest.EventRun) error { return v.visitEventRun(ctx, req, work, key, run, visit) }

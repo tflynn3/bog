@@ -98,13 +98,19 @@ func (l *Log) writeGroupWAL(write *groupWrite, group []*appendRequest, next int6
 	if write.count != 0 {
 		threshold = bulkFrameBytes
 	}
-	if end-start >= threshold {
-		if err := l.startGroupWriteback(start, end); err != nil {
-			return walGroupIO{"wal_write", err}
-		}
-	}
 	if ready != nil {
-		<-ready
+		select {
+		case <-ready:
+		default:
+			// Start writeback during a selector wait. If fdatasync can
+			// run immediately, let it submit the dirty range directly.
+			if end-start >= threshold {
+				if err := l.startGroupWriteback(start, end); err != nil {
+					return walGroupIO{"wal_write", err}
+				}
+			}
+			<-ready
+		}
 	}
 	return walGroupIO{"wal_sync", l.syncGroupWAL()}
 }
@@ -389,6 +395,7 @@ type groupRecord struct {
 }
 
 func prepareGroupIndexes(tail *captureFile, events *eventTailWriter, frames []Frame, group []*appendRequest) error {
+	defer trace.StartRegion(context.Background(), "wal.group-indexes").End()
 	opts := prepareOptions{search: tail != nil && tail.search != nil, events: events != nil}
 	if events != nil {
 		opts.projector = events.projector
@@ -457,9 +464,11 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 	}
 	processors := runtime.GOMAXPROCS(0)
 	interactive := pending[0].options.recentRawQuery()
-	if interactive && processors > 1 {
-		// Leave runnable capacity for lookups and delivery while the
-		// commit prepares postings. The disk workers are independently joined.
+	if interactive && processors > 1 && len(group) < 2*processors {
+		// Small commits leave a processor available for lookups and delivery.
+		// A wide refill can amortize posting work across all processors while
+		// the data and selector sync. Leaving one idle lengthens the time
+		// until the entire cohort can refill again after publication.
 		processors--
 	}
 	// Posting preparation overlaps disk I/O. Keep small groups at four

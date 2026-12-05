@@ -4,7 +4,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -23,12 +22,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"bog/internal/store"
 )
 
-// Run with -trace to separate group fill, commit barriers and checkpoint
-// work during a refill benchmark. Supply a 1,000-row-per-batch NDJSON file.
+// Run with -trace to separate admission, group fill, commit barriers and
+// checkpoint work. BOG_BACKFILL_ARCHIVE=1 adds archived serving, exact hot
+// searches and a full SSE walk to the million-row, 32-writer Loghub case.
+// Set BOG_BACKFILL_MIN_RATE to the larger of the matched buffered rate and
+// the ext4 floor when qualifying a run on the required host.
 func TestStandaloneBackfillProfile(t *testing.T) {
 	fixture := os.Getenv("BOG_BACKFILL_FIXTURE")
 	if fixture == "" {
@@ -45,8 +50,18 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	}
 	batches := readBackfillBatches(t, fixture, 1000)
 	rows := len(batches) * 1000
+	archive := os.Getenv("BOG_BACKFILL_ARCHIVE") == "1"
+	external := os.Getenv("BOG_BACKFILL_VL_URL")
+	if archive && (rows != 1_000_000 || writers != 32) {
+		t.Fatal("the archive profile requires one million rows and 32 writers")
+	}
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	var base string
 	var process *child
+	var dir string
+	var probes *archiveBackfillProbes
 	ingestPath, receipt := "/ingest", http.StatusNoContent
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: writers}}
 	defer client.CloseIdleConnections()
@@ -57,7 +72,12 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	sum := fmt.Sprintf("%x", digest.Sum(nil))
 	t.Logf("fixture SHA-256 %s, writers %d", sum, writers)
 	trace.Log(t.Context(), "backfill.fixture", sum)
-	if external := os.Getenv("BOG_BACKFILL_VL_URL"); external != "" {
+	var flags []string
+	if archive && external == "" {
+		_, server := startLiveArchiveObjects(t)
+		flags = append(flags, "-archive-url", server.URL+"/logs/test")
+	}
+	if external != "" {
 		u, err := url.Parse(external)
 		requireCheckpointOK(t, err)
 		if u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
@@ -65,21 +85,29 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		}
 		base, ingestPath, receipt = external, "/insert/jsonline?_time_field=ts&_msg_field=line", http.StatusOK
 		waitBackfillVictoriaRows(t, client, base, 0, 5*time.Second)
-	} else if os.Getenv("BOG_BACKFILL_TRACE") == "1" {
-		base = traceBackfillListener(t)
 	} else {
-		binary := os.Getenv("BOG_BACKFILL_BINARY")
-		if binary == "" {
-			binary = buildVolumeTestBinary(t)
+		dir = privateDataDir(t)
+		if os.Getenv("BOG_BACKFILL_TRACE") == "1" {
+			base = startTraceBackfillListener(t, dir, flags...)
+		} else {
+			binary := os.Getenv("BOG_BACKFILL_BINARY")
+			if binary == "" {
+				binary = buildVolumeTestBinary(t)
+			}
+			wire, err := exec.CommandContext(ctx, "sha256sum", binary).Output()
+			requireCheckpointOK(t, err)
+			t.Logf("binary %s", strings.TrimSpace(string(wire)))
+			service, child := startMetricsServer(t, binary, dir, append(flags, "-ocsf=true")...)
+			base, process = service.base, child
 		}
-		wire, err := exec.CommandContext(t.Context(), "sha256sum", binary).Output()
-		requireCheckpointOK(t, err)
-		t.Logf("binary %s", strings.TrimSpace(string(wire)))
-		service, child := startMetricsServer(t, binary, privateDataDir(t), "-ocsf=true")
-		base, process = service.base, child
+		if archive {
+			probes = startArchiveBackfillProbes(t, ctx, client, base, batches)
+		}
 	}
 	var group, ready sync.WaitGroup
 	receipts := make([]time.Time, len(batches))
+	uploads := make([]time.Duration, len(batches))
+	roundTrips := make([]time.Duration, len(batches))
 	ready.Add(writers)
 	barrier := make(chan struct{})
 	for writer := range writers {
@@ -87,23 +115,16 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 			ready.Done()
 			<-barrier
 			for i := writer; i < len(batches); i += writers {
-				ctx := traceBackfillUpload(t.Context(), i, len(batches[i]))
-				req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+ingestPath, bytes.NewReader(batches[i]))
+				ack, upload, total, err := postBackfillBatch(ctx, client, base+ingestPath, i, batches[i], receipt)
 				if err != nil {
 					t.Errorf("batch %d: %v", i, err)
 					return
 				}
-				response, err := client.Do(req)
-				if err != nil {
-					t.Errorf("batch %d: %v", i, err)
-					return
+				receipts[i], uploads[i], roundTrips[i] = ack, upload, total
+				// Rotate the sampled writers so both fixture dates get probes.
+				if probes != nil && i%8 == (i/writers)%8 {
+					probes.searches <- backfillSearchSample{batch: i, ack: ack}
 				}
-				body, err := io.ReadAll(response.Body)
-				if err := errors.Join(err, response.Body.Close()); err != nil || response.StatusCode != receipt || receipt == http.StatusNoContent && len(body) != 0 {
-					t.Errorf("batch %d: %s %q (%v)", i, response.Status, body, err)
-					return
-				}
-				receipts[i] = time.Now()
 			}
 		})
 	}
@@ -111,12 +132,24 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	start := time.Now()
 	close(barrier)
 	group.Wait()
+	if probes != nil {
+		probes.finish(start, receipts, writers)
+	}
 	if t.Failed() {
 		return
 	}
 	last := slices.MaxFunc(receipts, time.Time.Compare)
 	elapsed := last.Sub(start)
-	t.Logf("%d rows in %s (%.0f rows/s)", rows, elapsed, float64(rows)/elapsed.Seconds())
+	rate := float64(rows) / elapsed.Seconds()
+	t.Logf("%d rows in %s (%.0f rows/s); client upload p95 %s, complete receipt p95 %s",
+		rows, elapsed, rate, backfillP95(uploads), backfillP95(roundTrips))
+	if minimum := os.Getenv("BOG_BACKFILL_MIN_RATE"); minimum != "" && receipt == http.StatusNoContent {
+		floor, err := strconv.ParseUint(minimum, 10, 64)
+		requireCheckpointOK(t, err)
+		if rate < float64(floor) {
+			t.Errorf("durable rate %.0f rows/s is below %d rows/s", rate, floor)
+		}
+	}
 	if receipt == http.StatusOK {
 		if elapsed > 12*time.Second {
 			t.Fatalf("VictoriaLogs intake took %s", elapsed)
@@ -124,21 +157,21 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		deadline := last.Add(12 * time.Second)
 		waitBackfillVictoriaRows(t, client, base, rows, time.Until(deadline))
 		t.Logf("VictoriaLogs counted %d rows by %s after the final receipt", rows, time.Since(last))
-		if dir := os.Getenv("BOG_BACKFILL_VL_DATA_DIR"); dir != "" {
-			timer := time.NewTimer(time.Until(deadline))
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-				logBackfillDisk(t, t.Context(), dir)
-			case <-t.Context().Done():
-				t.Fatal(t.Context().Err())
-			}
+		logBackfillDiskAt(t, ctx, os.Getenv("BOG_BACKFILL_VL_DATA_DIR"), deadline)
+		if pid := os.Getenv("BOG_BACKFILL_VL_PID"); pid != "" {
+			n, err := strconv.Atoi(pid)
+			requireCheckpointOK(t, err)
+			logBackfillPeakRSS(t, n)
 		}
 		return
 	}
-	deadline := time.Now().Add(12 * time.Second)
+	deadline := last.Add(12 * time.Second)
+	checkpointCtx, stopCheckpoint := context.WithDeadline(ctx, deadline)
+	defer stopCheckpoint()
+	poll := time.NewTicker(20 * time.Millisecond)
+	defer poll.Stop()
 	for {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/checkpointz", nil)
+		req, err := http.NewRequestWithContext(checkpointCtx, http.MethodGet, base+"/checkpointz", nil)
 		requireCheckpointOK(t, err)
 		response, err := client.Do(req)
 		requireCheckpointOK(t, err)
@@ -151,14 +184,18 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		if status.Rows == uint64(rows) {
 			t.Logf("checkpoint selected ordinal %d after %s, stored bytes %d", status.Rows, time.Since(start)-elapsed, status.StoredBytes)
 			if process != nil {
+				if archive {
+					logBackfillDiskAt(t, ctx, dir, deadline)
+				}
 				checkCheckpointProcessMemory(t, process)
 			}
 			return
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-checkpointCtx.Done():
 			t.Fatalf("checkpoint covers %d/%d rows", status.Rows, rows)
+		case <-poll.C:
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -171,6 +208,196 @@ func traceBackfillUpload(ctx context.Context, batch, size int) context.Context {
 			trace.Logf(ctx, "backfill.client-ingest", "peer=%s batch=%d bytes=%d", conn.Conn.LocalAddr(), batch, size)
 		},
 	})
+}
+
+func postBackfillBatch(ctx context.Context, client *http.Client, target string, batch int, data []byte, status int) (ack time.Time, upload, total time.Duration, err error) {
+	started := time.Now()
+	var wrote atomic.Int64
+	ctx = traceBackfillUpload(ctx, batch, len(data))
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wrote.Store(int64(time.Since(started)))
+			}
+		},
+	})
+	_, err = liveArchiveRequest(ctx, client, http.MethodPost, target, data, status)
+	if err != nil {
+		return time.Time{}, 0, 0, err
+	}
+	ack = time.Now()
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "backfill.client-ack", "batch=%d age-ns=%d", batch, time.Since(ack).Nanoseconds())
+	}
+	return ack, time.Duration(wrote.Load()), ack.Sub(started), nil
+}
+
+func backfillP95(samples []time.Duration) time.Duration {
+	sorted := slices.Clone(samples)
+	slices.Sort(sorted)
+	return sorted[(95*len(sorted)+99)/100-1]
+}
+
+func logBackfillDiskAt(t *testing.T, ctx context.Context, dir string, at time.Time) {
+	t.Helper()
+	if dir == "" {
+		return
+	}
+	timer := time.NewTimer(time.Until(at))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		logBackfillDisk(t, ctx, dir)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func logBackfillPeakRSS(t *testing.T, pid int) {
+	t.Helper()
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	requireCheckpointOK(t, err)
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if value, ok := strings.CutPrefix(line, "VmHWM:"); ok {
+			t.Logf("peak RSS %s", strings.TrimSpace(value))
+			return
+		}
+	}
+	t.Fatal("missing VmHWM in process status")
+}
+
+type backfillSearchSample struct {
+	batch int
+	ack   time.Time
+}
+
+type archiveBackfillProbes struct {
+	t                      *testing.T
+	ctx                    context.Context
+	tail                   backfillTailProbe
+	stopTail               context.CancelFunc
+	tailComplete, tailDone chan struct{}
+	tailStop               string
+	tailErr                error
+	searches               chan backfillSearchSample
+	searchDone             chan struct{}
+	searchLag              [2][]time.Duration
+}
+
+func startArchiveBackfillProbes(t *testing.T, ctx context.Context, client *http.Client, base string, batches [][]byte) *archiveBackfillProbes {
+	t.Helper()
+	rows := make([]store.Row, 0, len(batches)*1000)
+	for i, data := range batches {
+		batch, err := store.DecodeIngest(data)
+		requireCheckpointOK(t, err)
+		if len(batch) != 1000 || !strings.Contains(batch[0].Line, fmt.Sprintf(" for witness%d from ", i)) {
+			t.Fatalf("batch %d is missing its mixed Loghub SSH witness", i)
+		}
+		rows = append(rows, batch...)
+	}
+	tailCtx, stopTail := context.WithCancel(ctx)
+	t.Cleanup(stopTail)
+	res, scan := openLiveArchiveTail(t, tailCtx, stopTail, client.Transport, base)
+	p := &archiveBackfillProbes{
+		t: t, ctx: ctx, stopTail: stopTail, tailComplete: make(chan struct{}), tailDone: make(chan struct{}),
+		searches: make(chan backfillSearchSample, len(batches)), searchDone: make(chan struct{}),
+		tail: backfillTailProbe{epoch: rows[31_000].TS.Truncate(24 * time.Hour), rows: rows, batchRows: 1000,
+			arrivals: make([]time.Time, len(rows)), appendOrder: make([]int, 0, len(rows))},
+	}
+	go func() {
+		defer close(p.tailDone)
+		p.tailStop, p.tailErr = p.tail.read(tailCtx, scan, nil, 0, p.tailComplete)
+		p.tailErr = errors.Join(p.tailErr, res.Body.Close())
+	}()
+	go func() {
+		defer close(p.searchDone)
+		for sample := range p.searches {
+			p.checkSearch(client, base, sample)
+		}
+	}()
+	return p
+}
+
+func (p *archiveBackfillProbes) checkSearch(client *http.Client, base string, sample backfillSearchSample) {
+	for i, route := range []string{"/query", "/events"} {
+		index := sample.batch * p.tail.batchRows
+		if i == 0 {
+			index++
+		}
+		row := p.tail.rows[index]
+		params := url.Values{"start": {row.TS.Format(time.RFC3339Nano)}, "end": {row.TS.Add(time.Microsecond).Format(time.RFC3339Nano)}, "limit": {"2"}}
+		user := "witness" + strconv.Itoa(sample.batch)
+		if i == 1 {
+			params.Set("class_uid", "3002")
+			params.Set("user.name", user)
+			params.Set("status_id", "1")
+		}
+		ctx, cancel := context.WithDeadline(p.ctx, sample.ack.Add(time.Second))
+		body, err := liveArchiveRequest(ctx, client, http.MethodGet, base+route+"?"+params.Encode(), nil, http.StatusOK)
+		lag := time.Since(sample.ack)
+		cancel()
+		if err != nil || lag > time.Second {
+			p.t.Errorf("batch %d %s response at ACK+%s: %v", sample.batch, route, lag, err)
+			continue
+		}
+		var result struct {
+			store.Row
+			Event struct {
+				Class  int `json:"class_uid"`
+				Status int `json:"status_id"`
+				User   struct{ Name string }
+				Source struct{ IP string } `json:"src_endpoint"`
+			}
+		}
+		if err := json.Unmarshal(body, &result); err != nil || result.Row != row || i == 1 &&
+			(result.Event.Class != 3002 || result.Event.Status != 1 || result.Event.User.Name != user || result.Event.Source.IP != "192.0.2.10") {
+			p.t.Errorf("batch %d %s: want exact row and projection, got %q (%v)", sample.batch, route, body, err)
+			continue
+		}
+		p.searchLag[i] = append(p.searchLag[i], lag)
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "backfill.client-search", "batch=%d route=%s row=%d lag-ns=%d", sample.batch, route, index, lag.Nanoseconds())
+		}
+	}
+}
+
+func (p *archiveBackfillProbes) finish(start time.Time, receipts []time.Time, writers int) {
+	close(p.searches)
+	last := slices.MaxFunc(receipts, time.Time.Compare)
+	timer := time.NewTimer(time.Until(last.Add(time.Second)))
+	defer timer.Stop()
+	select {
+	case <-p.tailComplete:
+	case <-p.tailDone:
+	case <-timer.C:
+		p.t.Error("tail did not deliver the full corpus by the final ACK deadline")
+	case <-p.ctx.Done():
+		p.t.Error(p.ctx.Err())
+	}
+	p.stopTail()
+	<-p.tailDone
+	p.tail.report(p.t, p.ctx, start, receipts, writers, p.tailStop, p.tailErr)
+	score := p.tail.score(receipts, writers)
+	if score.timely+score.missing != len(p.tail.rows) {
+		p.t.Errorf("only %d delivered rows arrived by their ACK deadlines", score.timely)
+	}
+	seen := make([]bool, len(receipts))
+	for i := 0; i < len(p.tail.appendOrder); i += p.tail.batchRows {
+		batch := p.tail.appendOrder[i] / p.tail.batchRows
+		if batch >= writers && !seen[batch-writers] {
+			p.t.Errorf("tail delivered batch %d before the preceding batch from writer %d", batch, batch%writers)
+			break
+		}
+		seen[batch] = true
+	}
+	<-p.searchDone
+	for i, route := range []string{"raw", "OCSF"} {
+		if len(p.searchLag[i]) != (len(receipts)+7)/8 {
+			p.t.Errorf("%s verified %d exact searches", route, len(p.searchLag[i]))
+		} else {
+			p.t.Logf("%s ACK to full response p95 %s, max %s", route, backfillP95(p.searchLag[i]), slices.Max(p.searchLag[i]))
+		}
+	}
 }
 
 func waitBackfillVictoriaRows(t *testing.T, client *http.Client, base string, want int, timeout time.Duration) {
@@ -236,6 +463,11 @@ func readBackfillBatches(t *testing.T, path string, batchRows int) [][]byte {
 
 func traceBackfillListener(t *testing.T) string {
 	t.Helper()
+	return startTraceBackfillListener(t, privateDataDir(t))
+}
+
+func startTraceBackfillListener(t *testing.T, dir string, flags ...string) string {
+	t.Helper()
 	executable, err := os.Executable()
 	requireCheckpointOK(t, err)
 	digest, err := exec.CommandContext(t.Context(), "sha256sum", executable).Output()
@@ -246,7 +478,7 @@ func traceBackfillListener(t *testing.T) string {
 	}
 	t.Logf("trace responder SHA-256 %s", fields[0])
 	trace.Log(t.Context(), "backfill.responder", fields[0])
-	cfg, err := parseFlags([]string{"-ocsf=true", "-data-dir", privateDataDir(t)}, io.Discard)
+	cfg, err := parseFlags(append([]string{"-ocsf=true", "-data-dir", dir}, flags...), io.Discard)
 	requireCheckpointOK(t, err)
 	storage, err := openServingStorage(t.Context(), cfg, nil)
 	requireCheckpointOK(t, err)

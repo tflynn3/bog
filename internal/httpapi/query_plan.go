@@ -22,7 +22,8 @@ const (
 // into its results. Both are authenticated along with the last emitted position.
 type certifiedScan struct {
 	after PagePosition
-	count int
+	limit uint16
+	count uint16
 }
 
 // An oversized match ends certification inside the final scan. Keep the
@@ -31,6 +32,13 @@ type certifiedOversized struct {
 	offset int
 	bytes  int
 	more   bool
+}
+
+// Some PageSource adapters require an exclusive anchor on every call with
+// an existing capture. Sources that can repeat the opening against its
+// capture with an empty After can opt into certifying that scan in place.
+type openingScanReplayer interface {
+	CanReplayOpeningScan() bool
 }
 
 var errPageSourceContract = errors.New("invalid result from query page source")
@@ -61,10 +69,13 @@ func checkSnapshotScan(result PageResult, req PageRequest, work *store.QueryWork
 func (a *API) prepareRetainedOpening(ctx context.Context, capture *queryCapture, params queryParams, response *queryResponse, work *store.QueryWork) (string, error) {
 	filter := params.filter
 	req := PageRequest{Filter: filter, Limit: params.limit, Snapshot: true}
+	var firstOffset int
+	var nextScanAfter PagePosition
 	var more bool
 	for {
+		opening := req.Capture == ""
 		err := a.withPage(ctx, req, work, func(result PageResult) error {
-			if req.Capture == "" {
+			if opening {
 				capture.sourceID = result.Capture
 				if !validOpaque(capture.sourceID) {
 					return errPageSourceContract
@@ -84,6 +95,21 @@ func (a *API) prepareRetainedOpening(ctx context.Context, capture *queryCapture,
 			n, err := response.appendRows(result.Rows, work)
 			if err != nil {
 				return err
+			}
+			// When the byte cap cuts inside this scan, certify the rows
+			// already in hand and replay this exact scan shape. Seeking
+			// again after the cut can repeat an expensive archive read.
+			if n < len(result.Rows) && (!opening || a.canReplayOpeningScan()) {
+				if err := work.Charge(1); err != nil {
+					return err
+				}
+				if err := a.certifyScan(capture, req, result, n, response, work); err != nil {
+					return err
+				}
+				firstOffset = n
+				if capture.oversized == nil && result.More {
+					nextScanAfter = PagePosition(strings.Clone(string(result.Rows[len(result.Rows)-1].Position)))
+				}
 			}
 			if n != 0 {
 				req.After = PagePosition(strings.Clone(string(result.Rows[n-1].Position)))
@@ -115,27 +141,35 @@ func (a *API) prepareRetainedOpening(ctx context.Context, capture *queryCapture,
 		return "", nil
 	}
 
-	// Start the replay plan at the actual byte/row cut, including when the
-	// source's first result already proved exhaustion beyond the cut.
-	req.Limit = maxQueryLimit
-	if err := a.certifyQuery(ctx, capture, req, work); err != nil {
-		return "", err
+	firstAnchor := req.After
+	if len(capture.scans) == 0 || nextScanAfter != "" {
+		if nextScanAfter != "" {
+			req.After = nextScanAfter
+		}
+		req.Limit = maxQueryLimit
+		if err := a.certifyQuery(ctx, capture, req, response, work); err != nil {
+			return "", err
+		}
 	}
 	// A replay can validate one token and create another. It can hash the
 	// first anchor once, and certification already covers later positions.
-	if err := work.Charge(2*cursorTokenWork, uint64(len(filter.Contains)), cursorBlockWork(len(req.After))); err != nil {
+	if err := work.Charge(2*cursorTokenWork, uint64(len(filter.Contains)), cursorBlockWork(len(firstAnchor))); err != nil {
 		return "", err
 	}
-	cursor := capture.cursor(a.filterDigest(filter), 0, 0, req.After)
+	cursor := capture.cursor(a.filterDigest(filter), 0, firstOffset, firstAnchor)
 	return a.encodeScopedCursor(cursor, projectCursorScopeFor(ctx)), nil
+}
+
+func (a *API) canReplayOpeningScan() bool {
+	source, ok := a.captures.source.(openingScanReplayer)
+	return ok && source.CanReplayOpeningScan()
 }
 
 // Each replay visits a subset of the certified scans, at most once per
 // request. Its encoder handles each considered row at most once. Certification
 // measures rows through exhaustion or the first oversized match. The sum of
 // the rounded delivery charges bounds delivery of any replayable subset.
-func (a *API) certifyQuery(ctx context.Context, capture *queryCapture, req PageRequest, work *store.QueryWork) error {
-	measure := queryResponse{}
+func (a *API) certifyQuery(ctx context.Context, capture *queryCapture, req PageRequest, response *queryResponse, work *store.QueryWork) error {
 	for len(capture.scans) < maxCertifiedScans {
 		if err := work.Charge(1); err != nil {
 			return err
@@ -146,23 +180,9 @@ func (a *API) certifyQuery(ctx context.Context, capture *queryCapture, req PageR
 			if err := checkSnapshotScan(result, req, work); err != nil {
 				return err
 			}
-			for i, row := range result.Rows {
-				if err := work.Charge(1, cursorBlockWork(len(row.Position))); err != nil {
-					return err
-				}
-				_, size, _, err := measure.measureRow(row.Row, a.maxResponseBytes, false, work)
-				if err != nil {
-					return err
-				}
-				if size > a.maxResponseBytes {
-					capture.oversized = &certifiedOversized{offset: i, bytes: size, more: result.More}
-					break
-				}
-				if err := work.Charge(queryDeliveryWork(size)); err != nil {
-					return err
-				}
+			if err := a.certifyScan(capture, req, result, 0, response, work); err != nil {
+				return err
 			}
-			capture.scans = append(capture.scans, certifiedScan{after: req.After, count: len(result.Rows)})
 			more = capture.oversized == nil && result.More
 			if more {
 				req.After = PagePosition(strings.Clone(string(result.Rows[len(result.Rows)-1].Position)))
@@ -176,8 +196,29 @@ func (a *API) certifyQuery(ctx context.Context, capture *queryCapture, req PageR
 	return store.ErrQueryWorkExhausted
 }
 
+func (a *API) certifyScan(capture *queryCapture, req PageRequest, result PageResult, offset int, response *queryResponse, work *store.QueryWork) error {
+	for i, row := range result.Rows[offset:] {
+		if err := work.Charge(1, cursorBlockWork(len(row.Position))); err != nil {
+			return err
+		}
+		_, size, _, err := response.measureRow(row.Row, a.maxResponseBytes, false, work)
+		if err != nil {
+			return err
+		}
+		if size > a.maxResponseBytes {
+			capture.oversized = &certifiedOversized{offset: offset + i, bytes: size, more: result.More}
+			break
+		}
+		if err := work.Charge(queryDeliveryWork(size)); err != nil {
+			return err
+		}
+	}
+	capture.scans = append(capture.scans, certifiedScan{after: req.After, limit: uint16(req.Limit), count: uint16(len(result.Rows))})
+	return nil
+}
+
 func (c *queryCapture) cursor(filter [32]byte, scan, offset int, last PagePosition) cursorData {
-	if offset == c.scans[scan].count {
+	if offset == int(c.scans[scan].count) {
 		scan++
 		offset = 0
 	}
@@ -226,30 +267,31 @@ func (a *API) resumeQuery(w http.ResponseWriter, r *http.Request, filter PageFil
 
 func (a *API) replayQuery(ctx context.Context, capture *queryCapture, cursor cursorData, filter PageFilter, limit int, response *queryResponse, work *store.QueryWork) (string, error) {
 	scan, offset := int(cursor.Scan), int(cursor.Offset)
-	if scan >= len(capture.scans) || offset >= capture.scans[scan].count {
+	if scan >= len(capture.scans) || cursor.Offset >= capture.scans[scan].count {
 		return "", store.ErrInvalidQueryCursor
 	}
 	for scan < len(capture.scans) {
 		step := capture.scans[scan]
+		count := int(step.count)
 		if err := work.Charge(1); err != nil {
 			return "", err
 		}
-		req := PageRequest{Filter: filter, Limit: maxQueryLimit, Snapshot: true, Capture: capture.sourceID, After: step.after}
+		req := PageRequest{Filter: filter, Limit: int(step.limit), Snapshot: true, Capture: capture.sourceID, After: step.after}
 		var token string
 		err := a.withPage(ctx, req, work, func(result PageResult) error {
 			if err := checkSnapshotScan(result, req, work); err != nil {
 				return err
 			}
 			hasNextScan := scan+1 < len(capture.scans)
-			fitting, more := step.count, hasNextScan
+			fitting, more := count, hasNextScan
 			var oversizedBytes int
 			if oversized := capture.oversized; !hasNextScan && oversized != nil {
 				fitting, more, oversizedBytes = oversized.offset, oversized.more, oversized.bytes
 			}
-			if len(result.Rows) != step.count || result.More != more {
+			if len(result.Rows) != count || result.More != more {
 				return errPageSourceContract
 			}
-			if hasNextScan && result.Rows[step.count-1].Position != capture.scans[scan+1].after {
+			if hasNextScan && result.Rows[count-1].Position != capture.scans[scan+1].after {
 				return errPageSourceContract
 			}
 			if scan == int(cursor.Scan) {
@@ -281,7 +323,7 @@ func (a *API) replayQuery(ctx context.Context, capture *queryCapture, cursor cur
 				last = rows[n-1].Position
 				limit -= n
 			}
-			if offset < step.count || (limit == 0 && hasNextScan) {
+			if offset < count || (limit == 0 && hasNextScan) {
 				if err := work.Charge(cursorTokenWork, cursorBlockWork(len(last))); err != nil {
 					return err
 				}

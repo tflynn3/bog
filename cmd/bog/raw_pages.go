@@ -13,6 +13,10 @@ import (
 	"bog/internal/store"
 )
 
+// Snapshot scans on either source accept an empty anchor on a held view.
+func (*retained) CanReplayOpeningScan() bool     { return true }
+func (*volumeSource) CanReplayOpeningScan() bool { return true }
+
 func (s *retained) Page(ctx context.Context, req httpapi.PageRequest, work *store.QueryWork) (result httpapi.PageResult, err error) {
 	return s.pageWithPin(ctx, req, work, s.pinLocked)
 }

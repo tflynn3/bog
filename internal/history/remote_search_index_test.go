@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -27,10 +29,11 @@ func remoteTestIndex(t *testing.T, rows []checkpoint.BlockRow, events bool) ([]b
 	reader, err := checkpoint.OpenBlock(block)
 	requireOK(t, err)
 	source := sha256.Sum256(block)
-	data, err := buildRemoteSearchIndex(t.Context(), block, source, nil, events)
+	builder := remoteSearchBuilder{events: events}
+	data, err := builder.build(t.Context(), block, source)
 	requireOK(t, err)
-	index, err := openRemoteSearchIndex(data, sha256.Sum256(data), source, int64(len(block)), &reader)
-	requireOK(t, err)
+	index := new(remoteSearchIndex)
+	requireOK(t, index.decode(data, source, int64(len(block)), &reader))
 	return block, data, reader, index
 }
 
@@ -53,7 +56,10 @@ func TestRemoteSearchSelectivityAndExactResults(t *testing.T) {
 	tie := epoch.Add(3_000 * time.Millisecond)
 	end := epoch.Add(6 * time.Second)
 	for i := range rows {
-		rows[i] = row(epoch.Add(time.Duration(i/2)*time.Millisecond), uint64(i), strings.Repeat("unrelated worker message ", 7))
+		// Decimal IDs and offsets fill an ordinary bitmap with numeric windows.
+		line := fmt.Sprintf("unrelated worker message: blk_-%020d offset=%020d peer=192.0.2.%d",
+			uint64(i+1)*0x9e3779b97f4a7c15, uint64(i+2)*0xbf58476d1ce4e5b9, i%254+1)
+		rows[i] = row(epoch.Add(time.Duration(i/2)*time.Millisecond), uint64(i), line)
 	}
 	rows[6000].Row.Line = remoteTestLogin
 	rows[6001].Row.Line = remoteTestLogin
@@ -115,7 +121,7 @@ func TestRemoteSearchSelectivityAndExactResults(t *testing.T) {
 			filter := ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: tc.user, Status: tc.status}, SourceIP: tc.ip}
 			var got []checkpoint.BlockRow
 			var received int
-			requireOK(t, index.scanEvents(ctx, remoteTestRead(t, block, &received), epoch, end, filter, nil, nil,
+			requireOK(t, index.scanEvents(ctx, &remoteSearchReader{ctx: ctx, index: index, read: remoteTestRead(t, block, &received)}, epoch, end, filter, nil, nil,
 				func(r checkpoint.BlockRow, e ingest.OCSFEvent) error {
 					if !filter.Matches(e) {
 						t.Fatalf("filter did not match %+v", e)
@@ -134,35 +140,30 @@ func TestRemoteSearchSelectivityAndExactResults(t *testing.T) {
 func TestRemoteSearchRejectsInvalidIndexAndRange(t *testing.T) {
 	rows := []checkpoint.BlockRow{row(epoch, 0, strings.Repeat("a", remoteSearchRangeBytes+10))}
 	block, data, reader, _ := remoteTestIndex(t, rows, false)
-	source, want := sha256.Sum256(block), sha256.Sum256(data)
+	source := sha256.Sum256(block)
 	groupAt := binary.Size(remoteSearchHeader{}) + 2*sha256.Size
 	for _, tc := range []struct {
 		name, diagnostic string
 		change           func([]byte)
-		rehash           bool
 	}{
-		{"summary changed", "digest mismatch", func(b []byte) { b[len(b)-1] ^= 1 }, false},
-		{"wrong source", "differs from placement", func(b []byte) { b[len(remoteSearchMagic)] ^= 1 }, true},
+		{"wrong source", "differs from placement", func(b []byte) { b[len(remoteSearchMagic)] ^= 1 }},
 		{"bad row count", "invalid search group", func(b []byte) {
 			const timeSize = 8 + 4
 			binary.LittleEndian.PutUint32(b[groupAt+2*timeSize+8:], 2)
-		}, true},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := bytes.Clone(data)
 			tc.change(bad)
-			expected := want
-			if tc.rehash {
-				expected = sha256.Sum256(bad)
-			}
-			if _, err := openRemoteSearchIndex(bad, expected, source, int64(len(block)), &reader); !errors.Is(err, ErrIntegrity) ||
+			var index remoteSearchIndex
+			if err := index.decode(bad, source, int64(len(block)), &reader); !errors.Is(err, ErrIntegrity) ||
 				!strings.Contains(err.Error(), tc.diagnostic) {
 				t.Fatalf("open modified index = %v", err)
 			}
 		})
 	}
-	index, err := openRemoteSearchIndex(data, want, source, int64(len(block)), &reader)
-	requireOK(t, err)
+	var index remoteSearchIndex
+	requireOK(t, index.decode(data, source, int64(len(block)), &reader))
 	var received int
 	read := remoteTestRead(t, block, &received)
 	altered := func(ctx context.Context, source [sha256.Size]byte, size, at int64, dst []byte) error {
@@ -176,7 +177,7 @@ func TestRemoteSearchRejectsInvalidIndexAndRange(t *testing.T) {
 	}
 	visit := func(checkpoint.BlockRow) error { return errors.New("unexpected row") }
 	q := Query{Start: epoch, End: epoch.Add(time.Second), Contains: "a"}
-	err = index.scanRaw(t.Context(), altered, q, nil, visit)
+	err := index.scanRaw(t.Context(), altered, q, nil, visit)
 	if !errors.Is(err, ErrIntegrity) || !strings.Contains(err.Error(), "object range digest mismatch") {
 		t.Fatalf("read corrupted second range = %v", err)
 	}
@@ -200,7 +201,7 @@ func TestRemoteSearchProjectionIdentity(t *testing.T) {
 			filter := ingest.OCSFFilter{EventFilter: ingest.EventFilter{ClassUID: ingest.Authentication, User: "local", Status: 1}}
 			var got []checkpoint.BlockRow
 			var received int
-			requireOK(t, index.scanEvents(ctx, remoteTestRead(t, block, &received), epoch, epoch.Add(time.Second), filter, projector, nil,
+			requireOK(t, index.scanEvents(ctx, &remoteSearchReader{ctx: ctx, index: index, read: remoteTestRead(t, block, &received)}, epoch, epoch.Add(time.Second), filter, projector, nil,
 				func(r checkpoint.BlockRow, event ingest.OCSFEvent) error {
 					if event.SourceIP != "192.0.2.15" {
 						t.Fatalf("mapped event = %+v", event)
@@ -212,6 +213,73 @@ func TestRemoteSearchProjectionIdentity(t *testing.T) {
 				t.Fatalf("new mapping returned %v and read %d bytes", got, received)
 			}
 		})
+	}
+}
+
+func TestRemoteSearchPlacementCompatibility(t *testing.T) {
+	rows := []checkpoint.BlockRow{row(epoch, 0, remoteTestLogin)}
+	block, data, reader, _ := remoteTestIndex(t, rows, true)
+	name := "bog-segment-00000000000000000000000000000001"
+	s := segment{name: name, digest: sha256.Sum256(block), block: reader, archiveRows: 1,
+		lo: epoch, hi: epoch, maxLineBytes: len(remoteTestLogin),
+		points: []seekPoint{{Position{Time: epoch}, reader.Start()}}}
+	remote := &rangeTestStore{data: block, corrupt: -1}
+	run := makeArchiveRun(remote, &s, block)
+	var builder remoteSearchBuilder
+	encoded, err := builder.pack(data)
+	requireOK(t, err)
+	requireOK(t, builder.encoder.Close())
+	run.search = archiveDiskSearch{Bytes: uint32(len(encoded)), PlainBytes: uint32(len(data)), Digest: sha256.Sum256(encoded)}
+	p := &archivePlacement{store: remote, runs: map[string]*archiveRun{name: run}, rows: 1}
+	path := t.TempDir()
+	dir, err := os.Open(path)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, dir.Close()) })
+	ctx := t.Context()
+	requireOK(t, run.search.publish(ctx, dir, name, nil, encoded))
+	requireOK(t, writeArchivePlacement(dir, p))
+	persisted, err := readArchivePlacement(dir, remote)
+	requireOK(t, err)
+	s.remote = persisted.runs[name]
+	if s.remote.search != run.search || persisted.rows != 1 || len(remote.calls) != 0 {
+		t.Fatalf("restored placement = %+v, reads = %v", s.remote.search, remote.calls)
+	}
+	var scratch remoteSearchWorkspace
+	work := store.NewQueryWork(ctx, 1)
+	if err := scratch.open(ctx, dir, &s, work); !errors.Is(err, store.ErrQueryWorkExhausted) {
+		t.Fatalf("unfunded metadata read = %v", err)
+	}
+	requireOK(t, scratch.open(ctx, dir, &s, nil))
+	if len(remote.calls) != 0 {
+		t.Fatalf("opening an index read object ranges %v", remote.calls)
+	}
+	// An index with a new checksum still has to match the digest selected
+	// by placement. Even a query miss must not trust an altered summary.
+	tampered := bytes.Clone(encoded)
+	tampered[len(tampered)-1] ^= 1
+	checksum := sha256.Sum256(tampered)
+	requireOK(t, os.WriteFile(filepath.Join(path, run.search.name(name)), append(tampered, checksum[:]...), 0600))
+	if err := new(remoteSearchWorkspace).open(ctx, dir, &s, nil); !errors.Is(err, store.ErrArchiveUnavailable) {
+		t.Fatalf("open altered metadata = %v", err)
+	}
+
+	// The old placement stores the same run and seeks without an index
+	// descriptor. It must hydrate a legacy reader with the aligned hashes.
+	legacy, err := os.ReadFile(filepath.Join(path, archivePlacementName))
+	requireOK(t, err)
+	legacy = legacy[:len(legacy)-sha256.Size-binary.Size(archiveDiskSearch{})]
+	copy(legacy, archivePlacementV1)
+	sum := sha256.Sum256(legacy)
+	requireOK(t, os.WriteFile(filepath.Join(path, archivePlacementName), append(legacy, sum[:]...), 0600))
+	persisted, err = readArchivePlacement(dir, remote)
+	requireOK(t, err)
+	old := persisted.runs[name]
+	if old.search.Bytes != 0 || !slices.Equal(old.ranges, run.ranges) || !slices.Equal(old.points, run.points) {
+		t.Fatalf("legacy placement = %+v", old)
+	}
+	requireOK(t, pruneRemoteSearchIndexes(dir, persisted))
+	if _, err := os.Stat(filepath.Join(path, run.search.name(name))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unselected index remains: %v", err)
 	}
 }
 
@@ -251,4 +319,28 @@ func TestRemoteSearchHeldRangeCanCancelWithoutBlockingAnotherScan(t *testing.T) 
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("held scan returned %v", err)
 	}
+}
+
+// scanRaw visits exact matches within one pinned run in (time, ordinal)
+// order. A successful negative decision needs no remote body. Callers stage
+// results until the complete scan succeeds.
+func (index *remoteSearchIndex) scanRaw(ctx context.Context, read remoteSearchReadRange,
+	q Query, work *store.QueryWork, visit func(checkpoint.BlockRow) error,
+) error {
+	lower := Position{Time: q.Start}
+	strict := q.After != nil && !q.After.less(lower)
+	if strict {
+		lower = *q.After
+	}
+	grams, count := remoteRawWindows(q.Contains)
+	source := remoteSearchReader{ctx: ctx, index: index, read: read, work: work}
+	return index.scan(ctx, &source, lower.Time, q.End, work, func(g *remoteSearchGroup) (bool, error) {
+		return remoteRawCandidate(g, grams[:count], work)
+	}, func(key Position) bool { return !strict || lower.less(key) },
+		func(row checkpoint.BlockRow) error {
+			if strings.Contains(row.Row.Line, q.Contains) {
+				return visit(row)
+			}
+			return nil
+		})
 }

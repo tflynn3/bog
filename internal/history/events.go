@@ -516,6 +516,7 @@ func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end ti
 	}
 	var restarts uint64
 	var remote bool
+	var remoteIndexBytes uint64
 	var lineBytes, recordBytes int
 	for i := range g.segments {
 		s := &g.segments[i]
@@ -524,10 +525,12 @@ func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end ti
 		}
 		if s.remote != nil {
 			remote = true
+			remoteIndexBytes = max(remoteIndexBytes, s.remote.searchScanBytes())
 			restarts = max(restarts, s.block.RestartBytes())
 			lineBytes = max(lineBytes, s.maxLineBytes)
 			if keepRuns {
-				n += s.block.RestartBytes() + 1152
+				// A parked decoder also retains its reconstructed block prefix.
+				n += s.block.RestartBytes() + uint64(s.remote.layout.Start)*4 + 2048
 			}
 			continue
 		}
@@ -546,7 +549,7 @@ func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end ti
 	// One raw line, including reconstruction and legacy projection copies,
 	// and one typed record, including temporary text-table read buffers.
 	if remote {
-		n += ArchiveRangeSize + checkpoint.PackedScratchBytes
+		n += ArchiveRangeSize + checkpoint.PackedScratchBytes + remoteIndexBytes
 	}
 	return n + restarts + 4*uint64(lineBytes) + 3*uint64(recordBytes)
 }
@@ -591,6 +594,10 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		return &ExpiredError{ID: r.info.ID}
 	}
 	mapping := r.mapping
+	projector := g.projector
+	if mapping.cache != nil {
+		projector = mapping.cache.projector
+	}
 	r.mu.Unlock()
 	var remote *remoteEventScan
 	for i := range g.segments {
@@ -606,9 +613,9 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		}
 		if s.remote != nil {
 			if remote == nil {
-				remote = &remoteEventScan{cache: archiveReadCache{ctx: ctx}, scratch: checkpoint.NewIndexedBlockScratch(work)}
+				remote = &remoteEventScan{cache: archiveReadCache{ctx: ctx, work: work}, scratch: checkpoint.NewIndexedBlockScratch(work)}
 			}
-			if err := visit(remote.eventRun(s)); err != nil {
+			if err := visit(remote.eventRun(g.dir, s, end, projector)); err != nil {
 				return err
 			}
 			continue

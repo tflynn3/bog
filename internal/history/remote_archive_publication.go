@@ -23,6 +23,9 @@ func (c *Catalog) ConfigureArchive(dir *os.File, archive ArchiveStore) error {
 	if archive == nil {
 		return nil
 	}
+	if err := pruneRemoteSearchIndexes(dir, p); err != nil {
+		return err
+	}
 	f, _, err := openRegular(dir, archivePlacementStage)
 	switch {
 	case err == nil:
@@ -86,7 +89,13 @@ func (c *Catalog) PrepareOffload(ctx context.Context, before time.Time) (_ *Arch
 
 	c.replace.Lock()
 	archive := c.archive
+	builder := remoteSearchBuilder{projector: c.projector, events: c.events}
 	c.replace.Unlock()
+	defer func() {
+		if builder.encoder != nil {
+			err = errors.Join(err, builder.encoder.Close())
+		}
+	}()
 	if archive == nil {
 		return nil, os.ErrInvalid
 	}
@@ -130,6 +139,21 @@ func (c *Catalog) PrepareOffload(ctx context.Context, before time.Time) (_ *Arch
 		}
 		if [sha256.Size]byte(h.Sum(nil)) != run.digest {
 			return nil, fmt.Errorf("%w: object %x digest mismatch", store.ErrArchiveUnavailable, run.digest)
+		}
+		data, err := builder.build(ctx, block[:size], run.digest)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := builder.pack(data)
+		if err != nil {
+			return nil, err
+		}
+		run.search = archiveDiskSearch{Bytes: uint32(len(encoded)), PlainBytes: uint32(len(data)), Digest: sha256.Sum256(encoded)}
+		c.replace.Lock()
+		err = run.search.publish(ctx, r.gen.dir, s.name, r.gen.stagingBudget, encoded)
+		c.replace.Unlock()
+		if err != nil {
+			return nil, err
 		}
 		runs[s.name] = run
 	}

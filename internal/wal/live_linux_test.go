@@ -217,7 +217,8 @@ func TestLiveReplayOverflowQueuesBehindFixedGap(t *testing.T) {
 		t.Fatal("pending replay cleared before the producer reached the frontier")
 	}
 
-	pin, _, err := s.CaptureReplayWAL(ctx, 2)
+	source, err := s.OpenReplay(ctx, 2, 9)
+	pin := source.WAL
 	if err != nil || pin == nil {
 		t.Fatalf("pin replay WAL: %v", err)
 	}
@@ -297,7 +298,8 @@ func TestBulkLiveReplayBoundsDecodedQueue(t *testing.T) {
 	if err != nil || n != 0 || through != 4 {
 		t.Fatalf("bulk replay gap: count=%d through=%d error=%v", n, through, err)
 	}
-	pin, _, err := s.CaptureReplayWAL(ctx, 3)
+	source, err := s.OpenReplay(ctx, 3, through)
+	pin := source.WAL
 	if err != nil || pin == nil {
 		t.Fatalf("pin bulk replay: %v", err)
 	}
@@ -313,6 +315,60 @@ func TestBulkLiveReplayBoundsDecodedQueue(t *testing.T) {
 	})
 	if err != nil || !seen {
 		t.Fatalf("replay did not deliver the exact overflow row: %v", err)
+	}
+}
+
+func TestLiveReplayRecentRowsSeekAcrossEvictionAndUncachedFrames(t *testing.T) {
+	var cache recentFrameCache
+	first := uint64(3)
+	add := func(rows []store.Row, charge int) {
+		t.Helper()
+		var payload []byte
+		for _, row := range rows {
+			record, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload = append(payload, record...)
+			payload = append(payload, '\n')
+		}
+		records, err := store.DecodeBorrowedValidatedBatch(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, decoded := records.Borrow()
+		frame := Frame{FirstOrdinal: first, NextOrdinal: first + uint64(len(rows))}
+		cache.publish(&frame, &appendRequest{preparedBatch: preparedBatch{records: records, rows: decoded, liveBytes: charge}})
+		first = frame.NextOrdinal
+	}
+	stamp := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	a := store.Row{TS: stamp, Line: "a"}
+	b := store.Row{TS: stamp.Add(-time.Second), Line: "b"}
+	for range recentFrameSlots + 1 {
+		add([]store.Row{a}, 256)
+	}
+	hole := first
+	add([]store.Row{a}, recentFrameBytes+1)
+	add([]store.Row{a, b, b}, 512)
+	for _, tc := range []struct {
+		name          string
+		from, through uint64
+		want          []store.Row
+	}{
+		{name: "before cache", from: 2, through: first},
+		{name: "evicted", from: 3, through: first},
+		{name: "oldest resident", from: 5, through: first, want: []store.Row{a}},
+		{name: "uncached frame", from: hole, through: first},
+		{name: "middle of frame", from: hole + 2, through: first, want: []store.Row{b, b}},
+		{name: "through within frame", from: hole + 1, through: hole + 2, want: []store.Row{a}},
+		{name: "after cache", from: first, through: first + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := cache.replay(tc.from, tc.through)
+			if !slices.Equal(rows, tc.want) || cap(rows) != len(rows) {
+				t.Fatalf("replay = %v with capacity %d, want %v", rows, cap(rows), tc.want)
+			}
+		})
 	}
 }
 

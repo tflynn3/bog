@@ -39,6 +39,7 @@ type retainedLive struct {
 	checkpointRows []store.Row
 	checkpointSeen []bool
 	staged         []store.Row // Borrowed from checkpointRows.
+	recent         []store.Row // Immutable rows borrowed from the WAL cache.
 }
 
 func (s *retainedLive) Close() { s.queue.Close() }
@@ -125,15 +126,24 @@ func visitLiveRows(ctx context.Context, rows []store.Row, limit int, visit httpa
 
 func (s *retainedLive) replay(ctx context.Context, limit int, compact bool, visit httpapi.LiveBatchVisitor) (int, error) {
 	defer trace.StartRegion(ctx, "tail.replay").End()
-	if len(s.staged) == 0 {
+	if len(s.staged) == 0 && len(s.recent) == 0 {
 		n, err := s.scanReplayWAL(ctx, limit, compact, visit)
 		if err != nil || n != 0 {
 			return n, err
 		}
-		s.walScratch = wal.LiveReplayScratch{}
-		if err := s.stageReplayCheckpoint(ctx); err != nil {
-			return 0, err
+		if len(s.recent) == 0 {
+			if err := s.stageReplayCheckpoint(ctx); err != nil {
+				return 0, err
+			}
 		}
+	}
+	if len(s.recent) != 0 {
+		n, err := visitLiveRows(ctx, s.recent, limit, visit)
+		s.recent = s.recent[n:]
+		if len(s.recent) == 0 {
+			s.recent = nil
+		}
+		return n, err
 	}
 	n, err := visitLiveRows(ctx, s.staged, limit, visit)
 	clear(s.staged[:n])
@@ -170,15 +180,23 @@ func (s *retainedLive) scanReplayWAL(ctx context.Context, limit int, compact boo
 		trace.Logf(ctx, "tail.replay-wal-window", "from=%d through=%d", from, end)
 	}
 	wait := trace.StartRegion(ctx, "tail.replay-wal-pin-wait")
-	tail, refilling, err := s.queue.CaptureReplayWAL(ctx, from)
+	source, err := s.queue.OpenReplay(ctx, from, s.through)
 	wait.End()
-	if err != nil || tail == nil {
+	if err != nil {
 		return n, err
 	}
+	if source.WAL == nil {
+		s.walScratch = wal.LiveReplayScratch{}
+		s.recent = source.Recent
+		if len(s.recent) != 0 && trace.IsEnabled() {
+			trace.Logf(ctx, "tail.replay-recent-window", "from=%d through=%d", from, from+uint64(len(s.recent)))
+		}
+		return n, nil
+	}
 	pin := trace.StartRegion(ctx, "tail.replay-wal-pin")
-	stageErr := s.walScratch.Stage(ctx, tail, from, s.through, refilling)
+	stageErr := s.walScratch.Stage(ctx, source.WAL, from, s.through, source.Refilling)
 	release := trace.StartRegion(ctx, "tail.replay-wal-release")
-	err = errors.Join(stageErr, tail.Release())
+	err = errors.Join(stageErr, source.WAL.Release())
 	release.End()
 	pin.End()
 	if err != nil {

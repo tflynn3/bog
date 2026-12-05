@@ -99,29 +99,39 @@ func (l *Log) LiveReplayPending() bool {
 	return false
 }
 
-// CaptureReplayWAL pins the live suffix if it still covers from and reports
-// whether appends are in flight. A nil capture means from is checkpointed.
-// The caller releases the pin before handing rows to the network.
-func (s *LiveSubscription) CaptureReplayWAL(ctx context.Context, from uint64) (*Capture, bool, error) {
+// LiveReplaySource covers the start of a replay range. A WAL source pins
+// the current suffix. A recent source borrows at most one frame of immutable
+// rows that the writer already published. An empty source requires checkpoint
+// replay.
+type LiveReplaySource struct {
+	WAL       *Capture
+	Refilling bool // Appends are in flight.
+	Recent    []store.Row
+}
+
+// OpenReplay selects coverage while holding the WAL publication lock. Release
+// any WAL capture before delivering rows. Recent rows stay valid even if
+// an append evicts the cache entry.
+func (s *LiveSubscription) OpenReplay(ctx context.Context, from, through uint64) (LiveReplaySource, error) {
 	l := s.log
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return LiveReplaySource{}, err
 	}
 	if s.err != nil {
-		return nil, false, s.err
+		return LiveReplaySource{}, s.err
 	}
 	if err := l.admissionError(); err != nil {
-		return nil, false, err
+		return LiveReplaySource{}, err
 	}
-	if l.captures == nil || from >= l.committed.nextOrdinal {
-		return nil, false, errors.New("invalid WAL live replay range")
+	if !s.replay || l.captures == nil || from < s.start || from >= through || through > l.committed.nextOrdinal {
+		return LiveReplaySource{}, errors.New("invalid WAL live replay range")
 	}
 	if len(l.frames) == 0 || from < l.frames[0].FirstOrdinal {
-		return nil, false, nil
+		return LiveReplaySource{Recent: l.recentRows.replay(from, through)}, nil
 	}
-	return l.captureLocked(), l.admittedAppends()+l.committing != 0, nil
+	return LiveReplaySource{WAL: l.captureLocked(), Refilling: l.admittedAppends()+l.committing != 0}, nil
 }
 
 // NextBatch waits for at least one row, then drains into dst without waiting

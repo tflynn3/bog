@@ -27,8 +27,9 @@ import (
 	"time"
 )
 
-// Run with -trace to separate group fill, commit barriers and checkpoint
-// work during a refill benchmark. Supply a 1,000-row-per-batch NDJSON file.
+// Run with -trace and BOG_BACKFILL_TRACE=1 to correlate intake with commit
+// and checkpoint work. Set BOG_BACKFILL_ARCHIVE=1 for archive-enabled serving.
+// Supply a 1,000-row-per-batch NDJSON file.
 func TestStandaloneBackfillProfile(t *testing.T) {
 	fixture := os.Getenv("BOG_BACKFILL_FIXTURE")
 	if fixture == "" {
@@ -75,7 +76,8 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 		wire, err := exec.CommandContext(t.Context(), "sha256sum", binary).Output()
 		requireCheckpointOK(t, err)
 		t.Logf("binary %s", strings.TrimSpace(string(wire)))
-		service, child := startMetricsServer(t, binary, privateDataDir(t), "-ocsf=true")
+		flags := append([]string{"-ocsf=true"}, backfillArchiveFlags(t)...)
+		service, child := startMetricsServer(t, binary, privateDataDir(t), flags...)
 		base, process = service.base, child
 	}
 	var group, ready sync.WaitGroup
@@ -104,6 +106,9 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 					return
 				}
 				receipts[i] = time.Now()
+				if trace.IsEnabled() {
+					trace.Logf(ctx, "backfill.client-ack", "batch=%d", i)
+				}
 			}
 		})
 	}
@@ -236,6 +241,25 @@ func readBackfillBatches(t *testing.T, path string, batchRows int) [][]byte {
 
 func traceBackfillListener(t *testing.T) string {
 	t.Helper()
+	dir := privateDataDir(t)
+	flags := append([]string{"-ocsf=true"}, backfillArchiveFlags(t)...)
+	// The visibility probe routes through this helper when TRACE is set.
+	// A pinned binary exercises the same workload through the shipped listener.
+	if binary := os.Getenv("BOG_BACKFILL_BINARY"); binary != "" && os.Getenv("BOG_BACKFILL_ARCHIVE") == "1" {
+		digest, err := exec.CommandContext(t.Context(), "sha256sum", binary).Output()
+		requireCheckpointOK(t, err)
+		t.Logf("binary %s", strings.TrimSpace(string(digest)))
+		service, child := startMetricsServer(t, binary, dir, flags...)
+		t.Cleanup(func() {
+			if !t.Failed() {
+				checkCheckpointProcessMemory(t, child)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				logBackfillDisk(t, ctx, dir)
+			}
+		})
+		return service.base
+	}
 	executable, err := os.Executable()
 	requireCheckpointOK(t, err)
 	digest, err := exec.CommandContext(t.Context(), "sha256sum", executable).Output()
@@ -246,7 +270,7 @@ func traceBackfillListener(t *testing.T) string {
 	}
 	t.Logf("trace responder SHA-256 %s", fields[0])
 	trace.Log(t.Context(), "backfill.responder", fields[0])
-	cfg, err := parseFlags([]string{"-ocsf=true", "-data-dir", privateDataDir(t)}, io.Discard)
+	cfg, err := parseFlags(append(flags, "-data-dir", dir), io.Discard)
 	requireCheckpointOK(t, err)
 	storage, err := openServingStorage(t.Context(), cfg, nil)
 	requireCheckpointOK(t, err)
@@ -259,12 +283,20 @@ func traceBackfillListener(t *testing.T) string {
 	probe, err := s.root.Open(".")
 	requireCheckpointOK(t, err)
 	serveCtx, stop := context.WithCancel(t.Context())
-	patterns := startPatterns(serveCtx, storage.source, nil)
-	h, api := newStorageHandlerForSource(serveCtx, cfg, storage, patterns, probe, false, nil)
+	var source servingSearchSource
+	var waitPatterns func(context.Context) error
+	if s.policy.archive != nil {
+		patterns := newArchivePatternRuntime(serveCtx, storage.source)
+		source, waitPatterns = patterns, patterns.learner.Wait
+	} else {
+		patterns := startPatterns(serveCtx, storage.source, nil)
+		source, waitPatterns = patterns, patterns.learner.Wait
+	}
+	h, api := newStorageHandlerForSource(serveCtx, cfg, storage, source, probe, false, nil)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		requireCheckpointOK(t, errors.Join(patterns.learner.Wait(ctx), api.Close(ctx), probe.Close()))
+		requireCheckpointOK(t, errors.Join(waitPatterns(ctx), api.Close(ctx), probe.Close()))
 	})
 	s.startMaintenance(false)
 	t.Cleanup(s.stopMaintenance)
@@ -276,6 +308,25 @@ func traceBackfillListener(t *testing.T) string {
 		server.Close()
 	})
 	return server.URL
+}
+
+func backfillArchiveFlags(t *testing.T) []string {
+	t.Helper()
+	if os.Getenv("BOG_BACKFILL_ARCHIVE") != "1" {
+		return nil
+	}
+	t.Setenv("AWS_ACCESS_KEY_ID", "archive-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "archive-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "archive-token")
+	t.Setenv("AWS_REGION", "us-east-1")
+	// The bulk intake fixture starts with empty history. It should never
+	// contact the object store as part of admitting or publishing a batch.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected archive access during bulk intake: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+	return []string{"-archive-url", server.URL + "/logs/load"}
 }
 
 // Record the responder's cgroup and any throttling ancestors. Read before

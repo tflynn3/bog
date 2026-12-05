@@ -241,7 +241,10 @@ func (a *API) appendIngestBody(w http.ResponseWriter, r *http.Request, validateP
 		http.Error(w, "batch too large", http.StatusRequestEntityTooLarge)
 		return false
 	}
-	if !a.acquireIngestSlot(r) {
+	admit := trace.StartRegion(r.Context(), "ingest.slot-admission")
+	admitted := a.acquireIngestSlot(r)
+	admit.End()
+	if !admitted {
 		stage := "handler slots full"
 		if r.Context().Err() != nil {
 			stage = "handler admission canceled"

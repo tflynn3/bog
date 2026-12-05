@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -579,6 +581,252 @@ func TestLiveTailReplaysOffloadedGap(t *testing.T) {
 	values = url.Values{"start": {cold.TS.Format(time.RFC3339Nano)},
 		"end": {cold.TS.Add(time.Millisecond).Format(time.RFC3339Nano)}, "class_uid": {"4002"}}
 	requireEvents(t, eventRequest(t, recovered, http.MethodGet, "/events?"+values.Encode()), cold)
+}
+
+func TestArchiveReclaimPacesPinnedWork(t *testing.T) {
+	at := time.Unix(0, 0)
+	drain := make(chan struct{})
+	owner := &retained{
+		policy:  storagePolicy{archive: new(s3Archive)},
+		retired: []retiredGeneration{{generation: history.Generation{Drained: drain}}},
+	}
+	var idle idleObservation
+	if !owner.reclaimDue(at, &idle) {
+		t.Fatal("archive reclamation suppressed its first attempt")
+	}
+	if owner.reclaimDue(at.Add(maintenanceIntakeInterval), &idle) {
+		t.Fatal("archive reclamation repeated at the intake poll rate")
+	}
+	if !owner.reclaimDue(at.Add(maintenanceArchiveReclaimInterval), &idle) {
+		t.Fatal("archive reclamation failed to retry after its interval")
+	}
+	close(drain)
+	if !owner.reclaimDue(at.Add(maintenanceArchiveReclaimInterval+maintenanceIntakeInterval), &idle) {
+		t.Fatal("a drained predecessor waited for the archive retry interval")
+	}
+}
+
+func TestLiveArchiveHeldRange(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "archive-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "archive-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "archive-token")
+	t.Setenv("AWS_REGION", "us-east-1")
+	for _, tc := range []struct {
+		name  string
+		class string
+		line  func(int, string) string
+	}{
+		{"kubernetes", "", func(i int, hash string) string {
+			value := [...]string{
+				fmt.Sprintf(`{"us":%d}`, i%30001), `{"ok":true}`, fmt.Sprintf(`{"route":"/v2/%s"}`, hash),
+				fmt.Sprintf(`{"retries":%d}`, i%4), `{"reason":"probe"}`,
+			}[i%5]
+			return fmt.Sprintf(`{"trace_id":"%s","pod":"api-%d","k%d":%s}`, hash, i%128, i%5, value)
+		}},
+		{"openssh", "3002", func(i int, hash string) string {
+			action := [...]string{"Accepted", "Failed"}[i%2]
+			return fmt.Sprintf("Jan 02 00:00:00 edge sshd[%d]: %s password for u%s from 192.0.2.10 port 2222 ssh2", i, action, hash)
+		}},
+		{"audit", "3001", func(i int, hash string) string {
+			if i%2 == 0 {
+				return fmt.Sprintf(`type=USER_CMD cmd="stat /srv/%s" auid=1000 addr=192.0.2.8 res=success`, hash)
+			}
+			return fmt.Sprintf("type=ADD_USER acct=u%s id=%d auid=0 addr=192.0.2.8 res=success", hash, i+1000)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkLiveArchiveHeldRange(t, tc.line, tc.class) })
+	}
+}
+
+func checkLiveArchiveHeldRange(t *testing.T, line func(int, string) string, class string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	objects := &searchObjectServer{archiveObjectServer: &archiveObjectServer{t: t, objects: make(map[string][]byte)}}
+	objectServer := httptest.NewServer(objects)
+	defer objectServer.Close()
+	dir := privateDataDir(t)
+	cfg, err := parseFlags([]string{"-ocsf=true", "-data-dir", dir, "-archive-url", objectServer.URL + "/logs/test"}, io.Discard)
+	requireCheckpointOK(t, err)
+	storage, err := openServingStorage(ctx, cfg, nil)
+	requireCheckpointOK(t, err)
+	owner := storage.active
+	t.Cleanup(func() {
+		owner.stopMaintenance()
+		closeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		requireCheckpointOK(t, owner.close(closeCtx))
+	})
+	probe, err := owner.root.Open(".")
+	requireCheckpointOK(t, err)
+	handler, api := newStorageHandler(ctx, cfg, storage, probe, false)
+	t.Cleanup(func() {
+		closeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		requireCheckpointOK(t, errors.Join(api.Close(closeCtx), probe.Close()))
+	})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client := newServiceClient(server.Listener.Addr().String())
+	ingest := func(rows []store.Row) {
+		t.Helper()
+		_, body := client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodePackedJourneyBatch(rows)), http.StatusNoContent)
+		if len(body) != 0 {
+			t.Fatalf("ingest returned %q", body)
+		}
+	}
+	offload := func(before time.Time, added, total uint64) {
+		t.Helper()
+		_, body := client.expectResponseContext(t, ctx, http.MethodPost,
+			"/archive/offload?before="+url.QueryEscape(before.Format(time.RFC3339Nano)), "", http.StatusOK)
+		var receipt history.ArchiveReceipt
+		requireCheckpointOK(t, json.Unmarshal(body, &receipt))
+		if receipt.NewRows != added || receipt.ArchivedRows != total {
+			t.Fatalf("offload = %+v, want %d new and %d total", receipt, added, total)
+		}
+	}
+	const count = 16_384
+	cold := make([]store.Row, count)
+	for i := range cold {
+		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(i))))
+		cold[i] = store.Row{TS: eventEpoch.Add(time.Duration(i) * time.Millisecond), Line: line(i, hash)}
+	}
+	write := func(rows []store.Row, cutoff uint64) {
+		t.Helper()
+		for batch := range slices.Chunk(rows, 512) {
+			ingest(batch)
+		}
+		requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: cutoff}))
+		requireCheckpointOK(t, owner.reclaim(ctx))
+	}
+	write(cold[:count/2], count/2)
+	offload(cold[count/2].TS, count/2, count/2)
+	write(cold[count/2:], count)
+	manifest := selectedCheckpointManifest(t, owner)
+	local := filepath.Join(dir, manifest.Segments[len(manifest.Segments)-1].Name)
+
+	bounds := func(lo, hi time.Time) string {
+		return url.Values{"start": {lo.Format(time.RFC3339Nano)}, "end": {hi.Format(time.RFC3339Nano)}}.Encode()
+	}
+	witness := count/4 + 1
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(witness))))
+	coldBounds := bounds(eventEpoch, cold[count-1].TS.Add(time.Millisecond))
+	coldPath := "/query?contains=" + hash[8:24] + "&" + coldBounds
+	beforeCold := objects.bytes.Load()
+	held := &searchRangeHold{started: make(chan struct{}), release: make(chan struct{})}
+	objects.hold.Store(held)
+	release := sync.OnceFunc(func() { close(held.release) })
+	defer release()
+	coldCtx, cancelCold := context.WithCancel(ctx)
+	defer cancelCold()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	var reader sync.WaitGroup
+	reader.Go(func() {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequestWithContext(coldCtx, http.MethodGet, coldPath, nil))
+		done <- response
+	})
+	defer func() {
+		cancelCold()
+		reader.Wait()
+	}()
+	select {
+	case <-held.started:
+	case <-ctx.Done():
+		t.Fatal("cold query never reached the held range")
+	}
+	// The cold query still holds the mixed catalog while the second offload
+	// retires its local files. Checkpoint work must advance with that pin held.
+	heldBytes := objects.bytes.Load() - beforeCold
+	offload(cold[count-1].TS.Add(time.Millisecond), count/2, count)
+	afterOffload := objects.bytes.Load()
+	owner.startMaintenance(false)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/tail", nil)
+	requireCheckpointOK(t, err)
+	res, err := server.Client().Do(req)
+	requireCheckpointOK(t, err)
+	defer func() { requireCheckpointOK(t, res.Body.Close()) }()
+	tail := bufio.NewReader(res.Body)
+	for _, want := range []string{"event: ready\n", "\n"} {
+		got, err := tail.ReadString('\n')
+		if res.StatusCode != http.StatusOK || got != want || err != nil {
+			t.Fatalf("tail ready = %s %q (%v)", res.Status, got, err)
+		}
+	}
+	hot := []store.Row{eventTestRow(0, "/hot"), eventTestRow(1, "/hot")}
+	for i := range hot {
+		hot[i].TS = eventEpoch.Add(72*time.Hour + time.Duration(i)*time.Millisecond)
+	}
+	start := time.Now()
+	ingest(hot)
+	ack := time.Now()
+	rawPath := "/query?" + bounds(hot[0].TS, hot[1].TS.Add(time.Millisecond))
+	eventPath := "/events?class_uid=4002&http_request.url.path=/hot&" + bounds(hot[0].TS, hot[1].TS.Add(time.Millisecond))
+	raw := eventRequest(t, handler, http.MethodGet, rawPath)
+	rawAt := time.Now()
+	if raw.Code != http.StatusOK {
+		t.Fatalf("hot raw query = %d %s", raw.Code, raw.Body)
+	}
+	requireRawEventRows(t, raw.Body, hot)
+	events := eventRequest(t, handler, http.MethodGet, eventPath)
+	eventsAt := time.Now()
+	requireEvents(t, events, hot...)
+	exactTail := func(want store.Row) {
+		t.Helper()
+		got, err := readLiveReplayRow(tail)
+		if err != nil || got != want {
+			t.Fatalf("tail = %+v (%v), want %+v", got, err, want)
+		}
+	}
+	for _, row := range hot {
+		exactTail(row)
+	}
+	sseLag := time.Since(ack)
+	if ack.Sub(start) > time.Second || sseLag > time.Second {
+		t.Fatalf("held archive slowed hot traffic: ingest %s, ACK to tail %s", ack.Sub(start), sseLag)
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for owner.checkpointStatus().Rows != count+2 {
+		select {
+		case <-deadline.C:
+			t.Fatal("hot checkpoint stalled with a cold range held")
+		case <-poll.C:
+		}
+	}
+	if _, err := os.Stat(local); err != nil {
+		t.Fatalf("held snapshot lost a local run: %v", err)
+	}
+	marker := store.Row{TS: hot[1].TS, Line: "after checkpoint"}
+	ingest([]store.Row{marker})
+	exactTail(marker)
+	releasedAt := time.Now()
+	release()
+	select {
+	case response := <-done:
+		if response.Code != http.StatusOK {
+			t.Fatalf("released cold query = %d %s", response.Code, response.Body)
+		}
+		requireRawEventRows(t, response.Body, cold[witness:witness+1])
+	case <-ctx.Done():
+		t.Fatal("released cold query did not finish")
+	}
+	coldLag := time.Since(releasedAt)
+	transferred := heldBytes + objects.bytes.Load() - afterOffload
+	if class != "" {
+		before := objects.bytes.Load()
+		start := time.Now()
+		events := eventRequest(t, handler, http.MethodGet, "/events?class_uid="+class+"&user.name=u"+hash+"&"+coldBounds)
+		requireEvents(t, events, cold[witness])
+		t.Logf("cold exact OCSF result in %s, requested archive bytes %d", time.Since(start), objects.bytes.Load()-before)
+	}
+	logBackfillDisk(t, ctx, dir)
+	waitForArchiveReclaim(t, ctx, local)
+	t.Logf("cold exact result after release %s, requested archive bytes %d, ingest %s, raw/OCSF/SSE from ACK %s/%s/%s, checkpoint rows %d",
+		coldLag, transferred, ack.Sub(start), rawAt.Sub(ack), eventsAt.Sub(ack), sseLag, count+2)
 }
 
 func TestLiveTailReplaysRepeatedGapsAcrossCheckpoints(t *testing.T) {

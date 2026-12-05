@@ -344,3 +344,94 @@ func (index *remoteSearchIndex) scanRaw(ctx context.Context, read remoteSearchRe
 			return nil
 		})
 }
+
+func TestRemoteEventRunTypedPruning(t *testing.T) {
+	epoch := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	account := row(epoch, 0, "type=ADD_USER acct=alice id=1000 auid=0 addr=192.0.2.8 res=success")
+	block, metadata, reader, _ := remoteTestIndex(t, []checkpoint.BlockRow{account}, true)
+	dir, err := os.Open(t.TempDir())
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, dir.Close()) })
+	s := segment{name: "account", digest: sha256.Sum256(block), block: reader, lo: epoch, hi: epoch, archiveRows: 1}
+	objects := &rangeTestStore{data: block, corrupt: -1}
+	s.remote = makeArchiveRun(objects, &s, block)
+	s.remote.search = archiveDiskSearch{
+		Bytes: uint32(len(metadata)), PlainBytes: uint32(len(metadata)), Digest: sha256.Sum256(metadata),
+	}
+	requireOK(t, s.remote.search.publish(t.Context(), dir, s.name, nil, metadata))
+
+	custom, err := ingest.CompileEventMappings([]byte(`{"mappings":[{"class_uid":3002,"pattern":"^custom$","fields":{"user.name":"local","status_id":1}}]}`))
+	requireOK(t, err)
+	for _, tc := range []struct {
+		name      string
+		uid       string
+		useProbes bool
+		projector *ingest.EventProjector
+		wantRead  bool
+	}{
+		{name: "exact account", uid: "1000", useProbes: true, wantRead: true},
+		{name: "other account UID", uid: "42", useProbes: true},
+		{name: "posting only", uid: "42", wantRead: true},
+		{name: "stale mapping", uid: "42", useProbes: true, projector: custom, wantRead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := ingest.OCSFFilter{
+				EventFilter: ingest.EventFilter{ClassUID: ingest.AccountChange, User: "alice"},
+				UserUID:     tc.uid, ActivityID: ingest.CreateAccount,
+			}
+			ctx := t.Context()
+			if tc.useProbes {
+				ctx = WithRemoteEventFilter(ctx, filter)
+			}
+			objects.calls = nil
+			work := store.NewQueryWork(ctx, 1<<20)
+			scan := remoteEventScan{cache: archiveReadCache{ctx: ctx, work: work}, scratch: checkpoint.NewIndexedBlockScratch(work)}
+			end := epoch.Add(time.Second)
+			run := scan.eventRun(dir, &s, end, tc.projector)
+			candidates, err := run.Candidates(ctx, filter.IndexKey(), epoch, end, work)
+			requireOK(t, err)
+			posting, ok, err := candidates.Next()
+			requireOK(t, err)
+			if ok != tc.wantRead || (len(objects.calls) != 0) != tc.wantRead {
+				t.Fatalf("candidate=%v, range offsets=%v, want required read=%v", ok, objects.calls, tc.wantRead)
+			}
+			if ok {
+				got, err := run.Load(posting, work)
+				requireOK(t, err)
+				if got != account.Row {
+					t.Fatalf("loaded row = %+v, want %+v", got, account.Row)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteSearchKeepsVerifiedPrefixThroughGroupSeeks(t *testing.T) {
+	epoch := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	const dataAt = remoteSearchCacheParts * remoteSearchRangeBytes
+	rows := []checkpoint.BlockRow{row(epoch, 0, strings.Repeat("a", dataAt))}
+	block, _, _, index := remoteTestIndex(t, rows, false)
+	var received int
+	read := remoteTestRead(t, block, &received)
+	var reader remoteSearchReader
+	reader.reset(t.Context(), index, read, nil)
+	var b [1]byte
+	for _, offset := range []int64{0, dataAt, 0, dataAt} {
+		_, err := reader.ReadAt(b[:], offset)
+		requireOK(t, err)
+		if b[0] != block[offset] {
+			t.Fatalf("byte at %d = %d, want %d", offset, b[0], block[offset])
+		}
+	}
+	if want := remoteSearchRangeBytes + len(block) - dataAt; received != want {
+		t.Fatalf("range bodies = %d bytes, want %d", received, want)
+	}
+	reader.reset(t.Context(), index, func(_ context.Context, _ [sha256.Size]byte, _, _ int64, dst []byte) error {
+		copy(dst, block)
+		dst[0] ^= 1
+		return nil
+	}, nil)
+	if _, err := reader.ReadAt(b[:], 0); !errors.Is(err, store.ErrArchiveUnavailable) {
+		t.Fatalf("new capture must reverify the prefix: %v", err)
+	}
+}

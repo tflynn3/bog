@@ -49,9 +49,12 @@ type remoteEventScan struct {
 
 func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, projector *ingest.EventProjector) ingest.EventRun {
 	src := segmentSource{seg: s, remote: &scan.cache}
+	var probes remoteEventProbes
 	if s.remote.search.Bytes != 0 {
 		src.indexed = &scan.indexed.reader
+		probes, _ = scan.cache.ctx.Value(remoteEventFilterKey{}).(remoteEventProbes)
 	}
+	mapping := projector.MappingIdentity()
 	openIndex := func(work *store.QueryWork) error {
 		return scan.indexed.open(scan.cache.ctx, dir, s, work)
 	}
@@ -81,13 +84,16 @@ func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, p
 				if group.rows == 0 {
 					index := &scan.indexed.index
 					at, ok, err := group.selectGroup(scan.cache.ctx, index, start, end, work, func(g *remoteSearchGroup) (bool, error) {
-						if index.header.Mapping != projector.MappingIdentity() {
+						if index.header.Mapping != mapping {
 							return true, nil
 						}
 						if err := work.Charge(4); err != nil {
 							return false, err
 						}
-						return g.mayHavePosting(key), nil
+						if !g.mayHavePosting(key) {
+							return false, nil
+						}
+						return probes.mayMatch(g, work)
 					})
 					if err != nil || !ok {
 						return ingest.Posting{Key: key ^ 1}, err

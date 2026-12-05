@@ -1,12 +1,22 @@
 package history
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"time"
 
 	"bog/internal/ingest"
+	"bog/internal/store"
 )
+
+type remoteEventFilterKey struct{}
+
+// WithRemoteEventFilter supplies the complete filter to archived runs in
+// a retained candidate scan. The caller still verifies each projected match.
+func WithRemoteEventFilter(ctx context.Context, filter ingest.OCSFFilter) context.Context {
+	return context.WithValue(ctx, remoteEventFilterKey{}, remoteEventKeys(filter))
+}
 
 func remoteSearchHasBit(bitmap []byte, key uint64) bool {
 	bit := rawWindowBit(key, len(bitmap))
@@ -52,6 +62,18 @@ func (p *remoteEventProbes) addText(field uint64, value string) {
 func (p *remoteEventProbes) add(field, value uint64) {
 	p.keys[p.count] = value ^ field*0x9e3779b97f4a7c15
 	p.count++
+}
+
+func (p remoteEventProbes) mayMatch(g *remoteSearchGroup, work *store.QueryWork) (bool, error) {
+	if err := work.Charge(uint64(p.count)); err != nil {
+		return false, err
+	}
+	for _, key := range p.keys[:p.count] {
+		if !remoteSearchHasBit(g.Events[:], key) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (g *remoteSearchGroup) addEvent(event ingest.OCSFEvent) {

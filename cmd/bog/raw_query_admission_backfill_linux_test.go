@@ -29,6 +29,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"bog/internal/history"
 	"bog/internal/httpapi"
 	"bog/internal/store"
 )
@@ -42,6 +43,22 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	latencyCheck := os.Getenv("BOG_BACKFILL_LATENCY_CHECK") == "1"
 	fullBackfill := os.Getenv("BOG_BACKFILL_J1") == "1"
 	mixedFixture := os.Getenv("BOG_BACKFILL_FIXTURE")
+	archiveEnabled := os.Getenv("BOG_BACKFILL_ARCHIVE") == "1"
+	tracing := os.Getenv("BOG_BACKFILL_TRACE") == "1"
+	minimumRate := 2_200_000
+	if archiveEnabled {
+		if mixedFixture == "" || tracing {
+			t.Fatal("archive backfill needs BOG_BACKFILL_FIXTURE and the shipped listener")
+		}
+		if value := os.Getenv("BOG_BACKFILL_VL_RATE"); value != "" {
+			rate, err := strconv.Atoi(value)
+			requireCheckpointOK(t, err)
+			if rate <= 0 {
+				t.Fatal("BOG_BACKFILL_VL_RATE must be positive")
+			}
+			minimumRate = max(minimumRate, rate)
+		}
+	}
 	epoch := eventEpoch
 	fixtureRow := backfillVisibilityRow
 	if latencyCheck {
@@ -102,7 +119,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 	var client serviceClient
 	var child *child
 	dir := privateDataDir(t)
-	if os.Getenv("BOG_BACKFILL_TRACE") == "1" {
+	if tracing {
 		client.base = traceBackfillListener(t)
 	} else {
 		binary := os.Getenv("BOG_BACKFILL_BINARY")
@@ -114,7 +131,14 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 			requireCheckpointOK(t, err)
 			t.Logf("binary %s", strings.TrimSpace(string(digest)))
 		}
-		client, child = startMetricsServer(t, binary, dir, "-ocsf=true")
+		flags := []string{"-ocsf=true"}
+		if archiveEnabled {
+			setRemoteArchiveTestEnv(t)
+			objects := httptest.NewServer(&archiveObjectServer{t: t, objects: make(map[string][]byte)})
+			t.Cleanup(objects.Close)
+			flags = append(flags, "-archive-url", objects.URL+"/logs/test")
+		}
+		client, child = startMetricsServer(t, binary, dir, flags...)
 		t.Cleanup(func() {
 			if t.Failed() {
 				t.Logf("listener log:\n%s", child.logs.String())
@@ -454,26 +478,33 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 		}
 	}
 	close(probes)
-	readers.Wait()
 	elapsed := time.Since(started)
 	if !last.IsZero() {
 		elapsed = last.Sub(started)
 	}
+	rate := float64(accepted*batchRows) / elapsed.Seconds()
 	t.Logf("%d/%d batches acknowledged, expected durable ordinal %d, in %s (%.0f rows/s)",
-		accepted, len(payloads), seedRows+accepted*batchRows, elapsed, float64(accepted*batchRows)/elapsed.Seconds())
+		accepted, len(payloads), seedRows+accepted*batchRows, elapsed, rate)
+	if archiveEnabled && rate < float64(minimumRate) {
+		t.Errorf("durable rate %.0f rows/s fell below the required %d rows/s", rate, minimumRate)
+	}
 	if accepted == len(payloads) {
-		deadline := last.Add(3 * time.Second)
+		allowance := 3 * time.Second
+		if archiveEnabled {
+			allowance = time.Second
+		}
+		deadline := last.Add(allowance)
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
 		select {
 		case <-tailComplete:
-			if tail.arrivals[tail.appendOrder[len(rows)-1]].After(deadline) {
-				t.Error("tail did not deliver every row within three seconds of the last receipt")
-			}
 		case <-tailDone: // The joined result below reports the read failure and row counts.
 		case <-timer.C:
 			stopTail()
-			t.Error("tail did not deliver every row within three seconds of the last receipt")
+			<-tailDone
+		}
+		if len(tail.appendOrder) != len(rows) || tail.arrivals[tail.appendOrder[len(rows)-1]].After(deadline) {
+			t.Errorf("tail did not deliver every row within %s of the last receipt", allowance)
 		}
 		if !bulkBackfill && !t.Failed() {
 			if _, err := request(ctx, http.MethodPost, "/ingest", encodeCheckpointBatch(t, []store.Row{witness}), http.StatusNoContent); err != nil {
@@ -487,6 +518,7 @@ func TestStandaloneBackfillVisibility(t *testing.T) {
 			}
 		}
 	}
+	readers.Wait()
 	if accepted != len(payloads) {
 		t.Errorf("received %d complete intake acknowledgments, want %d", accepted, len(payloads))
 		return
@@ -618,6 +650,202 @@ func logBackfillDisk(t *testing.T, ctx context.Context, dir string) {
 	size, err := strconv.ParseUint(string(parts[0]), 10, 64)
 	requireCheckpointOK(t, err)
 	t.Logf("allocated bytes %d", size)
+}
+
+// Each case holds an authenticated range GET while the same process commits
+// and serves a new batch, then kills the process before checking recovery.
+func TestArchiveBackfillVisibilityDuringHeldRange(t *testing.T) {
+	const corpusRows = 16_384
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	hotStart := start.AddDate(0, 0, 3)
+	setRemoteArchiveTestEnv(t)
+	binary := os.Getenv("BOG_BACKFILL_BINARY")
+	if binary == "" {
+		binary = buildVolumeTestBinary(t)
+	}
+	for _, tc := range []struct {
+		name   string
+		events bool
+		line   func(int) string
+	}{
+		{"kubernetes", false, backfillKubernetesLine},
+		{"security", true, func(i int) string {
+			row, _ := backfillVisibilityRow(2*i, true)
+			return row.Line
+		}},
+		{"mixed", false, func(i int) string {
+			row, _ := fullBackfillRow(start, i, true)
+			return row.Line
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			dir := privateDataDir(t)
+			objects := &searchObjectServer{archiveObjectServer: &archiveObjectServer{t: t, objects: make(map[string][]byte)}}
+			server := httptest.NewServer(objects)
+			t.Cleanup(server.Close)
+			flags := []string{"-ocsf=true", "-archive-url", server.URL + "/logs/test"}
+			client, process := startMetricsServer(t, binary, dir, flags...)
+			cold := make([]store.Row, corpusRows)
+			for i := range cold {
+				cold[i] = store.Row{TS: start.Add(time.Duration(i) * time.Millisecond), Line: tc.line(i)}
+			}
+			for batch := range slices.Chunk(cold, 1000) {
+				_, body := client.expectResponseContext(t, ctx, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, batch)), http.StatusNoContent)
+				if len(body) != 0 {
+					t.Fatalf("seed ingest returned nonempty receipt %q", body)
+				}
+			}
+			checkpoint := waitArchiveCheckpoint(t, ctx, client, corpusRows, 8*time.Second)
+			_, receipt := client.expectResponseContext(t, ctx, http.MethodPost, remoteArchiveOffloadPath(hotStart), "", http.StatusOK)
+			checkArchiveReceipt(t, receipt, history.ArchiveReceipt{NewRows: corpusRows, ArchivedRows: corpusRows})
+			waitForArchiveReclaim(t, ctx, filepath.Join(dir, checkpoint.OldestArchiveID))
+			t.Logf("offloaded %d rows from %d encoded segment bytes", corpusRows, checkpoint.StoredBytes)
+			logBackfillDisk(t, ctx, dir)
+			objects.takeTraffic()
+			query := "/query?" + remoteArchiveBounds(start, start.Add(time.Millisecond))
+			if tc.events {
+				query = "/events?class_uid=3002&status_id=1&" + remoteArchiveBounds(start, start.Add(time.Millisecond))
+			}
+			hot := make([]store.Row, 32)
+			for i := range hot {
+				// Exercise special bytes at different word offsets on the
+				// live queue and verify they survive the restart byte for byte.
+				host := strings.Repeat("x", i%8) + [...]string{`edge"'`, `edge\]`, "edge\vnode", "雪edge"}[i/8]
+				hot[i] = store.Row{TS: hotStart.Add(time.Duration(i) * time.Millisecond), Line: fmt.Sprintf(
+					"Jan 2 00:00:00 %s sshd[42]: Accepted password for hot%d from 192.0.2.8 port 2222 ssh2", host, i)}
+			}
+			hotBounds := remoteArchiveBounds(hotStart, hotStart.Add(time.Second))
+			checkHot := func(ctx context.Context, service serviceClient) {
+				t.Helper()
+				_, raw := service.expectResponseContext(t, ctx, http.MethodGet, "/query?"+hotBounds, "", http.StatusOK)
+				requireRawEventRows(t, bytes.NewReader(raw), hot)
+				_, events := service.expectResponseContext(t, ctx, http.MethodGet, "/events?class_uid=3002&status_id=1&"+hotBounds, "", http.StatusOK)
+				requireEventRows(t, bytes.NewReader(events), hot...)
+			}
+			tailCtx, stopTail := context.WithCancel(ctx)
+			defer stopTail()
+			tailReq, err := http.NewRequestWithContext(tailCtx, http.MethodGet, client.base+"/tail", nil)
+			requireCheckpointOK(t, err)
+			ready := time.AfterFunc(time.Second, stopTail)
+			defer ready.Stop()
+			tailClient := &http.Client{Transport: client.http.Transport}
+			tail, err := tailClient.Do(tailReq)
+			requireCheckpointOK(t, err)
+			defer func() {
+				stopTail()
+				requireCheckpointOK(t, tail.Body.Close())
+			}()
+			scan := newBackfillSSEScanner(tail.Body)
+			if tail.StatusCode != http.StatusOK || !scan.Scan() || scan.Text() != "event: ready" || !ready.Stop() {
+				t.Fatalf("tail ready: %s %q (%v)", tail.Status, scan.Bytes(), scan.Err())
+			}
+			held := &searchRangeHold{started: make(chan struct{}), release: make(chan struct{})}
+			objects.hold.Store(held)
+			release := sync.OnceFunc(func() { close(held.release) })
+			readCtx, stopRead := context.WithCancel(ctx)
+			done := make(chan struct{})
+			var body []byte
+			var status int
+			var readErr error
+			go func() {
+				defer close(done)
+				body, status, readErr = requestBackfillArchiveRange(readCtx, client, query)
+			}()
+			defer func() {
+				stopRead()
+				release()
+				<-done
+			}()
+			select {
+			case <-held.started:
+			case <-done:
+				t.Fatalf("cold query completed without the held GET: %d %q (%v)", status, body, readErr)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			ackCtx, stopIngest := context.WithTimeout(ctx, time.Second)
+			defer stopIngest()
+			_, ack := client.expectResponseContext(t, ackCtx, http.MethodPost, "/ingest", string(encodeCheckpointBatch(t, hot)), http.StatusNoContent)
+			acked := time.Now()
+			if len(ack) != 0 {
+				t.Fatalf("live ingest returned nonempty receipt %q", ack)
+			}
+			deadline := acked.Add(time.Second)
+			probeCtx, stopProbes := context.WithDeadline(ctx, deadline)
+			defer stopProbes()
+			checkHot(probeCtx, client)
+			searchLag := time.Since(acked)
+			tailDeadline := time.AfterFunc(time.Until(deadline), stopTail)
+			defer tailDeadline.Stop()
+			for i, want := range hot {
+				if !scan.Scan() {
+					t.Fatalf("tail stopped after %d/%d live rows: %v", i, len(hot), scan.Err())
+				}
+				wire, ok := bytes.CutPrefix(scan.Bytes(), []byte("data: "))
+				var got store.Row
+				if err := jsonv2.Unmarshal(wire, &got); !ok || err != nil || got != want {
+					t.Fatalf("tail row %d = %q (%v), want %+v", i, scan.Bytes(), err, want)
+				}
+			}
+			if !tailDeadline.Stop() || time.Now().After(deadline) {
+				t.Fatal("live search and tail did not finish within one second of the receipt")
+			}
+			t.Logf("ACK to exact raw and OCSF %s, ACK to %d exact SSE rows %s", searchLag, len(hot), time.Since(acked))
+			select {
+			case <-done:
+				t.Fatalf("cold query completed during the hold: %d %q (%v)", status, body, readErr)
+			default:
+			}
+			if traffic := objects.takeTraffic(); traffic.requests != 1 || traffic.body != 0 {
+				t.Fatalf("expected only the held request while checking hot rows, got %+v", traffic)
+			}
+			release()
+			<-done
+			if status != http.StatusOK || readErr != nil {
+				t.Fatalf("cold query after release: %d %q (%v)", status, body, readErr)
+			}
+			if tc.events {
+				requireEventRows(t, bytes.NewReader(body), cold[0])
+			} else {
+				requireRawEventRows(t, bytes.NewReader(body), cold[:1])
+			}
+			traffic := objects.takeTraffic()
+			if traffic.ranges == 0 || traffic.ranged == 0 || traffic.body != traffic.ranged {
+				t.Fatalf("expected only verified range bytes during cold read, got %+v", traffic)
+			}
+			t.Logf("cold GET returned %d bytes across %d ranges (largest %d)", traffic.ranged, traffic.ranges, traffic.largest)
+			killArchiveChild(t, process)
+			client, _ = startMetricsServer(t, binary, dir, flags...)
+			checkHot(ctx, client)
+			if traffic := objects.takeTraffic(); traffic.requests != 0 {
+				t.Fatalf("restart and hot queries contacted cold storage: %+v", traffic)
+			}
+		})
+	}
+}
+
+func backfillKubernetesLine(i int) string {
+	hash := sha256.Sum256(strconv.AppendInt(nil, int64(i), 10))
+	field := [...]string{
+		fmt.Sprintf(`{"us":%d}`, i%30001), `{"ok":true}`, fmt.Sprintf(`{"route":"/v2/%x"}`, hash),
+		fmt.Sprintf(`{"retries":%d}`, i%7), `{"labels":["edge","prod"]}`,
+	}[i%5]
+	return fmt.Sprintf(`{"trace_id":"%x","pod":"api-%d","k%d":%s}`, hash, i%128, i%5, field)
+}
+
+func requestBackfillArchiveRange(ctx context.Context, client serviceClient, path string) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.base+path, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	res, err := client.http.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	body, err := io.ReadAll(res.Body)
+	return body, res.StatusCode, errors.Join(err, res.Body.Close())
 }
 
 type backfillTailFrame struct {

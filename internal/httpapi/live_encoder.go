@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json/jsontext"
+	"math/bits"
 	"runtime/trace"
 	"strconv"
 	"time"
@@ -110,23 +111,22 @@ func (e *liveRowEncoder) appendTime(dst []byte, ts time.Time) ([]byte, error) {
 }
 
 func appendLiveText(dst []byte, text string) ([]byte, error) {
-	original, start := text, len(dst)
+	start := len(dst)
 	dst = append(dst, '"')
-	for len(text) != 0 {
-		n := livePlainPrefix(text)
-		dst = append(dst, text[:n]...)
-		text = text[n:]
-		if len(text) == 0 {
-			break
+	for rest := text; ; {
+		n := livePlainPrefix(rest)
+		if n == len(rest) {
+			dst = append(dst, rest...)
+			return append(dst, '"'), nil
 		}
-		if c := text[0]; c == '"' || c == '\\' {
+		if c := rest[n]; c == '"' || c == '\\' {
+			dst = append(dst, rest[:n]...)
 			dst = append(dst, '\\', c)
-			text = text[1:]
+			rest = rest[n+1:]
 		} else {
-			return jsontext.AppendQuote(dst[:start], original)
+			return jsontext.AppendQuote(dst[:start], text)
 		}
 	}
-	return append(dst, '"'), nil
 }
 
 // Check ordinary ASCII eight bytes at a time. Control bytes and Unicode
@@ -134,13 +134,16 @@ func appendLiveText(dst []byte, text string) ([]byte, error) {
 func livePlainPrefix(s string) int {
 	const ones = 0x0101010101010101
 	const high = 0x8080808080808080
-	hasZero := func(word uint64) bool { return (word-ones)&^word&high != 0 }
+	zeroBytes := func(word uint64) uint64 { return (word - ones) &^ word & high }
 	i := 0
 	for ; i+8 <= len(s); i += 8 {
 		word := binary.LittleEndian.Uint64([]byte(s[i : i+8]))
-		if word&high != 0 || hasZero(word&0xe0e0e0e0e0e0e0e0) ||
-			hasZero(word^('"'*ones)) || hasZero(word^('\\'*ones)) {
-			break
+		special := word&high | zeroBytes(word&0xe0e0e0e0e0e0e0e0) |
+			zeroBytes(word^('"'*ones)) | zeroBytes(word^('\\'*ones))
+		if special != 0 {
+			// Subtraction can mark bytes above a match through borrows.
+			// The least significant marked byte is always exact.
+			return i + bits.TrailingZeros64(special)/8
 		}
 	}
 	for ; i < len(s); i++ {

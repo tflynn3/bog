@@ -200,16 +200,23 @@ func (p *projectedIndex) loadProjectedPostings(ctx context.Context, codec *proje
 	return offset, nil
 }
 
-func (p projectedPostings) exactRange(key uint64) (projectedKeyRange, error) {
-	pages := p.index.exactPages
-	if err := p.work.Charge(1, uint64(bits.Len(uint(len(pages))))); err != nil {
-		return projectedKeyRange{}, err
+func (p *projectedIndex) exactPage(key uint64, work *store.QueryWork) (projectedPage, bool, error) {
+	pages := p.exactPages
+	if err := work.Charge(1, uint64(bits.Len(uint(len(pages))))); err != nil {
+		return projectedPage{}, false, err
 	}
 	i := sort.Search(len(pages), func(i int) bool { return pages[i].lastPosting.key >= key })
 	if i == len(pages) || pages[i].firstKey > key {
-		return projectedKeyRange{}, nil
+		return projectedPage{}, false, nil
 	}
-	page := pages[i]
+	return pages[i], true, nil
+}
+
+func (p projectedPostings) exactRange(key uint64) (projectedKeyRange, error) {
+	page, ok, err := p.index.exactPage(key, p.work)
+	if err != nil || !ok {
+		return projectedKeyRange{}, err
+	}
 	if err := chargeProjectionPage(p.work, page); err != nil {
 		return projectedKeyRange{}, err
 	}

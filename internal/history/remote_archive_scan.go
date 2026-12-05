@@ -93,7 +93,7 @@ func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, p
 						if !g.mayHavePosting(key) {
 							return false, nil
 						}
-						return probes.mayMatch(g, work)
+						return probes.mayMatch(g, string(index.header.Magic[:]) == remoteSearchLegacyMagic, work)
 					})
 					if err != nil || !ok {
 						return ingest.Posting{Key: key ^ 1}, err
@@ -121,13 +121,16 @@ func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, p
 			return ingest.Posting{Key: key, Ordinal: row.Ordinal, Seconds: row.Time.Unix(), Nanos: uint32(row.Time.Nanosecond()), Offset: off, Aux: skip}, nil
 		},
 		Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+			// Another match may have switched the shared reader to a
+			// different run since this cursor decoded its last row. Raw
+			// blocks still read the line from the source in ReadLine.
+			if src.indexed != nil {
+				if err := openIndex(work); err != nil {
+					return store.Row{}, err
+				}
+			}
 			point := s.block.PositionAt(p.Offset, p.Aux)
 			if scan.last == nil || scan.run != s.remote || scan.point != point {
-				if src.indexed != nil {
-					if err := openIndex(work); err != nil {
-						return store.Row{}, err
-					}
-				}
 				cur := s.block.Cursor(&src, point)
 				return readEventLine(s.name, &cur, p, work, &scan.scratch, scan.line)
 			}

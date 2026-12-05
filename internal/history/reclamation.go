@@ -14,6 +14,18 @@ type retiredDirectory struct {
 	segments map[string]os.FileInfo
 }
 
+// ArchiveRetirementsMayBePending lets a caller schedule reclamation after
+// releasing a reader without waiting for catalog replacement or reclamation.
+// If a pass is already in flight it may have observed the released pin, so
+// allow the caller to schedule another pass.
+func (c *Catalog) ArchiveRetirementsMayBePending() bool {
+	if !c.replace.TryLock() {
+		return true
+	}
+	defer c.replace.Unlock()
+	return c.archive != nil && len(c.retired) != 0
+}
+
 func (c *Catalog) trackRetired(g *generation) {
 	c.trackSuperseded(g, nil)
 }
@@ -163,6 +175,12 @@ func (c *Catalog) reclaim(ctx context.Context, selected string, open directoryOp
 	current, _, err := loadGeneration(ctx, dir, selected, validationOptions{archive: c.archive})
 	if err != nil {
 		return err
+	}
+	if selected != manifestName && selected != checkpoint.GenerationManifestName(current.info.ID) {
+		return corrupt(selected, "generation manifest identity changed")
+	}
+	if c.archive != nil && current.remoteRows != c.archive.rows {
+		return corrupt(selected, "placement references runs outside the selected checkpoint")
 	}
 	candidates := c.retired[i].segments
 	protected := make(map[string]bool, len(current.segments))

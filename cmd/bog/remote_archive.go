@@ -65,16 +65,28 @@ func (s *retained) offloadArchive(ctx context.Context, before time.Time) (histor
 	if err != nil {
 		return history.ArchiveReceipt{}, err
 	}
+	return s.publishArchiveOffload(ctx, offload.Publish)
+}
+
+func (s *retained) publishArchiveOffload(ctx context.Context,
+	publish func(context.Context) (history.ArchiveReceipt, history.Generation, error),
+) (history.ArchiveReceipt, error) {
 	s.maintenance.Lock()
 	defer s.maintenance.Unlock()
-	receipt, g, err := offload.Publish(ctx)
-	if g.Drained != nil {
-		s.mu.Lock()
-		s.current = g
-		s.mu.Unlock()
-		s.signalMaintenance()
+	receipt, g, err := publish(ctx)
+	if g.Drained == nil {
+		return receipt, err
 	}
-	return receipt, err
+	s.mu.Lock()
+	s.current = g
+	s.mu.Unlock()
+	s.signalMaintenance()
+	// Publish returns the generation only after durable selection. Cleanup
+	// failures after that point cannot change the installed row receipt.
+	if err != nil {
+		log.Printf("clean up installed archive placement: %v", err)
+	}
+	return receipt, nil
 }
 
 // Archive-enabled requests read the captured run source instead of using

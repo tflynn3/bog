@@ -133,14 +133,14 @@ func (s *retained) signalMaintenance() {
 	}
 }
 
-// A released query pin can unblock reclamation of a retired generation.
-// Avoid waking the maintenance worker for ordinary pages when there is
-// nothing retired; publication schedules its own maintenance pass.
+// A released query pin can unblock a retired generation or a local copy
+// retired by archive placement alone. Catalog replacement can take mu,
+// so check archive retirements only after releasing it.
 func (s *retained) signalPinRelease() {
 	s.mu.Lock()
 	retired := len(s.retired) != 0
 	s.mu.Unlock()
-	if retired {
+	if retired || s.policy.archive != nil && s.catalog.ArchiveRetirementsMayBePending() {
 		s.signalMaintenance()
 	}
 }
@@ -510,6 +510,11 @@ func (s *retained) reclaim(ctx context.Context) error {
 	// Prune their sidecars before removing any retirement entries so a failed
 	// prune can be retried even if the catalog has no segments left to reclaim.
 	if err := s.pruneEventIndexes(ctx); err != nil {
+		// An archive-only retirement has no command-level entry to keep
+		// the prune eligible after the catalog has removed the local run.
+		if len(retired) == 0 {
+			s.cleanupPending = true
+		}
 		return err
 	}
 	for len(retired) > 0 {

@@ -495,10 +495,11 @@ func (s *retained) reclaim(ctx context.Context) error {
 	current, name := s.current.ID, s.manifest
 	retired := s.retired
 	s.mu.Unlock()
-	if len(retired) == 0 || name == ordinaryManifest || ctx.Err() != nil {
+	archivePending := s.policy.archive != nil && s.catalog.HasArchiveRetirements()
+	if len(retired) == 0 && !archivePending || name == ordinaryManifest || ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !drained(retired[0].generation.Drained) || !drained(retired[0].tail.Drained) {
+	if !archivePending && (!drained(retired[0].generation.Drained) || !drained(retired[0].tail.Drained)) {
 		return nil
 	}
 	defer trace.StartRegion(ctx, "checkpoint.reclaim").End()
@@ -578,7 +579,7 @@ func (s *retained) finishPublicationCleanup(ctx context.Context) (err error) {
 			return err
 		}
 	}
-	return s.publisher.RecoverRecoveryView(ctx, func() (checkpoint.RecoveryView, error) { return &view.recoveryView, nil })
+	return s.recoverCheckpointPublication(ctx, &view.recoveryView)
 }
 
 func (s *retained) removeRuntimeFile(name string) error {

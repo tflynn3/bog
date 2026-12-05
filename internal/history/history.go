@@ -71,7 +71,8 @@ type Catalog struct {
 	events     bool
 	projector  *ingest.EventProjector
 	eventCache func() (*os.File, error)
-	mapping    mappingEvents // current generation's runtime event index, under mu
+	archive    *archivePlacement // Only accessed under replace after startup.
+	mapping    mappingEvents     // current generation's runtime event index, under mu
 }
 
 type generation struct {
@@ -85,6 +86,7 @@ type generation struct {
 	charge          *checkpoint.Reservation
 	stagingBudget   *checkpoint.Budget
 	segments        []segment
+	remoteRows      uint64
 	projector       *ingest.EventProjector
 	scanCache       *scanCacheVersions
 }

@@ -38,6 +38,13 @@ type servingSearchSource interface {
 
 func openServingStorage(ctx context.Context, c config, verify func(*retained) error) (*servingStorage, error) {
 	policy := storagePolicy{archives: true, ocsfDisabled: c.ocsfDisabled}
+	if c.archiveURL != "" {
+		var err error
+		policy.archive, err = newS3Archive(c.archiveURL)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if c.additionalDir != "" {
 		if verify != nil {
 			return nil, wal.WithStoppedDirectory(c.dir, func(d wal.StoppedDirectory) error {
@@ -57,7 +64,11 @@ func openServingStorage(ctx context.Context, c config, verify func(*retained) er
 	if runtime.GOMAXPROCS(0) == 1 {
 		s.wal.PreferSerialCommitsDuringRawReads()
 	}
-	return &servingStorage{active: s, activePath: path, source: s}, nil
+	var source servingSearchSource = s
+	if policy.archive != nil {
+		source = archiveSearchSource{s}
+	}
+	return &servingStorage{active: s, activePath: path, source: source}, nil
 }
 
 func openExpandedStorage(ctx context.Context, primary, extra string, projector *ingest.EventProjector) (*servingStorage, error) {

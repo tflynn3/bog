@@ -162,7 +162,7 @@ func (r *Reader) VerifyCheckpointPredecessor(ctx context.Context, dir *os.File, 
 
 func (s *segment) checkManifestEntry(meta checkpoint.Segment) error {
 	sum, ok := parseDigest(meta.SHA256)
-	if !ok || s.name != meta.Name || s.digest != sum || s.stat.Size() != meta.Size || (s.archiveRows != meta.ArchiveRows) || meta.CheckBlock(s.block.Info) != nil {
+	if !ok || s.name != meta.Name || s.digest != sum || s.encodedSize() != meta.Size || (s.archiveRows != meta.ArchiveRows) || meta.CheckBlock(s.block.Info) != nil {
 		return corrupt(meta.Name, "manifest changed shared segment metadata")
 	}
 	return nil
@@ -217,7 +217,7 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 		}
 	}
 	options := validationOptions{
-		budget: c.budget, search: true, archiveIndexes: startup || selectAndInstall != nil, indexFallback: startup, events: c.events, projector: c.projector, eventCache: c.eventCache,
+		archive: c.archive, budget: c.budget, search: true, archiveIndexes: startup || selectAndInstall != nil, indexFallback: startup, events: c.events, projector: c.projector, eventCache: c.eventCache,
 	}
 	if cache := c.mapping.cache; cache != nil {
 		options.eventDir, options.eventCache = cache.dir, nil
@@ -254,6 +254,14 @@ func (r *Replacement) install(ctx context.Context, name string, open directoryOp
 		return Generation{}, false, fmt.Errorf("%w: generation manifest identity changed", ErrIntegrity)
 	}
 	next.dirInfo = info
+	if startup {
+		if c.archive != nil && next.remoteRows != c.archive.rows {
+			return Generation{}, false, corrupt(name, "placement references runs outside the selected checkpoint")
+		}
+		if err := c.registerArchiveCopies(ctx, next); err != nil {
+			return Generation{}, false, err
+		}
+	}
 	var noSpace bool
 	pin := func() error {
 		var pinErr error
@@ -339,7 +347,7 @@ func loadAppendSuccessor(ctx context.Context, dir *os.File, info os.FileInfo, m 
 	}
 	g := &generation{
 		dir: dir, drained: make(chan struct{}), segments: make([]segment, len(m.Segments)),
-		projector: options.projector, stagingBudget: options.budget, info: prev.info,
+		projector: options.projector, stagingBudget: options.budget, info: prev.info, remoteRows: prev.remoteRows,
 	}
 	g.info.ID, g.info.Drained = id, g.drained
 	if m.Version == 3 {

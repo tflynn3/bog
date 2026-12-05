@@ -457,9 +457,11 @@ func buildGroupIndexes(group []*appendRequest, opts prepareOptions) error {
 	}
 	processors := runtime.GOMAXPROCS(0)
 	interactive := pending[0].options.recentRawQuery()
-	if interactive && processors > 1 {
-		// Leave runnable capacity for lookups and delivery while the
-		// commit prepares postings. The disk workers are independently joined.
+	if interactive && processors > 1 && n < maxGroup/2 {
+		// Give lookups and delivery room between paced commits. A wide
+		// refill is already holding the writer fence for many receipts.
+		// Finish its postings alongside the WAL sync on all processors
+		// so the next group can start and publish without a longer wait.
 		processors--
 	}
 	// Posting preparation overlaps disk I/O. Keep small groups at four

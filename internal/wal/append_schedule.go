@@ -250,6 +250,7 @@ func (l *Log) finishPreparationWithIndexes(ctx context.Context, batch preparedBa
 		region.End()
 		indexes <- indexPreparation{indexed, err}
 	}
+	defer trace.StartRegion(ctx, "wal.await-receipt").End()
 	return <-req.done
 }
 
@@ -545,7 +546,11 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 }
 
 func (r *appendRequest) prepareIndexes() error {
-	defer trace.StartRegion(context.Background(), "wal.prepare-indexes").End()
+	ctx := r.traceContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	defer trace.StartRegion(ctx, "wal.prepare-indexes").End()
 	r.needsIndexes = false
 	return r.buildIndexes()
 }

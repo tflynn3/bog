@@ -36,6 +36,7 @@ const maintenanceBulkGrace = 1250 * time.Millisecond
 // Allow clients time to refill after receiving a durable group on a busy CPU.
 const maintenanceBulkQuiet = 100 * time.Millisecond
 const maintenanceLiveReplayGrace = time.Second
+const maintenanceArchiveReclaimInterval = 250 * time.Millisecond
 
 // Small advances reread the remaining suffix. Bound each reread and charge
 // its estimated cost to the cooldown before the next advance.
@@ -55,6 +56,7 @@ type idleObservation struct {
 	activeCooldown  time.Duration
 	activeReadEnd   int64
 	activeReadSize  int64
+	archiveReclaim  time.Time
 }
 
 // Keep the bulk grace across smaller commit groups in the same refill. A
@@ -137,12 +139,15 @@ func (s *retained) signalMaintenance() {
 // retired by archive placement alone. Catalog replacement can take mu,
 // so check archive retirements only after releasing it.
 func (s *retained) signalPinRelease() {
-	s.mu.Lock()
-	retired := len(s.retired) != 0
-	s.mu.Unlock()
-	if retired || s.policy.archive != nil && s.catalog.ArchiveRetirementsMayBePending() {
+	if s.retiredHeadDrained() || s.policy.archive != nil && s.catalog.ArchiveRetirementsMayBePending() {
 		s.signalMaintenance()
 	}
+}
+
+func (s *retained) retiredHeadDrained() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.retired) != 0 && drained(s.retired[0].generation.Drained) && drained(s.retired[0].tail.Drained)
 }
 
 func (s *retained) startMaintenance(manual bool) {
@@ -229,8 +234,10 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 			return false
 		}
 	}
-	if err := s.reclaim(ctx); err != nil && ctx.Err() == nil && !(s.historical && errors.Is(err, syscall.EWOULDBLOCK)) {
-		log.Printf("reclaim retained history: %v", err)
+	if s.reclaimDue(time.Now(), idle) {
+		if err := s.reclaim(ctx); err != nil && ctx.Err() == nil && !(s.historical && errors.Is(err, syscall.EWOULDBLOCK)) {
+			log.Printf("reclaim retained history: %v", err)
+		}
 	}
 	if recovering {
 		switch err := s.rebuildEventIndex(ctx); {
@@ -284,6 +291,21 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 	if ctx.Err() == nil && !errors.Is(err, wal.ErrReplacementStale) && !errors.Is(err, wal.ErrReplacementDelta) {
 		log.Printf("advance retained history: %v", err)
 	}
+	return true
+}
+
+func (s *retained) reclaimDue(now time.Time, idle *idleObservation) bool {
+	if s.policy.archive == nil || s.cleanupPending {
+		return true
+	}
+	if now.Before(idle.archiveReclaim) && !s.retiredHeadDrained() {
+		return false
+	}
+	// A snapshot can retain a local copy across offload while waiting for a
+	// different object's range. Reclamation rereads the selected generation
+	// to protect its files. Keep that work off the 10 ms intake poll while a
+	// pin is held, and reclaim a drained WAL predecessor without delay.
+	idle.archiveReclaim = now.Add(maintenanceArchiveReclaimInterval)
 	return true
 }
 

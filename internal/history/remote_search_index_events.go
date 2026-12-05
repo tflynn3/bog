@@ -3,6 +3,7 @@ package history
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"time"
 
 	"bog/internal/ingest"
 )
@@ -65,4 +66,20 @@ func (g *remoteSearchGroup) addEvent(event ingest.OCSFEvent) {
 		bit := rawWindowBit(key, len(g.Events))
 		g.Events[bit/8] |= 1 << (bit % 8)
 	}
+	var postings [ingest.MaxEventPostings]ingest.Posting
+	for _, post := range event.AppendPostings(postings[:0], time.Time{}, 0, 0, 0, 0) {
+		for i := range uint64(4) {
+			bit := rawWindowBit(post.Key+i*0x9e3779b97f4a7c15, len(g.Keys))
+			g.Keys[bit/8] |= 1 << (bit % 8)
+		}
+	}
+}
+
+func (g *remoteSearchGroup) mayHavePosting(key uint64) bool {
+	for i := range uint64(4) {
+		if !remoteSearchHasBit(g.Keys[:], key+i*0x9e3779b97f4a7c15) {
+			return false
+		}
+	}
+	return true
 }

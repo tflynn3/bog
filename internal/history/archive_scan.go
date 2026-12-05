@@ -1,8 +1,6 @@
 package history
 
 import (
-	"os"
-
 	"bog/internal/checkpoint"
 	"bog/internal/store"
 )
@@ -25,6 +23,7 @@ func archiveScanBytes(runs int) uint64 {
 
 func (h *scanHead) park(c *cursor) {
 	h.archiveKey, h.archiveAt, h.archiveRange = c.key, c.position, c.nextRange
+	h.remoteAt = c.remoteAt
 	h.archiveReady = true
 }
 
@@ -32,7 +31,7 @@ type archiveScanCursor struct {
 	cursor cursor
 }
 
-func (a *archiveScanCursor) resume(head *scanHead, dir *os.File, work *store.QueryWork, scratch *checkpoint.BlockScratch) (*cursor, error) {
+func (a *archiveScanCursor) resume(head *scanHead, source segmentSource, search *remoteRawSearch, work *store.QueryWork, scratch *checkpoint.BlockScratch) (*cursor, error) {
 	c := &a.cursor
 	if c.source.seg == head.archive && c.ready && c.position == head.archiveAt {
 		return c, nil
@@ -41,9 +40,11 @@ func (a *archiveScanCursor) resume(head *scanHead, dir *os.File, work *store.Que
 	if err := work.Charge(1); err != nil {
 		return nil, err
 	}
+	source.page = c.source.page[:0]
 	*c = cursor{
-		source:    segmentSource{seg: s, dir: dir, page: c.source.page[:0]},
+		source:    source,
 		nextRange: head.archiveRange, position: head.archiveAt,
+		search: search, remoteAt: head.remoteAt,
 	}
 	c.decoder = s.block.Cursor(&c.source, c.position)
 	row, err := c.decoder.Next(scratch)

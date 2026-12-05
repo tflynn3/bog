@@ -45,6 +45,7 @@ type archiveRun struct {
 	line   uint32
 	ranges [][sha256.Size]byte
 	points []seekPoint
+	search archiveDiskSearch
 }
 
 func (s *segment) encodedSize() int64 {
@@ -105,6 +106,7 @@ func (run *archiveRun) fetch(ctx context.Context, dst []byte, at int64) error {
 // when a read spans an aligned boundary or the scan rotates among runs.
 type archiveReadCache struct {
 	ctx  context.Context
+	work *store.QueryWork
 	run  *archiveRun
 	at   int64
 	data []byte
@@ -120,6 +122,9 @@ func (c *archiveReadCache) read(run *archiveRun, b []byte, off int64) (int, erro
 		if c.run != run || c.at != at {
 			c.run = nil
 			size := int(min(int64(ArchiveRangeSize), run.size-at))
+			if err := c.work.Charge(1, (uint64(size)+15)/16); err != nil {
+				return n, err
+			}
 			if cap(c.data) < size {
 				c.data = make([]byte, size)
 			}
@@ -182,7 +187,8 @@ func (r *Reader) RemoteOverlap(start, end time.Time) bool {
 const (
 	archivePlacementName  = "bog.archive-placement"
 	archivePlacementStage = ".bog.archive-placement-stage"
-	archivePlacementMagic = "BOGARP01"
+	archivePlacementV1    = "BOGARP01"
+	archivePlacementMagic = "BOGARP02"
 	archiveSeekPoints     = 8
 	archivePlacementLimit = 64 << 20
 )
@@ -216,6 +222,11 @@ type archiveDiskSeek struct {
 	Offset, Skip uint32
 }
 
+type archiveDiskSearch struct {
+	Bytes, PlainBytes uint32
+	Digest            [sha256.Size]byte
+}
+
 func readArchivePlacement(dir *os.File, store ArchiveStore) (_ *archivePlacement, err error) {
 	p := &archivePlacement{store: store, runs: make(map[string]*archiveRun)}
 	f, info, err := openRegular(dir, archivePlacementName)
@@ -234,8 +245,12 @@ func readArchivePlacement(dir *os.File, store ArchiveStore) (_ *archivePlacement
 		return nil, err
 	}
 	const header = len(archivePlacementMagic) + sha256.Size + 4
-	if len(b) < header+sha256.Size || string(b[:len(archivePlacementMagic)]) != archivePlacementMagic {
+	if len(b) < header+sha256.Size || len(b) > archivePlacementLimit {
 		return nil, corrupt(archivePlacementName, "invalid placement envelope")
+	}
+	version := string(b[:len(archivePlacementMagic)])
+	if version != archivePlacementMagic && version != archivePlacementV1 {
+		return nil, corrupt(archivePlacementName, "unknown placement version")
 	}
 	payload := b[:len(b)-sha256.Size]
 	if sha256.Sum256(payload) != [sha256.Size]byte(b[len(payload):]) {
@@ -284,6 +299,13 @@ func readArchivePlacement(dir *os.File, store ArchiveStore) (_ *archivePlacement
 			}
 			run.points = append(run.points, seekPoint{key, locator.PositionAt(seek.Offset, seek.Skip)})
 		}
+		if version == archivePlacementMagic {
+			n, err := binary.Decode(payload, binary.LittleEndian, &run.search)
+			if err != nil || !run.search.valid(run.size) {
+				return nil, corrupt(name, "invalid search index placement")
+			}
+			payload = payload[n:]
+		}
 		p.runs[name] = run
 		p.rows += uint64(run.rows)
 	}
@@ -294,6 +316,14 @@ func readArchivePlacement(dir *os.File, store ArchiveStore) (_ *archivePlacement
 }
 
 func writeArchivePlacement(dir *os.File, p *archivePlacement) (err error) {
+	size := len(archivePlacementMagic) + sha256.Size + 4 + sha256.Size
+	for _, run := range p.runs {
+		size += binary.Size(archiveDiskRun{}) + len(run.ranges)*sha256.Size +
+			len(run.points)*binary.Size(archiveDiskSeek{}) + binary.Size(archiveDiskSearch{})
+	}
+	if size > archivePlacementLimit {
+		return checkpoint.ErrExhausted
+	}
 	fd, err := openat(int(dir.Fd()), archivePlacementStage, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return err
@@ -330,6 +360,9 @@ func writeArchivePlacement(dir *os.File, p *archivePlacement) (err error) {
 				if err := binary.Write(w, binary.LittleEndian, archiveDiskSeek{diskTime(point.key.Time), point.key.Ordinal, off, skip}); err != nil {
 					return err
 				}
+			}
+			if err := binary.Write(w, binary.LittleEndian, run.search); err != nil {
+				return err
 			}
 		}
 		_, err := f.Write(h.Sum(nil))

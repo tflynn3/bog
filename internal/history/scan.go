@@ -84,11 +84,15 @@ func (g *generation) scanRestartBytes(start, end time.Time) uint64 {
 	var total uint64
 	archiveHeads := 0
 	remote := false
+	var searchBytes uint64
 	for i := range g.segments {
 		s := &g.segments[i]
 		if !s.hi.Before(start) && s.lo.Before(end) {
 			if s.remote != nil || g.boundedArchiveScan() && s.archiveRows != 0 {
 				remote = remote || s.remote != nil
+				if s.remote != nil {
+					searchBytes = max(searchBytes, s.remote.searchScanBytes())
+				}
 				archiveHeads++
 			} else {
 				total += s.block.RestartBytes()
@@ -97,7 +101,7 @@ func (g *generation) scanRestartBytes(start, end time.Time) uint64 {
 	}
 	total += archiveScanBytes(archiveHeads)
 	if remote {
-		total += ArchiveRangeSize
+		total += ArchiveRangeSize + searchBytes
 	}
 	if total != 0 && g.info.PackedRows != 0 {
 		total += checkpoint.PackedScratchBytes
@@ -184,9 +188,15 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 
 	var h scanHeap
 	var archived archiveScanCursor
-	remote := archiveReadCache{ctx: ctx}
+	remote := archiveReadCache{ctx: ctx, work: work}
+	var indexed remoteSearchWorkspace
 	bounded := g.boundedArchiveScan()
 	grams, gramCount := archiveGrams(q.Contains)
+	var rawSearch remoteRawSearch
+	if g.remoteRows != 0 {
+		remoteGrams, count := remoteRawWindows(q.Contains)
+		rawSearch = remoteRawSearch{start: lower.Time, grams: remoteGrams[:count]}
+	}
 	// All cursors share probes, allocated when the first index needs them.
 	var probes searchProbes
 	probeCount := uint64(store.RetainedByteGramProbeCount(q.Contains))
@@ -237,7 +247,9 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			if s.lo.After(key.Time) {
 				key = Position{Time: s.lo}
 			}
-			h = append(h, scanHead{archive: s, archiveKey: key})
+			useIndex := s.remote != nil && s.remote.search.Bytes != 0 &&
+				(gramCount != 0 || lower.Time.After(s.lo) || !s.hi.Before(end))
+			h = append(h, scanHead{archive: s, archiveKey: key, indexed: useIndex})
 			continue
 		}
 		if q.Contains == "" && s.lo.After(lower.Time) {
@@ -273,9 +285,20 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			if err := work.Charge(1 + uint64(bits.Len(uint(len(h))))); err != nil {
 				return err
 			}
+			if head.indexed {
+				if err := indexed.open(ctx, g.dir, s, work); err != nil {
+					return err
+				}
+			}
 			if !head.archiveReady {
 				c = &archived.cursor
-				if err := c.start(ctx, s, g.dir, lower, strict, end, q.Contains, &probes, probeCount, longWork, work, decodeScratch(s), &remote); err != nil {
+				var err error
+				if head.indexed {
+					err = c.startRemoteSearch(ctx, s, &indexed, &rawSearch, lower, strict, end, work, decodeScratch(s))
+				} else {
+					err = c.start(ctx, s, g.dir, lower, strict, end, q.Contains, &probes, probeCount, longWork, work, decodeScratch(s), &remote)
+				}
+				if err != nil {
 					return err
 				}
 				if c.ready {
@@ -287,12 +310,11 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				continue
 			}
 			var err error
-			if s.remote != nil {
-				err = archived.resumeRemote(head, &remote, work, decodeScratch(s))
-				c = &archived.cursor
-			} else {
-				c, err = archived.resume(head, g.dir, work, decodeScratch(s))
+			source := segmentSource{seg: s, dir: g.dir, remote: &remote}
+			if head.indexed {
+				source.indexed = &indexed.reader
 			}
+			c, err = archived.resume(head, source, &rawSearch, work, decodeScratch(s))
 			if err != nil {
 				return err
 			}
@@ -350,6 +372,8 @@ type cursor struct {
 	nextRange int
 	position  checkpoint.BlockPosition
 	ready     bool
+	search    *remoteRawSearch
+	remoteAt  remoteSearchPosition
 }
 
 func (c *cursor) start(ctx context.Context, s *segment, dir *os.File, lower Position, strict bool, end time.Time,
@@ -405,6 +429,19 @@ func (c *cursor) advance(ctx context.Context, end time.Time, probes searchProbes
 		return err
 	}
 	c.ready = false
+	if c.source.indexed != nil {
+		if c.remoteAt.rows == 0 {
+			point, ok, err := c.remoteAt.selectGroup(ctx, c.source.indexed.index, c.search.start, end, work,
+				func(g *remoteSearchGroup) (bool, error) { return remoteRawCandidate(g, c.search.grams, work) })
+			if err != nil || !ok {
+				return err
+			}
+			if c.decoder.Position() != point {
+				c.decoder = c.source.seg.block.Cursor(&c.source, point)
+			}
+		}
+		c.remoteAt.rows--
+	}
 	if c.decoder.AtEnd() {
 		return nil
 	}
@@ -437,9 +474,13 @@ type segmentSource struct {
 	pageOffset int64
 	page       []byte
 	remote     *archiveReadCache
+	indexed    *remoteSearchReader
 }
 
 func (c *segmentSource) ReadAt(b []byte, offset int64) (int, error) {
+	if c.indexed != nil {
+		return c.indexed.ReadAt(b, offset)
+	}
 	if c.seg.remote != nil {
 		return c.remote.read(c.seg.remote, b, offset)
 	}
@@ -523,6 +564,8 @@ type scanHead struct {
 	archiveAt    checkpoint.BlockPosition
 	archiveRange int
 	archiveReady bool
+	indexed      bool
+	remoteAt     remoteSearchPosition
 }
 
 func (h scanHead) key() Position {

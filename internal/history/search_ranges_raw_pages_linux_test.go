@@ -423,6 +423,94 @@ func TestRawSearchPagesMergeOverlappingUnfilteredWindows(t *testing.T) {
 	}
 }
 
+func TestRawSearchPagesMergeWithUncoveredRun(t *testing.T) {
+	tie := epoch.Add(time.Microsecond)
+	end := tie.Add(time.Microsecond)
+	duplicate := strings.Repeat(" literal café payload ", 80)
+	runs := [][]checkpoint.BlockRow{
+		{row(epoch, 0, "first"), row(tie, 2, duplicate), row(tie, 5, duplicate), row(end, 7, duplicate)},
+		{row(tie, 3, duplicate), row(tie, 6, "filtered out")},
+		{row(tie, 1, duplicate), row(tie, 4, duplicate), row(end, 8, duplicate)},
+	}
+	dir, _ := segmentFixture(t, runs)
+	var cat Catalog
+	cleanup(t, cat.Close)
+	_, err := cat.Replace(t.Context(), dir)
+	requireRawPageOK(t, err)
+	g := cat.current
+	g.info.ArchiveCount = uint64(len(runs))
+	for i, input := range runs[:2] {
+		const budget = 1600
+		builder := rawPageBuilder{left: budget}
+		ranges := []searchRange{{filter: store.NewRetainedByteGramFilter(store.RetainedByteGramsThroughNine)}}
+		for _, item := range input {
+			ranges[0].filter.AddLine([]byte(item.Row.Line))
+			requireRawPageOK(t, builder.add(0, Position{item.Row.TS, item.Ordinal}, []byte(item.Row.Line)))
+		}
+		requireRawPageOK(t, builder.finish(ranges, budget))
+		if builder.encoder != nil {
+			requireRawPageOK(t, builder.encoder.Close())
+		}
+		if len(ranges[0].pages) == 0 {
+			t.Fatalf("run %d has no verified pages", i)
+		}
+		g.segments[i].search = ranges
+		// A scan must use the covered pages even when another run
+		// needs the original block.
+		g.segments[i].block = checkpoint.BlockReader{}
+	}
+	lower := Position{tie, 1}
+	for _, tc := range []struct {
+		literal string
+		want    []checkpoint.BlockRow
+	}{
+		{"literal café", []checkpoint.BlockRow{runs[0][1], runs[1][0], runs[2][1], runs[0][2]}},
+		{"", []checkpoint.BlockRow{runs[0][1], runs[1][0], runs[2][1], runs[0][2], runs[1][1]}},
+	} {
+		t.Run(tc.literal, func(t *testing.T) {
+			q := Query{Start: epoch, End: end, Contains: tc.literal, After: &lower}
+			const budget = 1 << 20
+			work := store.NewQueryWork(t.Context(), budget)
+			var got []checkpoint.BlockRow
+			requireRawPageOK(t, g.scan(t.Context(), q, func(item checkpoint.BlockRow) error {
+				got = append(got, item)
+				return nil
+			}, work))
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %d merged rows, want %d in exact key order", len(got), len(tc.want))
+			}
+			exact := retainedSearchWorkUsed(t, work, budget)
+			err := g.scan(t.Context(), q, func(checkpoint.BlockRow) error { return nil },
+				store.NewQueryWork(t.Context(), exact-1))
+			if !errors.Is(err, store.ErrQueryWorkExhausted) {
+				t.Fatalf("scan below measured budget = %v", err)
+			}
+		})
+	}
+}
+
+func TestRawSearchRangeBoundsExcludeEarlierTies(t *testing.T) {
+	tie := epoch.Add(time.Microsecond)
+	b := searchRangeBuilder{
+		ranges: make([]searchRange, 0, 3), target: 1, packed: true, tier: store.RetainedByteGramsThroughNine,
+	}
+	keys := []Position{{tie, 4}, {tie, 5}, {tie.Add(time.Microsecond), 0}}
+	lines := []string{rawPageTestLiteral, "unrelated row", rawPageTestLiteral}
+	for i, key := range keys {
+		b.add(key, checkpoint.BlockPosition{}, []byte(lines[i]))
+	}
+	s := segment{search: b.ranges}
+	probes := rawPageProbes{literal: rawPageTestLiteral}
+	requireRawPageOK(t, probes.prepareRanges(nil))
+	for _, strict := range []bool{false, true} {
+		got, err := s.rawRangesMayContain(t.Context(), keys[0], strict, keys[2].Time, probes.ranges, nil)
+		requireRawPageOK(t, err)
+		if got == strict {
+			t.Fatalf("strict=%t selected possible range=%t", strict, got)
+		}
+	}
+}
+
 func TestRawSearchPageSeekWideTimestamps(t *testing.T) {
 	for _, year := range []int{1, 2026, 9998} {
 		t.Run(fmt.Sprint(year), func(t *testing.T) {

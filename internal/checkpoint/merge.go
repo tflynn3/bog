@@ -14,10 +14,11 @@ import (
 
 const blockPayload = MaxBlockSize - blockHeaderSize
 
-// Packed blocks target a smaller decoded working set for publication and
-// index building. Oversized lines and capacity-driven merges still use the
-// full block limit.
+// Ordinary advances target a smaller decoded working set for publication and
+// index building. Bulk archive advances amortize dictionaries, manifests and
+// per-object indexes over more rows without changing the block envelope.
 const packedBlockTarget = 2 << 20
+const bulkArchiveAdvanceBytes = 32 << 20
 
 // Start the two-block pipeline once an advance is large enough to keep
 // both stages busy. The WAL decoder and staged-file ledger each retain a
@@ -36,9 +37,13 @@ type segmentBuilder struct {
 
 func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(func(uint64, []store.Row) error) error) (err error) {
 	builder := segmentBuilder{attempt: a, old: m.Segments, oldOrdinal: m.NextOrdinal, archives: m.Version == 3}
+	var advanceBytes int64
+	if m.Advance != nil {
+		advanceBytes = m.CoveredOffset - m.Advance.CoveredOffset
+	}
 	var pipeline *archiveBlockPipeline
 	pipelineArchive := a.pub.pipelineArchivePacking || a.pub.selectionValidatesBlocks &&
-		a.pub.archivePacking && m.Advance != nil && m.CoveredOffset-m.Advance.CoveredOffset >= archivePipelineBytes &&
+		a.pub.archivePacking && advanceBytes >= archivePipelineBytes &&
 		runtime.GOMAXPROCS(0) >= 4
 	if builder.archives && pipelineArchive {
 		pipeline = &archiveBlockPipeline{builder: &builder, packing: new(archiveBlockPacking)}
@@ -56,6 +61,9 @@ func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(
 	target := blockPayload
 	if a.pub.packed && (builder.archives || len(m.Segments) < MaxSegments/2) {
 		target = packedBlockTarget
+	}
+	if builder.archives && a.pub.archivePacking && advanceBytes >= bulkArchiveAdvanceBytes {
+		target = blockPayload
 	}
 	flush := func() error {
 		if len(run) == 0 {

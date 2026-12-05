@@ -159,17 +159,7 @@ func (v *retainedView) localScanBound(limit int) uint64 {
 func (s *retained) donePage(v *retainedView) error {
 	s.mu.Lock()
 	v.refs--
-	closeView := v.released && v.refs == 0
-	if closeView {
-		delete(s.views, v.id)
-	}
-	s.mu.Unlock()
-	if closeView {
-		err := v.close()
-		s.signalPinRelease()
-		return err
-	}
-	return nil
+	return s.finishViewReleaseLocked(v)
 }
 
 func (s *retained) Release(id string) error {
@@ -180,17 +170,22 @@ func (s *retained) Release(id string) error {
 		return nil
 	}
 	v.released = true
-	closeView := v.refs == 0
-	if closeView {
-		delete(s.views, v.id)
+	return s.finishViewReleaseLocked(v)
+}
+
+// The caller holds mu after retiring a view or dropping an admitted reference.
+// Removing the idle, retired view claims its final close. Drop mu before
+// releasing the storage pins and wake reclamation only after both pins close.
+func (s *retained) finishViewReleaseLocked(v *retainedView) error {
+	if !v.released || v.refs != 0 {
+		s.mu.Unlock()
+		return nil
 	}
+	delete(s.views, v.id)
 	s.mu.Unlock()
-	if closeView {
-		err := v.close()
-		s.signalPinRelease()
-		return err
-	}
-	return nil
+	err := v.close()
+	s.signalPinRelease()
+	return err
 }
 
 func parsePagePosition(raw httpapi.PagePosition) (*history.Position, error) {

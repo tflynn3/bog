@@ -113,6 +113,8 @@ func (v *retainedView) retainedEventCursors(ctx context.Context, req httpapi.Eve
 	defer trace.StartRegion(ctx, "events retained planning").End()
 	filter := req.Filter
 	if v.s.policy.archive != nil && v.reader.RemoteOverlap(req.Start, req.End) {
+		// The local posting key can describe only part of the conjunction.
+		// The pinned archive scan needs every typed predicate.
 		ctx = history.WithRemoteEventFilter(ctx, filter)
 	}
 	if filter.SourceIP == "" {
@@ -124,7 +126,7 @@ func (v *retainedView) retainedEventCursors(ctx context.Context, req httpapi.Eve
 	}
 	key := filter.IndexKey()
 	add := func(run ingest.EventRun) error { return v.visitEventRun(ctx, req, work, key, run, visit) }
-	classRange := req.Limit > 0 && (filter.ClassUID == ingest.ProcessActivity ||
+	classRange := req.Limit > 0 && (filter.ClassUID == ingest.ProcessActivity || filter.ClassUID == ingest.AccountChange ||
 		filter.ClassUID == ingest.Authentication && filter.Status == 0)
 	httpPath := filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
 	if filter.SourceIP == "" && (classRange || httpPath) {

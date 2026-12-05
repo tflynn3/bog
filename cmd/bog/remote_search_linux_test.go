@@ -45,8 +45,8 @@ type searchObjectServer struct {
 }
 
 type searchTraffic struct {
-	body, ranged, largest int64
-	ranges, requests      int
+	body, ranged, largest  int64
+	ranges, gets, requests int
 }
 
 func (s *searchObjectServer) takeTraffic() searchTraffic {
@@ -96,6 +96,9 @@ func (s *searchObjectServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	archive := !strings.HasPrefix(r.URL.Path, "/logs/parquet/")
 	s.trafficMu.Lock()
 	s.traffic.requests++
+	if r.Method == http.MethodGet {
+		s.traffic.gets++
+	}
 	s.trafficMu.Unlock()
 	if archive && r.Method == http.MethodGet && r.Header.Get("Range") != "" {
 		if hold := s.hold.Swap(nil); hold != nil {
@@ -164,13 +167,13 @@ func TestRemoteSearchHTTP(t *testing.T) {
 	const count = 32_768
 	const witness = count / 2
 	rows := make([]store.Row, count)
-	var hashes [4]string
+	var hashes [5]string
 	var classOnly []store.Row
 	for i := range rows {
 		line := fmt.Sprintf("edge worker completed replica transfer to datanode %d lane 17", i%32)
-		if variant := i % 32; variant < 4 {
+		if variant := i % 32; variant < len(hashes) {
 			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(strconv.Itoa(i))))
-			if i >= witness && i < witness+4 {
+			if i >= witness && i < witness+len(hashes) {
 				hashes[variant] = hash
 			}
 			switch variant {
@@ -181,7 +184,12 @@ func TestRemoteSearchHTTP(t *testing.T) {
 				line = fmt.Sprintf("type=USER_CMD cmd=\"stat /srv/%s\" auid=1000 addr=192.0.2.8 res=success", hash)
 			case 3:
 				line = fmt.Sprintf("type=ADD_USER acct=u%s id=%d auid=0 addr=192.0.2.8 res=success", hash, i+1000)
+			case 4:
+				line = fmt.Sprintf(`192.0.2.8 - - [02/Jan/2006:15:04:05 -0700] "GET /api/%s%%2Fitem?keep=1 HTTP/1.1" 207 33`, hash)
 			}
+		}
+		if i == witness+len(hashes) {
+			line = "local-login user=archive-operator"
 		}
 		rows[i] = store.Row{TS: start.Add(time.Duration(i/2) * time.Millisecond), Line: line}
 		if i%32 < 2 && len(classOnly) < 128 {
@@ -199,14 +207,17 @@ func TestRemoteSearchHTTP(t *testing.T) {
 	}
 	requireCheckpointOK(t, s.compact(ctx, compactionJob{cutoff: count}))
 	filters := []string{
-		"class_uid=3002&status_id=1&user.name=u" + hashes[0],
-		"class_uid=3002&status_id=2&user.name=u" + hashes[1],
-		"class_uid=1007&actor.user.uid=1000&process.cmd_line=" + url.QueryEscape("stat /srv/"+hashes[2]),
-		fmt.Sprintf("class_uid=3001&activity_id=1&user.uid=%d&user.name=u%s", witness+3+1000, hashes[3]),
+		"class_uid=3002&status_id=1&src_endpoint.ip=192.0.2.8&user.name=u" + hashes[0],
+		"class_uid=3002&status_id=2&src_endpoint.ip=192.0.2.8&user.name=u" + hashes[1],
+		"class_uid=1007&activity_id=1&actor.user.uid=1000&status_id=1&src_endpoint.ip=192.0.2.8&process.cmd_line=" + url.QueryEscape("stat /srv/"+hashes[2]),
+		fmt.Sprintf("class_uid=3001&activity_id=1&actor.user.uid=0&status_id=1&src_endpoint.ip=192.0.2.8&user.uid=%d&user.name=u%s", witness+3+1000, hashes[3]),
+		"class_uid=4002&http_response.code=207&src_endpoint.ip=192.0.2.8&http_request.url.path=" + url.QueryEscape("/api/"+hashes[4]+"%2Fitem"),
 	}
 	for i, filter := range filters {
 		requireEvents(t, eventRequest(t, handler, http.MethodGet, events(filter)), rows[witness+i])
 	}
+	account := fmt.Sprintf("class_uid=3001&activity_id=1&user.uid=%d&user.name=u%s", witness+3+1000, hashes[3])
+	requireEvents(t, eventRequest(t, handler, http.MethodGet, events(account)), rows[witness+3])
 	got := eventRequest(t, handler, http.MethodPost, "/archive/offload?before="+url.QueryEscape(end.Format(time.RFC3339Nano)))
 	var receipt history.ArchiveReceipt
 	if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &receipt) != nil ||
@@ -224,8 +235,8 @@ func TestRemoteSearchHTTP(t *testing.T) {
 	objects.takeTraffic()
 	s, handler, shut = open()
 	defer shut()
-	if startup := objects.takeTraffic().body; startup != 0 {
-		t.Fatalf("restart requested %d S3 bytes", startup)
+	if startup := objects.takeTraffic(); startup.gets != 0 || startup.body != 0 {
+		t.Fatalf("restart made %d S3 GETs and received %d body bytes", startup.gets, startup.body)
 	}
 	objects.mu.Lock()
 	objects.readStatus = 0
@@ -240,31 +251,44 @@ func TestRemoteSearchHTTP(t *testing.T) {
 		}
 		requireRawEventRows(t, w.Body, want)
 	}
-	query(raw(infix), rows[witness])
-	rawBytes := objects.takeTraffic().body
-	if rawBytes == 0 || rawBytes >= storedBytes/2 {
-		t.Fatalf("selective raw requested %d B of %d B", rawBytes, storedBytes)
+	checkSelective := func(label string, hit bool) {
+		t.Helper()
+		traffic := objects.takeTraffic()
+		if (hit && traffic.gets == 0) || traffic.gets != traffic.ranges || traffic.body != traffic.ranged || traffic.body >= storedBytes/2 {
+			t.Fatalf("%s produced %+v for %d stored bytes", label, traffic, storedBytes)
+		}
+		t.Logf("%s made %d GETs and received %d B (largest range %d B)", label, traffic.gets, traffic.body, traffic.largest)
 	}
+	query(raw(infix), rows[witness])
+	checkSelective("selective raw", true)
 	query(raw("!bog84miss!" + infix))
-	if received := objects.takeTraffic().body; received != 0 {
-		t.Fatalf("raw miss requested %d B", received)
+	checkSelective("raw miss", false)
+	query("/query?" + bounds(end, end.Add(time.Hour)))
+	if traffic := objects.takeTraffic(); traffic.gets != 0 || traffic.body != 0 {
+		t.Fatalf("disjoint time range produced %+v", traffic)
 	}
 	query("/query?"+bounds(rows[witness].TS.Add(-3*time.Millisecond), rows[witness].TS.Add(3*time.Millisecond)), rows[witness-6:witness+6]...)
+	objects.takeTraffic()
 	for i, filter := range filters {
-		objects.takeTraffic()
 		requireEvents(t, eventRequest(t, handler, http.MethodGet, events(filter)), rows[witness+i])
-		if received := objects.takeTraffic().body; received == 0 || received >= storedBytes/2 {
-			t.Fatalf("exact event filter %q requested %d B of %d B", filter, received, storedBytes)
-		}
+		checkSelective(filter, true)
 	}
-	requireEvents(t, eventRequest(t, handler, http.MethodGet, events("class_uid=3002&user.name=absent-bog84-user")))
-	requireEvents(t, eventRequest(t, handler, http.MethodGet, events("class_uid=3001&user.name=u"+hashes[3]+"&user.uid=42")))
-	if traffic := objects.takeTraffic(); traffic.body >= storedBytes/2 {
-		t.Fatalf("typed archive misses transferred %d B of %d B", traffic.body, storedBytes)
+	for _, filter := range []string{
+		"class_uid=3002&src_endpoint.ip=192.0.2.8&status_id=1&user.name=absent-bog84-user",
+		"class_uid=3001&activity_id=1&actor.user.uid=0&user.name=u" + hashes[3] + "&user.uid=42",
+		// Different events at the same timestamp contain these fields.
+		"class_uid=3002&src_endpoint.ip=192.0.2.8&status_id=2&user.name=u" + hashes[0],
+	} {
+		requireEvents(t, eventRequest(t, handler, http.MethodGet, events(filter)))
+		checkSelective(filter, false)
 	}
 	requireEvents(t, eventRequest(t, handler, http.MethodGet, events("class_uid=3002&limit=128")), classOnly...)
+	objects.takeTraffic()
 
-	for i, path := range []string{raw(infix), events(filters[0])} {
+	var hot [2]store.Row
+	for i, path := range []string{raw(infix), events(filters[1])} {
+		want := rows[witness+i]
+		hot[i] = store.Row{TS: want.TS, Line: strings.Replace(want.Line, " edge sshd[", " hot-edge sshd[", 1)}
 		func() {
 			hold := &searchRangeHold{started: make(chan struct{}), release: make(chan struct{})}
 			objects.hold.Store(hold)
@@ -280,15 +304,18 @@ func TestRemoteSearchHTTP(t *testing.T) {
 			}()
 			select {
 			case <-hold.started:
+			case w := <-done:
+				t.Fatalf("%s returned before a required GET: %d %s", path, w.Code, w.Body)
 			case <-reqCtx.Done():
 				t.Fatalf("%s did not start a remote range", path)
 			}
-			row := store.Row{TS: end.Add(time.Duration(i) * time.Second), Line: "hot during archived range read"}
+			ackCtx, cancelAck := context.WithTimeout(reqCtx, time.Second)
+			defer cancelAck()
 			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/ingest",
-				bytes.NewReader(encodePackedJourneyBatch([]store.Row{row}))))
-			if w.Code != http.StatusNoContent || w.Body.Len() != 0 || reqCtx.Err() != nil {
-				t.Fatalf("ingest with held archive range = %d %s (%v)", w.Code, w.Body, reqCtx.Err())
+			handler.ServeHTTP(w, httptest.NewRequestWithContext(ackCtx, http.MethodPost, "/ingest",
+				bytes.NewReader(encodePackedJourneyBatch(hot[i:i+1]))))
+			if w.Code != http.StatusNoContent || w.Body.Len() != 0 || ackCtx.Err() != nil {
+				t.Fatalf("ingest with held archive range = %d %s (%v)", w.Code, w.Body, ackCtx.Err())
 			}
 			release()
 			select {
@@ -297,20 +324,27 @@ func TestRemoteSearchHTTP(t *testing.T) {
 					if w.Code != http.StatusOK {
 						t.Fatalf("released raw query = %d %s", w.Code, w.Body)
 					}
-					requireRawEventRows(t, w.Body, rows[witness:witness+1])
+					requireRawEventRows(t, w.Body, []store.Row{want})
 				} else {
-					requireEvents(t, w, rows[witness])
+					requireEvents(t, w, want)
 				}
 			case <-reqCtx.Done():
 				t.Fatalf("released query failed to finish: %v", reqCtx.Err())
 			}
 		}()
+		checkSelective("held "+path, true)
 	}
+
+	shut()
+	s, handler, shut = open()
+	defer shut()
+	query(raw(infix), rows[witness], hot[0])
+	requireEvents(t, eventRequest(t, handler, http.MethodGet, events(filters[1])), rows[witness+1], hot[1])
 
 	earlier := store.Row{TS: start, Line: rows[witness].Line}
 	write(earlier, rows[witness])
-	query(raw(infix), earlier, rows[witness], rows[witness])
-	requireEvents(t, eventRequest(t, handler, http.MethodGet, events(filters[0])), earlier, rows[witness], rows[witness])
+	query(raw(infix), earlier, rows[witness], hot[0], rows[witness])
+	requireEvents(t, eventRequest(t, handler, http.MethodGet, events(filters[0])), earlier, rows[witness], hot[0], rows[witness])
 	for _, status := range []int{http.StatusNotFound, 0} {
 		objects.mu.Lock()
 		objects.readStatus, objects.corrupt = status, status == 0
@@ -325,11 +359,12 @@ func TestRemoteSearchHTTP(t *testing.T) {
 	objects.mu.Lock()
 	objects.corrupt = false
 	objects.mu.Unlock()
+	objects.takeTraffic()
 
 	work := store.NewQueryWork(ctx, defaultRetainedQueryWork)
 	req := httpapi.EventRequest{Start: start, End: end, Filter: ingest.OCSFFilter{EventFilter: ingest.EventFilter{
 		ClassUID: ingest.Authentication, User: "u" + hashes[0], Status: ingest.Success,
-	}}}
+	}, SourceIP: "192.0.2.8"}}
 	source := archiveSearchSource{s}
 	req.ScanBytes = source.EventScanBytes(req)
 	capture, err := source.OpenEvents(ctx, req, work)
@@ -344,9 +379,17 @@ func TestRemoteSearchHTTP(t *testing.T) {
 	})
 	requireCheckpointOK(t, errors.Join(err, capture.Close()))
 	slices.SortFunc(projected, time.Time.Compare)
-	if !slices.Equal(projected, []time.Time{earlier.TS, rows[witness].TS, rows[witness].TS}) {
+	if !slices.Equal(projected, []time.Time{earlier.TS, rows[witness].TS, rows[witness].TS, rows[witness].TS}) {
 		t.Fatalf("projected witnesses = %v", projected)
 	}
+	checkSelective("projected-only exact event", true)
+
+	shut()
+	cfg.eventProjector, err = ingest.CompileEventMappings([]byte(`{"mappings":[{"class_uid":3002,"pattern":"^local-login user=(?P<user>[^ ]+)$","fields":{"user.name":"${user}","status_id":1}}]}`))
+	requireCheckpointOK(t, err)
+	_, handler, shut = open()
+	defer shut()
+	query(events("class_uid=3002&status_id=1&user.name=archive-operator"), rows[witness+len(hashes)])
 
 	files, err := filepath.Glob(filepath.Join(dir, "*.remote-search-*"))
 	requireCheckpointOK(t, err)
@@ -360,7 +403,7 @@ func TestRemoteSearchHTTP(t *testing.T) {
 		w.Body.String() != "archive unavailable\n" || w.Header().Get("Bog-Next-Cursor") != "" {
 		t.Fatalf("corrupt local pruning index = %d %q %v", w.Code, w.Body, w.Header())
 	}
-	t.Logf("archived %d rows in %d object bytes, selective raw read %d B", receipt.ArchivedRows, storedBytes, rawBytes)
+	t.Logf("archived %d rows in %d object bytes", receipt.ArchivedRows, storedBytes)
 }
 
 // TestRemoteSearchQualification runs the frozen data-plane probes against
@@ -568,7 +611,7 @@ func stopO3Bog(t *testing.T, p *child) {
 	}
 }
 
-func o3Seed(t *testing.T, ctx context.Context, client serviceClient, rows []store.Row, batchSize int) (elapsed, slowest time.Duration) {
+func o3Seed(t *testing.T, ctx context.Context, client serviceClient, rows []store.Row, batchSize int) (elapsed, p95, slowest time.Duration) {
 	t.Helper()
 	batches := make([]string, 0, (len(rows)+batchSize-1)/batchSize)
 	for batch := range slices.Chunk(rows, batchSize) {
@@ -582,42 +625,37 @@ func o3Seed(t *testing.T, ctx context.Context, client serviceClient, rows []stor
 	}
 	const writers = 8
 	start := make(chan struct{})
-	type writerResult struct {
-		slowest time.Duration
-		err     error
-	}
-	results := make(chan writerResult, writers)
+	results := make(chan error, writers)
+	latencies := make([]time.Duration, len(batches))
 	for writer := range writers {
 		go func() {
-			var stats writerResult
 			<-start
 			for i := writer; i < len(batches); i += writers {
 				began := time.Now()
 				writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				result, err := recoveryRequest(writeCtx, client, http.MethodPost, "/ingest", "", batches[i])
 				cancel()
-				took := time.Since(began)
-				stats.slowest = max(stats.slowest, took)
+				latencies[i] = time.Since(began)
 				if err != nil || result.status != http.StatusNoContent || len(result.body) != 0 {
-					stats.err = fmt.Errorf("batch %d after %s: HTTP %d %q: %v", i, took, result.status, result.body, err)
-					break
+					results <- fmt.Errorf("batch %d after %s: HTTP %d %q: %v", i, latencies[i], result.status, result.body, err)
+					return
 				}
 			}
-			results <- stats
+			results <- nil
 		}()
 	}
 	began := time.Now()
 	close(start)
 	var err error
 	for range writers {
-		result := <-results
-		slowest = max(slowest, result.slowest)
-		err = errors.Join(err, result.err)
+		err = errors.Join(err, <-results)
 	}
+	elapsed = time.Since(began)
 	if err != nil {
-		t.Fatalf("intake phase after %s: %v", time.Since(began), err)
+		t.Fatalf("intake phase after %s: %v", elapsed, err)
 	}
-	return time.Since(began), slowest
+	slices.Sort(latencies)
+	return elapsed, latencies[(95*len(latencies)+99)/100-1], latencies[len(latencies)-1]
 }
 
 func o3Checkpoint(t *testing.T, ctx context.Context, client serviceClient, want int) {
@@ -642,7 +680,7 @@ func runO3Cold(t *testing.T, binary string, rows []store.Row, batchSize int, fam
 	defer cancel()
 	dir, end := privateDataDir(t), eventEpoch.AddDate(0, 0, 1)
 	p, client := startO3Bog(t, ctx, binary, dir, "-archive-url", server.URL+"/logs/test")
-	receiptTime, slowestPost := o3Seed(t, ctx, client, rows, batchSize)
+	receiptTime, ingestP95, slowestPost := o3Seed(t, ctx, client, rows, batchSize)
 	checkpointLimit, offloadLimit := 8*time.Second, 8*time.Second
 	if loghub {
 		checkpointLimit, offloadLimit = 20*time.Second, 25*time.Second
@@ -653,8 +691,8 @@ func runO3Cold(t *testing.T, binary string, rows []store.Row, batchSize int, fam
 		defer stop()
 		o3Checkpoint(t, cover, client, len(rows))
 	}()
-	t.Logf("intake=%s rate=%.0f rows/s, max POST=%s, checkpoint phase=%s rows=%d",
-		receiptTime, float64(len(rows))/receiptTime.Seconds(), slowestPost, time.Since(checkpointStart), len(rows))
+	t.Logf("intake=%s rate=%.0f rows/s, p95 POST=%s, max POST=%s, checkpoint phase=%s rows=%d",
+		receiptTime, float64(len(rows))/receiptTime.Seconds(), ingestP95, slowestPost, time.Since(checkpointStart), len(rows))
 	pre, _ := packedAllocation(t, dir)
 	if loghub && receiptTime > 5*time.Second {
 		t.Errorf("intake phase exceeded 5s: %s", receiptTime)
@@ -693,8 +731,8 @@ func runO3Cold(t *testing.T, binary string, rows []store.Row, batchSize int, fam
 			p, client = startO3Bog(t, ctx, binary, dir, "-archive-url", server.URL+"/logs/test")
 		}
 		startup := objects.takeTraffic()
-		if startup.body != 0 {
-			t.Errorf("%s startup transferred %d body bytes in %d S3 requests", family.name, startup.body, startup.requests)
+		if startup.gets != 0 || startup.body != 0 {
+			t.Errorf("%s startup transferred %d body bytes in %d S3 GETs", family.name, startup.body, startup.gets)
 		}
 		// Only misses can safely skip every required range.
 		var hold *searchRangeHold
@@ -704,7 +742,7 @@ func runO3Cold(t *testing.T, binary string, rows []store.Row, batchSize int, fam
 		}
 		p95 := o3Sample(t, ctx, client, family, end.Add(time.Duration(i)*time.Hour), hold)
 		bog := objects.takeTraffic()
-		if hold != nil && (bog.ranges == 0 || bog.ranged == 0 || bog.largest > 256<<10 || bog.ranged > bog.body) {
+		if (hold != nil && bog.ranges == 0) || bog.gets != bog.ranges || bog.largest > 256<<10 || bog.ranged != bog.body {
 			t.Errorf("%s invalid archive range coverage: %+v", family.name, bog)
 		}
 		if p95 >= time.Second {
@@ -753,7 +791,7 @@ func measureO3Local(t *testing.T, ctx context.Context, binary string, rows []sto
 	t.Helper()
 	dir := privateDataDir(t)
 	p, client := startO3Bog(t, ctx, binary, dir)
-	elapsed, _ := o3Seed(t, ctx, client, rows, batchSize)
+	elapsed, _, _ := o3Seed(t, ctx, client, rows, batchSize)
 	func() {
 		cover, stop := context.WithTimeout(ctx, 8*time.Second)
 		defer stop()
@@ -786,7 +824,7 @@ func measureO3Live(t *testing.T, binary string, rows []store.Row, probes []o3Pro
 	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
 	defer stop()
 	p, client := startO3Bog(t, ctx, binary, privateDataDir(t))
-	seed, _ := o3Seed(t, ctx, client, rows, 256)
+	seed, _, _ := o3Seed(t, ctx, client, rows, 256)
 	p95 := o3Sample(t, ctx, client, o3Family{name: "live", events: true, probes: probes}, eventEpoch.AddDate(0, 0, 1), nil)
 	checkPackedVmHWM(t, p, 0)
 	stopO3Bog(t, p)
@@ -912,6 +950,7 @@ func o3Read(t *testing.T, ctx context.Context, client serviceClient, path string
 			select {
 			case ack := <-acks:
 				if ack.After(heldAt) {
+					t.Logf("durable 204 received %s into held S3 GET", ack.Sub(heldAt))
 					return
 				}
 			case <-wait.Done():

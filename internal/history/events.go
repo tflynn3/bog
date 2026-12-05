@@ -635,6 +635,12 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		}
 		if events.projection.postings != 0 {
 			postings := projectedPostings{index: &events.projection, segment: s, scratch: scratch, work: work, next: g.info.Boundary.NextOrdinal}
+			if filter != nil && filter.ClassUID == ingest.AccountChange && events.projection.dense {
+				// Limited account searches consume the class postings
+				// serially. Share the decoded inline projection with
+				// the exact filter.
+				postings.scanRange = true
+			}
 			if exact {
 				r, err := postings.exactRange(key)
 				if err != nil {

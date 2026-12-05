@@ -99,6 +99,11 @@ func (v *retainedView) scanPageHistory(ctx context.Context, q history.Query, vis
 		generation.Boundary.CoveredOffset != v.point.CoveredOffset || generation.Boundary.NextOrdinal != v.point.NextOrdinal {
 		return v.reader.ScanWithWork(ctx, q, visit, work)
 	}
+	// A new capture must verify any required object ranges. Test the
+	// pinned placement before consulting the retained-result cache.
+	if v.reader.RemoteOverlap(q.Start, q.End) {
+		return v.reader.ScanWithWork(ctx, q, visit, work)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

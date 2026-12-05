@@ -489,6 +489,122 @@ func TestRawSearchPagesMergeWithUncoveredRun(t *testing.T) {
 	}
 }
 
+func interleavedRawPageRuns(t testing.TB) (*generation, Query, []checkpoint.BlockRow, uint64) {
+	t.Helper()
+	tie := epoch.Add(time.Microsecond)
+	end := tie.Add(time.Microsecond)
+	lines := [...]string{
+		strings.Repeat(" café exact payload ", 12),
+		strings.Repeat(" café exact message ", 12),
+		strings.Repeat(" café exact payload ", 12),
+		strings.Repeat(" café exact fallback ", 12),
+	}
+	var runs [len(lines)][]checkpoint.BlockRow
+	const rowsPerRun = 24
+	var want []checkpoint.BlockRow
+	for i := range len(runs) * rowsPerRun {
+		run := i % len(runs)
+		item := row(tie, uint64(i), lines[run])
+		runs[run] = append(runs[run], item)
+		if i != 0 {
+			want = append(want, item)
+		}
+	}
+	last := len(runs) - 1
+	runs[last] = append(runs[last], row(end, uint64(len(runs)*rowsPerRun), lines[last]))
+	dir, _ := segmentFixture(t, runs[:])
+	var cat Catalog
+	t.Cleanup(func() { requireRawPageOK(t, cat.Close()) })
+	_, err := cat.Replace(t.Context(), dir)
+	requireRawPageOK(t, err)
+	g := cat.current
+	g.info.ArchiveCount = uint64(len(runs))
+	var decodeWork uint64
+	// Two compressed runs, a plain-page run, and an exact-block fallback
+	// all alternate at the same timestamp.
+	for i, input := range runs[:last] {
+		budget := 4 << 10
+		if i == 2 {
+			budget = 16 << 10
+		}
+		builder := rawPageBuilder{left: budget}
+		defer func() {
+			if builder.encoder != nil {
+				requireRawPageOK(t, builder.encoder.Close())
+			}
+		}()
+		ranges := []searchRange{{filter: store.NewRetainedByteGramFilter(store.RetainedByteGramsThroughNine)}}
+		for _, item := range input {
+			ranges[0].filter.AddLine([]byte(item.Row.Line))
+			requireRawPageOK(t, builder.add(0, Position{item.Row.TS, item.Ordinal}, []byte(item.Row.Line)))
+		}
+		requireRawPageOK(t, builder.finish(ranges, budget))
+		if len(ranges[0].pages) != 1 {
+			t.Fatalf("run %d: got %d pages, want one", i, len(ranges[0].pages))
+		}
+		p := &ranges[0].pages[0]
+		stored := len(p.data) - len(p.records().data)
+		if compressed := stored < p.size; compressed != (i < 2) {
+			t.Fatalf("run %d: got %d stored bytes for %d original bytes", i, stored, p.size)
+		}
+		if i < 2 {
+			decodeWork += uint64((stored + p.size + 15) / 16)
+		}
+		g.segments[i].search = ranges
+		g.segments[i].block = checkpoint.BlockReader{}
+	}
+	return g, Query{Start: epoch, End: end, Contains: "café exact", After: &Position{Time: tie}}, want, decodeWork
+}
+
+func TestRawSearchMergeInflatesInterleavedPagesOnce(t *testing.T) {
+	g, q, want, decodeWork := interleavedRawPageRuns(t)
+	measure := func() uint64 {
+		t.Helper()
+		const budget = 1 << 20
+		work := store.NewQueryWork(t.Context(), budget)
+		var got []checkpoint.BlockRow
+		requireRawPageOK(t, g.scan(t.Context(), q, func(item checkpoint.BlockRow) error {
+			got = append(got, item)
+			return nil
+		}, work))
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %d rows, want %d exact originals in key order", len(got), len(want))
+		}
+		return retainedSearchWorkUsed(t, work, budget)
+	}
+	compressedWork := measure()
+	var scratch rawPageScratch
+	defer scratch.release()
+	for i := range g.segments[:2] {
+		p := &g.segments[i].search[0].pages[0]
+		records := p.records().data
+		plain, err := scratch.decode(p.data[:len(p.data)-len(records)], p.size)
+		requireRawPageOK(t, err)
+		p.data = append(append(make([]byte, 0, len(plain)+len(records)), plain...), records...)
+	}
+	if plainWork := measure(); compressedWork != plainWork+decodeWork {
+		t.Fatalf("compressed work = %d, want plain work %d plus %d for one decode per page", compressedWork, plainWork, decodeWork)
+	}
+}
+
+func BenchmarkRawSearchInterleavedPages(b *testing.B) {
+	g, q, want, _ := interleavedRawPageRuns(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		seen := 0
+		requireRawPageOK(b, g.scan(b.Context(), q, func(item checkpoint.BlockRow) error {
+			if seen == len(want) || item != want[seen] {
+				b.Fatalf("unexpected row at %d", seen)
+			}
+			seen++
+			return nil
+		}, nil))
+		if seen != len(want) {
+			b.Fatalf("got %d rows, want %d", seen, len(want))
+		}
+	}
+}
+
 func TestRawSearchRangeBoundsExcludeEarlierTies(t *testing.T) {
 	tie := epoch.Add(time.Microsecond)
 	b := searchRangeBuilder{

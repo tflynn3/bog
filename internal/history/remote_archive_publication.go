@@ -199,7 +199,14 @@ func (offload *ArchiveOffload) Publish(ctx context.Context) (_ ArchiveReceipt, _
 	if err != nil {
 		return ArchiveReceipt{}, Generation{}, err
 	}
-	defer func() { err = errors.Join(err, lock.Close()) }()
+	defer func() {
+		err = errors.Join(err, lock.Close())
+		if active {
+			// The retiring generation can remove its pin under a shared
+			// publication lock once the placement lock has been released.
+			err = errors.Join(err, prev.release())
+		}
+	}()
 	if err := checkpoint.CheckPublication(dir); err != nil {
 		return ArchiveReceipt{}, Generation{}, err
 	}
@@ -292,7 +299,7 @@ func (offload *ArchiveOffload) Publish(ctx context.Context) (_ ArchiveReceipt, _
 	c.archive = p
 	c.mu.Unlock()
 	active = true
-	return ArchiveReceipt{NewRows: added, ArchivedRows: p.rows}, next.info, prev.release()
+	return ArchiveReceipt{NewRows: added, ArchivedRows: p.rows}, next.info, nil
 }
 
 // registerArchiveCopies records leftover local copies after recovery. It
@@ -312,7 +319,7 @@ func (c *Catalog) registerArchiveCopies(ctx context.Context, g *generation) (err
 		if s.remote == nil {
 			continue
 		}
-		f, _, err := openRegular(g.dir, s.name)
+		f, stat, err := openRegular(g.dir, s.name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -327,6 +334,7 @@ func (c *Catalog) registerArchiveCopies(ctx context.Context, g *generation) (err
 			buf = make([]byte, size)
 		}
 		local := *s
+		local.stat = stat
 		if err := local.readVerified(g.dir, buf[:size]); err != nil {
 			return err
 		}

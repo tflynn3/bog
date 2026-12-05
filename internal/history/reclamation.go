@@ -159,11 +159,18 @@ func (c *Catalog) reclaim(ctx context.Context, selected string, open directoryOp
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
 	i := c.retiredIndex(info)
+	var finished []string
+	defer func() {
+		err = errors.Join(err, dir.Close())
+		if err == nil && len(finished) != 0 {
+			c.finishReclamation(i, finished)
+		}
+	}()
 	if i < 0 {
 		return nil
 	}
+	candidates := c.retired[i].segments
 	lock, err := checkpoint.LockPublication(dir, true)
 	if err != nil {
 		return err
@@ -172,34 +179,38 @@ func (c *Catalog) reclaim(ctx context.Context, selected string, open directoryOp
 	if err := checkpoint.CheckPublication(dir); err != nil {
 		return err
 	}
-	current, _, err := loadGeneration(ctx, dir, selected, validationOptions{archive: c.archive})
+	m, id, err := readManifest(dir, selected)
 	if err != nil {
 		return err
 	}
-	if selected != manifestName && selected != checkpoint.GenerationManifestName(current.info.ID) {
-		return corrupt(selected, "generation manifest identity changed")
+	protected := make(map[string]bool, len(candidates))
+	dirty, err := protectPinned(ctx, dir, candidates, protected)
+	defer func() {
+		if dirty {
+			err = errors.Join(err, dir.Sync())
+		}
+	}()
+	if err != nil || c.archive != nil && len(protected) == len(candidates) {
+		return err
 	}
+	// Archive publication can leave a cursor pinning every candidate.
+	// Validate selected data when at least one such candidate can drain.
+	current, err := validateGeneration(ctx, dir, m, id, validationOptions{archive: c.archive})
+	if err != nil {
+		return err
+	}
+	defer current.releaseRequestIndexes()
 	if c.archive != nil && current.remoteRows != c.archive.rows {
 		return corrupt(selected, "placement references runs outside the selected checkpoint")
 	}
-	candidates := c.retired[i].segments
-	protected := make(map[string]bool, len(current.segments))
 	for _, s := range current.segments {
 		if _, retired := candidates[s.name]; retired && s.remote == nil {
 			protected[s.name] = true
 		}
 	}
-	if err := protectPinned(ctx, dir, candidates, protected); err != nil {
-		return err
-	}
-	if err := dir.Sync(); err != nil {
-		return err
-	}
-	var finished []string
-	var reclaimErr error
 	for name, expected := range candidates {
-		if reclaimErr = ctx.Err(); reclaimErr != nil {
-			break
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if protected[name] {
 			continue
@@ -207,19 +218,23 @@ func (c *Catalog) reclaim(ctx context.Context, selected string, open directoryOp
 		complete, err := reclaimSegment(dir, name, expected)
 		if complete {
 			finished = append(finished, name)
+			// Sync even an already absent candidate. A preceding pass may
+			// have removed it and failed before making the unlink durable.
+			dirty = true
 		}
 		if err != nil {
-			reclaimErr = err
-			break
+			return err
 		}
 	}
-	if len(finished) != 0 {
-		if err := dir.Sync(); err != nil {
-			return errors.Join(reclaimErr, err)
-		}
-		for _, name := range finished {
-			delete(candidates, name)
-		}
+	return nil
+}
+
+// Keep the inventory after a partial failure so the next pass can finish
+// before the owner prunes sidecars.
+func (c *Catalog) finishReclamation(i int, finished []string) {
+	candidates := c.retired[i].segments
+	for _, name := range finished {
+		delete(candidates, name)
 	}
 	if len(candidates) == 0 {
 		last := len(c.retired) - 1
@@ -227,7 +242,6 @@ func (c *Catalog) reclaim(ctx context.Context, selected string, open directoryOp
 		c.retired[last] = retiredDirectory{}
 		c.retired = c.retired[:last]
 	}
-	return reclaimErr
 }
 
 func reclaimSegment(dir *os.File, name string, expected os.FileInfo) (complete bool, err error) {

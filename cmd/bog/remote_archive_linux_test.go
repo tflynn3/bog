@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"bog/internal/history"
 	"bog/internal/httpapi"
 	"bog/internal/store"
+	"bog/internal/wal"
 )
 
 type archiveObjectServer struct {
@@ -34,6 +37,7 @@ type archiveObjectServer struct {
 	mu                 sync.Mutex
 	objects            map[string][]byte
 	putCount, getCount int
+	bytes              atomic.Uint64
 	putTime, rangeTime time.Duration
 	putStatus          int
 	readStatus         int
@@ -124,7 +128,9 @@ func (s *archiveObjectServer) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			body = bytes.Clone(body)
 			body[0] ^= 1
 		}
-		if _, err := w.Write(body); err != nil && r.Context().Err() == nil {
+		written, err := w.Write(body)
+		s.bytes.Add(uint64(written))
+		if err != nil && r.Context().Err() == nil {
 			s.t.Errorf("write S3 range: %v", err)
 		}
 	default:
@@ -452,11 +458,35 @@ func TestRemoteArchiveOffloadCaptureAndRecovery(t *testing.T) {
 		write(s, batch)
 	}
 	compact(s, uint64(2+len(rows)))
+	beforePins := archivePinNames(t, dir)
 	checkReceipt(handler, offloadBefore(hot.Add(time.Hour)),
 		history.ArchiveReceipt{NewRows: uint64(1 + len(rows)), ArchivedRows: uint64(2 + len(rows))})
+	afterPins := archivePinNames(t, dir)
+	var released int
+	for pin := range beforePins {
+		if !afterPins[pin] {
+			released++
+		}
+	}
+	if released != 1 || len(afterPins) != len(beforePins) {
+		t.Fatalf("offload left the unused predecessor pin behind: before %v, after %v", beforePins, afterPins)
+	}
 	packedBounds := query(rows[311].TS, rows[312].TS)
 	requireRawEventRows(t, eventRequest(t, handler, http.MethodGet, "/query?"+packedBounds).Body, rows[311:312])
 	requireEvents(t, eventRequest(t, handler, http.MethodGet, "/events?class_uid=3002&user.name=packedarchive&"+packedBounds), rows[311:312]...)
+}
+
+func archivePinNames(t *testing.T, dir string) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	requireCheckpointOK(t, err)
+	pins := make(map[string]bool)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".bog-history-pin-") {
+			pins[entry.Name()] = true
+		}
+	}
+	return pins
 }
 
 func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
@@ -511,9 +541,22 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 			t.Fatalf("ingest returned a nonempty 204: %q", body)
 		}
 	}
-	waitArchiveCheckpoint(t, ctx, client, uint64(len(rows)), 15*time.Second)
-	reconciled := func(int64) bool { return true }
-	baseline := waitArchiveAllocation(t, ctx, dir, "checkpoint baseline", 3*time.Second, reconciled)
+	status := waitArchiveCheckpoint(t, ctx, client, uint64(len(rows)), 15*time.Second)
+	// Use the first du reading as the denominator, even when a concurrent
+	// maintenance pass changes allocation before the detailed stat sample.
+	baseline, err := archiveAllocatedBytes(ctx, dir)
+	requireCheckpointOK(t, err)
+	manifest := traceArchiveCheckpoint(t, dir, "checkpoint baseline", status)
+	covered := make(map[string]struct{}, len(manifest.Segments))
+	for _, run := range manifest.Segments {
+		covered[run.Name] = struct{}{}
+	}
+	original := waitRetirementAllocation(t, ctx, dir, covered, "checkpoint baseline", 3*time.Second, nil)
+	if len(original.runs) != len(covered) {
+		t.Fatalf("checkpoint listed %d runs, found %d original inodes", len(covered), len(original.runs))
+	}
+	t.Logf("first checkpoint du = %d bytes", baseline)
+	sidecars := archiveLocalSidecars(t, dir, covered)
 	if baseline <= 0 {
 		t.Fatalf("invalid checkpoint baseline: %d bytes", baseline)
 	}
@@ -575,31 +618,48 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 		t.Fatal("offload did not complete after PUT reply")
 	}
 	afterOffload := objects.counts()
+	var terminalPath string
 	for offset := limit; offset < len(rows); offset += limit {
 		if token == "" {
 			t.Fatalf("cursor walk stopped after %d rows", offset)
 		}
-		header, body = request(http.MethodGet, "/query?cursor="+url.QueryEscape(token)+"&"+filter, "", http.StatusOK)
+		path := "/query?cursor=" + url.QueryEscape(token) + "&" + filter
+		header, body = request(http.MethodGet, path, "", http.StatusOK)
 		requireRawEventRows(t, bytes.NewReader(body), rows[offset:min(offset+limit, len(rows))])
 		next := header.Get("Bog-Next-Cursor")
 		if offset+limit < len(rows) {
 			token = next
 		} else if next != "" {
 			t.Fatal("terminal page issued another cursor")
+		} else {
+			terminalPath = path
 		}
 	}
+	traceArchiveCheckpoint(t, dir, "after terminal page", archiveCheckStatus(t, ctx, client))
+	pinned := waitRetirementAllocation(t, ctx, dir, covered, "after terminal page", 3*time.Second, nil)
+	if !maps.Equal(original.runs, pinned.runs) || 4*pinned.total < baseline {
+		t.Fatalf("terminal page did not retain the original inodes and 25%% of %d bytes: original %+v, terminal %+v",
+			baseline, original, pinned)
+	}
+	if got := archiveLocalSidecars(t, dir, covered); !maps.Equal(sidecars, got) {
+		t.Fatalf("terminal page changed the original run sidecars: baseline %+v, terminal %+v", sidecars, got)
+	}
+	_, body = request(http.MethodGet, terminalPath, "", http.StatusOK)
+	requireRawEventRows(t, bytes.NewReader(body), rows[(len(rows)-1)/limit*limit:])
 	if got := objects.counts(); got != afterOffload {
 		t.Fatalf("pinned cursor accessed S3: before %+v, after %+v", afterOffload, got)
 	}
-	pinned := waitArchiveAllocation(t, ctx, dir, "pinned after terminal page", 3*time.Second, reconciled)
-	if 4*pinned < baseline {
-		t.Fatalf("pinned allocation %d bytes is below 25%% of checkpoint baseline %d bytes", pinned, baseline)
+	retirePath := "/query?cursor=" + url.QueryEscape(token)
+	header, body = request(http.MethodDelete, retirePath, "", http.StatusNoContent)
+	if len(body) != 0 || header.Get("Bog-Next-Cursor") != "" {
+		t.Fatalf("cursor DELETE response: %q, %v", body, header)
 	}
-	_, body = request(http.MethodDelete, "/query?cursor="+url.QueryEscape(token), "", http.StatusNoContent)
-	if len(body) != 0 {
-		t.Fatalf("cursor DELETE returned a nonempty 204: %q", body)
-	}
-	waitArchiveAllocation(t, ctx, dir, "after cursor DELETE", 8*time.Second, func(n int64) bool { return 4*n < baseline })
+	waitRetirementAllocation(t, ctx, dir, covered, "after cursor DELETE", 8*time.Second, func(sample retirementAllocation) bool {
+		return len(sample.runs) == 0 && 4*sample.total < baseline && len(archiveLocalSidecars(t, dir, covered)) == 0
+	})
+	traceArchiveCheckpoint(t, dir, "after cursor DELETE", archiveCheckStatus(t, ctx, client))
+	requireRetirementResponse(t, ctx, client, http.MethodDelete, retirePath, http.StatusNoContent, "")
+	requireRetirementResponse(t, ctx, client, http.MethodGet, terminalPath, http.StatusGone, "query capture expired\n")
 	_, body = request(http.MethodPost, offload, "", http.StatusOK)
 	checkArchiveReceipt(t, body, history.ArchiveReceipt{ArchivedRows: uint64(len(rows))})
 	if got := objects.counts(); got != afterOffload {
@@ -611,6 +671,82 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	_, body = request(http.MethodGet, "/query?"+remoteArchiveBounds(cutoff, end), "", http.StatusOK)
 	requireRawEventRows(t, bytes.NewReader(body), []store.Row{hot})
 	stopArchiveCheck(t, p)
+}
+
+func archiveLocalSidecars(t *testing.T, dir string, covered map[string]struct{}) map[string]retirementRun {
+	t.Helper()
+	sidecars := make(map[string]retirementRun)
+	for run := range covered {
+		for _, suffix := range []string{".raw-index", ".projected", ".events", ".event-directory"} {
+			name := run + suffix
+			info, err := os.Lstat(filepath.Join(dir, name))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			requireCheckpointOK(t, err)
+			stat := info.Sys().(*syscall.Stat_t)
+			sidecars[name] = retirementRun{device: uint64(stat.Dev), inode: stat.Ino, blocks: stat.Blocks}
+		}
+	}
+	return sidecars
+}
+
+func traceArchiveCheckpoint(t *testing.T, dir, phase string, status checkpointStatus) *checkpoint.Manifest {
+	t.Helper()
+	var envelope struct {
+		Payload wal.Authority `json:"payload"`
+	}
+	var selected string
+	var manifest *checkpoint.Manifest
+	for range 3 {
+		wire, err := os.ReadFile(filepath.Join(dir, wal.AuthorityName))
+		requireCheckpointOK(t, err)
+		requireCheckpointOK(t, json.Unmarshal(wire, &envelope))
+		point, err := checkpointPoint(envelope.Payload)
+		requireCheckpointOK(t, err)
+		selected = checkpoint.GenerationManifestName(point.Generation)
+		wire, err = os.ReadFile(filepath.Join(dir, selected))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // Authority can advance and remove the predecessor between these reads.
+		}
+		requireCheckpointOK(t, err)
+		m, id, err := checkpoint.DecodeManifest(wire)
+		requireCheckpointOK(t, err)
+		if id != point.Generation || m.NextOrdinal != envelope.Payload.NextOrdinal || m.NextOrdinal < status.Rows {
+			t.Fatalf("%s: checkpoint status %+v, authority %+v, manifest rows %d", phase, status, envelope.Payload, m.NextOrdinal)
+		}
+		manifest = m
+		break
+	}
+	if manifest == nil {
+		t.Fatalf("%s: could not read the selected manifest %s", phase, selected)
+	}
+	authority := envelope.Payload
+	if status.Rows == manifest.NextOrdinal && (manifest.Segments[0].Name != status.OldestArchiveID ||
+		uint64(len(manifest.Segments)-manifest.LegacySegments) != status.ArchiveCount) {
+		t.Fatalf("%s: selected %s disagrees with checkpoint status %+v", phase, selected, status)
+	}
+	entries, err := os.ReadDir(dir)
+	requireCheckpointOK(t, err)
+	var retiredWAL, otherManifests []string
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case strings.HasPrefix(name, "bog.wal") && name != authority.Tail:
+			info, err := entry.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue // Maintenance removed this predecessor after ReadDir.
+			}
+			requireCheckpointOK(t, err)
+			retiredWAL = append(retiredWAL, fmt.Sprintf("%s=%d", name, info.Sys().(*syscall.Stat_t).Blocks*512))
+		case strings.HasPrefix(name, "bog-checkpoint-") && name != selected:
+			otherManifests = append(otherManifests, name)
+		}
+	}
+	t.Logf("%s: /checkpointz rows=%d ordinary WAL retired=%t, selected manifest=%s rows=%d, durable rows=%d, active WAL=%s, predecessor WAL bytes=%v, other manifests=%v",
+		phase, status.Rows, status.OrdinaryWALRetired, selected, authority.NextOrdinal, authority.CommittedOrdinal,
+		authority.Tail, retiredWAL, otherManifests)
+	return manifest
 }
 
 func waitArchiveAllocation(t *testing.T, ctx context.Context, dir, phase string, timeout time.Duration, accept func(int64) bool) int64 {
@@ -886,6 +1022,7 @@ func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
 		status  int
 		corrupt bool
 	}{
+		{status: http.StatusServiceUnavailable},
 		{status: http.StatusNotFound},
 		{corrupt: true},
 	} {

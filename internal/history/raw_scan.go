@@ -2,6 +2,7 @@ package history
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"errors"
 	"math/bits"
@@ -297,7 +298,10 @@ func (g *generation) tryRawPages(ctx context.Context, lower Position, strict boo
 	region := trace.StartRegion(ctx, "query.raw-page-select")
 	n, used, overlaps, err := g.selectRawPages(ctx, lower, strict, end, literal, work, sources[:])
 	region.End()
-	if err != nil || !used || n == 0 {
+	if !used && err == nil {
+		return g.tryResidentRawScan(ctx, lower, strict, end, literal, work, visit)
+	}
+	if err != nil || n == 0 {
 		return used, err
 	}
 	var scratch rawPageScratch
@@ -328,6 +332,179 @@ func (g *generation) tryRawPages(ctx context.Context, lower Position, strict boo
 		}
 	}
 	return true, ctx.Err()
+}
+
+type rawMatch struct {
+	cursor  cursor
+	line    string
+	matched bool
+}
+
+type rawMatches []*rawMatch
+
+func (m rawMatches) Len() int           { return len(m) }
+func (m rawMatches) Less(i, j int) bool { return m[i].cursor.key.less(m[j].cursor.key) }
+func (m rawMatches) Swap(i, j int)      { m[i], m[j] = m[j], m[i] }
+func (m *rawMatches) Push(x any)        { *m = append(*m, x.(*rawMatch)) }
+func (m *rawMatches) Pop() any {
+	i := len(*m) - 1
+	match := (*m)[i]
+	(*m)[i] = nil
+	*m = (*m)[:i]
+	return match
+}
+
+// When local archive runs overlap in time, merge their exact matches.
+// Advancing one run at a time avoids comparing every nonmatch with the
+// heads of other runs. Keep the general scan for remote, unbounded, and
+// legacy inputs and for wide scans whose first page may be dense.
+func (g *generation) tryResidentRawScan(ctx context.Context, lower Position, strict bool, end time.Time,
+	literal string, work *store.QueryWork, visit func(checkpoint.BlockRow) error,
+) (bool, error) {
+	if g.info.ArchiveCount == 0 || g.boundedArchiveScan() ||
+		len(literal) < rawIndexWindow && end.Sub(lower.Time) > time.Millisecond {
+		return false, nil
+	}
+	var runs [residentArchiveBlocks]*segment
+	n := 0
+	for i := range g.segments {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		if err := work.Charge(1); err != nil {
+			return true, err
+		}
+		s := &g.segments[i]
+		if s.hi.Before(lower.Time) || !s.lo.Before(end) {
+			continue
+		}
+		// Staging one matching line per run adds at most 512 KiB to
+		// the regular archive workspace in the page scan reservation.
+		if s.remote != nil || s.archiveRows == 0 || s.maxLineBytes > readPageSize || n == len(runs) {
+			return false, nil
+		}
+		runs[n] = s
+		n++
+	}
+	if n == 0 {
+		return true, ctx.Err()
+	}
+	defer trace.StartRegion(ctx, "query.raw-match-merge").End()
+	grams, gramCount := archiveGrams(literal)
+	needle := []byte(literal)
+	var probes searchProbes
+	probeCount := uint64(store.RetainedByteGramProbeCount(literal))
+	longWork := store.LongByteGramPreparationWork(literal)
+	var line []byte
+	var scratch *checkpoint.BlockScratch
+	defer func() {
+		if scratch != nil {
+			scratch.Work = nil
+			select {
+			case scanBlockScratch <- scratch:
+			default:
+			}
+		}
+	}()
+	var heads rawMatches
+	for _, s := range runs[:n] {
+		if len(s.search) == 0 {
+			possible, err := s.rawIndexMayContain(g.dir, grams[:gramCount], work)
+			if err != nil {
+				return true, err
+			}
+			if !possible {
+				continue
+			}
+		}
+		if scratch == nil && s.block.Info.DictionaryRows != 0 {
+			select {
+			case scratch = <-scanBlockScratch:
+			default:
+				scratch = new(checkpoint.BlockScratch)
+			}
+			scratch.Work = work
+		}
+		m := new(rawMatch)
+		if err := m.cursor.start(ctx, s, g.dir, lower, strict, end, literal, &probes, probeCount, longWork, work, scratch, nil); err != nil {
+			return true, err
+		}
+		if m.cursor.ready {
+			heads = append(heads, m)
+		}
+	}
+	if err := work.Charge(uint64(len(heads)) * 2); err != nil {
+		return true, err
+	}
+	heap.Init(&heads)
+	for len(heads) != 0 {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		m := heads[0]
+		if m.matched {
+			key := m.cursor.key
+			if err := visit(checkpoint.BlockRow{Row: store.Row{TS: key.Time, Line: m.line}, Ordinal: key.Ordinal}); err != nil {
+				return true, err
+			}
+			m.line, m.matched = "", false
+			if err := m.cursor.advance(ctx, end, probes, work, scratch); err != nil {
+				return true, err
+			}
+		} else if err := m.find(ctx, end, needle, probes, work, scratch, &line); err != nil {
+			return true, err
+		}
+		// Until verified, a head identifies the earliest possible result
+		// from its run. Reorder it after either searching or consuming it.
+		if err := work.Charge(2 * uint64(bits.Len(uint(len(heads)-1)))); err != nil {
+			return true, err
+		}
+		if m.cursor.ready {
+			heap.Fix(&heads, 0)
+		} else {
+			heap.Pop(&heads)
+		}
+	}
+	return true, ctx.Err()
+}
+
+func (m *rawMatch) find(ctx context.Context, end time.Time, needle []byte, probes searchProbes,
+	work *store.QueryWork, scratch *checkpoint.BlockScratch, backing *[]byte,
+) (err error) {
+	c := &m.cursor
+	// Only one descriptor is held while looking for a match. Each later
+	// visit rechecks the identity of the captured immutable file.
+	f, err := c.source.seg.openCaptured(c.source.dir)
+	if err != nil {
+		return err
+	}
+	c.source.pinned = f
+	defer func() {
+		c.source.pinned = nil
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	for c.ready {
+		if err := work.Charge(uint64(c.lineLen)); err != nil {
+			return err
+		}
+		if cap(*backing) < c.lineLen {
+			*backing = make([]byte, c.lineLen)
+		}
+		line := (*backing)[:c.lineLen]
+		if err := c.decoder.ReadLine(line); err != nil {
+			return segmentError(c.source.seg.name, err)
+		}
+		if bytes.Contains(line, needle) {
+			m.line, m.matched = string(line), true
+			return nil
+		}
+		if err := c.advance(ctx, end, probes, work, scratch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (g *generation) mergeRawPageWindow(ctx context.Context, sources []rawPageSource, scratch *rawPageScratch,

@@ -83,23 +83,43 @@ func (r rawPageRecords) line(data []byte, i int) []byte {
 func (r rawPageRecords) bounds(lower Position, strict bool, end time.Time, work *store.QueryWork) (uint32, error) {
 	p := r.page
 	lo, hi := 0, p.rows
-	if !p.lo.After(lower.Time) && (!p.lo.Equal(lower.Time) || lower.Ordinal != 0 || strict) {
+	if p.lo.Before(lower.Time) || p.lo.Equal(lower.Time) && (lower.Ordinal != 0 || strict) {
 		if err := work.Charge(uint64(bits.Len(uint(hi)))); err != nil {
 			return 0, err
 		}
-		lo = sort.Search(hi, func(i int) bool {
-			key := r.key(i)
-			if strict {
-				return lower.less(key)
-			}
-			return !key.less(lower)
-		})
+		if p.short {
+			delta := uint64(lower.Time.Sub(p.lo))
+			lo = sort.Search(hi, func(i int) bool {
+				record := r.data[i*rawPageShortRecordBytes:]
+				offset := uint64(binary.LittleEndian.Uint32(record))
+				if offset != delta {
+					return offset > delta
+				}
+				ordinal := p.ordinal + uint64(binary.LittleEndian.Uint16(record[4:]))
+				return ordinal > lower.Ordinal || ordinal == lower.Ordinal && !strict
+			})
+		} else {
+			lo = sort.Search(hi, func(i int) bool {
+				key := r.key(i)
+				if strict {
+					return lower.less(key)
+				}
+				return !key.less(lower)
+			})
+		}
 	}
 	if !p.hi.Time.Before(end) {
 		if err := work.Charge(uint64(bits.Len(uint(hi - lo)))); err != nil {
 			return 0, err
 		}
-		hi = lo + sort.Search(hi-lo, func(i int) bool { return !r.key(lo + i).Time.Before(end) })
+		if p.short && end.After(p.lo) {
+			delta := uint64(end.Sub(p.lo))
+			hi = lo + sort.Search(hi-lo, func(i int) bool {
+				return uint64(binary.LittleEndian.Uint32(r.data[(lo+i)*rawPageShortRecordBytes:])) >= delta
+			})
+		} else {
+			hi = lo + sort.Search(hi-lo, func(i int) bool { return !r.key(lo + i).Time.Before(end) })
+		}
 	}
 	return rawPageRowMask(hi) &^ rawPageRowMask(lo), nil
 }
@@ -115,6 +135,9 @@ func rawPagesInRange(pages []rawPage, lower Position, strict bool, end time.Time
 	}
 	lo := 0
 	first := pages[0].lo
+	if !first.Before(end) {
+		return nil, false, nil
+	}
 	if first.Before(lower.Time) || first.Equal(lower.Time) && (lower.Ordinal != 0 || strict) {
 		if err := work.Charge(uint64(bits.Len(uint(len(pages))))); err != nil {
 			return nil, false, err

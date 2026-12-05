@@ -166,9 +166,12 @@ func (v *retainedView) localPageWithCache(ctx context.Context, req httpapi.PageR
 	query := history.Query{Start: q.Start, End: q.End, Contains: q.Contains, After: after}
 	return mergeLocalPage(req.Limit, req.LastPositionOnly, tail, work, func(visit func(checkpoint.BlockRow) error) error {
 		defer trace.StartRegion(ctx, "query.history-scan").End()
-		if cache != nil && len(tail.rows) != 0 && v.point.NextOrdinal == 0 {
-			// The pinned generation covers no rows. The tail alone
-			// answers this request and no retained cache fill is needed.
+		if cache != nil && v.point.NextOrdinal == 0 {
+			// An empty generation has no retained results to cache,
+			// including when the pinned tail also misses.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return work.Charge()
 		}
 		return v.scanPageHistory(ctx, query, visit, work, cache)

@@ -762,6 +762,11 @@ func (w *typedRestartWriter) encodeLane(g typedWriteGroup, slot int, code byte, 
 		lane[1] |= typedCase
 		lane = binary.AppendUvarint(lane, uint64(valueBytes))
 	}
+	if valueBytes == 0 && caseWidth == 0 && repeatBytes == 0 {
+		// The lane header already carries every value, including a
+		// constant residual against another column or the previous row.
+		return lane
+	}
 	lane = slices.Grow(lane, valueBytes+typedByteCount(predictions[0].count, caseWidth))
 	start := len(lane)
 	lane = lane[:start+valueBytes+typedByteCount(predictions[0].count, caseWidth)]

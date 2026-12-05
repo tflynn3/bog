@@ -36,7 +36,8 @@ type certifiedOversized struct {
 
 // Some PageSource adapters require an exclusive anchor on every call with
 // an existing capture. Sources that can repeat the opening against its
-// capture with an empty After can opt into certifying that scan in place.
+// capture with an empty After can opt into reading ahead and certifying
+// the opening scan in place.
 type openingScanReplayer interface {
 	CanReplayOpeningScan() bool
 }
@@ -74,7 +75,7 @@ func (a *API) prepareRetainedOpening(ctx context.Context, capture *queryCapture,
 	var more bool
 	for {
 		opening := req.Capture == ""
-		err := a.withPage(ctx, req, work, func(result PageResult) error {
+		err := a.withRetainedOpeningPage(ctx, req, work, func(scan PageRequest, result PageResult) error {
 			if opening {
 				capture.sourceID = result.Capture
 				if !validOpaque(capture.sourceID) {
@@ -88,22 +89,22 @@ func (a *API) prepareRetainedOpening(ctx context.Context, capture *queryCapture,
 					return ErrCaptureExpired
 				}
 				req.Capture = capture.sourceID
+				scan.Capture = capture.sourceID
 			}
-			if err := checkSnapshotScan(result, req, work); err != nil {
+			if err := checkSnapshotScan(result, scan, work); err != nil {
 				return err
 			}
-			n, err := response.appendRows(result.Rows, work)
+			n, err := response.appendRows(result.Rows[:min(req.Limit, len(result.Rows))], work)
 			if err != nil {
 				return err
 			}
-			// When the byte cap cuts inside this scan, certify the rows
-			// already in hand and replay this exact scan shape. Seeking
-			// again after the cut can repeat an expensive archive read.
+			// A row or byte cut can leave matches in hand. Certify them
+			// and retain the exact scan shape for replay.
 			if n < len(result.Rows) && (!opening || a.canReplayOpeningScan()) {
 				if err := work.Charge(1); err != nil {
 					return err
 				}
-				if err := a.certifyScan(capture, req, result, n, response, work); err != nil {
+				if err := a.certifyScan(capture, scan, result, n, response, work); err != nil {
 					return err
 				}
 				firstOffset = n
@@ -158,6 +159,47 @@ func (a *API) prepareRetainedOpening(ctx context.Context, capture *queryCapture,
 	}
 	cursor := capture.cursor(a.filterDigest(filter), 0, firstOffset, firstAnchor)
 	return a.encodeScopedCursor(cursor, projectCursorScopeFor(ctx)), nil
+}
+
+func (a *API) withRetainedOpeningPage(ctx context.Context, req PageRequest, work *store.QueryWork, consume func(PageRequest, PageResult) error) error {
+	_, bounded := a.captures.source.(PageSourceScanBound)
+	// Each returned position costs a validation unit. Require room for
+	// the wider scan's positions before trying it. Page and certification
+	// still meter all work against this same request budget.
+	if req.Capture == "" && req.Limit < maxQueryLimit && bounded && work.CanCharge(maxQueryLimit) && a.canReplayOpeningScan() {
+		wide := req
+		wide.Limit = maxQueryLimit
+		acquired := false
+		err := a.withPage(ctx, wide, work, func(result PageResult) error {
+			acquired = true
+			return consume(wide, result)
+		})
+		if acquired || !scanAdmissionDenied(err) {
+			return err
+		}
+		// Preflight or pinned-view growth refused the speculative scan.
+		// The source owns cleanup of a failed acquisition.
+	}
+	return a.withPage(ctx, req, work, func(result PageResult) error {
+		return consume(req, result)
+	})
+}
+
+// A source can join a pinned-view admission error with its cleanup error.
+// Retry only a sole admission refusal, preserving any accompanying failure.
+func scanAdmissionDenied(err error) bool {
+	for err != nil && err != ErrQueryScanCapacityExhausted {
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			causes := joined.Unwrap()
+			if len(causes) != 1 {
+				return false
+			}
+			err = causes[0]
+		} else {
+			err = errors.Unwrap(err)
+		}
+	}
+	return err == ErrQueryScanCapacityExhausted
 }
 
 func (a *API) canReplayOpeningScan() bool {

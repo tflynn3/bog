@@ -228,7 +228,7 @@ func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
 			s.staged = nil
 		}
 		pin.End()
-		s.owner.signalMaintenance()
+		s.owner.signalPinRelease()
 	}()
 	end, remote, err := reader.LiveOrdinalEnd(s.next, through)
 	if err != nil {

@@ -252,8 +252,9 @@ func (b *rawPageBuilder) finish(ranges []searchRange, budget int) error {
 }
 
 type rawPageScratch struct {
-	decoder *zstd.Decoder
-	plain   []byte
+	decoder   *zstd.Decoder
+	plain     []byte
+	alternate []byte
 }
 
 var rawPageDecoders = make(chan rawPageScratch, 1)
@@ -288,6 +289,56 @@ func (s *rawPageScratch) release() {
 		s.decoder.Close()
 	}
 	*s = rawPageScratch{}
+}
+
+// The heap can alternate between overlapping runs at every row. Keep two
+// inflated pages per scan and share one decoder. Plain pages stay in their
+// immutable backing and do not displace either decoded page.
+type rawPageMergeCache struct {
+	rawPageMergeScratch
+	previous      *rawPage
+	previousLines []byte
+	inflations    int
+	inflatedBytes int
+}
+
+func (s *rawPageMergeCache) line(c *rawPageCursor, work *store.QueryWork) ([]byte, error) {
+	p := c.page
+	records := p.records()
+	if lines := p.data[:len(p.data)-len(records.data)]; len(lines) == p.size {
+		line := records.line(lines, c.record)
+		return line, work.Charge(uint64(len(line)))
+	}
+	if p == s.previous {
+		s.page, s.previous = s.previous, s.page
+		s.lines, s.previousLines = s.previousLines, s.lines
+		s.plain = s.lines[:0]
+	}
+	miss := p != s.page
+	if miss && s.page != nil {
+		next := s.previousLines[:0]
+		if next == nil {
+			next, s.alternate = s.alternate[:0], nil
+		}
+		if next == nil {
+			next = make([]byte, 0, rawPageBytes)
+		}
+		s.previous, s.previousLines = s.page, s.lines
+		s.page, s.lines, s.plain = nil, nil, next
+	}
+	line, err := s.rawPageMergeScratch.line(c, work)
+	if miss && s.page == p {
+		s.inflations++
+		s.inflatedBytes += p.size
+	}
+	return line, err
+}
+
+func (s *rawPageMergeCache) release() {
+	if s.previousLines != nil {
+		s.alternate = s.previousLines[:0]
+	}
+	s.rawPageScratch.release()
 }
 
 func (g *generation) tryRawPages(ctx context.Context, lower Position, strict bool, end time.Time,

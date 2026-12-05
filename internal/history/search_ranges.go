@@ -4,7 +4,11 @@ import (
 	"context"
 	"hash/maphash"
 	"math"
+	"math/bits"
+	"os"
 	"runtime/trace"
+	"slices"
+	"sort"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -21,6 +25,7 @@ const (
 // (or the end of the segment). Positions come from the verified block walk.
 type searchRange struct {
 	seekPoint
+	last   Position // Inclusive last key from the verified block walk.
 	filter store.RetainedByteGramFilter
 	long   *store.LongByteGramFilter
 	pages  []rawPage // Complete verified page cache, stored on the first range only.
@@ -118,6 +123,7 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 		clear(b.chunks[:])
 	}
 	r := &b.ranges[len(b.ranges)-1]
+	r.last = key
 	b.addShortGrams(&r.filter, line)
 	r.long.AddLine(line)
 	b.bytes += len(line)
@@ -217,6 +223,130 @@ type rawPageSource struct {
 	pages []rawPage
 }
 
+type rawPageProbes struct {
+	literal string
+	ranges  searchProbes
+	grams   [rawIndexMaxProbes]uint64
+	count   int
+}
+
+func (p *rawPageProbes) prepareRanges(work *store.QueryWork) error {
+	if p.ranges.short.Count() != 0 {
+		return nil
+	}
+	count := store.RetainedByteGramProbeCount(p.literal)
+	if err := work.Charge(uint64(count), store.LongByteGramPreparationWork(p.literal)); err != nil {
+		return err
+	}
+	p.ranges.short = store.PrepareRetainedByteGramProbes(make([]uint64, count), p.literal)
+	p.ranges.long = store.AppendLongByteGramProbes(make([]uint64, 0, store.LongByteGramProbeCount(p.literal)), p.literal)
+	return nil
+}
+
+func (p *rawPageProbes) rejectUncached(ctx context.Context, dir *os.File, s *segment, lower Position, strict bool,
+	end time.Time, work *store.QueryWork,
+) (bool, error) {
+	if p.literal == "" || s.remote != nil {
+		return false, nil
+	}
+	if len(s.search) != 0 {
+		if err := p.prepareRanges(work); err != nil {
+			return false, err
+		}
+		possible, err := s.rawRangesMayContain(ctx, lower, strict, end, p.ranges, work)
+		if err != nil || possible {
+			return false, err
+		}
+		return true, s.checkIdentity(dir)
+	}
+	if s.rawIndex == nil {
+		return false, nil
+	}
+	if p.count == 0 {
+		p.grams, p.count = archiveGrams(p.literal)
+		if err := work.Charge(uint64(p.count)); err != nil {
+			return false, err
+		}
+		// Try the final window first. Shared prefixes may end in a
+		// distinguishing suffix.
+		slices.Reverse(p.grams[:p.count])
+	}
+	possible, err := s.rawIndexMayContain(dir, p.grams[:p.count], work)
+	return !possible, err
+}
+
+func (p rawPageSource) precedes(next rawPageSource) bool {
+	last := p.pages[len(p.pages)-1].hi
+	first := next.pages[0]
+	return last.less(Position{first.lo, first.ordinal})
+}
+
+// Only negative summaries with complete coverage can stand in for missing
+// pages. Select the intersecting ranges by their complete keys before probing.
+func (s *segment) rawRangesMayContain(ctx context.Context, lower Position, strict bool, end time.Time,
+	probes searchProbes, work *store.QueryWork,
+) (bool, error) {
+	if err := work.Charge(uint64(bits.Len(uint(len(s.search))))); err != nil {
+		return false, err
+	}
+	first := sort.Search(len(s.search), func(i int) bool {
+		last := s.search[i].last
+		return lower.less(last) || !strict && !last.less(lower)
+	})
+	for i := first; i < len(s.search) && s.search[i].key.Time.Before(end); i++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if err := work.Charge(1); err != nil {
+			return false, err
+		}
+		possible, err := s.search[i].mayContain(probes, work)
+		if err != nil || possible {
+			return possible, err
+		}
+	}
+	return false, nil
+}
+
+// Strip only negative ranges at the edges of a selected page slice. Interior
+// gaps remain in the slice so the page scanner can use its existing jumps.
+func (p *rawPageSource) trimNegativeRanges(ctx context.Context, probes searchProbes, work *store.QueryWork) error {
+	lo, hi := 0, len(p.pages)
+	for lo < hi {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r := &p.seg.search[p.pages[lo].rangeID]
+		possible, err := r.mayContain(probes, work)
+		if err != nil {
+			return err
+		}
+		if possible {
+			break
+		}
+		lo = min(hi, lo+p.pages[lo].rangePages)
+	}
+	for lo < hi && p.pages[lo].rangeID != p.pages[hi-1].rangeID {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id := p.pages[hi-1].rangeID
+		possible, err := p.seg.search[id].mayContain(probes, work)
+		if err != nil {
+			return err
+		}
+		if possible {
+			break
+		}
+		if err := work.Charge(uint64(bits.Len(uint(hi - lo)))); err != nil {
+			return err
+		}
+		hi = lo + sort.Search(hi-lo, func(i int) bool { return p.pages[lo+i].rangeID == id })
+	}
+	p.pages = p.pages[lo:hi]
+	return nil
+}
+
 // Verify complete coverage before visiting any rows. Unfiltered windows
 // have a fixed page cap, so overlapping segments can use a bounded merge.
 func (g *generation) selectRawPages(ctx context.Context, lower Position, strict bool, end time.Time,
@@ -234,6 +364,7 @@ func (g *generation) selectRawPages(ctx context.Context, lower Position, strict 
 	if literal == "" {
 		remaining = rawWindowPages
 	}
+	probes := rawPageProbes{literal: literal}
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
 			return 0, true, false, err
@@ -245,16 +376,16 @@ func (g *generation) selectRawPages(ctx context.Context, lower Position, strict 
 		if s.hi.Before(lower.Time) || !s.lo.Before(end) {
 			continue
 		}
-		if n == len(sources) || len(s.search) == 0 || len(s.search[0].pages) == 0 {
+		if len(s.search) == 0 || len(s.search[0].pages) == 0 {
+			rejected, err := probes.rejectUncached(ctx, g.dir, s, lower, strict, end, work)
+			if err != nil {
+				return 0, true, false, err
+			}
+			if rejected {
+				continue
+			}
 			trace.Log(ctx, "query.raw-page", "incomplete coverage")
 			return 0, false, false, nil
-		}
-		if n > 0 && !sources[n-1].seg.hi.Before(s.lo) {
-			if literal != "" {
-				trace.Log(ctx, "query.raw-page", "overlapping segments")
-				return 0, false, false, nil
-			}
-			overlaps = true
 		}
 		pages, wide, err := rawPagesInRange(s.search[0].pages, lower, strict, end, remaining, work)
 		if err != nil {
@@ -264,9 +395,43 @@ func (g *generation) selectRawPages(ctx context.Context, lower Position, strict 
 			trace.Log(ctx, "query.raw-page", "wide window")
 			return 0, false, false, nil
 		}
+		if len(pages) == 0 {
+			if err := s.checkIdentity(g.dir); err != nil {
+				return 0, true, false, err
+			}
+			continue
+		}
+		if n == len(sources) {
+			return 0, false, false, nil
+		}
 		remaining -= len(pages)
 		sources[n] = rawPageSource{s, pages}
+		overlaps = overlaps || n != 0 && !sources[n-1].precedes(sources[n])
 		n++
+	}
+	if overlaps && literal != "" {
+		if err := probes.prepareRanges(work); err != nil {
+			return 0, true, false, err
+		}
+		kept := 0
+		for _, source := range sources[:n] {
+			if err := source.trimNegativeRanges(ctx, probes.ranges, work); err != nil {
+				return 0, true, false, err
+			}
+			if len(source.pages) == 0 {
+				if err := source.seg.checkIdentity(g.dir); err != nil {
+					return 0, true, false, err
+				}
+				continue
+			}
+			if kept != 0 && !sources[kept-1].precedes(source) {
+				trace.Log(ctx, "query.raw-page", "overlapping candidates")
+				return 0, false, false, nil
+			}
+			sources[kept] = source
+			kept++
+		}
+		n, overlaps = kept, false
 	}
 	if n == 0 {
 		trace.Log(ctx, "query.raw-page", "outside archive")

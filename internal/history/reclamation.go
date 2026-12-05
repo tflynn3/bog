@@ -30,11 +30,16 @@ func (c *Catalog) trackSuperseded(g, successor *generation) {
 	if successor != nil && os.SameFile(g.dirInfo, successor.dirInfo) {
 		retained = make(map[string]struct{}, len(successor.segments))
 		for _, s := range successor.segments {
-			retained[s.name] = struct{}{}
+			if s.remote == nil {
+				retained[s.name] = struct{}{}
+			}
 		}
 	}
 	i := c.retiredIndex(g.dirInfo)
 	for _, s := range g.segments {
+		if s.remote != nil {
+			continue
+		}
 		if _, shared := retained[s.name]; shared {
 			continue
 		}
@@ -155,14 +160,14 @@ func (c *Catalog) reclaim(ctx context.Context, selected string, open directoryOp
 	if err := checkpoint.CheckPublication(dir); err != nil {
 		return err
 	}
-	current, _, err := loadAuthority(ctx, dir, selected)
+	current, _, err := loadGeneration(ctx, dir, selected, validationOptions{archive: c.archive})
 	if err != nil {
 		return err
 	}
 	candidates := c.retired[i].segments
 	protected := make(map[string]bool, len(current.segments))
 	for _, s := range current.segments {
-		if _, retired := candidates[s.name]; retired {
+		if _, retired := candidates[s.name]; retired && s.remote == nil {
 			protected[s.name] = true
 		}
 	}

@@ -34,6 +34,7 @@ type segment struct {
 	name            string
 	digest          [sha256.Size]byte
 	stat            os.FileInfo
+	remote          *archiveRun
 	rawIndex        os.FileInfo
 	lo, hi          time.Time // Inclusive verified timestamp bounds.
 	points          []seekPoint
@@ -168,10 +169,14 @@ func ValidatePinnedAuthority(ctx context.Context, dir *os.File) (*checkpoint.Man
 }
 
 func loadAuthority(ctx context.Context, dir *os.File, name string) (*generation, *checkpoint.Manifest, error) {
+	if _, err := readArchivePlacement(dir, nil); err != nil {
+		return nil, nil, err
+	}
 	return loadGeneration(ctx, dir, name, validationOptions{})
 }
 
 type validationOptions struct {
+	archive        *archivePlacement
 	budget         *checkpoint.Budget
 	eventDir       *os.File
 	eventCache     func() (*os.File, error)
@@ -223,6 +228,15 @@ func validateGeneration(ctx context.Context, dir *os.File, m manifest, id Genera
 		}
 		g.segments[i] = segment{name: s.Name, digest: sum, archiveFirst: base, archiveRows: s.ArchiveRows, cold: s.ArchiveRows != 0 && i-m.LegacySegments >= residentArchiveBlocks}
 		base += uint64(s.ArchiveRows)
+		if options.archive != nil {
+			if run := options.archive.runs[s.Name]; run != nil {
+				if err := run.install(&g.segments[i], s); err != nil {
+					return nil, err
+				}
+				g.remoteRows += uint64(run.rows)
+				continue
+			}
+		}
 		maxSize = max(maxSize, int(s.Size))
 	}
 	data := make([]byte, maxSize)
@@ -240,7 +254,7 @@ func validateGeneration(ctx context.Context, dir *os.File, m manifest, id Genera
 		g.info.DictionaryRows += uint64(segment.block.Info.DictionaryRows)
 		g.info.PackedRows += uint64(segment.block.Info.PackedRows)
 		g.info.DecodedBytes += uint64(segment.block.Info.DecodedSize)
-		g.info.StoredBytes += uint64(segment.stat.Size())
+		g.info.StoredBytes += uint64(segment.encodedSize())
 		g.info.RestartBytes += segment.block.RestartBytes()
 		packed = packed || segment.block.Info.PackedRows != 0
 	}

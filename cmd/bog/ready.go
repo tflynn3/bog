@@ -70,6 +70,11 @@ func newStorageHandlerForSource(ctx context.Context, c config, storage *servingS
 	mux.HandleFunc("/metrics", api.MetricsHandler(metricsGaugeProvider(handler.Snapshot, processRSS)))
 	mux.Handle("/tail", retainedLiveHandler(ctx, s))
 	mux.HandleFunc("GET /checkpointz", s.checkpointStatusHandler)
+	if s.policy.archive != nil {
+		mux.HandleFunc("/archive/offload", func(w http.ResponseWriter, r *http.Request) {
+			s.archiveOffloadHandler(ctx, w, r)
+		})
+	}
 	if c.upgrade.backupDir != "" {
 		export := s.exportBackup
 		if storage.original != nil {

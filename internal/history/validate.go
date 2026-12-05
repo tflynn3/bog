@@ -33,6 +33,10 @@ func (g *generation) validate(ctx context.Context, m manifest, buf []byte, optio
 			return err
 		}
 		s, meta := &g.segments[i], m.Segments[i]
+		if s.remote != nil {
+			total += uint64(s.archiveRows)
+			continue
+		}
 		b := buf[:int(meta.Size)]
 		if err := builder.prepareGenerationSegment(ctx, s, meta, b, searchBudget); err != nil {
 			return err

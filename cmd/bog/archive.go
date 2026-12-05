@@ -12,6 +12,7 @@ import (
 type storagePolicy struct {
 	archives     bool
 	ocsfDisabled bool
+	archive      *s3Archive
 }
 
 func (p storagePolicy) publisher(root *os.Root, dir *os.File, budget *checkpoint.Budget) *checkpoint.Publisher {

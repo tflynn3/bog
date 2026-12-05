@@ -223,7 +223,9 @@ func remoteSearchMaxBytes(size int64) int {
 
 const (
 	remoteSearchCacheParts = 16
-	remoteSearchWindow     = 256 << 10
+	// A packed block's dictionary prefix can span 64 KiB and its header.
+	remoteSearchPrefixParts = 17
+	remoteSearchWindow      = 256 << 10
 )
 
 func (run *archiveRun) searchScanBytes() uint64 {
@@ -231,8 +233,9 @@ func (run *archiveRun) searchScanBytes() uint64 {
 		return 0
 	}
 	// Serialized metadata, decoded groups and their alignment, and the verified
-	// range cache. A request reuses these buffers between selected runs.
-	return 4*uint64(run.search.PlainBytes) + remoteSearchCacheParts*remoteSearchRangeBytes + remoteSearchWindow
+	// prefix and data ranges. A request reuses these buffers between runs.
+	return 4*uint64(run.search.PlainBytes) +
+		(remoteSearchCacheParts+remoteSearchPrefixParts)*remoteSearchRangeBytes + remoteSearchWindow
 }
 
 type remoteSearchWorkspace struct {
@@ -390,7 +393,7 @@ type remoteSearchReader struct {
 	index *remoteSearchIndex
 	read  remoteSearchReadRange
 	work  *store.QueryWork
-	cache [remoteSearchCacheParts]remoteSearchPart
+	cache [remoteSearchCacheParts + remoteSearchPrefixParts]remoteSearchPart
 }
 
 type remoteSearchPart struct {
@@ -416,9 +419,14 @@ func (r *remoteSearchReader) ReadAt(dst []byte, off int64) (int, error) {
 			return n, err
 		}
 		part := off / remoteSearchRangeBytes
+		at := part * remoteSearchRangeBytes
 		entry := &r.cache[part%remoteSearchCacheParts]
+		// Discontinuous group seeks reload the block prefix. Data ranges
+		// can rotate through the cache without evicting verified prefix bytes.
+		if at < int64(r.index.block.Layout().Start) && part < remoteSearchPrefixParts {
+			entry = &r.cache[remoteSearchCacheParts+part]
+		}
 		if len(entry.data) == 0 || entry.part != part {
-			at := part * remoteSearchRangeBytes
 			length := int(min(remoteSearchRangeBytes, size-at))
 			if err := r.work.Charge(1, (uint64(length)+15)/16); err != nil {
 				return n, err
@@ -580,15 +588,7 @@ func (index *remoteSearchIndex) scanEvents(ctx context.Context, source *remoteSe
 		if !matchesMapping {
 			return true, nil
 		}
-		if err := work.Charge(uint64(probes.count)); err != nil {
-			return false, err
-		}
-		for _, key := range probes.keys[:probes.count] {
-			if !remoteSearchHasBit(g.Events[:], key) {
-				return false, nil
-			}
-		}
-		return true, nil
+		return probes.mayMatch(g, work)
 	}, nil, func(row checkpoint.BlockRow) error {
 		event, ok, err := projector.ProjectWithWork(row.Row.Line, work)
 		if err != nil {

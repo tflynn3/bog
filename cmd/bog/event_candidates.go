@@ -112,6 +112,9 @@ func (v *retainedView) retainedEventCursors(ctx context.Context, req httpapi.Eve
 ) error {
 	defer trace.StartRegion(ctx, "events retained planning").End()
 	filter := req.Filter
+	if v.s.policy.archive != nil && v.reader.RemoteOverlap(req.Start, req.End) {
+		ctx = history.WithRemoteEventFilter(ctx, filter)
+	}
 	if filter.SourceIP == "" {
 		if key, ok := filter.ExactFieldKey(); ok {
 			return v.reader.ExactFieldEventRuns(ctx, req.Start, req.End, key, work, scratch, func(run ingest.EventRun) error {

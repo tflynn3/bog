@@ -38,15 +38,17 @@ func (s *recordingRawPageSource) Page(ctx context.Context, req httpapi.PageReque
 	return s.retained.Page(ctx, req, work)
 }
 
-func TestRawPagesCertifyByteCutAcrossCheckpoint(t *testing.T) {
+func TestRawPagesCertifyOpeningAcrossCheckpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		openingLimit int
 		short        bool
+		rowCut       bool
 	}{
 		{name: "opening scan proves exhaustion", openingLimit: 10},
-		{name: "opening scan has more rows", openingLimit: 2},
-		{name: "next scan starts at the byte cut", openingLimit: 10, short: true},
+		{name: "read ahead through a byte cut", openingLimit: 2},
+		{name: "read ahead through a row cut", openingLimit: 2, rowCut: true},
+		{name: "short scans fill through a byte cut", openingLimit: 10, short: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -70,10 +72,17 @@ func TestRawPagesCertifyByteCutAcrossCheckpoint(t *testing.T) {
 			appendRows(tail, outside, late)
 
 			source := &recordingRawPageSource{retained: s, short: tc.short, shortAt: pagePosition(start, 0)}
-			firstBody := encodeCheckpointBatch(t, []store.Row{head})
-			remainingBody := encodeCheckpointBatch(t, []store.Row{late, duplicate, duplicate, tail})
+			ordered := []store.Row{head, late, duplicate, duplicate, tail}
+			cut := 1
+			if tc.rowCut {
+				cut = tc.openingLimit
+			}
+			firstBody := encodeCheckpointBatch(t, ordered[:cut])
+			remainingBody := encodeCheckpointBatch(t, ordered[cut:])
 			capBytes := max(len(firstBody), len(remainingBody))
-			if capBytes >= len(firstBody)+len(encodeCheckpointBatch(t, []store.Row{late})) {
+			if tc.rowCut {
+				capBytes = len(firstBody) + len(remainingBody)
+			} else if capBytes >= len(firstBody)+len(encodeCheckpointBatch(t, []store.Row{late})) {
 				t.Fatal("fixture does not force a byte cut after the opening row")
 			}
 			a := httpapi.NewWithPageSourceAndQueryResources(source, s, capBytes, 2,
@@ -103,18 +112,14 @@ func TestRawPagesCertifyByteCutAcrossCheckpoint(t *testing.T) {
 				return w.Header().Get("Bog-Next-Cursor")
 			}
 
-			latePosition := pagePosition(late.TS, 6)
-			openingCall := rawPageCall{limit: tc.openingLimit}
-			wantOpening := []rawPageCall{openingCall}
+			wantOpening := []rawPageCall{{limit: 1000}}
 			wantResume := wantOpening
 			if tc.short {
-				wantResume = []rawPageCall{{after: source.shortAt, limit: tc.openingLimit - 1}}
+				wantResume = []rawPageCall{
+					{after: source.shortAt, limit: tc.openingLimit - 1},
+					{after: pagePosition(late.TS, 6), limit: 1000},
+				}
 				wantOpening = append(wantOpening, wantResume...)
-			}
-			if tc.short || tc.openingLimit == 2 {
-				following := rawPageCall{after: latePosition, limit: 1000}
-				wantOpening = append(wantOpening, following)
-				wantResume = append(wantResume, following)
 			}
 			token := request(http.MethodGet, http.StatusOK, firstBody)
 			if token == "" || !slices.Equal(source.calls, wantOpening) {
@@ -149,6 +154,19 @@ func TestRawPagesCertifyByteCutAcrossCheckpoint(t *testing.T) {
 			request(http.MethodGet, http.StatusOK, encodeCheckpointBatch(t, []store.Row{backfill}))
 			params.Set("contains", literal+" missing")
 			request(http.MethodGet, http.StatusOK, nil)
+			params.Set("page", "1")
+			params.Set("limit", "1")
+			for _, literal := range []string{"marker new", "marker missing"} {
+				params.Set("contains", literal)
+				var want []byte
+				if literal == "marker new" {
+					want = encodeCheckpointBatch(t, []store.Row{backfill})
+				}
+				source.calls = nil
+				if next := request(http.MethodGet, http.StatusOK, want); next != "" || !slices.Equal(source.calls, wantOpening[:1]) {
+					t.Fatalf("terminal opening %q: cursor=%q, scans=%+v, want %+v", literal, next, source.calls, wantOpening[:1])
+				}
+			}
 		})
 	}
 }

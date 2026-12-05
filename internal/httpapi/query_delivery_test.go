@@ -3,9 +3,13 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -122,6 +126,218 @@ func TestOpeningCaptureDeliveryOutcome(t *testing.T) {
 						}
 					}
 				})
+			}
+		})
+	}
+}
+
+type deliveryScan struct {
+	after PagePosition
+	limit int
+}
+
+type replayOpeningSource struct {
+	*resourcePageSource
+	replay       bool
+	short        bool
+	openingBytes uint64
+	beforeScan   func(PageRequest) error
+	afterOpening func()
+	scans        []deliveryScan
+}
+
+func (s *replayOpeningSource) CanReplayOpeningScan() bool { return s.replay }
+
+func (s *replayOpeningSource) PageScanBytes(req PageRequest) uint64 {
+	if req.Capture == "" && req.Limit == maxQueryLimit && s.openingBytes != 0 {
+		return s.openingBytes
+	}
+	return max(s.resourcePageSource.PageScanBytes(req), uint64(len(s.rows))*2*64)
+}
+
+func (s *replayOpeningSource) Page(ctx context.Context, req PageRequest, work *store.QueryWork) (PageResult, error) {
+	s.scans = append(s.scans, deliveryScan{req.After, req.Limit})
+	if s.beforeScan != nil {
+		if err := s.beforeScan(req); err != nil {
+			return PageResult{}, err
+		}
+	}
+	if s.short && req.After == "" {
+		req.Limit = min(2, req.Limit)
+	}
+	result, err := s.resourcePageSource.Page(ctx, req, work)
+	if err == nil && req.Capture == "" && s.afterOpening != nil {
+		s.afterOpening()
+	}
+	return result, err
+}
+
+func TestRetainedOpeningReadAheadAdmission(t *testing.T) {
+	wide := deliveryScan{"", maxQueryLimit}
+	narrow := deliveryScan{"", 1}
+	suffix := deliveryScan{"1", maxQueryLimit}
+	for _, tc := range []struct {
+		name         string
+		replay       bool
+		openingBytes uint64
+		pinnedBytes  uint64
+		work         uint64
+		openingScans []deliveryScan
+		resumeScan   deliveryScan
+	}{
+		{"admitted", true, fixtureScanBytes, 0, 4096, []deliveryScan{wide}, wide},
+		{"source declines", false, fixtureScanBytes, 0, 4096, []deliveryScan{narrow, suffix}, suffix},
+		{"scan admission refused", true, fixtureScanBytes + 1, 0, 4096, []deliveryScan{narrow, suffix}, suffix},
+		{"pinned scan growth refused", true, fixtureScanBytes, fixtureScanBytes + 1, 4096, []deliveryScan{wide, narrow, suffix}, suffix},
+		{"small work budget", true, fixtureScanBytes, 0, 512, []deliveryScan{narrow, suffix}, suffix},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := &replayOpeningSource{resourcePageSource: newResourcePageSource(), replay: tc.replay, openingBytes: tc.openingBytes}
+			source.beforeScan = func(req PageRequest) error {
+				if req.ScanBytes != fixtureScanBytes {
+					t.Fatalf("scan limit %d: reserved %d bytes, want %d", req.Limit, req.ScanBytes, fixtureScanBytes)
+				}
+				if req.Capture == "" && req.Limit == maxQueryLimit && tc.pinnedBytes != 0 {
+					return errors.Join(req.GrowScan(tc.pinnedBytes))
+				}
+				return nil
+			}
+			a := NewWithPageSourceAndQueryResources(source, nil, 512, 1, tc.work,
+				QueryResourceLimits{ResponseBytes: 512, ScanBytes: fixtureScanBytes, Captures: 1})
+			closeRetirementTestAPI(t, a)
+			first := requestCapturePage(a, "&page=1&limit=1")
+			token := assertRetainedPage(t, first, jsonRow(t, source.rows[0].Row))
+			if token == "" || !slices.Equal(source.scans, tc.openingScans) {
+				t.Fatalf("opening cursor present=%t, scans=%+v, want %+v", token != "", source.scans, tc.openingScans)
+			}
+			for range 2 {
+				source.scans = nil
+				out := requestCapturePage(a, "&limit=2&cursor="+token)
+				last := assertRetainedPage(t, out, jsonRow(t, source.rows[1].Row)+jsonRow(t, source.rows[2].Row))
+				if last != "" || !slices.Equal(source.scans, []deliveryScan{tc.resumeScan}) {
+					t.Fatalf("terminal cursor=%q, scans=%+v, want %+v", last, source.scans, tc.resumeScan)
+				}
+			}
+			if err := a.RetireQueryCapture(token); err != nil {
+				t.Fatal(err)
+			}
+			assertQueryRejection(t, requestCapturePage(a, "&cursor="+token), http.StatusGone, "query capture expired")
+			if source.pinned() != 0 || source.releases.Load() != 1 {
+				t.Fatalf("retirement left %d pins after %d releases", source.pinned(), source.releases.Load())
+			}
+		})
+	}
+}
+
+func TestRetainedOpeningReadAheadContinuesAtScanBoundary(t *testing.T) {
+	source := &replayOpeningSource{resourcePageSource: newResourcePageSource(), replay: true}
+	stamp := source.rows[0].Row.TS
+	source.rows = make([]PageRow, maxQueryLimit+2)
+	for i := range source.rows {
+		position := strconv.Itoa(i + 1)
+		source.rows[i] = PageRow{Row: store.Row{TS: stamp, Line: "tied row " + position}, Position: PagePosition(position)}
+	}
+	a := NewWithPageSource(source, nil, DefaultQueryMaxResponseBytes, 1, DefaultQueryWorkBudget)
+	closeRetirementTestAPI(t, a)
+	body := func(start, end int) string {
+		var out strings.Builder
+		for _, row := range source.rows[start:end] {
+			out.WriteString(jsonRow(t, row.Row))
+		}
+		return out.String()
+	}
+	wantScans := []deliveryScan{{"", maxQueryLimit}, {PagePosition(strconv.Itoa(maxQueryLimit)), maxQueryLimit}}
+	first := requestCapturePage(a, "&page=1&limit=2")
+	token := assertRetainedPage(t, first, body(0, 2))
+	if token == "" || !slices.Equal(source.scans, wantScans) {
+		t.Fatalf("opening cursor present=%t, scans=%+v, want %+v", token != "", source.scans, wantScans)
+	}
+	source.scans = nil
+	middle := requestCapturePage(a, "&limit=999&cursor="+token)
+	token = assertRetainedPage(t, middle, body(2, maxQueryLimit+1))
+	if token == "" || !slices.Equal(source.scans, wantScans) {
+		t.Fatalf("crossing cursor present=%t, scans=%+v, want %+v", token != "", source.scans, wantScans)
+	}
+	for range 2 {
+		source.scans = nil
+		last := requestCapturePage(a, "&limit=1&cursor="+token)
+		if next := assertRetainedPage(t, last, body(maxQueryLimit+1, len(source.rows))); next != "" || !slices.Equal(source.scans, wantScans[1:]) {
+			t.Fatalf("terminal cursor=%q, scans=%+v, want %+v", next, source.scans, wantScans[1:])
+		}
+	}
+}
+
+func TestRetainedOpeningReadAheadCertifiesOversizedMatch(t *testing.T) {
+	source := &replayOpeningSource{resourcePageSource: newResourcePageSource(), replay: true, short: true}
+	const capBytes = 128
+	a := NewWithPageSource(source, nil, capBytes, 1, DefaultQueryWorkBudget)
+	closeRetirementTestAPI(t, a)
+	first := requestCapturePage(a, "&page=1&limit=1")
+	token := assertRetainedPage(t, first, jsonRow(t, source.rows[0].Row))
+	wantScans := []deliveryScan{{"", maxQueryLimit}}
+	if token == "" || !slices.Equal(source.scans, wantScans) {
+		t.Fatalf("opening cursor present=%t, scans=%+v, want %+v", token != "", source.scans, wantScans)
+	}
+	message := fmt.Sprintf("query record exceeds response byte limit (cap %d bytes, requires %d bytes)", capBytes, len(jsonRow(t, source.rows[1].Row)))
+	for _, limit := range []string{"1", "1000"} {
+		source.scans = nil
+		assertQueryRejection(t, requestCapturePage(a, "&limit="+limit+"&cursor="+token), http.StatusUnprocessableEntity, message)
+		if !slices.Equal(source.scans, wantScans) {
+			t.Fatalf("oversized match replay scanned %+v, want %+v", source.scans, wantScans)
+		}
+	}
+}
+
+func TestRetainedOpeningReadAheadFailurePublishesNothing(t *testing.T) {
+	readErr := errors.New("read failed")
+	for _, tc := range []struct {
+		name         string
+		short        bool
+		scanErr      error
+		cancel       bool
+		work         uint64
+		wantStatus   int
+		wantMessage  string
+		wantScans    []deliveryScan
+		wantReleases int32
+	}{
+		{"opening read fails", false, readErr, false, DefaultQueryWorkBudget, http.StatusInternalServerError,
+			"query failed", []deliveryScan{{"", maxQueryLimit}}, 0},
+		{"admission and cleanup fail", false, errors.Join(ErrQueryScanCapacityExhausted, readErr), false, DefaultQueryWorkBudget, http.StatusServiceUnavailable,
+			"query scan capacity exhausted", []deliveryScan{{"", maxQueryLimit}}, 0},
+		{"certification read fails", true, readErr, false, DefaultQueryWorkBudget, http.StatusInternalServerError,
+			"query failed", []deliveryScan{{"", maxQueryLimit}, {"2", maxQueryLimit}}, 1},
+		{"cancel after capture", false, nil, true, DefaultQueryWorkBudget, http.StatusRequestTimeout,
+			"request cancelled", []deliveryScan{{"", maxQueryLimit}}, 1},
+		{"certification spends remaining work", false, nil, false, maxQueryLimit, http.StatusServiceUnavailable,
+			"query work budget exhausted", []deliveryScan{{"", maxQueryLimit}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			source := &replayOpeningSource{resourcePageSource: newResourcePageSource(), replay: true, short: tc.short}
+			source.beforeScan = func(req PageRequest) error {
+				if !tc.short || req.Capture != "" {
+					return tc.scanErr
+				}
+				return nil
+			}
+			if tc.cancel {
+				source.afterOpening = cancel
+			}
+			if tc.work == maxQueryLimit {
+				source.rows[1].Row.Line = strings.Repeat("x", maxQueryLimit)
+			}
+			a := NewWithPageSourceAndQueryResources(source, nil, 512, 1, tc.work,
+				QueryResourceLimits{ResponseBytes: 512, ScanBytes: fixtureScanBytes, Captures: 1})
+			closeRetirementTestAPI(t, a)
+			out := httptest.NewRecorder()
+			a.ServeHTTP(out, httptest.NewRequestWithContext(ctx, http.MethodGet, queryBounds+"&page=1&limit=1", nil))
+			assertQueryRejection(t, out, tc.wantStatus, tc.wantMessage)
+			if !slices.Equal(source.scans, tc.wantScans) || source.pinned() != 0 || source.releases.Load() != tc.wantReleases ||
+				a.initResources().scan.used != 0 || a.initResources().response.used != 0 {
+				t.Fatalf("scans=%+v, pins=%d, releases=%d, scan bytes=%d, response bytes=%d",
+					source.scans, source.pinned(), source.releases.Load(), a.initResources().scan.used, a.initResources().response.used)
 			}
 		})
 	}

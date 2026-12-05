@@ -15,14 +15,12 @@ import (
 const blockPayload = MaxBlockSize - blockHeaderSize
 
 // Ordinary advances target a smaller decoded working set for publication and
-// index building. Bulk archive advances amortize dictionaries, manifests and
-// per-object indexes over more rows without changing the block envelope.
+// index building.
 const packedBlockTarget = 2 << 20
-const bulkArchiveAdvanceBytes = 32 << 20
 
-// Start the two-block pipeline once an advance is large enough to keep
-// both stages busy. The WAL decoder and staged-file ledger each retain a
-// single owner, even on active advances below the parallel WAL read threshold.
+// Sustained archive advances fill the block envelope to amortize dictionaries
+// and indexes. At this size the two-block pipeline can also keep both stages
+// busy, even below the parallel WAL read threshold.
 const archivePipelineBytes = 4 * packedBlockTarget
 
 type segmentBuilder struct {
@@ -62,7 +60,7 @@ func (a *publicationAttempt) buildSegments(m *Manifest, next *uint64, scan func(
 	if a.pub.packed && (builder.archives || len(m.Segments) < MaxSegments/2) {
 		target = packedBlockTarget
 	}
-	if builder.archives && a.pub.archivePacking && advanceBytes >= bulkArchiveAdvanceBytes {
+	if builder.archives && a.pub.archivePacking && advanceBytes >= archivePipelineBytes {
 		target = blockPayload
 	}
 	flush := func() error {

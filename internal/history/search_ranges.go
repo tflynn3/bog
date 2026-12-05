@@ -17,8 +17,20 @@ import (
 
 const (
 	searchRangeBytes = 64 << 10
-	// The short bitmap allowance determines the range layout.
-	generationSearchBitmapLimit = 4 << 20
+	// Leave enough room for range indexes on full-sized packed advances.
+	// The short bitmap allowance also bounds backing for long grams and
+	// cached originals.
+	generationSearchBitmapLimit = 8 << 20
+	// Appended generations reuse the preceding ranges at their original
+	// size. Keep the first sealed runs from consuming the whole allowance.
+	packedSearchBitmapLimit = 256 << 10
+
+	// Index medium-length windows beginning at a space. The common shorter
+	// grams in log prefixes can coexist with a rare suffix in the same range.
+	// One 512-byte bitmap per packed range adds at most 1 MiB per generation
+	// under the short bitmap allowance (one range per 4 KiB or more).
+	searchSpaceWindow = 13
+	searchSpaceWords  = 64
 )
 
 // A range covers complete lines from its start to the next range's start
@@ -28,12 +40,14 @@ type searchRange struct {
 	last   Position // Inclusive last key from the verified block walk.
 	filter store.RetainedByteGramFilter
 	long   *store.LongByteGramFilter
+	space  *[searchSpaceWords]uint64
 	pages  []rawPage // Complete verified page cache, stored on the first range only.
 }
 
 type searchProbes struct {
 	short store.RetainedByteGramProbes
 	long  []uint64
+	space uint16 // Bitmap position plus one. Zero means no such window.
 }
 
 func (r *searchRange) mayContain(probes searchProbes, work *store.QueryWork) (bool, error) {
@@ -42,6 +56,15 @@ func (r *searchRange) mayContain(probes searchProbes, work *store.QueryWork) (bo
 			return false, err
 		}
 		if !r.long.MayContain(probes.long) {
+			return false, nil
+		}
+	}
+	if r.space != nil && probes.space != 0 {
+		if err := work.Charge(1); err != nil {
+			return false, err
+		}
+		bit := probes.space - 1
+		if r.space[bit/64]&(uint64(1)<<(bit%64)) == 0 {
 			return false, nil
 		}
 	}
@@ -75,6 +98,10 @@ const searchChunkOverlap = 8
 var searchPrefixSeed = maphash.MakeSeed()
 
 func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBuilder {
+	packed := info.PackedRows != 0
+	if packed {
+		budget = min(budget, packedSearchBitmapLimit)
+	}
 	tier := store.RetainedByteGramsThroughSix
 	limit := budget / tier.BitmapBytes()
 	if limit == 0 || info.DecodedSize <= searchRangeBytes {
@@ -96,7 +123,7 @@ func newSearchRangeBuilder(info checkpoint.BlockInfo, budget int) searchRangeBui
 		target:   target,
 		tier:     tier,
 		longLeft: 2 * budget / store.LongByteGramFilterBytes,
-		packed:   info.PackedRows != 0,
+		packed:   packed,
 	}
 }
 
@@ -118,6 +145,9 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 			r.long = new(store.LongByteGramFilter)
 			b.longLeft--
 		}
+		if b.packed {
+			r.space = new([searchSpaceWords]uint64)
+		}
 		b.bytes = 0
 		clear(b.prefixes[:])
 		clear(b.chunks[:])
@@ -126,6 +156,14 @@ func (b *searchRangeBuilder) add(key Position, pos checkpoint.BlockPosition, lin
 	r.last = key
 	b.addShortGrams(&r.filter, line)
 	r.long.AddLine(line)
+	if r.space != nil {
+		for i := range len(line) - searchSpaceWindow + 1 {
+			if line[i] == ' ' {
+				bit := maphash.Bytes(searchPrefixSeed, line[i:i+searchSpaceWindow]) % (64 * searchSpaceWords)
+				r.space[bit/64] |= uint64(1) << (bit % 64)
+			}
+		}
+	}
 	b.bytes += len(line)
 }
 
@@ -235,8 +273,27 @@ func (p *rawPageProbes) prepareRanges(work *store.QueryWork) error {
 		return nil
 	}
 	count := store.RetainedByteGramProbeCount(p.literal)
-	if err := work.Charge(uint64(count), store.LongByteGramPreparationWork(p.literal)); err != nil {
+	last := len(p.literal) - searchSpaceWindow
+	spaceWork := 0
+	if last >= 0 && len(p.literal) < store.LongByteGramSize {
+		spaceWork = last + 1
+	}
+	if err := work.Charge(uint64(count+spaceWork), store.LongByteGramPreparationWork(p.literal)); err != nil {
 		return err
+	}
+	// Probe the last complete space-prefixed window. It is more likely
+	// to reach a distinguishing suffix after a common log prefix.
+	if spaceWork != 0 {
+		for i := last; i >= 0; i-- {
+			if p.literal[i] == ' ' {
+				if err := work.Charge(searchSpaceWindow); err != nil {
+					return err
+				}
+				hash := maphash.String(searchPrefixSeed, p.literal[i:i+searchSpaceWindow])
+				p.ranges.space = uint16(hash%(64*searchSpaceWords)) + 1
+				break
+			}
+		}
 	}
 	p.ranges.short = store.PrepareRetainedByteGramProbes(make([]uint64, count), p.literal)
 	p.ranges.long = store.AppendLongByteGramProbes(make([]uint64, 0, store.LongByteGramProbeCount(p.literal)), p.literal)
@@ -246,12 +303,14 @@ func (p *rawPageProbes) prepareRanges(work *store.QueryWork) error {
 func (p *rawPageProbes) rejectUncached(ctx context.Context, dir *os.File, s *segment, lower Position, strict bool,
 	end time.Time, work *store.QueryWork,
 ) (bool, error) {
-	if p.literal == "" || s.remote != nil {
+	if s.remote != nil {
 		return false, nil
 	}
 	if len(s.search) != 0 {
-		if err := p.prepareRanges(work); err != nil {
-			return false, err
+		if p.literal != "" {
+			if err := p.prepareRanges(work); err != nil {
+				return false, err
+			}
 		}
 		possible, err := s.rawRangesMayContain(ctx, lower, strict, end, p.ranges, work)
 		if err != nil || possible {
@@ -259,7 +318,7 @@ func (p *rawPageProbes) rejectUncached(ctx context.Context, dir *os.File, s *seg
 		}
 		return true, s.checkIdentity(dir)
 	}
-	if s.rawIndex == nil {
+	if p.literal == "" || s.rawIndex == nil {
 		return false, nil
 	}
 	if p.count == 0 {
@@ -321,21 +380,11 @@ func (c *rawPageCursor) advance(ctx context.Context, lower Position, strict bool
 			}
 		}
 		c.next++
-		mask := rawPageRowMask(p.rows)
-		if signature != 0 {
-			if err := work.Charge(uint64(bits.OnesCount64(signature))); err != nil {
-				return false, err
-			}
-			mask = p.postings.candidates(mask, signature)
-			if mask == 0 {
-				continue
-			}
-		}
-		window, err := p.records().bounds(lower, strict, end, work)
+		mask, err := p.candidateMask(lower, strict, end, signature, work)
 		if err != nil {
 			return false, err
 		}
-		c.page, c.mask = p, mask&window
+		c.page, c.mask = p, mask
 	}
 	if err := work.Charge(1); err != nil {
 		return false, err
@@ -344,6 +393,21 @@ func (c *rawPageCursor) advance(ctx context.Context, lower Position, strict bool
 	c.mask &= c.mask - 1
 	c.key = c.page.records().key(c.record)
 	return true, nil
+}
+
+func (p *rawPage) candidateMask(lower Position, strict bool, end time.Time, signature uint64, work *store.QueryWork) (uint32, error) {
+	mask := rawPageRowMask(p.rows)
+	if signature != 0 {
+		if err := work.Charge(uint64(bits.OnesCount64(signature))); err != nil {
+			return 0, err
+		}
+		mask = p.postings.candidates(mask, signature)
+		if mask == 0 {
+			return 0, nil
+		}
+	}
+	window, err := p.records().bounds(lower, strict, end, work)
+	return mask & window, err
 }
 
 type rawPageMergeScratch struct {
@@ -388,6 +452,9 @@ func (s *segment) rawRangesMayContain(ctx context.Context, lower Position, stric
 		}
 		if err := work.Charge(1); err != nil {
 			return false, err
+		}
+		if probes.short.Count() == 0 {
+			return true, nil
 		}
 		possible, err := s.search[i].mayContain(probes, work)
 		if err != nil || possible {
@@ -447,6 +514,51 @@ func (p *rawPageSource) trimNegativeRanges(ctx context.Context, probes searchPro
 	}
 	p.pages = p.pages[lo:hi]
 	return nil
+}
+
+// Refine an edge with the row directory and postings, without inflating
+// a page. After the bounded probe use the remaining outer page key.
+func (p *rawPageSource) candidateEdge(ctx context.Context, lower Position, strict bool, end time.Time,
+	signature uint64, reverse bool, work *store.QueryWork,
+) (Position, error) {
+	for range rawWindowPages {
+		if len(p.pages) == 0 {
+			return Position{}, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return Position{}, err
+		}
+		if err := work.Charge(1); err != nil {
+			return Position{}, err
+		}
+		at := 0
+		if reverse {
+			at = len(p.pages) - 1
+		}
+		page := &p.pages[at]
+		mask, err := page.candidateMask(lower, strict, end, signature, work)
+		if err != nil {
+			return Position{}, err
+		}
+		if mask != 0 {
+			if reverse {
+				return page.records().key(bits.Len32(mask) - 1), nil
+			}
+			return page.records().key(bits.TrailingZeros32(mask)), nil
+		}
+		if reverse {
+			p.pages = p.pages[:at]
+		} else {
+			p.pages = p.pages[1:]
+		}
+	}
+	if len(p.pages) == 0 {
+		return Position{}, nil
+	}
+	if reverse {
+		return p.pages[len(p.pages)-1].hi, nil
+	}
+	return Position{p.pages[0].lo, p.pages[0].ordinal}, nil
 }
 
 // Verify complete coverage before visiting any rows. Unfiltered windows
@@ -515,9 +627,22 @@ func (g *generation) selectRawPages(ctx context.Context, lower Position, strict 
 		if err := probes.prepareRanges(work); err != nil {
 			return 0, true, false, err
 		}
+		if err := work.Charge(uint64(min(rawIndexMaxProbes, len(literal)-rawIndexWindow+1))); err != nil {
+			return 0, true, false, err
+		}
+		signature := rawPageQueryGrams(literal)
 		kept := 0
+		var previous Position
 		for _, source := range sources[:n] {
 			if err := source.trimNegativeRanges(ctx, probes.ranges, work); err != nil {
+				return 0, true, false, err
+			}
+			first, err := source.candidateEdge(ctx, lower, strict, end, signature, false, work)
+			if err != nil {
+				return 0, true, false, err
+			}
+			last, err := source.candidateEdge(ctx, lower, strict, end, signature, true, work)
+			if err != nil {
 				return 0, true, false, err
 			}
 			if len(source.pages) == 0 {
@@ -526,10 +651,11 @@ func (g *generation) selectRawPages(ctx context.Context, lower Position, strict 
 				}
 				continue
 			}
-			if kept != 0 && !sources[kept-1].precedes(source) {
+			if kept != 0 && !previous.less(first) {
 				trace.Log(ctx, "query.raw-page", "overlapping candidates")
 				return 0, false, false, nil
 			}
+			previous = last
 			sources[kept] = source
 			kept++
 		}

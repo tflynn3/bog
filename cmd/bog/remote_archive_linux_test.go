@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -12,11 +13,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +35,7 @@ type archiveObjectServer struct {
 	objects            map[string][]byte
 	putCount, getCount int
 	putTime, rangeTime time.Duration
+	putStatus          int
 	readStatus         int
 	corrupt            bool
 	holdReply          chan struct{}
@@ -68,6 +72,11 @@ func (s *archiveObjectServer) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 		s.mu.Lock()
 		s.putCount++
+		if status := s.putStatus; status != 0 {
+			s.mu.Unlock()
+			w.WriteHeader(status)
+			return
+		}
 		if _, exists := s.objects[r.URL.Path]; exists {
 			s.mu.Unlock()
 			w.WriteHeader(http.StatusPreconditionFailed)
@@ -448,6 +457,288 @@ func TestRemoteArchiveOffloadCaptureAndRecovery(t *testing.T) {
 	packedBounds := query(rows[311].TS, rows[312].TS)
 	requireRawEventRows(t, eventRequest(t, handler, http.MethodGet, "/query?"+packedBounds).Body, rows[311:312])
 	requireEvents(t, eventRequest(t, handler, http.MethodGet, "/events?class_uid=3002&user.name=packedarchive&"+packedBounds), rows[311:312]...)
+}
+
+func TestRemoteArchiveInterruptedPutProcessRecovery(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "archive-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "archive-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "archive-token")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("BOG_CAPACITY_CONTROL", "")
+
+	binary, dir := buildVolumeTestBinary(t), privateDataDir(t)
+	stored, release := make(chan struct{}), make(chan struct{})
+	objects := &archiveObjectServer{t: t, objects: make(map[string][]byte), holdReply: release, stored: stored}
+	server := httptest.NewServer(objects)
+	defer server.Close()
+	defer close(release)
+	setFailures := func(putStatus, readStatus int, corrupt bool) {
+		objects.mu.Lock()
+		defer objects.mu.Unlock()
+		objects.putStatus, objects.readStatus, objects.corrupt = putStatus, readStatus, corrupt
+	}
+	type objectStats struct{ count, puts, reads int }
+	stats := func() objectStats {
+		objects.mu.Lock()
+		defer objects.mu.Unlock()
+		return objectStats{len(objects.objects), objects.putCount, objects.getCount}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	addr, client := startupTestAddress(t)
+	client.http.Timeout = 12 * time.Second
+	t.Cleanup(client.http.CloseIdleConnections)
+	start := func() *child {
+		t.Helper()
+		p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "",
+			"-archive-url", server.URL+"/logs/test", "-ocsf=true")
+		boot, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		waitForCrashTestHealth(t, boot, client, p, addr.Port)
+		_, body := client.expectResponseContext(t, boot, http.MethodGet, "/ready", "", http.StatusOK)
+		assertServiceReadiness(t, body, true, "ready", "")
+		return p
+	}
+	stop := func(p *child) {
+		t.Helper()
+		if err := p.signalAndWait(t, syscall.SIGTERM, 4*time.Second); err != nil {
+			t.Fatalf("stop Bog: %v\n%s", err, p.logs.String())
+		}
+	}
+	request := func(method, path string, status int) (http.Header, []byte) {
+		t.Helper()
+		reqCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		return client.expectResponseContext(t, reqCtx, method, path, "", status)
+	}
+	ingest := func(row store.Row) {
+		t.Helper()
+		write, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		_, body := client.expectResponseContext(t, write, http.MethodPost, "/ingest", volumePayload(t, row), http.StatusNoContent)
+		if len(body) != 0 {
+			t.Fatalf("ingest %q returned a nonempty 204: %q", row.Line, body)
+		}
+	}
+	stamp := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	cutoff, end := stamp.AddDate(0, 0, 1), stamp.AddDate(0, 0, 2)
+	cold := store.Row{TS: stamp, Line: "Jan 2 00:00:00 edge sshd[42]: Accepted password for arch84 from 192.0.2.8 port 2222 ssh2"}
+	hot := store.Row{TS: cutoff, Line: "hot"}
+	hot2 := store.Row{TS: cutoff.Add(time.Second), Line: "hot2"}
+	bounds := func(start, end time.Time) string {
+		return url.Values{"start": {start.Format(time.RFC3339)}, "end": {end.Format(time.RFC3339)}}.Encode()
+	}
+	all := bounds(stamp, end)
+	raw, events := "/query?page=1&"+all, "/events?class_uid=3002&"+all
+	offload := func(ts time.Time) string {
+		return "/archive/offload?before=" + url.QueryEscape(ts.Format(time.RFC3339))
+	}
+	requireReceipt := func(path string, want history.ArchiveReceipt) {
+		t.Helper()
+		_, body := client.expectResponseContext(t, ctx, http.MethodPost, path, "", http.StatusOK)
+		var got map[string]*uint64
+		requireCheckpointOK(t, json.Unmarshal(body, &got))
+		newRows, archivedRows := got["new_rows"], got["archived_rows"]
+		if newRows == nil || archivedRows == nil || *newRows != want.NewRows || *archivedRows != want.ArchivedRows {
+			t.Fatalf("%s receipt = %s, want %+v", path, body, want)
+		}
+	}
+	requireRaw := func(path string, want ...store.Row) {
+		t.Helper()
+		_, body := request(http.MethodGet, path, http.StatusOK)
+		requireRawEventRows(t, bytes.NewReader(body), want)
+	}
+	requireUnavailable := func(method, path string) {
+		t.Helper()
+		header, body := request(method, path, http.StatusServiceUnavailable)
+		if string(body) != "archive unavailable\n" || header.Get("Bog-Next-Cursor") != "" {
+			t.Fatalf("%s %s returned %q with headers %v", method, path, body, header)
+		}
+	}
+
+	p := start()
+	ingest(cold)
+	seal, stopWaiting := context.WithTimeout(ctx, 8*time.Second)
+	defer stopWaiting()
+	var checkpoint checkpointStatus
+	waitPackedCondition(t, seal, func() bool {
+		header, body := client.expectResponseContext(t, seal, http.MethodGet, "/checkpointz", "", http.StatusOK)
+		checkpoint = decodeCheckpointStatus(t, header, body)
+		return checkpoint.Rows == 1 && checkpoint.OldestArchiveID != ""
+	})
+	stopWaiting()
+	local := filepath.Join(dir, checkpoint.OldestArchiveID)
+	localInfo, err := os.Stat(local)
+	requireCheckpointOK(t, err)
+	tail := openRemoteArchiveTail(t, ctx, client)
+
+	// The object store retains the bytes, but Bog cannot complete coverage
+	// verification or publish placement while the initial PUT is held.
+	offloadCtx, abortOffload := context.WithCancel(ctx)
+	defer abortOffload()
+	req, err := http.NewRequestWithContext(offloadCtx, http.MethodPost, client.base+offload(cutoff), nil)
+	requireCheckpointOK(t, err)
+	done := make(chan struct{})
+	var offloadErr error
+	var offloadStatus string
+	go func() {
+		defer close(done)
+		resp, err := client.http.Do(req)
+		offloadErr = err
+		if err == nil {
+			offloadStatus = resp.Status
+			offloadErr = resp.Body.Close()
+		}
+	}()
+	defer func() {
+		abortOffload()
+		<-done
+	}()
+	select {
+	case <-stored:
+	case <-done:
+		t.Fatalf("offload ended before the object was stored: %q %v", offloadStatus, offloadErr)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("object was not stored: %s", p.logs.String())
+	}
+	if got := stats(); got != (objectStats{count: 1, puts: 1}) {
+		t.Fatalf("S3 before crash = %+v, want one stored PUT and no coverage reads", got)
+	}
+	ingest(hot)
+	tail(hot)
+	select {
+	case <-done:
+		t.Fatalf("offload ended before SIGKILL: %q %v", offloadStatus, offloadErr)
+	default:
+	}
+	err = p.signalAndWait(t, syscall.SIGKILL, 2*time.Second)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("expected SIGKILL exit: %v\n%s", err, p.logs.String())
+	}
+	if status, ok := exit.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("expected SIGKILL exit: %v\n%s", exit, p.logs.String())
+	}
+	select {
+	case <-done:
+		if offloadStatus != "" || offloadErr == nil || offloadCtx.Err() != nil {
+			t.Fatalf("interrupted offload: status %q, error %v, context %v", offloadStatus, offloadErr, offloadCtx.Err())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("interrupted offload client did not return after SIGKILL")
+	}
+
+	setFailures(http.StatusServiceUnavailable, http.StatusServiceUnavailable, false)
+	p = start()
+	requireRaw(raw, cold, hot)
+	if got := stats(); got != (objectStats{count: 1, puts: 1}) {
+		t.Fatalf("local recovery accessed S3: %+v", got)
+	}
+	requireUnavailable(http.MethodPost, offload(cutoff))
+	requireRaw(raw, cold, hot)
+	beforeRetry := stats()
+
+	setFailures(0, 0, false)
+	header, body := request(http.MethodGet, "/query?page=1&limit=1&"+all, http.StatusOK)
+	requireRawEventRows(t, bytes.NewReader(body), []store.Row{cold})
+	token := header.Get("Bog-Next-Cursor")
+	if token == "" {
+		t.Fatal("first page did not issue a cursor")
+	}
+	requireReceipt(offload(cutoff), history.ArchiveReceipt{NewRows: 1, ArchivedRows: 1})
+	afterRetry := stats()
+	if afterRetry.count != 1 || afterRetry.reads <= beforeRetry.reads {
+		t.Fatalf("retry did not verify the original immutable object: before %+v, after %+v", beforeRetry, afterRetry)
+	}
+	requireReceipt(offload(cutoff), history.ArchiveReceipt{ArchivedRows: 1})
+	if got := stats(); got != afterRetry {
+		t.Fatalf("repeated cutoff accessed S3: before %+v, after %+v", afterRetry, got)
+	}
+
+	cursor := "cursor=" + url.QueryEscape(token)
+	requireRaw("/query?"+cursor+"&limit=1&"+all, hot)
+	info, err := os.Stat(local)
+	requireCheckpointOK(t, err)
+	if !os.SameFile(localInfo, info) {
+		t.Fatalf("cursor did not retain the original inode at %s", local)
+	}
+	_, body = request(http.MethodDelete, "/query?"+cursor, http.StatusNoContent)
+	if len(body) != 0 {
+		t.Fatalf("cursor DELETE returned a nonempty 204: %q", body)
+	}
+	waitForArchiveReclaim(t, ctx, local)
+
+	setFailures(0, http.StatusNotFound, false)
+	tail = openRemoteArchiveTail(t, ctx, client)
+	ingest(hot2)
+	tail(hot2)
+	stop(p)
+	beforeRestart := stats()
+	p = start()
+	if got := stats(); got != beforeRestart {
+		t.Fatalf("startup with remote placement accessed S3: before %+v, after %+v", beforeRestart, got)
+	}
+	for _, fault := range []struct {
+		status  int
+		corrupt bool
+	}{
+		{status: http.StatusNotFound},
+		{corrupt: true},
+	} {
+		setFailures(0, fault.status, fault.corrupt)
+		requireUnavailable(http.MethodGet, raw)
+		requireUnavailable(http.MethodGet, events)
+		beforeHotQuery := stats()
+		requireRaw("/query?"+bounds(cutoff, hot2.TS), hot)
+		if got := stats(); got != beforeHotQuery {
+			t.Fatalf("hot-only query accessed S3 during fault %+v: before %+v, after %+v", fault, beforeHotQuery, got)
+		}
+	}
+	setFailures(0, 0, false)
+	requireRaw(raw, cold, hot, hot2)
+	_, body = request(http.MethodGet, events, http.StatusOK)
+	requireEventRows(t, bytes.NewReader(body), cold)
+	stop(p)
+}
+
+func openRemoteArchiveTail(t *testing.T, ctx context.Context, client serviceClient) func(store.Row) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	ready := time.AfterFunc(time.Second, cancel)
+	defer ready.Stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.base+"/tail", nil)
+	requireCheckpointOK(t, err)
+	resp, err := client.http.Do(req)
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() {
+		cancel()
+		requireCheckpointOK(t, resp.Body.Close())
+	})
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("tail response: %s %v", resp.Status, resp.Header)
+	}
+	reader := bufio.NewReader(resp.Body)
+	for _, want := range []string{"event: ready\n", "\n"} {
+		line, err := reader.ReadString('\n')
+		if err != nil || line != want {
+			t.Fatalf("tail readiness = %q, %v, want %q", line, err, want)
+		}
+	}
+	if !ready.Stop() {
+		t.Fatal("tail readiness exceeded one second")
+	}
+	return func(want store.Row) {
+		t.Helper()
+		defer cancel()
+		deadline := time.AfterFunc(time.Second, cancel)
+		defer deadline.Stop()
+		got, err := readLiveReplayRow(reader)
+		if err != nil || got != want || !deadline.Stop() {
+			t.Fatalf("tail row within one second of ACK = %+v, %v, want %+v", got, err, want)
+		}
+	}
 }
 
 func waitForArchiveReclaim(t *testing.T, ctx context.Context, path string) {

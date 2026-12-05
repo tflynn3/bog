@@ -2,7 +2,7 @@
 
 ## Overview
 
-Bog is a Linux log database with an HTTP API and embedded browser UI. This guide describes the behavior shipped through v8.2.0. It stores original log lines durably and makes newly acknowledged and retained history searchable. Standalone mode needs a trusted network or an authenticated access layer; [shared mode](docs/guides/shared-mode.md) adds accounts and project permissions.
+Bog is a Linux log database with an HTTP API and embedded browser UI. This guide describes the behavior shipped through v8.3.0. It stores original log lines durably and makes newly acknowledged and retained history searchable. Standalone mode needs a trusted network or an authenticated access layer; [shared mode](docs/guides/shared-mode.md) adds accounts and project permissions.
 
 ## Highlights
 

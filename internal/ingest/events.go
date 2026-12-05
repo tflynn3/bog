@@ -108,6 +108,13 @@ func (s *eventStamps) extract(line string) (eventFields, bool) {
 			return event, true
 		}
 	}
+	// A bare IPv4 or IPv6 address has a decimal or hexadecimal first
+	// digit, or starts with an IPv6 compression marker.
+	first := line[0]
+	lower := first | 0x20
+	if (first < '0' || first > '9') && (lower < 'a' || lower > 'f') && first != ':' {
+		return eventFields{}, false
+	}
 	return mapCommonLog(line, common)
 }
 
@@ -267,11 +274,11 @@ func validCommonLogMethod(s string) bool {
 }
 
 func mapCommonLog(line string, dates *eventStamp) (eventFields, bool) {
-	host, identity, ok := commonLogWord(line)
+	host, identity, ok := strings.Cut(line, " ")
 	// OCSF requires a source IP. Reject tokens that cannot be IPv4 or
-	// IPv6 before parsing the remaining fields. The request field parser
-	// separately supports CLF hostnames.
-	if !ok || !strings.Contains(host, ".") && !strings.Contains(host, ":") {
+	// IPv6 before parsing the remaining fields; NormalizeIP validates
+	// the whole host after the request fields are recognized.
+	if !ok || strings.IndexByte(host, '.') < 0 && strings.IndexByte(host, ':') < 0 {
 		return eventFields{}, false
 	}
 	fields, ok := parseCommonLogFields(host, identity, dates)

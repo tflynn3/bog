@@ -41,8 +41,7 @@ func (p *EventProjector) ScanScratchBytes() uint64 {
 
 // Project derives the first valid event, with built-ins taking precedence.
 func (p *EventProjector) Project(line string) (OCSFEvent, bool) {
-	event, ok, _ := p.ProjectWithWork(line, nil) // A nil meter cannot fail.
-	return event, ok
+	return p.project(line, nil)
 }
 
 // ProjectionBatch reuses validation of repeated log timestamps. Use a
@@ -50,8 +49,20 @@ func (p *EventProjector) Project(line string) (OCSFEvent, bool) {
 type ProjectionBatch struct{ stamps eventStamps }
 
 func (b *ProjectionBatch) Project(p *EventProjector, line string) (OCSFEvent, bool) {
-	event, ok, _ := p.projectWithWork(line, nil, &b.stamps) // A nil meter cannot fail.
+	return p.project(line, &b.stamps)
+}
+
+func (p *EventProjector) project(line string, stamps *eventStamps) (OCSFEvent, bool) {
+	event, ok := stamps.project(line)
+	if !ok && p != nil && len(p.rules) != 0 {
+		event, ok, _ = p.projectMappings(line, nil) // A nil meter cannot fail.
+	}
 	return event, ok
+}
+
+// ProjectWithWork meters projection while sharing the batch's timestamp cache.
+func (b *ProjectionBatch) ProjectWithWork(p *EventProjector, line string, work *store.QueryWork) (OCSFEvent, bool, error) {
+	return p.projectWithWork(line, work, &b.stamps)
 }
 
 // ProjectWithWork charges for built-in mapping and each local pattern attempted
@@ -67,6 +78,10 @@ func (p *EventProjector) projectWithWork(line string, work *store.QueryWork, sta
 	if event, ok := stamps.project(line); ok {
 		return event, true, nil
 	}
+	return p.projectMappings(line, work)
+}
+
+func (p *EventProjector) projectMappings(line string, work *store.QueryWork) (OCSFEvent, bool, error) {
 	if p != nil {
 		for _, rule := range p.rules {
 			if err := work.Charge(rule.workPerByte * (uint64(len(line)) + 1)); err != nil {

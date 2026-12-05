@@ -111,23 +111,8 @@ func (v *retainedView) retainedEventCursors(ctx context.Context, req httpapi.Eve
 	work *store.QueryWork, scratch *history.EventCandidateScratch, visit func(ingest.EventCursor, *retainedView) error,
 ) error {
 	defer trace.StartRegion(ctx, "events retained planning").End()
-	filter := req.Filter
-	if filter.SourceIP == "" {
-		if key, ok := filter.ExactFieldKey(); ok {
-			return v.reader.ExactFieldEventRuns(ctx, req.Start, req.End, key, work, scratch, func(run ingest.EventRun) error {
-				return v.visitEventRun(ctx, req, work, key, run, visit)
-			})
-		}
-	}
-	key := filter.IndexKey()
-	add := func(run ingest.EventRun) error { return v.visitEventRun(ctx, req, work, key, run, visit) }
-	classRange := req.Limit > 0 && (filter.ClassUID == ingest.ProcessActivity ||
-		filter.ClassUID == ingest.Authentication && filter.Status == 0)
-	httpPath := filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
-	if filter.SourceIP == "" && (classRange || httpPath) {
-		return v.reader.EventQueryRuns(ctx, req.Start, req.End, key, filter.EventFilter, work, scratch, add)
-	}
-	return v.reader.EventCandidateRuns(ctx, req.Start, req.End, work, scratch, add)
+	return v.reader.FilteredEventRuns(ctx, req.Start, req.End, req.Filter, req.Limit > 0, work, scratch,
+		func(key uint64, run ingest.EventRun) error { return v.visitEventRun(ctx, req, work, key, run, visit) })
 }
 
 func (v *retainedView) visitEventRun(ctx context.Context, req httpapi.EventRequest, work *store.QueryWork,

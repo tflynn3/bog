@@ -560,7 +560,7 @@ func eventCandidateScanBytes(g *generation, mapping mappingEvents, start, end ti
 func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
-	return r.eventCandidateRuns(ctx, start, end, 0, false, nil, work, scratch, visit)
+	return r.eventCandidateRuns(ctx, start, end, eventRunPlan{}, work, scratch, visit)
 }
 
 // EventQueryRuns supplies candidates for a posting key and a time range.
@@ -569,7 +569,7 @@ func (r *Reader) EventCandidateRuns(ctx context.Context, start, end time.Time, w
 func (r *Reader) EventQueryRuns(ctx context.Context, start, end time.Time, key uint64, filter ingest.EventFilter, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
-	return r.eventCandidateRuns(ctx, start, end, key, false, &filter, work, scratch, visit)
+	return r.eventCandidateRuns(ctx, start, end, eventRunPlan{key: key, projected: &filter}, work, scratch, visit)
 }
 
 // ExactFieldEventRuns supplies only the retained ranges for an ExactFieldKey.
@@ -577,10 +577,41 @@ func (r *Reader) EventQueryRuns(ctx context.Context, start, end time.Time, key u
 func (r *Reader) ExactFieldEventRuns(ctx context.Context, start, end time.Time, key uint64, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
-	return r.eventCandidateRuns(ctx, start, end, key, true, nil, work, scratch, visit)
+	return r.eventCandidateRuns(ctx, start, end, eventRunPlan{key: key, exact: true}, work, scratch, visit)
 }
 
-func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, key uint64, exact bool, filter *ingest.EventFilter, work *store.QueryWork,
+type eventRunPlan struct {
+	key       uint64
+	exact     bool
+	projected *ingest.EventFilter
+	remote    *ingest.OCSFFilter
+}
+
+// FilteredEventRuns chooses a local posting plan and passes the complete
+// filter to archived runs. The caller verifies the exact predicates on each
+// candidate and consumes it while the same Reader remains pinned.
+func (r *Reader) FilteredEventRuns(ctx context.Context, start, end time.Time, filter ingest.OCSFFilter, limited bool,
+	work *store.QueryWork, scratch *EventCandidateScratch, visit func(uint64, ingest.EventRun) error,
+) error {
+	plan := eventRunPlan{remote: &filter}
+	if filter.SourceIP == "" {
+		plan.key, plan.exact = filter.ExactFieldKey()
+		classRange := limited && (filter.ClassUID == ingest.ProcessActivity ||
+			filter.ClassUID == ingest.Authentication && filter.Status == 0)
+		httpPath := filter.ClassUID == ingest.HTTPActivity && filter.Path != ""
+		if classRange || httpPath {
+			plan.projected = &filter.EventFilter
+		}
+	}
+	if !plan.exact {
+		plan.key = filter.IndexKey()
+	}
+	return r.eventCandidateRuns(ctx, start, end, plan, work, scratch, func(run ingest.EventRun) error {
+		return visit(plan.key, run)
+	})
+}
+
+func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, plan eventRunPlan, work *store.QueryWork,
 	scratch *EventCandidateScratch, visit func(ingest.EventRun) error,
 ) error {
 	r.mu.Lock()
@@ -599,6 +630,7 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		projector = mapping.cache.projector
 	}
 	r.mu.Unlock()
+	key, filter := plan.key, plan.projected
 	var remote *remoteEventScan
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
@@ -614,8 +646,9 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		if s.remote != nil {
 			if remote == nil {
 				remote = &remoteEventScan{cache: archiveReadCache{ctx: ctx, work: work}, scratch: checkpoint.NewIndexedBlockScratch(work)}
+				remote.pruner = remoteEventPruner{mapping: projector.MappingIdentity(), filter: plan.remote}
 			}
-			if err := visit(remote.eventRun(g.dir, s, end, projector)); err != nil {
+			if err := visit(remote.eventRun(g.dir, s, end)); err != nil {
 				return err
 			}
 			continue
@@ -635,7 +668,7 @@ func (r *Reader) eventCandidateRuns(ctx context.Context, start, end time.Time, k
 		}
 		if events.projection.postings != 0 {
 			postings := projectedPostings{index: &events.projection, segment: s, scratch: scratch, work: work, next: g.info.Boundary.NextOrdinal}
-			if exact {
+			if plan.exact {
 				r, err := postings.exactRange(key)
 				if err != nil {
 					return fmt.Errorf("search segment %s: %w", s.name, err)

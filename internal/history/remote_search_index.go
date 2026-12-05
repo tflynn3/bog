@@ -567,30 +567,12 @@ func (index *remoteSearchIndex) scanEvents(ctx context.Context, source *remoteSe
 	start, end time.Time, filter ingest.OCSFFilter, projector *ingest.EventProjector, work *store.QueryWork,
 	visit func(checkpoint.BlockRow, ingest.OCSFEvent) error,
 ) error {
-	matchesMapping := index.header.Mapping == projector.MappingIdentity()
-	var probes remoteEventProbes
-	if matchesMapping {
-		if err := work.Charge(uint64(len(filter.User)), uint64(len(filter.Path)), uint64(len(filter.SourceIP)),
-			uint64(len(filter.ActorUID)), uint64(len(filter.UserUID)), uint64(len(filter.CommandLine))); err != nil {
-			return err
-		}
-		probes = remoteEventKeys(filter)
-	}
+	pruner := remoteEventPruner{mapping: projector.MappingIdentity(), filter: &filter}
+	var projection ingest.ProjectionBatch
 	return index.scan(ctx, source, start, end, work, func(g *remoteSearchGroup) (bool, error) {
-		if !matchesMapping {
-			return true, nil
-		}
-		if err := work.Charge(uint64(probes.count)); err != nil {
-			return false, err
-		}
-		for _, key := range probes.keys[:probes.count] {
-			if !remoteSearchHasBit(g.Events[:], key) {
-				return false, nil
-			}
-		}
-		return true, nil
+		return pruner.mayMatch(index, g, work)
 	}, nil, func(row checkpoint.BlockRow) error {
-		event, ok, err := projector.ProjectWithWork(row.Row.Line, work)
+		event, ok, err := projection.ProjectWithWork(projector, row.Row.Line, work)
 		if err != nil {
 			return err
 		}

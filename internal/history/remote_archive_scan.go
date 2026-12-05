@@ -39,6 +39,7 @@ func (s *segment) cursorSource(ctx context.Context, dir *os.File) (segmentSource
 type remoteEventScan struct {
 	cache   archiveReadCache
 	indexed remoteSearchWorkspace
+	pruner  remoteEventPruner
 	scratch checkpoint.BlockScratch
 	last    *checkpoint.BlockCursor
 	run     *archiveRun
@@ -47,7 +48,7 @@ type remoteEventScan struct {
 	line    []byte
 }
 
-func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, projector *ingest.EventProjector) ingest.EventRun {
+func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time) ingest.EventRun {
 	src := segmentSource{seg: s, remote: &scan.cache}
 	if s.remote.search.Bytes != 0 {
 		src.indexed = &scan.indexed.reader
@@ -81,13 +82,13 @@ func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, p
 				if group.rows == 0 {
 					index := &scan.indexed.index
 					at, ok, err := group.selectGroup(scan.cache.ctx, index, start, end, work, func(g *remoteSearchGroup) (bool, error) {
-						if index.header.Mapping != projector.MappingIdentity() {
+						if index.header.Mapping != scan.pruner.mapping {
 							return true, nil
 						}
-						if err := work.Charge(4); err != nil {
-							return false, err
+						if scan.pruner.filter != nil {
+							return scan.pruner.mayMatch(index, g, work)
 						}
-						return g.mayHavePosting(key), nil
+						return g.mayHaveEventPosting(key, work)
 					})
 					if err != nil || !ok {
 						return ingest.Posting{Key: key ^ 1}, err
@@ -115,13 +116,16 @@ func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, p
 			return ingest.Posting{Key: key, Ordinal: row.Ordinal, Seconds: row.Time.Unix(), Nanos: uint32(row.Time.Nanosecond()), Offset: off, Aux: skip}, nil
 		},
 		Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
+			// Another cursor may have opened a different index without
+			// advancing to a candidate. Rebind the shared range reader
+			// even when we can reuse the last decoded row.
+			if src.indexed != nil {
+				if err := openIndex(work); err != nil {
+					return store.Row{}, err
+				}
+			}
 			point := s.block.PositionAt(p.Offset, p.Aux)
 			if scan.last == nil || scan.run != s.remote || scan.point != point {
-				if src.indexed != nil {
-					if err := openIndex(work); err != nil {
-						return store.Row{}, err
-					}
-				}
 				cur := s.block.Cursor(&src, point)
 				return readEventLine(s.name, &cur, p, work, &scan.scratch, scan.line)
 			}
@@ -140,6 +144,7 @@ func (r *Reader) VisitRemoteProjectedEvents(ctx context.Context, start, end time
 		cache := archiveReadCache{ctx: ctx, work: work}
 		var indexed remoteSearchWorkspace
 		scratch := checkpoint.NewIndexedBlockScratch(work)
+		var projection ingest.ProjectionBatch
 		var line []byte
 		for i := range g.segments {
 			if err := work.Charge(1); err != nil {
@@ -185,7 +190,7 @@ func (r *Reader) VisitRemoteProjectedEvents(ctx context.Context, start, end time
 				if err != nil {
 					return err
 				}
-				event, ok, err := projector.ProjectWithWork(raw.Row.Line, work)
+				event, ok, err := projection.ProjectWithWork(projector, raw.Row.Line, work)
 				if err != nil {
 					return err
 				}

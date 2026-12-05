@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"bog/internal/ingest"
+	"bog/internal/store"
 )
 
 func remoteSearchHasBit(bitmap []byte, key uint64) bool {
@@ -19,6 +20,45 @@ func remoteSearchHasBit(bitmap []byte, key uint64) bool {
 type remoteEventProbes struct {
 	keys  [10]uint64
 	count int
+}
+
+// A request reuses its probes across groups. Only an index built under the
+// captured mapping can rule out an event under that mapping.
+type remoteEventPruner struct {
+	mapping [sha256.Size]byte
+	filter  *ingest.OCSFFilter
+	probes  remoteEventProbes
+	posting uint64
+	ready   bool
+}
+
+func (p *remoteEventPruner) mayMatch(index *remoteSearchIndex, g *remoteSearchGroup, work *store.QueryWork) (bool, error) {
+	if p.filter == nil || index.header.Mapping != p.mapping {
+		return true, nil
+	}
+	if !p.ready {
+		f := p.filter
+		if err := work.Charge(uint64(len(f.User)), uint64(len(f.Path)), uint64(len(f.SourceIP)),
+			uint64(len(f.ActorUID)), uint64(len(f.UserUID)), uint64(len(f.CommandLine))); err != nil {
+			return false, err
+		}
+		p.probes = remoteEventKeys(*f)
+		// The non-address posting preserves the combinations for SSH and
+		// HTTP and the exact command key for process events. The typed
+		// probes still cover the address and every other supplied field.
+		withoutIP := *f
+		withoutIP.SourceIP = ""
+		p.posting, p.ready = withoutIP.IndexKey(), true
+	}
+	if err := work.Charge(uint64(p.probes.count)); err != nil {
+		return false, err
+	}
+	for _, key := range p.probes.keys[:p.probes.count] {
+		if !remoteSearchHasBit(g.Events[:], key) {
+			return false, nil
+		}
+	}
+	return g.mayHaveEventPosting(p.posting, work)
 }
 
 func remoteEventKeys(filter ingest.OCSFFilter) remoteEventProbes {
@@ -82,4 +122,11 @@ func (g *remoteSearchGroup) mayHavePosting(key uint64) bool {
 		}
 	}
 	return true
+}
+
+func (g *remoteSearchGroup) mayHaveEventPosting(key uint64, work *store.QueryWork) (bool, error) {
+	if err := work.Charge(4); err != nil {
+		return false, err
+	}
+	return g.mayHavePosting(key), nil
 }

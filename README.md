@@ -59,13 +59,24 @@ Build the operator commands with `go build ./cmd/bog-export` and `go build ./cmd
 | --- | --- |
 | `POST /ingest` | Commit a batch of timestamped NDJSON lines |
 | `GET /query` | Search raw lines; optional snapshot pagination |
+| `DELETE /query?cursor=TOKEN` | Retire a snapshot walk; returns an empty `204` for a valid cursor |
 | `GET /query/requests` | Search by exact service and request ID |
 | `GET /events` | Search supported OCSF classes and fields |
 | `GET /patterns`, `GET /patterns/rows` | Explore inferred patterns and fields |
 | `GET /tail` | Stream newly committed rows |
 | `GET /healthz`, `/ready`, `/statusz`, `/checkpointz`, `/metrics` | Check liveness, readiness and operational status |
 
-The [HTTP API guide](docs/guides/http-api.md) explains validation, pagination, event filters, and response codes. For a complete raw result, use a paginated snapshot or the exporter; a single bounded response can be a prefix. The table describes standalone routes; shared project routes and monitoring differ. See [shared mode](docs/guides/shared-mode.md). A successful empty search describes only its requested range and snapshot; an error is not a miss.
+The table describes standalone routes. For a complete raw result, use a paginated snapshot or the exporter. An empty result applies to the requested range and captured view. See the [HTTP API guide](docs/guides/http-api.md) for validation, pagination, event filters, and response codes, and [shared mode](docs/guides/shared-mode.md) for authenticated project routes.
+
+Send an OpenSSH sign-in and find its OCSF Authentication event:
+
+```sh
+printf '%s\n' '{"ts":"2025-01-01T00:00:01Z","line":"Jan  1 00:00:01 edge sshd[42]: Accepted password for ana from 192.0.2.10 port 2222 ssh2"}' |
+  curl -i http://127.0.0.1:8080/ingest --data-binary @-
+curl 'http://127.0.0.1:8080/events?start=2025-01-01T00:00:00Z&end=2025-01-02T00:00:00Z&class_uid=3002&user.name=ana&status_id=1&limit=10'
+```
+
+The event response includes the original line and its projection. [OCSF event guide](docs/guides/ocsf-events.md)
 
 ## Browser UI
 

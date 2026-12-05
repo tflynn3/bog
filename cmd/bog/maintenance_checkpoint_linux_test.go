@@ -220,6 +220,22 @@ func TestBulkCheckpointSealsWholeHeadAfterRefill(t *testing.T) {
 		t.Fatalf("started a partial checkpoint during refill: %+v", job)
 	}
 
+	// The wide refill has outlasted the bulk grace. A newly observed
+	// durable frame must renew the quiet window even though the current
+	// cohort no longer qualifies as bulk.
+	wide := idleObservation{
+		bulkSince: time.Now().Add(-2 * maintenanceBulkGrace),
+		wideBulk:  true,
+		ordinal:   batches - 1,
+		headSince: time.Now().Add(-2 * maintenanceIdleInterval),
+	}
+	if job := s.nextCompaction(ctx, false, &wide); job.cutoff != 0 {
+		t.Fatalf("checkpoint split an advancing wide refill after the bulk grace: %+v", job)
+	}
+	if wide.ordinal != batches || !wide.wideBulk {
+		t.Fatalf("lost the observed wide refill at durable ordinal %d: %+v", batches, wide)
+	}
+
 	release()
 	last := s.LastCommitOutcome()
 	time.Sleep(time.Until(last.At.Add(maintenanceBulkQuiet)))
@@ -232,6 +248,33 @@ func TestBulkCheckpointSealsWholeHeadAfterRefill(t *testing.T) {
 	requireCheckpointOK(t, err)
 	if authority.NextOrdinal != batches || authority.CommittedOrdinal != batches || authority.CommittedEnd != authority.TailBase {
 		t.Fatalf("selected authority = %+v, want %d rows and an empty tail", authority, batches)
+	}
+}
+
+func TestWideRefillSealsWholeHeadWithPendingBody(t *testing.T) {
+	ctx := t.Context()
+	s, err := openRetained(privateDataDir(t))
+	requireCheckpointOK(t, err)
+	t.Cleanup(func() { requireCheckpointOK(t, s.close(context.Background())) })
+	rows := []store.Row{{TS: eventEpoch, Line: "committed before the stalled upload"}}
+	requireCheckpointOK(t, s.Append(encodeCheckpointBatch(t, rows), rows))
+	_, release := s.PrepareIngest()
+	defer release()
+	wide := idleObservation{
+		bulkSince: time.Now().Add(-2 * maintenanceBulkGrace),
+		wideBulk:  true,
+		ordinal:   1,
+		headSince: time.Now().Add(-maintenanceWideRefillQuiet),
+	}
+	job := s.nextCompaction(ctx, false, &wide)
+	if job.cutoff != 1 || job.active || job.suffixRead != 0 {
+		t.Fatalf("settled wide refill checkpoint = %+v, want the whole durable head", job)
+	}
+	requireCheckpointOK(t, s.compact(ctx, job))
+	authority, err := s.wal.ReadAuthority()
+	requireCheckpointOK(t, err)
+	if authority.NextOrdinal != 1 || authority.CommittedOrdinal != 1 || authority.CommittedEnd != authority.TailBase {
+		t.Fatalf("selected authority = %+v, want one checkpointed row and an empty tail", authority)
 	}
 }
 

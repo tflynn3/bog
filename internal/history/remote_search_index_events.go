@@ -12,6 +12,8 @@ import (
 
 type remoteEventFilterKey struct{}
 
+const remoteEventStride = 0x9e3779b97f4a7c15
+
 // WithRemoteEventFilter supplies the complete filter to archived runs in
 // a retained candidate scan. The caller still verifies each projected match.
 func WithRemoteEventFilter(ctx context.Context, filter ingest.OCSFFilter) context.Context {
@@ -60,16 +62,21 @@ func (p *remoteEventProbes) addText(field uint64, value string) {
 }
 
 func (p *remoteEventProbes) add(field, value uint64) {
-	p.keys[p.count] = value ^ field*0x9e3779b97f4a7c15
+	p.keys[p.count] = value ^ field*remoteEventStride
 	p.count++
 }
 
-func (p remoteEventProbes) mayMatch(g *remoteSearchGroup, work *store.QueryWork) (bool, error) {
-	if err := work.Charge(uint64(p.count)); err != nil {
+func (p remoteEventProbes) mayMatch(g *remoteSearchGroup, legacy bool, work *store.QueryWork) (bool, error) {
+	probes := uint64(p.count)
+	if !legacy {
+		probes *= 2
+	}
+	if err := work.Charge(probes); err != nil {
 		return false, err
 	}
 	for _, key := range p.keys[:p.count] {
-		if !remoteSearchHasBit(g.Events[:], key) {
+		if !remoteSearchHasBit(g.Events[:], key) ||
+			!legacy && !remoteSearchHasBit(g.Events[:], key+remoteEventStride) {
 			return false, nil
 		}
 	}
@@ -84,14 +91,18 @@ func (g *remoteSearchGroup) addEvent(event ingest.OCSFEvent) {
 		SourceIP: event.SourceIP, ActivityID: event.ActivityID, ActorUID: event.ActorUID, UserUID: event.UserUID,
 		CommandLine: event.CommandLine,
 	})
+	// In high-cardinality fields such as account names, one occupied
+	// slot often occurs by chance. Use two probes at the same bitmap width.
 	for _, key := range p.keys[:p.count] {
-		bit := rawWindowBit(key, len(g.Events))
-		g.Events[bit/8] |= 1 << (bit % 8)
+		for i := range uint64(2) {
+			bit := rawWindowBit(key+i*remoteEventStride, len(g.Events))
+			g.Events[bit/8] |= 1 << (bit % 8)
+		}
 	}
 	var postings [ingest.MaxEventPostings]ingest.Posting
 	for _, post := range event.AppendPostings(postings[:0], time.Time{}, 0, 0, 0, 0) {
 		for i := range uint64(4) {
-			bit := rawWindowBit(post.Key+i*0x9e3779b97f4a7c15, len(g.Keys))
+			bit := rawWindowBit(post.Key+i*remoteEventStride, len(g.Keys))
 			g.Keys[bit/8] |= 1 << (bit % 8)
 		}
 	}
@@ -99,7 +110,7 @@ func (g *remoteSearchGroup) addEvent(event ingest.OCSFEvent) {
 
 func (g *remoteSearchGroup) mayHavePosting(key uint64) bool {
 	for i := range uint64(4) {
-		if !remoteSearchHasBit(g.Keys[:], key+i*0x9e3779b97f4a7c15) {
+		if !remoteSearchHasBit(g.Keys[:], key+i*remoteEventStride) {
 			return false
 		}
 	}

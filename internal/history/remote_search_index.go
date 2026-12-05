@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	remoteSearchMagic      = "BOGRSI02"
-	remoteSearchRangeBytes = 4 << 10
-	remoteSearchGroupBytes = 64 << 10
-	remoteSearchMaxGroups  = 1 + checkpoint.MaxBlockSize/remoteSearchGroupBytes
-	remoteSearchSuffix     = ".remote-search-"
+	remoteSearchMagic       = "BOGRSI03"
+	remoteSearchLegacyMagic = "BOGRSI02"
+	remoteSearchRangeBytes  = 4 << 10
+	remoteSearchGroupBytes  = 64 << 10
+	remoteSearchMaxGroups   = 1 + checkpoint.MaxBlockSize/remoteSearchGroupBytes
+	remoteSearchSuffix      = ".remote-search-"
 )
 
 // A sealed run can publish this index alongside its local placement. The
@@ -283,8 +284,10 @@ func (w *remoteSearchWorkspace) open(ctx context.Context, dir *os.File, s *segme
 	if err != nil {
 		return fmt.Errorf("%w: %s: %w", store.ErrArchiveUnavailable, name, err)
 	}
-	w.run = run
-	w.reader.reset(ctx, &w.index, run.store.ReadRange, work)
+	if w.reader.index == nil {
+		w.reader.reset(ctx, &w.index, run.store.ReadRange, work)
+	}
+	w.reader.run, w.reader.read, w.run = run, run.store.ReadRange, run
 	return nil
 }
 
@@ -340,7 +343,8 @@ func (index *remoteSearchIndex) decode(data []byte, source [sha256.Size]byte, si
 	if _, err := binary.Decode(data, binary.LittleEndian, &h); err != nil {
 		return segmentError(name, err)
 	}
-	if string(h.Magic[:]) != name || h.Source != source || int64(h.Size) != size ||
+	magic := string(h.Magic[:])
+	if (magic != name && magic != remoteSearchLegacyMagic) || h.Source != source || int64(h.Size) != size ||
 		h.Groups == 0 || h.Groups > remoteSearchMaxGroups ||
 		len(data) != headerBytes+int(nranges)*sha256.Size+int(h.Groups)*groupBytes {
 		return corrupt(name, "index differs from placement")
@@ -389,23 +393,46 @@ func (index *remoteSearchIndex) decode(data []byte, source [sha256.Size]byte, si
 type remoteSearchReadRange func(ctx context.Context, source [sha256.Size]byte, size, offset int64, dst []byte) error
 
 type remoteSearchReader struct {
-	ctx   context.Context
-	index *remoteSearchIndex
-	read  remoteSearchReadRange
-	work  *store.QueryWork
-	cache [remoteSearchCacheParts + remoteSearchPrefixParts]remoteSearchPart
+	ctx    context.Context
+	index  *remoteSearchIndex
+	read   remoteSearchReadRange
+	work   *store.QueryWork
+	run    *archiveRun
+	data   [remoteSearchCacheParts]remoteSearchPart
+	prefix [remoteSearchPrefixParts]remoteSearchPart
 }
 
 type remoteSearchPart struct {
+	run  *archiveRun
 	part int64
 	data []byte
 }
 
 func (r *remoteSearchReader) reset(ctx context.Context, index *remoteSearchIndex, read remoteSearchReadRange, work *store.QueryWork) {
-	r.ctx, r.index, r.read, r.work = ctx, index, read, work
-	for i := range r.cache {
-		r.cache[i].data = r.cache[i].data[:0]
+	*r = remoteSearchReader{ctx: ctx, index: index, read: read, work: work}
+}
+
+func (r *remoteSearchReader) rangeSlot(part int64) *remoteSearchPart {
+	if part*remoteSearchRangeBytes >= int64(r.index.block.Layout().Start) || part >= remoteSearchPrefixParts {
+		// Offset alone would evict the same parts each time the query
+		// switched between two runs.
+		bucket := (uint64(part) + uint64(r.index.header.Source[0])) % remoteSearchCacheParts
+		return &r.data[bucket]
 	}
+	// Keep verified dictionary parts in recency order, independently of
+	// sequential data reads. Most packed runs need only a few of these.
+	i := len(r.prefix) - 1
+	for j := range r.prefix {
+		entry := &r.prefix[j]
+		if len(entry.data) != 0 && entry.run == r.run && entry.part == part {
+			i = j
+			break
+		}
+	}
+	entry := r.prefix[i]
+	copy(r.prefix[1:i+1], r.prefix[:i])
+	r.prefix[0] = entry
+	return &r.prefix[0]
 }
 
 func (r *remoteSearchReader) ReadAt(dst []byte, off int64) (int, error) {
@@ -420,13 +447,8 @@ func (r *remoteSearchReader) ReadAt(dst []byte, off int64) (int, error) {
 		}
 		part := off / remoteSearchRangeBytes
 		at := part * remoteSearchRangeBytes
-		entry := &r.cache[part%remoteSearchCacheParts]
-		// Discontinuous group seeks reload the block prefix. Data ranges
-		// can rotate through the cache without evicting verified prefix bytes.
-		if at < int64(r.index.block.Layout().Start) && part < remoteSearchPrefixParts {
-			entry = &r.cache[remoteSearchCacheParts+part]
-		}
-		if len(entry.data) == 0 || entry.part != part {
+		entry := r.rangeSlot(part)
+		if len(entry.data) == 0 || entry.run != r.run || entry.part != part {
 			length := int(min(remoteSearchRangeBytes, size-at))
 			if err := r.work.Charge(1, (uint64(length)+15)/16); err != nil {
 				return n, err
@@ -440,7 +462,7 @@ func (r *remoteSearchReader) ReadAt(dst []byte, off int64) (int, error) {
 				return n, fmt.Errorf("%w: %w", store.ErrArchiveUnavailable,
 					corrupt(remoteSearchMagic, fmt.Sprintf("object range digest mismatch at %d", at)))
 			}
-			entry.part, entry.data = part, data
+			entry.run, entry.part, entry.data = r.run, part, data
 		}
 		copied := copy(dst, entry.data[off%remoteSearchRangeBytes:])
 		dst, n, off = dst[copied:], n+copied, off+int64(copied)
@@ -576,6 +598,7 @@ func (index *remoteSearchIndex) scanEvents(ctx context.Context, source *remoteSe
 	visit func(checkpoint.BlockRow, ingest.OCSFEvent) error,
 ) error {
 	matchesMapping := index.header.Mapping == projector.MappingIdentity()
+	legacy := string(index.header.Magic[:]) == remoteSearchLegacyMagic
 	var probes remoteEventProbes
 	if matchesMapping {
 		if err := work.Charge(uint64(len(filter.User)), uint64(len(filter.Path)), uint64(len(filter.SourceIP)),
@@ -588,7 +611,7 @@ func (index *remoteSearchIndex) scanEvents(ctx context.Context, source *remoteSe
 		if !matchesMapping {
 			return true, nil
 		}
-		return probes.mayMatch(g, work)
+		return probes.mayMatch(g, legacy, work)
 	}, nil, func(row checkpoint.BlockRow) error {
 		event, ok, err := projector.ProjectWithWork(row.Row.Line, work)
 		if err != nil {

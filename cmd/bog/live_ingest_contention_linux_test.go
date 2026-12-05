@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,7 +72,7 @@ func openLiveArchiveTail(t *testing.T, ctx context.Context, stop context.CancelF
 	return res, scan
 }
 
-func waitLiveArchiveCheckpoint(t *testing.T, ctx context.Context, client *http.Client, base string, rows uint64) {
+func waitLiveArchiveCheckpoint(t *testing.T, ctx context.Context, client *http.Client, base string, rows uint64) checkpointStatus {
 	t.Helper()
 	deadline, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -83,7 +84,7 @@ func waitLiveArchiveCheckpoint(t *testing.T, ctx context.Context, client *http.C
 		var status checkpointStatus
 		requireCheckpointOK(t, json.Unmarshal(body, &status))
 		if status.Rows == rows && status.OrdinaryWALRetired {
-			return
+			return status
 		}
 		select {
 		case <-deadline.Done():
@@ -113,42 +114,50 @@ func TestUnorderedCheckpointRemainsDueDuringRawQueries(t *testing.T) {
 }
 
 func TestLiveIngestDuringArchiveReads(t *testing.T) {
-	if os.Getenv("BOG_LIVE_ARCHIVE_FULL") != "1" {
-		t.Skip("set BOG_LIVE_ARCHIVE_FULL=1 to measure the three archive contention workloads")
+	count, probes := 1024, 3
+	full := os.Getenv("BOG_LIVE_ARCHIVE_FULL") == "1"
+	if full {
+		count, probes = 16_384, 20
 	}
 	for _, tc := range []struct {
-		name, filter string
-		line         func(int, string) string
+		name string
+		line func(int, string) string
 	}{
-		{"Kubernetes JSON", "", func(i int, hash string) string {
+		{"Kubernetes JSON", func(i int, hash string) string {
 			fields := [...]string{
-				fmt.Sprintf(`"us":%d`, i%30001), `"ok":true`, fmt.Sprintf(`"route":"/v2/%s"`, hash),
-				fmt.Sprintf(`"retries":%d`, i%7), `"level":"info"`,
+				fmt.Sprintf(`{"us":%d}`, i%30001), `{"ok":true}`, fmt.Sprintf(`{"route":"/v2/%s"}`, hash),
+				fmt.Sprintf(`{"retries":%d}`, i%7), `{"labels":["edge","prod"]}`,
 			}
 			k := i % len(fields)
-			return fmt.Sprintf(`{"trace_id":"%s","pod":"api-%d","k%d":{%s}}`, hash, i%128, k, fields[k])
+			return fmt.Sprintf(`{"trace_id":"%s","pod":"api-%d","k%d":%s}`, hash, i%128, k, fields[k])
 		}},
-		{"HTTP access", "", func(i int, hash string) string {
-			return fmt.Sprintf(`192.0.2.7 - - [02/Jan/2026:00:00:00 +0000] "GET /v2/%s HTTP/1.1" 200 %d`, hash, i)
+		{"Multiline trace", func(i int, hash string) string {
+			return fmt.Sprintf("trace_id=%s request %d failed\n\t at edge.Handle(request.go:%d)\ncaused by \"upstream timeout\"", hash, i, i%128)
 		}},
-		{"SSH events", "class_uid=3002&status_id=1&user.name=u", func(i int, hash string) string {
-			return fmt.Sprintf("Jan 2 00:00:00 edge sshd[%d]: Accepted password for u%s from 192.0.2.8 port 2222 ssh2", i+42, hash)
+		{"Skewed tenants", func(i int, hash string) string {
+			tenant := "primary"
+			if i%16 == 0 {
+				tenant = fmt.Sprintf("tenant-%d", i/16%128)
+			}
+			return fmt.Sprintf(`{"tenant":"%s","trace_id":"%s","message":"request %d"}`, tenant, hash, i)
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) { exerciseLiveArchiveReads(t, tc.filter, tc.line) })
+		t.Run(tc.name, func(t *testing.T) { exerciseLiveArchiveReads(t, count, probes, tc.line) })
+		if !full {
+			break
+		}
 	}
 }
 
-func exerciseLiveArchiveReads(t *testing.T, filter string, line func(int, string) string) {
+func exerciseLiveArchiveReads(t *testing.T, count, probes int, line func(int, string) string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	objects, server := startLiveArchiveObjects(t)
 	dir := privateDataDir(t)
-	base := startTraceBackfillListener(t, dir, "-archive-url", server.URL+"/logs/test")
+	base := startArchiveContentionListener(t, dir, server.URL)
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 4}}
 	defer client.CloseIdleConnections()
-	const count = 16_384
 	start, end := eventEpoch, eventEpoch.Add(72*time.Hour)
 	rows := make([]store.Row, count)
 	hashes := make([]string, count)
@@ -160,16 +169,17 @@ func exerciseLiveArchiveReads(t *testing.T, filter string, line func(int, string
 		_, err := liveArchiveRequest(ctx, client, http.MethodPost, base+"/ingest", encodeBackfillBatch(batch), http.StatusNoContent)
 		requireCheckpointOK(t, err)
 	}
-	waitLiveArchiveCheckpoint(t, ctx, client, base, count)
+	sealed := waitLiveArchiveCheckpoint(t, ctx, client, base, uint64(count))
 	pre := duAllocatedBytes(t, dir)
 	cutoff := url.QueryEscape(end.Format(time.RFC3339Nano))
 	data, err := liveArchiveRequest(ctx, client, http.MethodPost, base+"/archive/offload?before="+cutoff, nil, http.StatusOK)
 	requireCheckpointOK(t, err)
 	var receipt history.ArchiveReceipt
 	requireCheckpointOK(t, json.Unmarshal(data, &receipt))
-	if receipt != (history.ArchiveReceipt{NewRows: count, ArchivedRows: count}) {
+	if receipt != (history.ArchiveReceipt{NewRows: uint64(count), ArchivedRows: uint64(count)}) {
 		t.Fatalf("offload receipt = %+v, want %d archived rows", receipt, count)
 	}
+	waitForArchiveReclaim(t, ctx, filepath.Join(dir, sealed.OldestArchiveID))
 	var objectBytes uint64
 	objects.mu.Lock()
 	for _, data := range objects.objects {
@@ -179,40 +189,127 @@ func exerciseLiveArchiveReads(t *testing.T, filter string, line func(int, string
 	if objectBytes == 0 {
 		t.Fatal("no archived objects")
 	}
-	objects.bytes.Store(0)
+	objects.takeTraffic()
 
 	tailCtx, stopTail := context.WithCancel(ctx)
 	defer stopTail()
 	frames := readLiveArchiveTail(t, tailCtx, stopTail, client.Transport, base)
-	bounds := "start=" + url.QueryEscape(start.Format(time.RFC3339Nano)) + "&end=" + cutoff
-	const probes = 20
-	var response, ingest, search, delivery [probes]time.Duration
+	family := o3Family{name: "selective archive read", probes: make([]o3Probe, 0, probes)}
+	response, ingest := make([]time.Duration, probes), make([]time.Duration, probes)
+	search, delivery := make([]time.Duration, probes), make([]time.Duration, probes)
+	var transferred int64
+	const hotRows = 4
 	for k := range probes {
-		i := 128 + 736*k
-		path := "/query?contains=" + hashes[i][8:24] + "&" + bounds
-		if filter != "" {
-			path = "/events?" + filter + hashes[i] + "&" + bounds
-		}
-		hot := store.Row{TS: end.Add(time.Duration(k) * time.Second), Line: fmt.Sprintf("hot-%d", k)}
+		i := (2*k + 1) * count / (2 * probes)
+		params := o3Bounds(rows[i].TS.Add(-2*time.Millisecond), rows[i].TS.Add(3*time.Millisecond))
+		params.Set("contains", hashes[i][8:24])
+		path := "/query?" + params.Encode()
+		family.probes = append(family.probes, o3Probe{Params: params, Want: rows[i : i+1]})
+		stamp := end.Add(time.Duration(k) * time.Second)
+		first := store.Row{TS: stamp.Add(time.Millisecond), Line: liveArchiveSSH(k, "first")}
+		second := store.Row{TS: stamp, Line: liveArchiveSSH(k, "second")}
+		last := store.Row{TS: first.TS, Line: liveArchiveSSH(k, "last")}
+		hot := []store.Row{first, second, second, last}
 		response[k], ingest[k], search[k], delivery[k] = exerciseHeldArchiveRead(t, ctx, client, objects, base, path, rows[i], hot, frames)
+		traffic := objects.takeTraffic()
+		if traffic.ranges == 0 || traffic.ranged == 0 || traffic.body != traffic.ranged {
+			t.Fatalf("cold read did not transfer verified ranges: %+v", traffic)
+		}
+		transferred += traffic.ranged
 	}
-	waitLiveArchiveCheckpoint(t, ctx, client, base, count+probes)
-	// Read a terminal marker to catch a duplicate of the final hot row
-	// and to exercise the original subscriber across checkpoint selection.
-	marker := store.Row{TS: end.Add(24 * time.Hour), Line: "after checkpoint"}
-	_, err = liveArchiveRequest(ctx, client, http.MethodPost, base+"/ingest", encodeBackfillBatch([]store.Row{marker}), http.StatusNoContent)
-	requireCheckpointOK(t, err)
-	requireLiveArchiveFrame(t, ctx, frames, marker, time.Now())
+	waitLiveArchiveCheckpoint(t, ctx, client, base, uint64(count+probes*hotRows))
 	local := duAllocatedBytes(t, dir)
 	p95 := backfillP95(response[:])
-	t.Logf("%d held reads; full response p95 %s, hot receipt p95 %s, ACK to exact raw p95 %s, ACK to SSE p95 %s; S3 transfer %d bytes, pre-offload local %d bytes, local %d bytes, combined %d bytes",
-		probes, p95, backfillP95(ingest[:]), backfillP95(search[:]), backfillP95(delivery[:]), objects.bytes.Load(), pre, local, local+objectBytes)
+	t.Logf("%d held reads; full response p95 %s, hot receipt p95 %s, ACK to exact raw and OCSF p95 %s, ACK to SSE p95 %s; S3 transfer %d bytes, pre-offload local %d bytes, local %d bytes, object bytes %d, combined %d bytes",
+		probes, p95, backfillP95(ingest), backfillP95(search), backfillP95(delivery), transferred, pre, local, objectBytes, local+objectBytes)
 	if p95 >= time.Second {
 		t.Fatalf("cold response p95 = %s, want under one second", p95)
 	}
-	if local >= pre || objects.bytes.Load() == 0 {
-		t.Fatalf("archive did not reclaim local allocation or serve required ranges")
+	if local >= pre {
+		t.Fatal("archive did not reclaim local allocation")
 	}
+	checkPinnedArchiveReclaim(t, ctx, client, objects, base, dir, count, probes*hotRows, end, rows[0], frames)
+	if os.Getenv("BOG_LIVE_ARCHIVE_COMPARE") == "1" {
+		compareLiveArchiveLocal(t, rows, family, local+objectBytes)
+	}
+	if os.Getenv("BOG_LIVE_ARCHIVE_DUCKDB") == "1" {
+		compareLiveArchiveTransfer(t, rows, family, transferred)
+	}
+}
+
+func checkPinnedArchiveReclaim(t *testing.T, ctx context.Context, client *http.Client, objects *searchObjectServer,
+	base, dir string, archived, local int, end time.Time, cold store.Row, frames <-chan liveArchiveFrame,
+) {
+	t.Helper()
+	// At this point only the second checkpoint's run is local. The cold
+	// request fixes that mixed placement before the second offload installs.
+	runs, err := filepath.Glob(filepath.Join(dir, "bog-segment-*"))
+	requireCheckpointOK(t, err)
+	runs = slices.DeleteFunc(runs, func(path string) bool {
+		return len(strings.TrimPrefix(filepath.Base(path), "bog-segment-")) != 32
+	})
+	if len(runs) != 1 {
+		t.Fatalf("expected one local sealed run, got %q", runs)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	bounds := remoteArchiveBounds(cold.TS, cold.TS.Add(time.Millisecond))
+	body, _ := withHeldArchiveRead(t, ctx, &http.Client{Transport: client.Transport}, objects, base+"/query?"+bounds, func() {
+		marker := store.Row{TS: end.Add(48 * time.Hour), Line: liveArchiveSSH(0, "after-checkpoint")}
+		offload := "/archive/offload?before=" + url.QueryEscape(end.Add(24*time.Hour).Format(time.RFC3339Nano))
+		data, err := liveArchiveRequest(ctx, client, http.MethodPost, base+offload, nil, http.StatusOK)
+		requireCheckpointOK(t, err)
+		var receipt history.ArchiveReceipt
+		requireCheckpointOK(t, json.Unmarshal(data, &receipt))
+		if receipt != (history.ArchiveReceipt{NewRows: uint64(local), ArchivedRows: uint64(archived + local)}) {
+			t.Fatalf("second offload receipt = %+v", receipt)
+		}
+		receiptCtx, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		_, err = liveArchiveRequest(receiptCtx, client, http.MethodPost, base+"/ingest", encodeBackfillBatch([]store.Row{marker}), http.StatusNoContent)
+		requireCheckpointOK(t, err)
+		requireLiveArchiveFrame(t, receiptCtx, frames, marker, time.Now())
+		waitLiveArchiveCheckpoint(t, ctx, client, base, uint64(archived+local+1))
+		if _, err := os.Stat(runs[0]); err != nil {
+			t.Fatalf("lookup lost its captured local run before release: %v", err)
+		}
+	})
+	requireRawEventRows(t, bytes.NewReader(body), []store.Row{cold})
+	waitForArchiveReclaim(t, ctx, runs[0])
+}
+
+func compareLiveArchiveLocal(t *testing.T, rows []store.Row, family o3Family, combined uint64) {
+	t.Helper()
+	binary, baseline := os.Getenv("BOG_BACKFILL_BINARY"), os.Getenv("BOG_LIVE_ARCHIVE_V83")
+	if binary == "" || baseline == "" {
+		t.Fatal("local comparison requires BOG_BACKFILL_BINARY and BOG_LIVE_ARCHIVE_V83")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	for _, build := range []struct{ name, path string }{{"v8.3.0", baseline}, {"candidate", binary}} {
+		elapsed, local, p95 := measureO3Local(t, ctx, build.path, rows, 512, []o3Family{family})
+		t.Logf("%s local intake %.0f rows/s, exact full-body p95 %s, allocation %d bytes (candidate local plus object bytes %d)",
+			build.name, float64(len(rows))/elapsed.Seconds(), p95[0], local, combined)
+	}
+}
+
+func compareLiveArchiveTransfer(t *testing.T, rows []store.Row, family o3Family, transferred int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	parquet := prepareO3Parquet(t, rows, false)
+	objects := &searchObjectServer{parquet: http.StripPrefix("/logs/parquet/", http.FileServer(http.Dir(parquet)))}
+	server := httptest.NewServer(objects)
+	defer server.Close()
+	if n := measureO3Parquet(t, ctx, parquet, server.URL, family, false); n != len(family.probes) {
+		t.Fatalf("DuckDB verified %d of %d probes", n, len(family.probes))
+	}
+	traffic := objects.takeTraffic()
+	if traffic.body == 0 {
+		t.Fatal("DuckDB did not request any Parquet body bytes")
+	}
+	t.Logf("matched %d full-body queries, Bog range transfer %d bytes, DuckDB body transfer %d bytes",
+		len(family.probes), transferred, traffic.body)
 }
 
 type liveArchiveFrame struct {
@@ -281,11 +378,25 @@ func requireLiveArchiveFrame(t *testing.T, ctx context.Context, frames <-chan li
 	}
 }
 
-func exerciseHeldArchiveRead(t *testing.T, ctx context.Context, client *http.Client, objects *searchObjectServer,
-	base, path string, cold, hot store.Row, frames <-chan liveArchiveFrame,
-) (response, ingest, search, delivery time.Duration) {
+func liveArchiveSSH(probe int, user string) string {
+	return fmt.Sprintf("Jan 2 00:00:00 edge sshd[%d]: Accepted password for %s from 192.0.2.8 port 2222 ssh2", probe+42, user)
+}
+
+func startArchiveContentionListener(t *testing.T, dir, endpoint string) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	flag := "-archive-url=" + endpoint + "/logs/test"
+	if binary := os.Getenv("BOG_BACKFILL_BINARY"); binary != "" {
+		client, _ := startMetricsServer(t, binary, dir, "-ocsf=true", flag)
+		return client.base
+	}
+	return startTraceBackfillListener(t, dir, flag)
+}
+
+func withHeldArchiveRead(t *testing.T, ctx context.Context, client *http.Client, objects *searchObjectServer,
+	target string, whileHeld func(),
+) ([]byte, time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
 	hold := &searchRangeHold{started: make(chan struct{}), release: make(chan struct{})}
 	objects.hold.Store(hold)
 	release := sync.OnceFunc(func() { close(hold.release) })
@@ -296,6 +407,7 @@ func exerciseHeldArchiveRead(t *testing.T, ctx context.Context, client *http.Cli
 	}
 	done := make(chan struct{})
 	defer func() {
+		objects.hold.CompareAndSwap(hold, nil)
 		release()
 		cancel()
 		<-done
@@ -303,7 +415,7 @@ func exerciseHeldArchiveRead(t *testing.T, ctx context.Context, client *http.Cli
 	started := time.Now()
 	go func() {
 		defer close(done)
-		got.body, got.err = liveArchiveRequest(ctx, client, http.MethodGet, base+path, nil, http.StatusOK)
+		got.body, got.err = liveArchiveRequest(ctx, client, http.MethodGet, target, nil, http.StatusOK)
 		got.at = time.Now()
 	}()
 	select {
@@ -313,42 +425,50 @@ func exerciseHeldArchiveRead(t *testing.T, ctx context.Context, client *http.Cli
 	case <-ctx.Done():
 		t.Fatalf("cold request did not reach S3: %v", ctx.Err())
 	}
-	hotCtx, stop := context.WithTimeout(ctx, 250*time.Millisecond)
-	defer stop()
-	upload := time.Now()
-	_, err := liveArchiveRequest(hotCtx, client, http.MethodPost, base+"/ingest", encodeBackfillBatch([]store.Row{hot}), http.StatusNoContent)
-	ack := time.Now()
-	requireCheckpointOK(t, err)
-	lo, hi := hot.TS.Format(time.RFC3339Nano), hot.TS.Add(time.Microsecond).Format(time.RFC3339Nano)
-	body, err := liveArchiveRequest(hotCtx, client, http.MethodGet, base+"/query?start="+url.QueryEscape(lo)+"&end="+url.QueryEscape(hi), nil, http.StatusOK)
-	searched := time.Now()
-	requireCheckpointOK(t, err)
-	requireRawEventRows(t, bytes.NewReader(body), []store.Row{hot})
-	delivery = requireLiveArchiveFrame(t, hotCtx, frames, hot, ack)
+	whileHeld()
+	select {
+	case <-done:
+		t.Fatalf("cold response completed with a GET on hold: %q (%v)", got.body, got.err)
+	default:
+	}
 	release()
 	<-done
 	requireCheckpointOK(t, got.err)
-	if got.at.Before(ack) {
-		t.Fatal("cold response completed before the hot receipt")
-	}
-	requireRawEventRows(t, bytes.NewReader(got.body), []store.Row{cold})
-	if strings.HasPrefix(path, "/events?") {
-		var projected struct {
-			Event struct {
-				Class  int `json:"class_uid"`
-				Status int `json:"status_id"`
-				User   struct{ Name string }
-				Source struct{ IP string } `json:"src_endpoint"`
-			}
+	return got.body, got.at.Sub(started)
+}
+
+func exerciseHeldArchiveRead(t *testing.T, ctx context.Context, client *http.Client, objects *searchObjectServer,
+	base, path string, cold store.Row, hot []store.Row, frames <-chan liveArchiveFrame,
+) (response, ingest, search, delivery time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	body, response := withHeldArchiveRead(t, ctx, client, objects, base+path, func() {
+		upload := time.Now()
+		_, err := liveArchiveRequest(ctx, client, http.MethodPost, base+"/ingest", encodeBackfillBatch(hot), http.StatusNoContent)
+		ack := time.Now()
+		requireCheckpointOK(t, err)
+		ingest = ack.Sub(upload)
+		lo, hi := hot[1].TS, hot[0].TS.Add(time.Microsecond)
+		bounds := remoteArchiveBounds(lo, hi)
+		want := []store.Row{hot[1], hot[2], hot[0], hot[3]}
+		raw, err := liveArchiveRequest(ctx, client, http.MethodGet, base+"/query?"+bounds, nil, http.StatusOK)
+		requireCheckpointOK(t, err)
+		requireRawEventRows(t, bytes.NewReader(raw), want)
+		projected, err := liveArchiveRequest(ctx, client, http.MethodGet,
+			base+"/events?class_uid=3002&status_id=1&src_endpoint.ip=192.0.2.8&"+bounds, nil, http.StatusOK)
+		requireCheckpointOK(t, err)
+		requireEventRows(t, bytes.NewReader(projected), want...)
+		search = time.Since(ack)
+		for _, row := range hot {
+			delivery = max(delivery, requireLiveArchiveFrame(t, ctx, frames, row, ack))
 		}
-		requireCheckpointOK(t, json.Unmarshal(got.body, &projected))
-		_, user, _ := strings.Cut(cold.Line, " for ")
-		user, _, _ = strings.Cut(user, " from ")
-		if event := projected.Event; event.Class != 3002 || event.Status != 1 || event.User.Name != user || event.Source.IP != "192.0.2.8" {
-			t.Fatalf("invalid projection %s", got.body)
+		if traffic := objects.takeTraffic(); traffic.requests != 1 || traffic.body != 0 {
+			t.Fatalf("hot operations should leave only the held S3 request: %+v", traffic)
 		}
-	}
-	return got.at.Sub(started), ack.Sub(upload), searched.Sub(ack), delivery
+	})
+	requireRawEventRows(t, bytes.NewReader(body), []store.Row{cold})
+	return response, ingest, search, delivery
 }
 
 func TestLiveIngestContentionReplaysRecentRowsAcrossCheckpoint(t *testing.T) {

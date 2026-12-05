@@ -236,6 +236,7 @@ func scanProjectedEvents(ctx context.Context, g *generation, mapping mappingEven
 		uint64(len(filter.ActorUID)), uint64(len(filter.UserUID)), uint64(len(filter.CommandLine))); err != nil {
 		return err
 	}
+	exactKey, exact := filter.ExactFieldKey()
 	var runs projectedHeap
 	for i := range g.segments {
 		if err := ctx.Err(); err != nil {
@@ -251,6 +252,17 @@ func scanProjectedEvents(ctx context.Context, g *generation, mapping mappingEven
 		p := mapping.segment(s, i).projection
 		if p.pageCount(false) == 0 {
 			continue
+		}
+		// A verified exact-range directory can exclude a whole run before
+		// opening any projection pages. Legacy sidecars may lack the directory.
+		if exact && len(p.exactPages) != 0 {
+			_, possible, err := p.exactPage(exactKey, work)
+			if err != nil {
+				return err
+			}
+			if !possible {
+				continue
+			}
 		}
 		first, err := p.findPage(false, work, func(page projectedPage) bool { return page.lastTime.Before(start) })
 		if err != nil {

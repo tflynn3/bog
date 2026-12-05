@@ -36,6 +36,7 @@ const maintenanceBulkGrace = 1250 * time.Millisecond
 // Allow clients time to refill after receiving a durable group on a busy CPU.
 const maintenanceBulkQuiet = 100 * time.Millisecond
 const maintenanceLiveReplayGrace = time.Second
+const maintenanceArchiveReclaimInterval = 250 * time.Millisecond
 
 // Small advances reread the remaining suffix. Bound each reread and charge
 // its estimated cost to the cooldown before the next advance.
@@ -55,6 +56,7 @@ type idleObservation struct {
 	activeCooldown  time.Duration
 	activeReadEnd   int64
 	activeReadSize  int64
+	archiveReclaim  time.Time
 }
 
 // Keep the bulk grace across smaller commit groups in the same refill. A
@@ -137,12 +139,40 @@ func (s *retained) signalMaintenance() {
 // retired by archive placement alone. Catalog replacement can take mu,
 // so check archive retirements only after releasing it.
 func (s *retained) signalPinRelease() {
-	s.mu.Lock()
-	retired := len(s.retired) != 0
+	if !s.mu.TryLock() {
+		// Selection can be installing a retirement for this pin.
+		s.signalMaintenance()
+		return
+	}
+	ready := s.retiredHeadDrainedLocked()
 	s.mu.Unlock()
-	if retired || s.policy.archive != nil && s.catalog.ArchiveRetirementsMayBePending() {
+	if ready || s.policy.archive != nil && s.catalog.ArchiveRetirementsMayBePending() {
 		s.signalMaintenance()
 	}
+}
+
+func (s *retained) retiredHeadDrainedLocked() bool {
+	return len(s.retired) != 0 && drained(s.retired[0].generation.Drained) && drained(s.retired[0].tail.Drained)
+}
+
+func (s *retained) reclaimDue(now time.Time, idle *idleObservation) bool {
+	if s.cleanupPending {
+		return true
+	}
+	s.mu.Lock()
+	ready := s.retiredHeadDrainedLocked()
+	s.mu.Unlock()
+	if ready {
+		return true
+	}
+	if s.policy.archive == nil || now.Before(idle.archiveReclaim) || !s.catalog.ArchiveRetirementsMayBePending() {
+		return false
+	}
+	// A mixed-tier reader can keep a local copy pinned while waiting for an
+	// object. Reclamation verifies the selected generation each time. Pace
+	// those archive retries independently of the faster intake poll.
+	idle.archiveReclaim = now.Add(maintenanceArchiveReclaimInterval)
+	return true
 }
 
 func (s *retained) startMaintenance(manual bool) {
@@ -229,8 +259,10 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 			return false
 		}
 	}
-	if err := s.reclaim(ctx); err != nil && ctx.Err() == nil && !(s.historical && errors.Is(err, syscall.EWOULDBLOCK)) {
-		log.Printf("reclaim retained history: %v", err)
+	if s.reclaimDue(time.Now(), idle) {
+		if err := s.reclaim(ctx); err != nil && ctx.Err() == nil && !(s.historical && errors.Is(err, syscall.EWOULDBLOCK)) {
+			log.Printf("reclaim retained history: %v", err)
+		}
 	}
 	if recovering {
 		switch err := s.rebuildEventIndex(ctx); {
@@ -246,7 +278,9 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 			return false
 		}
 	}
+	schedule := trace.StartRegion(ctx, "checkpoint.schedule")
 	job := s.nextCompaction(ctx, manual, idle)
+	schedule.End()
 	if job.cutoff == 0 {
 		return true
 	}
@@ -272,7 +306,7 @@ func (s *retained) maintain(ctx context.Context, manual, tick bool, ticker *time
 			// Its suffix may have stopped moving while we were packing.
 			idle.since, idle.thresholdSince = time.Time{}, time.Time{}
 		} else {
-			*idle = idleObservation{}
+			*idle = idleObservation{archiveReclaim: idle.archiveReclaim}
 		}
 		s.signalMaintenance()
 		return true
@@ -498,11 +532,11 @@ func (s *retained) reclaim(ctx context.Context) error {
 	current, name := s.current.ID, s.manifest
 	retired := s.retired
 	s.mu.Unlock()
-	archivePending := s.policy.archive != nil && s.catalog.HasArchiveRetirements()
-	if len(retired) == 0 && !archivePending || name == ordinaryManifest || ctx.Err() != nil {
+	if name == ordinaryManifest || ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !archivePending && (!drained(retired[0].generation.Drained) || !drained(retired[0].tail.Drained)) {
+	ready := len(retired) != 0 && drained(retired[0].generation.Drained) && drained(retired[0].tail.Drained)
+	if !ready && (s.policy.archive == nil || !s.catalog.HasArchiveRetirements()) {
 		return nil
 	}
 	defer trace.StartRegion(ctx, "checkpoint.reclaim").End()

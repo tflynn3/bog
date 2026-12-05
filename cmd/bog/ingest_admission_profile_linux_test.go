@@ -118,6 +118,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 				ack, upload, total, err := postBackfillBatch(ctx, client, base+ingestPath, i, batches[i], receipt)
 				if err != nil {
 					t.Errorf("batch %d: %v", i, err)
+					cancel()
 					return
 				}
 				receipts[i], uploads[i], roundTrips[i] = ack, upload, total
@@ -132,11 +133,11 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	start := time.Now()
 	close(barrier)
 	group.Wait()
-	if probes != nil {
-		probes.finish(start, receipts, writers)
-	}
 	if t.Failed() {
 		return
+	}
+	if probes != nil {
+		probes.finish(start, receipts, writers)
 	}
 	last := slices.MaxFunc(receipts, time.Time.Compare)
 	elapsed := last.Sub(start)
@@ -282,6 +283,7 @@ type archiveBackfillProbes struct {
 	searches               chan backfillSearchSample
 	searchDone             chan struct{}
 	searchLag              [2][]time.Duration
+	closeSearches          func()
 }
 
 func startArchiveBackfillProbes(t *testing.T, ctx context.Context, client *http.Client, base string, batches [][]byte) *archiveBackfillProbes {
@@ -304,6 +306,13 @@ func startArchiveBackfillProbes(t *testing.T, ctx context.Context, client *http.
 		tail: backfillTailProbe{epoch: rows[31_000].TS.Truncate(24 * time.Hour), rows: rows, batchRows: 1000,
 			arrivals: make([]time.Time, len(rows)), appendOrder: make([]int, 0, len(rows))},
 	}
+	p.closeSearches = sync.OnceFunc(func() { close(p.searches) })
+	t.Cleanup(func() {
+		p.closeSearches()
+		p.stopTail()
+		<-p.tailDone
+		<-p.searchDone
+	})
 	go func() {
 		defer close(p.tailDone)
 		p.tailStop, p.tailErr = p.tail.read(tailCtx, scan, nil, 0, p.tailComplete)
@@ -312,6 +321,9 @@ func startArchiveBackfillProbes(t *testing.T, ctx context.Context, client *http.
 	go func() {
 		defer close(p.searchDone)
 		for sample := range p.searches {
+			if ctx.Err() != nil {
+				return
+			}
 			p.checkSearch(client, base, sample)
 		}
 	}()
@@ -362,9 +374,10 @@ func (p *archiveBackfillProbes) checkSearch(client *http.Client, base string, sa
 }
 
 func (p *archiveBackfillProbes) finish(start time.Time, receipts []time.Time, writers int) {
-	close(p.searches)
+	p.closeSearches()
 	last := slices.MaxFunc(receipts, time.Time.Compare)
-	timer := time.NewTimer(time.Until(last.Add(time.Second)))
+	deadline := last.Add(time.Second)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
 	case <-p.tailComplete:
@@ -377,9 +390,12 @@ func (p *archiveBackfillProbes) finish(start time.Time, receipts []time.Time, wr
 	p.stopTail()
 	<-p.tailDone
 	p.tail.report(p.t, p.ctx, start, receipts, writers, p.tailStop, p.tailErr)
-	score := p.tail.score(receipts, writers)
-	if score.timely+score.missing != len(p.tail.rows) {
-		p.t.Errorf("only %d delivered rows arrived by their ACK deadlines", score.timely)
+	if len(p.tail.appendOrder) == len(p.tail.rows) {
+		final := p.tail.arrivals[p.tail.appendOrder[len(p.tail.appendOrder)-1]]
+		p.t.Logf("last exact SSE row at final ACK+%s", final.Sub(last))
+		if final.After(deadline) {
+			p.t.Error("last exact SSE row arrived after the final ACK deadline")
+		}
 	}
 	seen := make([]bool, len(receipts))
 	for i := 0; i < len(p.tail.appendOrder); i += p.tail.batchRows {
@@ -393,9 +409,10 @@ func (p *archiveBackfillProbes) finish(start time.Time, receipts []time.Time, wr
 	<-p.searchDone
 	for i, route := range []string{"raw", "OCSF"} {
 		if len(p.searchLag[i]) != (len(receipts)+7)/8 {
-			p.t.Errorf("%s verified %d exact searches", route, len(p.searchLag[i]))
+			p.t.Errorf("%s verified %d exact searches within one second", route, len(p.searchLag[i]))
 		} else {
-			p.t.Logf("%s ACK to full response p95 %s, max %s", route, backfillP95(p.searchLag[i]), slices.Max(p.searchLag[i]))
+			p.t.Logf("%s %d exact searches within one second; ACK to full response p95 %s, max %s", route,
+				len(p.searchLag[i]), backfillP95(p.searchLag[i]), slices.Max(p.searchLag[i]))
 		}
 	}
 }

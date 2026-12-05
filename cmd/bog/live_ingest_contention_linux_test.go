@@ -95,10 +95,13 @@ func waitLiveArchiveCheckpoint(t *testing.T, ctx context.Context, client *http.C
 }
 
 func TestUnorderedCheckpointRemainsDueDuringRawQueries(t *testing.T) {
-	ctx := t.Context()
 	s, err := openRetained(privateDataDir(t))
 	requireCheckpointOK(t, err)
-	t.Cleanup(func() { requireCheckpointOK(t, s.close(context.Background())) })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		requireCheckpointOK(t, s.close(ctx))
+	})
 	line := strings.Repeat("x", 1<<20)
 	for i := range 5 {
 		rows := []store.Row{{TS: eventEpoch.Add(-time.Duration(i) * time.Second), Line: line}}
@@ -108,7 +111,7 @@ func TestUnorderedCheckpointRemainsDueDuringRawQueries(t *testing.T) {
 	defer preparing.Close()
 	s.wal.ObserveRawQuery()
 	var idle idleObservation
-	if job := s.nextCompaction(ctx, false, &idle); !job.active || job.cutoff != 3 {
+	if job := s.nextCompaction(t.Context(), false, &idle); !job.active || job.cutoff != 3 {
 		t.Fatalf("checkpoint job = %+v, want a bounded advance of the first three frames", job)
 	}
 }

@@ -281,8 +281,23 @@ func (s *retainedLive) stageReplayCheckpoint(ctx context.Context) (err error) {
 
 func (s *retainedLive) pinReplay(ctx context.Context) (*history.Reader, error) {
 	defer trace.StartRegion(ctx, "tail.replay-pin-wait").End()
-	// Selection updates the WAL boundary and catalog together under owner.mu.
-	// Acquire just the immutable checkpoint needed for this replay window.
+	// A checkpoint that already covers the first missing ordinal is enough.
+	// LiveOrdinalEnd bounds the window to this pin's coverage. Let replay use
+	// it even while the owner pairs the next WAL boundary with its successor.
+	reader, err := s.owner.catalog.AcquireCurrentUntil(ctx, time.Time{})
+	if err == nil {
+		if s.next < reader.Generation().Boundary.NextOrdinal {
+			return reader, nil
+		}
+		if err := reader.Close(); err != nil {
+			return nil, err
+		}
+		s.owner.signalPinRelease()
+	} else if !errors.Is(err, checkpoint.ErrExhausted) {
+		return nil, err
+	}
+	// The WAL may have closed a gap just before catalog installation. Pair
+	// with selection in that case, without waiting past the replay deadline.
 	var retry *time.Ticker
 	for {
 		if err := ctx.Err(); err != nil {

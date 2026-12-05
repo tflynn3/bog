@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -516,11 +517,12 @@ func startTraceBackfillListener(t *testing.T, dir string, flags ...string) strin
 		requireCheckpointOK(t, errors.Join(patterns.learner.Wait(ctx), api.Close(ctx), probe.Close()))
 	})
 	s.startMaintenance(false)
-	t.Cleanup(s.stopMaintenance)
 	server := httptest.NewUnstartedServer(h)
 	server.Config = newHTTPServer(h)
+	server.Config.BaseContext = func(net.Listener) context.Context { return serveCtx }
 	server.Start()
 	t.Cleanup(func() {
+		s.stopMaintenance()
 		stop()
 		server.Close()
 	})

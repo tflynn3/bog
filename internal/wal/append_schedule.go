@@ -469,9 +469,10 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	observed := l.admittedAppends()
 	initialReady := len(l.queue)
 	refill, finalGrace := false, false
+	var writingPrefix <-chan groupWrite
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
 		admitted := l.admittedAppends()
-		if refill && len(l.queue) >= dispatchReady {
+		if refill && len(l.queue) >= dispatchReady && writingPrefix == nil {
 			return digest
 		}
 		if refill && admitted == len(l.queue) {
@@ -496,7 +497,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			// The writer joins the prefix before it extends or rolls back
 			// the WAL. Selector staging can proceed concurrently.
 			result := make(chan groupWrite, 1)
-			write.refill = result
+			write.refill, writingPrefix = result, result
 			go func() {
 				var prefix groupWrite
 				prefix.writePrefix(l, writable)
@@ -516,6 +517,11 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			case remaining <= 0:
 				l.observeMissedRefill(admitted)
 				return digest
+			case writingPrefix != nil && admitted > len(l.queue):
+				// The commit must join this write anyway. Admit ready peers
+				// until it finishes or the original refill deadline expires.
+				refill = true
+				(*timer).Reset(remaining)
 			case finalGrace:
 				return digest
 			case len(l.queue) >= dispatchReady:
@@ -540,6 +546,13 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			}
 		case <-l.groupWake:
 			l.mu.Lock()
+		case prefix := <-writingPrefix:
+			write.finishRefill(prefix)
+			writingPrefix = nil
+			l.mu.Lock()
+			if write.err != nil {
+				return digest
+			}
 		}
 	}
 	return digest

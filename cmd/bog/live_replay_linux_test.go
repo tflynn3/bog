@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,6 +199,53 @@ func TestLiveReplayCheckpointLockCancellation(t *testing.T) {
 	}
 }
 
+func TestLiveReplayCoveredPrefixDuringSelection(t *testing.T) {
+	owner, handler := eventServer(t, privateDataDir(t), 1<<30)
+	queue, err := owner.wal.SubscribeLiveWithReplay()
+	requireCheckpointOK(t, err)
+	defer queue.Close()
+	first, second := eventTestRow(2, "/target"), eventTestRow(1, "/target")
+	for _, row := range []store.Row{first, second} {
+		if res := eventRequest(t, handler, http.MethodPost, "/ingest", row); res.Code != http.StatusNoContent || res.Body.Len() != 0 {
+			t.Fatalf("ingest = %d %q", res.Code, res.Body)
+		}
+	}
+	requireCheckpointOK(t, owner.compact(t.Context(), compactionJob{cutoff: 1}))
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	s := retainedLive{owner: owner, queue: queue, through: 2}
+	// Hold selection while replay of the already selected prefix proceeds.
+	owner.mu.Lock()
+	err = s.stageReplayCheckpoint(ctx)
+	owner.mu.Unlock()
+	requireCheckpointOK(t, err)
+	if !slices.Equal(s.staged, []store.Row{first}) {
+		t.Fatalf("replay crossed the pinned checkpoint boundary: %v", s.staged)
+	}
+	if used := owner.budget.Usage().InUse[checkpoint.LiveCaptures]; used != 0 {
+		t.Fatalf("staged replay retained %d history captures", used)
+	}
+
+	requireCheckpointOK(t, owner.compact(t.Context(), compactionJob{cutoff: 2}))
+	var got []store.Row
+	visit := func(row store.Row, _ []byte) (bool, error) {
+		got = append(got, row)
+		return true, nil
+	}
+	n, err := s.VisitLiveBatch(ctx, 2, visit)
+	requireCheckpointOK(t, err)
+	if n != 1 || !slices.Equal(got, []store.Row{first}) {
+		t.Fatalf("staged prefix delivery = %d rows %v", n, got)
+	}
+	requireCheckpointOK(t, s.stageReplayCheckpoint(ctx))
+	n, err = s.VisitLiveBatch(ctx, 2, visit)
+	requireCheckpointOK(t, err)
+	if n != 1 || s.next != s.through || !slices.Equal(got, []store.Row{first, second}) {
+		t.Fatalf("successor replay = %d rows, delivered %v, ending at %d of %d", n, got, s.next, s.through)
+	}
+}
+
 func TestLiveWALReplayWithCaptureBudgetExhausted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -301,27 +347,9 @@ func TestLiveTailFinishesVerifiedFramesAfterSelection(t *testing.T) {
 }
 
 func TestLiveTailReplaysOffloadedGap(t *testing.T) {
-	t.Setenv("AWS_ACCESS_KEY_ID", "archive-key")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "archive-secret")
-	t.Setenv("AWS_SESSION_TOKEN", "archive-token")
-	t.Setenv("AWS_REGION", "us-east-1")
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	objects := &archiveObjectServer{t: t, objects: make(map[string][]byte)}
-	reading, resumeRead := make(chan struct{}), make(chan struct{})
-	var holdRead atomic.Bool
-	objectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && holdRead.CompareAndSwap(true, false) {
-			close(reading)
-			select {
-			case <-resumeRead:
-			case <-r.Context().Done():
-				return
-			}
-		}
-		objects.ServeHTTP(w, r)
-	}))
-	t.Cleanup(objectServer.Close)
+	objects, objectServer := startLiveArchiveObjects(t)
 	cfg := config{
 		dir: privateDataDir(t), archiveURL: objectServer.URL + "/logs/test",
 		maxResponseBytes: httpapi.DefaultQueryMaxResponseBytes, queryConcurrency: httpapi.DefaultQueryConcurrency,
@@ -493,6 +521,49 @@ func TestLiveTailReplaysOffloadedGap(t *testing.T) {
 	if used := owner.budget.Usage().InUse[checkpoint.LiveCaptures]; used != 0 {
 		t.Fatalf("completed and rejected replay left %d history captures", used)
 	}
+	if !t.Run("cancel held replay", func(t *testing.T) {
+		held := &searchRangeHold{started: make(chan struct{}), release: make(chan struct{})}
+		objects.hold.Store(held)
+		readCtx, stopRead := context.WithCancel(ctx)
+		replay := retainedLive{owner: owner, next: ordinal, through: ordinal + 1}
+		var replayErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			replayErr = replay.stageReplayCheckpoint(readCtx)
+		}()
+		defer func() {
+			objects.hold.CompareAndSwap(held, nil)
+			stopRead()
+			close(held.release)
+			<-done
+		}()
+		select {
+		case <-held.started:
+		case <-done:
+			t.Fatalf("replay completed before the held GET: %v", replayErr)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		stopRead()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("canceled replay did not return with the GET held")
+		}
+		if !errors.Is(replayErr, context.Canceled) || len(replay.staged) != 0 {
+			t.Fatalf("canceled replay staged %d rows: %v", len(replay.staged), replayErr)
+		}
+		if used := owner.budget.Usage().InUse[checkpoint.LiveCaptures]; used != 0 {
+			t.Fatalf("canceled replay left %d history captures", used)
+		}
+		requireCheckpointOK(t, replay.stageReplayCheckpoint(ctx))
+		if !slices.Equal(replay.staged, []store.Row{backlog[ordinal-1]}) {
+			t.Fatal("replay retry did not deliver the canceled ordinal exactly once")
+		}
+	}) {
+		return
+	}
 
 	hot := eventTestRow(2, "/target")
 	stopRow := store.Row{TS: eventEpoch.Add(3 * time.Second), Line: "after catch-up"}
@@ -518,10 +589,16 @@ func TestLiveTailReplaysOffloadedGap(t *testing.T) {
 		closeTail()
 		drain.Wait()
 	}()
-	holdRead.Store(true)
+	hold := &searchRangeHold{started: make(chan struct{}), release: make(chan struct{})}
+	objects.hold.Store(hold)
+	releaseRead := sync.OnceFunc(func() {
+		objects.hold.CompareAndSwap(hold, nil)
+		close(hold.release)
+	})
+	defer releaseRead()
 	close(resumeWrite)
 	select {
-	case <-reading:
+	case <-hold.started:
 	case err := <-streamResult:
 		t.Fatalf("stream stopped before reaching the offloaded replay gap: %v", err)
 	case <-ctx.Done():
@@ -541,7 +618,7 @@ func TestLiveTailReplaysOffloadedGap(t *testing.T) {
 		requireEvents(t, eventRequest(t, h, http.MethodGet, hotEvents), hot)
 	}
 	checkHot(handler)
-	close(resumeRead)
+	releaseRead()
 	select {
 	case visible := <-hotVisible:
 		t.Logf("ACK to SSE through the held archive gap: %s", visible.Sub(ack))

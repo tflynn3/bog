@@ -44,8 +44,12 @@ func (w *groupWrite) joinRefill() {
 		wait := trace.StartRegion(context.Background(), "wal.refill-write-wait")
 		prefix := <-w.refill
 		wait.End()
-		w.count, w.bytes, w.err, w.refill = prefix.count, prefix.bytes, prefix.err, nil
+		w.finishRefill(prefix)
 	}
+}
+
+func (w *groupWrite) finishRefill(prefix groupWrite) {
+	w.count, w.bytes, w.err, w.refill = prefix.count, prefix.bytes, prefix.err, nil
 }
 
 func (w *groupWrite) writePrefix(l *Log, group []*appendRequest) {

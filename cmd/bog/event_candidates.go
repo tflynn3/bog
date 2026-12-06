@@ -28,8 +28,11 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 	if !req.Start.Before(req.End) {
 		return nil
 	}
-	scratch := history.AcquireEventCandidateScratch()
-	defer scratch.Release()
+	var scratch *history.EventCandidateScratch
+	if c.view.point.NextOrdinal != 0 || c.view.original != nil && c.view.original.point.NextOrdinal != 0 {
+		scratch = history.AcquireEventCandidateScratch()
+		defer scratch.Release()
+	}
 	scanRuns := func(visit func(ingest.EventCursor, *retainedView) error) error {
 		if original := c.view.original; original != nil {
 			if err := original.eventCursors(ctx, req, work, scratch, visit); err != nil {
@@ -44,7 +47,7 @@ func (c *eventCapture) Scan(ctx context.Context, req httpapi.EventRequest, work 
 		collect := func(cursor ingest.EventCursor, view *retainedView) error {
 			return matches.collect(ctx, req, work, cursor, view)
 		}
-		if c.view.original == nil && bulkEventClassOnly(req) {
+		if scratch != nil && c.view.original == nil && bulkEventClassOnly(req) {
 			if err := c.view.tailEventCursors(ctx, req, work, collect); err != nil {
 				return err
 			}
@@ -101,8 +104,19 @@ func (v *retainedView) tailEventCursors(ctx context.Context, req httpapi.EventRe
 	visit func(ingest.EventCursor, *retainedView) error,
 ) error {
 	defer trace.StartRegion(ctx, "events WAL planning").End()
-	key := req.Filter.TailIndexKey()
-	return v.tail.EventCandidateRuns(ctx, req.Start, req.End, key, work, func(run ingest.EventRun) error {
+	filter := req.Filter
+	pruneKey := filter.TailIndexKey()
+	key := pruneKey
+	if filter.SourceIP != "" &&
+		(filter.ClassUID == ingest.Authentication && filter.User != "" ||
+			filter.ClassUID == ingest.ProcessActivity && filter.CommandLine != "") {
+		// The address can rule out a frame. Within a surviving frame,
+		// seek the exact user or command so a shared address does not
+		// make every event at that address an original read.
+		filter.SourceIP = ""
+		key = filter.TailIndexKey()
+	}
+	return v.tail.EventCandidateRuns(ctx, req.Start, req.End, pruneKey, work, func(run ingest.EventRun) error {
 		return v.visitEventRun(ctx, req, work, key, run, visit)
 	})
 }
@@ -110,6 +124,9 @@ func (v *retainedView) tailEventCursors(ctx context.Context, req httpapi.EventRe
 func (v *retainedView) retainedEventCursors(ctx context.Context, req httpapi.EventRequest,
 	work *store.QueryWork, scratch *history.EventCandidateScratch, visit func(ingest.EventCursor, *retainedView) error,
 ) error {
+	if v.point.NextOrdinal == 0 {
+		return ctx.Err()
+	}
 	defer trace.StartRegion(ctx, "events retained planning").End()
 	filter := req.Filter
 	if v.s.policy.archive != nil && v.reader.RemoteOverlap(req.Start, req.End) {
@@ -276,9 +293,11 @@ func (h eventMatchHeap) deliver(ctx context.Context, filter ingest.OCSFFilter, w
 	if err := work.Charge(uint64(len(h)) * (1 + 4*uint64(bits.Len(uint(len(h)))))); err != nil {
 		return err
 	}
-	ascending := sort.Reverse(h)
-	if !sort.IsSorted(ascending) {
-		sort.Sort(ascending)
+	if len(h) > 1 {
+		ascending := sort.Reverse(h)
+		if !sort.IsSorted(ascending) {
+			sort.Sort(ascending)
+		}
 	}
 	for i := range h {
 		if err := ctx.Err(); err != nil {

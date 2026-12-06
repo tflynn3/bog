@@ -108,6 +108,14 @@ func (g *generation) scanRestartBytes(start, end time.Time) uint64 {
 	if remote {
 		total += ArchiveRangeSize + searchBytes
 	}
+	if archiveHeads > 1 {
+		// Interleaved runs can keep a second decoder and verified source
+		// active. The packed codec itself is still shared.
+		total += archiveScanBytes(1)
+		if remote {
+			total += ArchiveRangeSize + searchBytes
+		}
+	}
 	if total != 0 && g.info.PackedRows != 0 {
 		total += checkpoint.PackedScratchBytes
 	}
@@ -196,9 +204,7 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 	}
 
 	var h scanHeap
-	var archived archiveScanCursor
-	remote := archiveReadCache{ctx: ctx, work: work}
-	var indexed remoteSearchWorkspace
+	var archived rawArchiveScans
 	bounded := g.boundedArchiveScan()
 	grams, gramCount := archiveGrams(q.Contains)
 	slices.Reverse(grams[:gramCount])
@@ -379,20 +385,21 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 			if err := work.Charge(1 + uint64(bits.Len(uint(len(h))))); err != nil {
 				return err
 			}
+			scan := archived.forSegment(ctx, s, work)
 			if head.indexed {
-				if err := indexed.open(ctx, g.dir, s, work); err != nil {
+				if err := scan.indexed.open(ctx, g.dir, s, work); err != nil {
 					return err
 				}
 			}
 			if !head.archiveReady {
-				c = &archived.cursor
+				c = &scan.cursor
 				var err error
 				if head.indexed {
 					indexedRuns++
-					err = c.startRemoteSearch(ctx, s, &indexed, &rawSearch, lower, strict, end, work, decodeScratch(s))
+					err = c.startRemoteSearch(ctx, s, &scan.indexed, &rawSearch, lower, strict, end, work, decodeScratch(s))
 				} else {
 					exactRuns++
-					err = c.start(ctx, s, g.dir, lower, strict, end, &pageProbes, work, decodeScratch(s), &remote)
+					err = c.start(ctx, s, g.dir, lower, strict, end, &pageProbes, work, decodeScratch(s), &scan.remote)
 				}
 				if err != nil {
 					return err
@@ -406,11 +413,11 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 				continue
 			}
 			var err error
-			source := segmentSource{seg: s, dir: g.dir, remote: &remote}
+			source := segmentSource{seg: s, dir: g.dir, remote: &scan.remote}
 			if head.indexed {
-				source.indexed = &indexed.reader
+				source.indexed = &scan.indexed.reader
 			}
-			c, err = archived.resume(head, source, &rawSearch, work, decodeScratch(s))
+			c, err = scan.resume(head, source, &rawSearch, work, decodeScratch(s))
 			if err != nil {
 				return err
 			}
@@ -466,6 +473,31 @@ func (g *generation) scan(ctx context.Context, q Query, visit func(checkpoint.Bl
 		return err
 	}
 	return work.Charge()
+}
+
+// A scan parks the remaining archive heads by position. Keeping the two
+// most recent live cursors avoids re-seeking, decoding and authenticating
+// the same bytes at every switch between overlapping timestamp ranges.
+type rawArchiveScans struct {
+	current, previous *rawArchiveScan
+}
+
+type rawArchiveScan struct {
+	archiveScanCursor
+	remote  archiveReadCache
+	indexed remoteSearchWorkspace
+}
+
+func (s *rawArchiveScans) forSegment(ctx context.Context, seg *segment, work *store.QueryWork) *rawArchiveScan {
+	if s.current != nil && s.current.cursor.source.seg != seg {
+		if (s.previous != nil && s.previous.cursor.source.seg == seg) || s.current.cursor.ready {
+			s.current, s.previous = s.previous, s.current
+		}
+	}
+	if s.current == nil {
+		s.current = &rawArchiveScan{remote: archiveReadCache{ctx: ctx, work: work}}
+	}
+	return s.current
 }
 
 type cursor struct {

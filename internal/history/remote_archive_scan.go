@@ -40,68 +40,86 @@ type remoteEventScan struct {
 	cache   archiveReadCache
 	indexed remoteSearchWorkspace
 	scratch checkpoint.BlockScratch
-	last    *checkpoint.BlockCursor
-	run     *archiveRun
-	point   checkpoint.BlockPosition
-	row     checkpoint.BlockRecord
 	line    []byte
+	replay  checkpoint.BlockCursor
+	source  *remoteEventSource
+}
+
+// A parked cursor can reconstruct a line from its decoded restart. Open
+// the pinned run's index only when that cursor actually needs object bytes.
+type remoteEventSource struct {
+	scan *remoteEventScan
+	dir  *os.File
+	seg  *segment
+}
+
+func (s *remoteEventSource) ReadAt(dst []byte, off int64) (int, error) {
+	if s.seg.remote.search.Bytes == 0 {
+		return s.scan.cache.read(s.seg.remote, dst, off)
+	}
+	if err := s.scan.indexed.open(s.scan.cache.ctx, s.dir, s.seg, s.scan.cache.work); err != nil {
+		return 0, err
+	}
+	return s.scan.indexed.reader.ReadAt(dst, off)
 }
 
 func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, projector *ingest.EventProjector) ingest.EventRun {
-	src := segmentSource{seg: s, remote: &scan.cache}
-	var probes remoteEventProbes
-	if s.remote.search.Bytes != 0 {
-		src.indexed = &scan.indexed.reader
-		probes, _ = scan.cache.ctx.Value(remoteEventFilterKey{}).(remoteEventProbes)
-	}
+	src := &remoteEventSource{scan: scan, dir: dir, seg: s}
+	indexed := s.remote.search.Bytes != 0
+	probes, _ := scan.cache.ctx.Value(remoteEventFilterKey{}).(remoteEventProbes)
 	mapping := projector.MappingIdentity()
-	openIndex := func(work *store.QueryWork) error {
-		return scan.indexed.open(scan.cache.ctx, dir, s, work)
+	possible := func(index *remoteSearchIndex, key uint64, g *remoteSearchGroup, work *store.QueryWork) (bool, error) {
+		if index.header.Mapping != mapping {
+			return true, nil
+		}
+		if err := work.Charge(4); err != nil {
+			return false, err
+		}
+		if !g.mayHavePosting(key) {
+			return false, nil
+		}
+		return probes.mayMatch(g, string(index.header.Magic[:]), work)
 	}
 	var cur checkpoint.BlockCursor
 	var start time.Time
 	var group remoteSearchPosition
+	var lastPoint checkpoint.BlockPosition
+	var lastRow checkpoint.BlockRecord
+	var ready bool
 	return ingest.EventRun{
 		Count: int(s.archiveRows),
 		SeekKey: func(_ uint64, at time.Time, work *store.QueryWork) (int, error) {
 			start, group = at, remoteSearchPosition{}
-			if src.indexed != nil {
-				cur = s.block.Cursor(&src, s.block.Start())
+			ready = false
+			if indexed {
+				cur = s.block.Cursor(src, s.block.Start())
 				return 0, nil
 			}
 			point, err := s.watchSeek(Position{Time: at}, work)
 			if err != nil {
 				return 0, err
 			}
-			cur = s.block.Cursor(&src, point)
+			cur = s.block.Cursor(src, point)
 			return 0, nil
 		},
 		ReadCandidate: func(_ int, key uint64, work *store.QueryWork) (ingest.Posting, error) {
-			if src.indexed != nil {
-				if err := openIndex(work); err != nil {
+			if indexed && group.rows == 0 {
+				if err := scan.indexed.open(scan.cache.ctx, dir, s, work); err != nil {
 					return ingest.Posting{}, err
 				}
-				if group.rows == 0 {
-					index := &scan.indexed.index
-					at, ok, err := group.selectGroup(scan.cache.ctx, index, start, end, work, func(g *remoteSearchGroup) (bool, error) {
-						if index.header.Mapping != mapping {
-							return true, nil
-						}
-						if err := work.Charge(4); err != nil {
-							return false, err
-						}
-						if !g.mayHavePosting(key) {
-							return false, nil
-						}
-						return probes.mayMatch(g, string(index.header.Magic[:]) == remoteSearchLegacyMagic, work)
-					})
-					if err != nil || !ok {
-						return ingest.Posting{Key: key ^ 1}, err
-					}
-					if cur.Position() != at {
-						cur = s.block.Cursor(&src, at)
-					}
+				index := &scan.indexed.index
+				at, ok, err := group.selectGroup(scan.cache.ctx, index, start, end, work, func(g *remoteSearchGroup) (bool, error) {
+					return possible(index, key, g, work)
+				})
+				if err != nil || !ok {
+					return ingest.Posting{Key: key ^ 1}, err
 				}
+				if cur.Position() != at {
+					cur = s.block.Cursor(src, at)
+					ready = false
+				}
+			}
+			if indexed {
 				group.rows--
 			}
 			if cur.AtEnd() {
@@ -112,32 +130,51 @@ func (scan *remoteEventScan) eventRun(dir *os.File, s *segment, end time.Time, p
 				return ingest.Posting{}, err
 			}
 			point := cur.Position()
+			ready = false
 			row, err := cur.Next(&scan.scratch)
 			if err != nil {
 				return ingest.Posting{}, segmentError(s.name, err)
 			}
-			scan.last, scan.run, scan.point, scan.row = &cur, s.remote, point, row
+			lastPoint, lastRow, ready = point, row, true
 			off, skip := point.Coordinates()
 			return ingest.Posting{Key: key, Ordinal: row.Ordinal, Seconds: row.Time.Unix(), Nanos: uint32(row.Time.Nanosecond()), Offset: off, Aux: skip}, nil
 		},
 		Load: func(p ingest.Posting, work *store.QueryWork) (store.Row, error) {
-			// Another match may have switched the shared reader to a
-			// different run since this cursor decoded its last row. Raw
-			// blocks still read the line from the source in ReadLine.
-			if src.indexed != nil {
-				if err := openIndex(work); err != nil {
-					return store.Row{}, err
-				}
-			}
 			point := s.block.PositionAt(p.Offset, p.Aux)
-			if scan.last == nil || scan.run != s.remote || scan.point != point {
-				cur := s.block.Cursor(&src, point)
-				return readEventLine(s.name, &cur, p, work, &scan.scratch, scan.line)
+			if ready && point == lastPoint {
+				return scan.readOriginal(s.name, &cur, lastRow, p, work)
 			}
-			row, err := watchReadLine(scan.last, scan.row, &scan.line, work)
-			return row.Row, err
+			return scan.load(src, point, p, work)
 		},
 	}
+}
+
+func (scan *remoteEventScan) load(src *remoteEventSource, point checkpoint.BlockPosition,
+	p ingest.Posting, work *store.QueryWork,
+) (store.Row, error) {
+	s := src.seg
+	if err := work.Charge(1); err != nil {
+		return store.Row{}, err
+	}
+	if scan.source != src || scan.replay.Position() != point {
+		scan.replay = s.block.Cursor(src, point)
+		scan.source = src
+	}
+	record, err := scan.replay.Next(&scan.scratch)
+	if err != nil {
+		return store.Row{}, segmentError(s.name, err)
+	}
+	return scan.readOriginal(s.name, &scan.replay, record, p, work)
+}
+
+func (scan *remoteEventScan) readOriginal(name string, cursor *checkpoint.BlockCursor, record checkpoint.BlockRecord,
+	p ingest.Posting, work *store.QueryWork,
+) (store.Row, error) {
+	if record.Ordinal != p.Ordinal || !record.Time.Equal(p.Time()) {
+		return store.Row{}, corrupt(name, "event locator row changed")
+	}
+	row, err := watchReadLine(cursor, record, &scan.line, work)
+	return row.Row, err
 }
 
 // VisitRemoteProjectedEvents projects required archived originals under the

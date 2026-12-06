@@ -181,7 +181,11 @@ func TestRemoteSearchHTTP(t *testing.T) {
 				status := [...]string{"Accepted", "Failed"}[variant]
 				line = fmt.Sprintf("Jan 2 00:00:00 edge sshd[%d]: %s password for u%s from 192.0.2.8 port 2222 ssh2", i, status, hash)
 			case 2:
-				line = fmt.Sprintf("type=USER_CMD cmd=\"stat /srv/%s\" auid=1000 addr=192.0.2.8 res=success", hash)
+				actor := 1000
+				if i == witness+32+2 {
+					actor = 1001
+				}
+				line = fmt.Sprintf("type=USER_CMD cmd=\"stat /srv/%s\" auid=%d addr=192.0.2.8 res=success", hash, actor)
 			case 3:
 				line = fmt.Sprintf("type=ADD_USER acct=u%s id=%d auid=0 addr=192.0.2.8 res=success", hash, i+1000)
 			}
@@ -225,6 +229,17 @@ func TestRemoteSearchHTTP(t *testing.T) {
 		requireEvents(t, eventRequest(t, handler, http.MethodGet, events(filter)), rows[witness+i])
 		requireEvents(t, eventRequest(t, handler, http.MethodGet, exactIP(filter, "192.0.2.8")), rows[witness+i])
 		requireEvents(t, eventRequest(t, handler, http.MethodGet, exactIP(filter, "192.0.2.9")))
+	}
+	splitPredicates := []struct {
+		name, filter string
+	}{
+		{"authentication user and status", "class_uid=3002&status_id=2&user.name=u" + hashes[0]},
+		{"command and actor", "class_uid=1007&actor.user.uid=1001&process.cmd_line=" + url.QueryEscape("stat /srv/"+hashes[2])},
+		{"account name and UID", fmt.Sprintf("class_uid=3001&activity_id=1&user.name=u%s&user.uid=%d",
+			hashes[3], witness+3+32+1000)},
+	}
+	for _, tc := range splitPredicates {
+		requireEvents(t, eventRequest(t, handler, http.MethodGet, events(tc.filter)))
 	}
 	got := eventRequest(t, handler, http.MethodPost, "/archive/offload?before="+url.QueryEscape(end.Format(time.RFC3339Nano)))
 	var receipt history.ArchiveReceipt
@@ -283,6 +298,15 @@ func TestRemoteSearchHTTP(t *testing.T) {
 		}
 		requireEvents(t, eventRequest(t, handler, http.MethodGet, exactIP(filter, "192.0.2.8")), rows[witness+i])
 		requireEvents(t, eventRequest(t, handler, http.MethodGet, exactIP(filter, "192.0.2.9")))
+	}
+	for _, tc := range splitPredicates {
+		t.Run(tc.name, func(t *testing.T) {
+			objects.takeTraffic()
+			requireEvents(t, eventRequest(t, handler, http.MethodGet, events(tc.filter)))
+			if traffic := objects.takeTraffic(); traffic.body != 0 {
+				t.Fatalf("predicates on different originals fetched archived data: %+v", traffic)
+			}
+		})
 	}
 	requireEvents(t, eventRequest(t, handler, http.MethodGet, events("class_uid=3002&user.name=absent-bog84-user")))
 	requireEvents(t, eventRequest(t, handler, http.MethodGet, events("class_uid=3001&user.name=u"+hashes[3]+"&user.uid=42")))
@@ -432,13 +456,75 @@ func TestRemoteSearchQualification(t *testing.T) {
 		if baseline == "" {
 			t.Fatal("BOG_O3_V80 must point to a built v8.0.0 binary")
 		}
-		oldRate, oldP95 := measureO3Live(t, baseline, rows, probes)
-		rate, p95 := measureO3Live(t, binary, rows, probes)
-		t.Logf("J3 live exact events p95 Bog %s, v8.0.0 %s; ACK rows/s Bog %.0f, v8.0.0 %.0f", p95, oldP95, rate, oldRate)
-		if rate < oldRate || p95 >= 10*time.Millisecond {
-			t.Errorf("J3 requires ACK rate >= v8.0.0 and full-body p95 < 10 ms")
+		old := measureO3Live(t, baseline, rows, probes)
+		got := measureO3Live(t, binary, rows, probes)
+		t.Logf("J3 ACK rows/s Bog %.0f, v8.0.0 %.0f; full-body p95 Bog %s, v8.0.0 %s; primed p95 hit %s, miss %s",
+			got.rate, old.rate, got.full, old.full, got.hit, got.miss)
+		if got.rate < old.rate || got.full >= 10*time.Millisecond || got.full >= old.full {
+			t.Errorf("J3 requires ACK rate >= v8.0.0 and full-body p95 below both 10 ms and v8.0.0")
+		}
+		if got.hit >= time.Millisecond || got.miss >= time.Millisecond {
+			t.Errorf("J3 requires separate primed hit and miss p95 below 1 ms")
 		}
 	})
+}
+
+// Restart a store offloaded by each prior search-index writer. The candidate
+// must use their authenticated negative probes without rewriting placement.
+func TestRemoteSearchIndexUpgrade(t *testing.T) {
+	for _, version := range []string{"V2", "V3"} {
+		t.Run(version, func(t *testing.T) {
+			old, candidate := os.Getenv("BOG_O3_INDEX_"+version), os.Getenv("BOG_O3_CANDIDATE")
+			if old == "" || candidate == "" {
+				t.Skip("set BOG_O3_INDEX_" + version + " and BOG_O3_CANDIDATE to built binaries")
+			}
+			t.Setenv("AWS_ACCESS_KEY_ID", "archive-key")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "archive-secret")
+			t.Setenv("AWS_SESSION_TOKEN", "archive-token")
+			t.Setenv("AWS_REGION", "us-east-1")
+			t.Setenv("BOG_CAPACITY_CONTROL", "")
+			objects := &searchObjectServer{archiveObjectServer: &archiveObjectServer{t: t, objects: make(map[string][]byte)}}
+			server := httptest.NewServer(objects)
+			defer server.Close()
+			ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+			defer stop()
+			dir := privateDataDir(t)
+			flag := "-archive-url=" + server.URL + "/logs/test"
+			p, client := startO3Bog(t, ctx, old, dir, flag)
+			rows, hashes := o3SecurityRows(128, false)
+			o3SeedProcess(t, ctx, p, dir, client, rows, len(rows))
+			o3Checkpoint(t, ctx, client, len(rows))
+			end := eventEpoch.AddDate(0, 0, 1)
+			_, data := client.expectResponseContext(t, ctx, http.MethodPost,
+				"/archive/offload?before="+url.QueryEscape(end.Format(time.RFC3339Nano)), "", http.StatusOK)
+			var receipt history.ArchiveReceipt
+			requireCheckpointOK(t, json.Unmarshal(data, &receipt))
+			if receipt.ArchivedRows != uint64(len(rows)) {
+				t.Fatalf("old binary archived %d rows, want %d", receipt.ArchivedRows, len(rows))
+			}
+			stopO3Bog(t, p)
+			objects.takeTraffic()
+			p, client = startO3Bog(t, ctx, candidate, dir, flag)
+			if traffic := objects.takeTraffic(); traffic.body != 0 {
+				t.Fatalf("restart transferred object bodies: %+v", traffic)
+			}
+			probe := o3EventProbe(rows[2], url.Values{
+				"class_uid": {"1007"}, "process.cmd_line": {"stat /srv/" + hashes[2]}, "actor.user.uid": {"1000"},
+			})
+			_, data = client.expectResponseContext(t, ctx, http.MethodGet, "/events?"+probe.Params.Encode(), "", http.StatusOK)
+			requireEventRows(t, bytes.NewReader(data), probe.Want...)
+			if traffic := objects.takeTraffic(); traffic.ranges == 0 || traffic.largest > 256<<10 {
+				t.Fatalf("old index did not resolve the captured original through bounded reads: %+v", traffic)
+			}
+			probe.Params.Set("process.cmd_line", "missing exact command")
+			_, data = client.expectResponseContext(t, ctx, http.MethodGet, "/events?"+probe.Params.Encode(), "", http.StatusOK)
+			requireEventRows(t, bytes.NewReader(data))
+			if traffic := objects.takeTraffic(); traffic.body != 0 {
+				t.Fatalf("old index miss transferred object bodies: %+v", traffic)
+			}
+			stopO3Bog(t, p)
+		})
+	}
 }
 
 type o3Probe struct {
@@ -573,6 +659,7 @@ func loghubO3Probes(t *testing.T, rows []store.Row) []o3Family {
 func startO3Bog(t *testing.T, ctx context.Context, binary, dir string, args ...string) (*child, serviceClient) {
 	t.Helper()
 	addr, client := startupTestAddress(t)
+	client.http.Transport = &http.Transport{MaxIdleConnsPerHost: 8}
 	client.http.Timeout = 5 * time.Second
 	t.Cleanup(client.http.CloseIdleConnections)
 	p := startChildWithReapTimeout(t, 2*time.Second, binary, dir, addr.String(), "", append([]string{"-ocsf=true"}, args...)...)
@@ -615,12 +702,7 @@ func o3ChildState(p *child) string {
 
 // TestExactEventLoghubIntakeTrace runs this same seed loop under go test
 // -trace to correlate HTTP batches with WAL sync and checkpoint regions.
-func o3Seed(t *testing.T, ctx context.Context, client serviceClient, rows []store.Row, batchSize int) (elapsed, slowest time.Duration) {
-	t.Helper()
-	return o3SeedProcess(t, ctx, nil, client, rows, batchSize)
-}
-
-func o3SeedProcess(t *testing.T, ctx context.Context, p *child, client serviceClient, rows []store.Row, batchSize int) (elapsed, slowest time.Duration) {
+func o3SeedProcess(t *testing.T, ctx context.Context, p *child, dir string, client serviceClient, rows []store.Row, batchSize int) (elapsed, slowest time.Duration) {
 	t.Helper()
 	batches := make([]string, 0, (len(rows)+batchSize-1)/batchSize)
 	for batch := range slices.Chunk(rows, batchSize) {
@@ -635,17 +717,18 @@ func o3SeedProcess(t *testing.T, ctx context.Context, p *child, client serviceCl
 	const writers = 8
 	start := make(chan struct{})
 	var began time.Time
-	deadline, _ := ctx.Deadline()
+	phaseDeadline, _ := ctx.Deadline()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	tracing := trace.IsEnabled()
-	type writerResult struct {
-		acked   int
-		slowest time.Duration
-		err     error
-	}
-	results := make(chan writerResult, writers)
+	var acked atomic.Int64
+	failures := make(chan error)
+	var firstFailure sync.Once
+	results := make(chan time.Duration, writers)
 	for writer := range writers {
 		go func() {
-			var stats writerResult
+			var slowest time.Duration
+			defer func() { results <- slowest }()
 			<-start
 			for i := writer; i < len(batches); i += writers {
 				sent := time.Now()
@@ -658,45 +741,61 @@ func o3SeedProcess(t *testing.T, ctx context.Context, p *child, client serviceCl
 				ended := time.Now()
 				cancel()
 				took := ended.Sub(sent)
-				stats.slowest = max(stats.slowest, took)
+				slowest = max(slowest, took)
 				if err != nil || result.status != http.StatusNoContent || len(result.body) != 0 {
-					stats.err = fmt.Errorf("batch %d (%d bytes) sent %s into phase, finished after %s at %s with POST deadline %s: HTTP %d %q (%v)",
-						i, len(batches[i]), sent.Sub(began), took, ended.Format(time.RFC3339Nano), postDeadline.Format(time.RFC3339Nano),
-						result.status, result.body, err)
-					trace.Log(ctx, "o3.seed.failed", stats.err.Error())
-					break
+					firstFailure.Do(func() {
+						exchange := fmt.Errorf("first failed POST /ingest: batch %d (%d bytes, SHA-256 %x), sent %s into phase, elapsed %s, POST deadline %s, phase budget remaining %s: HTTP %d %q (%v)",
+							i, len(batches[i]), sha256.Sum256([]byte(batches[i])), sent.Sub(began), took, postDeadline.Format(time.RFC3339Nano),
+							phaseDeadline.Sub(ended), result.status, result.body, err)
+						trace.Log(ctx, "o3.seed.failed", exchange.Error())
+						failures <- exchange
+					})
+					return
 				}
-				stats.acked += min(batchSize, len(rows)-i*batchSize)
+				acked.Add(int64(min(batchSize, len(rows)-i*batchSize)))
 				if tracing {
 					trace.Logf(ctx, "o3.seed.ack", "batch=%d elapsed=%s", i, took)
 				}
 			}
-			results <- stats
 		}()
 	}
 	began = time.Now()
 	close(start)
-	var err error
-	var acked int
-	var failedChild string
-	for range writers {
-		result := <-results
-		slowest = max(slowest, result.slowest)
-		acked += result.acked
-		err = errors.Join(err, result.err)
-		if result.err != nil && failedChild == "" {
-			failedChild = o3ChildState(p)
+	for pending := writers; pending > 0; {
+		select {
+		case elapsed := <-results:
+			slowest = max(slowest, elapsed)
+			pending--
+		case err := <-failures:
+			state := o3ChildState(p)
+			received := acked.Load()
+			markers := o3CommitMarkers(dir)
+			stop()
+			for range pending {
+				<-results
+			}
+			var logs string
+			if p != nil {
+				logs = p.logs.String()
+			}
+			t.Fatalf("%v\nreceived %d/%d durable ACK rows at observation\n%s\n%s\nBog output: %s",
+				err, received, len(rows), state, markers, logs)
 		}
-	}
-	if err != nil {
-		var logs string
-		if p != nil {
-			logs = p.logs.String()
-		}
-		t.Fatalf("intake acknowledged %d/%d rows in %s (phase deadline %s, phase error %v)\nfirst failure: %s\nBog output: %s\n%v",
-			acked, len(rows), time.Since(began), deadline.Format(time.RFC3339Nano), ctx.Err(), failedChild, logs, err)
 	}
 	return time.Since(began), slowest
+}
+
+func o3CommitMarkers(dir string) string {
+	var state []string
+	for _, name := range []string{"bog.authority", "bog.commit"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			state = append(state, fmt.Sprintf("%s: %v", name, err))
+			continue
+		}
+		state = append(state, fmt.Sprintf("%s: %q", name, data))
+	}
+	return strings.Join(state, "\n")
 }
 
 func o3Checkpoint(t *testing.T, ctx context.Context, client serviceClient, want int) {
@@ -721,7 +820,7 @@ func runO3Cold(t *testing.T, binary string, rows []store.Row, batchSize int, fam
 	defer cancel()
 	dir, end := privateDataDir(t), eventEpoch.AddDate(0, 0, 1)
 	p, client := startO3Bog(t, ctx, binary, dir, "-archive-url", server.URL+"/logs/test")
-	receiptTime, slowestPost := o3SeedProcess(t, ctx, p, client, rows, batchSize)
+	receiptTime, slowestPost := o3SeedProcess(t, ctx, p, dir, client, rows, batchSize)
 	checkpointLimit, offloadLimit := 8*time.Second, 8*time.Second
 	if loghub {
 		checkpointLimit, offloadLimit = 20*time.Second, 25*time.Second
@@ -734,10 +833,13 @@ func runO3Cold(t *testing.T, binary string, rows []store.Row, batchSize int, fam
 	}()
 	t.Logf("intake=%s rate=%.0f rows/s, max POST=%s, checkpoint phase=%s rows=%d",
 		receiptTime, float64(len(rows))/receiptTime.Seconds(), slowestPost, time.Since(checkpointStart), len(rows))
+	checkPackedVmHWM(t, p, 0)
+	stopO3Bog(t, p)
 	pre, _ := packedAllocation(t, dir)
 	if loghub && receiptTime > 5*time.Second {
 		t.Errorf("intake phase exceeded 5s: %s", receiptTime)
 	}
+	p, client = startO3Bog(t, ctx, binary, dir, "-archive-url", server.URL+"/logs/test")
 	offloadStart := time.Now()
 	client.http.Timeout = offloadLimit
 	_, body := client.expectResponseContext(t, ctx, http.MethodPost, "/archive/offload?before="+url.QueryEscape(end.Format(time.RFC3339Nano)), "", http.StatusOK)
@@ -781,7 +883,7 @@ func runO3Cold(t *testing.T, binary string, rows []store.Row, batchSize int, fam
 			hold = &searchRangeHold{started: make(chan struct{}), release: make(chan struct{})}
 			objects.hold.Store(hold)
 		}
-		p95 := o3Sample(t, ctx, client, family, end.Add(time.Duration(i)*time.Hour), hold)
+		p95 := eventP95(o3Sample(t, ctx, client, family, end.Add(time.Duration(i)*time.Hour), hold))
 		bog := objects.takeTraffic()
 		if hold != nil && (bog.ranges == 0 || bog.ranged == 0 || bog.largest > 256<<10 || bog.ranged > bog.body) {
 			t.Errorf("%s invalid archive range coverage: %+v", family.name, bog)
@@ -832,16 +934,18 @@ func measureO3Local(t *testing.T, ctx context.Context, binary string, rows []sto
 	t.Helper()
 	dir := privateDataDir(t)
 	p, client := startO3Bog(t, ctx, binary, dir)
-	elapsed, _ := o3SeedProcess(t, ctx, p, client, rows, batchSize)
+	elapsed, _ := o3SeedProcess(t, ctx, p, dir, client, rows, batchSize)
 	func() {
 		cover, stop := context.WithTimeout(ctx, 8*time.Second)
 		defer stop()
 		o3Checkpoint(t, cover, client, len(rows))
 	}()
+	stopO3Bog(t, p)
 	allocated, _ := packedAllocation(t, dir)
+	p, client = startO3Bog(t, ctx, binary, dir)
 	p95 := make([]time.Duration, len(families))
 	for i, family := range families {
-		p95[i] = o3Sample(t, ctx, client, family, time.Time{}, nil)
+		p95[i] = eventP95(o3Sample(t, ctx, client, family, time.Time{}, nil))
 	}
 	stopO3Bog(t, p)
 	return elapsed, allocated, p95
@@ -860,19 +964,46 @@ func o3IndexAllocation(t *testing.T, dir string) int64 {
 	return bytes
 }
 
-func measureO3Live(t *testing.T, binary string, rows []store.Row, probes []o3Probe) (float64, time.Duration) {
+type o3LiveTiming struct {
+	rate            float64
+	full, hit, miss time.Duration
+}
+
+func measureO3Live(t *testing.T, binary string, rows []store.Row, hits []o3Probe) o3LiveTiming {
 	t.Helper()
 	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
 	defer stop()
-	p, client := startO3Bog(t, ctx, binary, privateDataDir(t))
-	seed, _ := o3SeedProcess(t, ctx, p, client, rows, 256)
-	p95 := o3Sample(t, ctx, client, o3Family{name: "live", events: true, probes: probes}, eventEpoch.AddDate(0, 0, 1), nil)
+	dir := privateDataDir(t)
+	p, client := startO3Bog(t, ctx, binary, dir)
+	seed, _ := o3SeedProcess(t, ctx, p, dir, client, rows, 256)
+	family := o3Family{name: "live", events: true, probes: make([]o3Probe, 0, 2*len(hits))}
+	for _, hit := range hits {
+		params, err := url.ParseQuery(hit.Params.Encode())
+		requireCheckpointOK(t, err)
+		for _, field := range []string{"user.name", "process.cmd_line"} {
+			if value := params.Get(field); value != "" {
+				params.Set(field, "missing-"+value)
+			}
+		}
+		family.probes = append(family.probes, hit, o3Probe{Params: params})
+	}
+	full := o3Sample(t, ctx, client, family, eventEpoch.AddDate(0, 0, 1), nil)
+	primed := o3Sample(t, ctx, client, family, eventEpoch.AddDate(0, 0, 2), nil)
+	hitTimes, missTimes := make([]time.Duration, 0, len(hits)), make([]time.Duration, 0, len(hits))
+	for i, took := range primed {
+		if len(family.probes[i].Want) != 0 {
+			hitTimes = append(hitTimes, took)
+		} else {
+			missTimes = append(missTimes, took)
+		}
+	}
 	checkPackedVmHWM(t, p, 0)
 	stopO3Bog(t, p)
-	return float64(len(rows)) / seed.Seconds(), p95
+	return o3LiveTiming{rate: float64(len(rows)) / seed.Seconds(), full: eventP95(full),
+		hit: eventP95(hitTimes), miss: eventP95(missTimes)}
 }
 
-func o3Sample(t *testing.T, ctx context.Context, client serviceClient, family o3Family, hotStart time.Time, hold *searchRangeHold) time.Duration {
+func o3Sample(t *testing.T, ctx context.Context, client serviceClient, family o3Family, hotStart time.Time, hold *searchRangeHold) []time.Duration {
 	t.Helper()
 	var acks <-chan time.Time
 	if !hotStart.IsZero() {
@@ -910,8 +1041,7 @@ func o3Sample(t *testing.T, ctx context.Context, client serviceClient, family o3
 	if acks != nil && !sawACK {
 		t.Fatal("no local ingest receipts during query sampling")
 	}
-	slices.Sort(samples)
-	return samples[(95*len(samples)+99)/100-1]
+	return samples
 }
 
 func o3Pace(ctx context.Context, client serviceClient, hotStart time.Time) (<-chan time.Time, func() error) {

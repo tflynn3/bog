@@ -20,16 +20,23 @@ type checkpointStatus struct {
 func (s *retained) checkpointStatus() checkpointStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	g := s.current
+	if s.policy.archive != nil && s.running && s.requested == g.Boundary.NextOrdinal && len(s.retired) != 0 {
+		// Selection already lets queries and writes use the successor.
+		// Keep reporting the previous checkpoint while the publisher
+		// finishes its local cleanup and releases its predecessor pins.
+		g = s.retired[len(s.retired)-1].generation
+	}
 	return checkpointStatus{
-		ArchiveCount:       s.current.ArchiveCount,
-		OldestArchiveID:    s.current.OldestArchiveID,
-		Rows:               s.current.Boundary.NextOrdinal,
-		ArchivedRows:       s.current.Boundary.NextOrdinal,
-		DictionaryRows:     s.current.DictionaryRows,
-		PackedRows:         s.current.PackedRows,
+		ArchiveCount:       g.ArchiveCount,
+		OldestArchiveID:    g.OldestArchiveID,
+		Rows:               g.Boundary.NextOrdinal,
+		ArchivedRows:       g.Boundary.NextOrdinal,
+		DictionaryRows:     g.DictionaryRows,
+		PackedRows:         g.PackedRows,
 		OrdinaryWALRetired: s.ordinaryWALRetired,
-		DecodedBytes:       s.current.DecodedBytes,
-		StoredBytes:        s.current.StoredBytes,
+		DecodedBytes:       g.DecodedBytes,
+		StoredBytes:        g.StoredBytes,
 	}
 }
 

@@ -35,7 +35,22 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, view.close()) }()
+	var selected bool
+	defer func() {
+		err = errors.Join(err, view.close())
+		if !selected || s.policy.archive == nil || ctx.Err() != nil {
+			return
+		}
+		// The publisher and this build's pins have drained. Reclaim an
+		// eligible predecessor in the same maintenance turn so the first
+		// covering status can be used as a local allocation baseline.
+		s.mu.Lock()
+		ready := s.retiredHeadDrainedLocked()
+		s.mu.Unlock()
+		if ready || s.cleanupPending {
+			err = errors.Join(err, s.reclaim(ctx))
+		}
+	}()
 	cutoff, ok := view.tail.Cutoff(job.cutoff)
 	if !ok || job.cutoff <= view.point.NextOrdinal {
 		return errors.New("compaction cutoff is outside committed frame boundaries")
@@ -95,7 +110,6 @@ func (s *retained) compact(ctx context.Context, job compactionJob) (err error) {
 			}
 		}()
 	}
-	var selected bool
 	var closeErr error
 	published, err := s.publisher.PublishPreparedRecoveryView(ctx, view, cutoff, job.cutoff,
 		func(ctx context.Context, generation checkpoint.PreparedGeneration) error {
@@ -214,7 +228,10 @@ func (s *retained) publishPreparedCheckpoint(ctx context.Context, prepared *wal.
 	s.current, s.manifest = install(), checkpoint.GenerationManifestName(point.Generation)
 	s.retired = append(s.retired, old)
 	s.ordinal = sequence
-	s.running, s.failed = false, nil
+	if s.policy.archive == nil {
+		s.running = false
+	}
+	s.failed = nil
 	// Capacity returns at selection. Let admitted writes retry immediately
 	// even if closing the preparation or reclaiming retired files takes time.
 	s.progressMu.Lock()

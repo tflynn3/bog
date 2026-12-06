@@ -499,6 +499,74 @@ func archivePinNames(t *testing.T, dir string) map[string]bool {
 	return pins
 }
 
+func TestRemoteArchiveFirstCoveringCheckpoint(t *testing.T) {
+	setRemoteArchiveTestEnv(t)
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("predecessor pinned=%t", pinned), func(t *testing.T) {
+			ctx := t.Context()
+			dir := privateDataDir(t)
+			storage, err := openServingStorage(ctx, config{dir: dir, archiveURL: "http://127.0.0.1:1/logs/test"}, nil)
+			requireCheckpointOK(t, err)
+			s := storage.active
+			t.Cleanup(func() { requireCheckpointOK(t, s.close(context.Background())) })
+			rows := remoteArchiveJourneyRows(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+			for batch := range slices.Chunk(rows, 512) {
+				requireCheckpointOK(t, s.Append(encodePackedJourneyBatch(batch), batch))
+			}
+			var view *retainedView
+			if pinned {
+				view, err = s.pin(ctx)
+				requireCheckpointOK(t, err)
+				t.Cleanup(func() { requireCheckpointOK(t, view.close()) })
+			}
+			// Run one maintenance turn and stop before the next wake. The
+			// covering status must account for cleanup in this turn.
+			cutoff := uint64(len(rows))
+			s.pending, s.requested, s.running = compactionJob{cutoff: cutoff}, cutoff, true
+			if !s.maintain(ctx, true, false, nil, &idleObservation{}) {
+				t.Fatal("maintenance stopped during checkpoint selection")
+			}
+			response := httptest.NewRecorder()
+			s.checkpointStatusHandler(response, httptest.NewRequest(http.MethodGet, "/checkpointz", nil))
+			status := decodeCheckpointStatus(t, response.Header(), response.Body.Bytes())
+			baseline := sampleArchiveAllocation(t, ctx, dir, "first covering checkpoint", time.Second, nil)
+			logArchiveAllocationChanges(t, "first covering checkpoint", nil, baseline.files)
+			traceArchiveCheckpoint(t, dir, "first covering checkpoint", status)
+			_, ordinaryPresent := baseline.files["bog.wal"]
+			if status.Rows != cutoff || status.OrdinaryWALRetired != !pinned || ordinaryPresent != pinned {
+				t.Fatalf("first covering checkpoint: status %+v, ordinary WAL present=%t, pinned=%t", status, ordinaryPresent, pinned)
+			}
+			if pinned {
+				requireCheckpointOK(t, view.close())
+				if !s.maintain(ctx, true, false, nil, &idleObservation{}) {
+					t.Fatal("maintenance stopped during predecessor retirement")
+				}
+				if _, err := s.root.Stat("bog.wal"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("ordinary WAL after pin release: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func remoteArchiveJourneyRows(stamp time.Time) []store.Row {
+	rows := make([]store.Row, 16_384)
+	for i := range rows {
+		hash := sha256.Sum256([]byte(strconv.Itoa(i)))
+		var line string
+		switch i % 3 {
+		case 0:
+			line = fmt.Sprintf("svc=api trace=%x path=/orders/%d", hash, i)
+		case 1:
+			line = fmt.Sprintf(`192.0.2.7 - - [02/Jan/2026:00:00:00 +0000] "GET /v1/%x HTTP/1.1" 200 %d`, hash, i)
+		case 2:
+			line = fmt.Sprintf("Jan 2 00:00:00 edge kernel: retry device %x block %d", hash, i)
+		}
+		rows[i] = store.Row{TS: stamp.Add(time.Duration(i) * time.Millisecond), Line: line}
+	}
+	return rows
+}
+
 func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	setRemoteArchiveTestEnv(t)
 	binary, dir := buildVolumeTestBinary(t), privateDataDir(t)
@@ -534,20 +602,7 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	stamp := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	cutoff, end := stamp.AddDate(0, 0, 1), stamp.AddDate(0, 0, 2)
 	hot := store.Row{TS: cutoff, Line: "hot"}
-	rows := make([]store.Row, 16_384)
-	for i := range rows {
-		hash := sha256.Sum256([]byte(strconv.Itoa(i)))
-		var line string
-		switch i % 3 {
-		case 0:
-			line = fmt.Sprintf("svc=api trace=%x path=/orders/%d", hash, i)
-		case 1:
-			line = fmt.Sprintf(`192.0.2.7 - - [02/Jan/2026:00:00:00 +0000] "GET /v1/%x HTTP/1.1" 200 %d`, hash, i)
-		case 2:
-			line = fmt.Sprintf("Jan 2 00:00:00 edge kernel: retry device %x block %d", hash, i)
-		}
-		rows[i] = store.Row{TS: stamp.Add(time.Duration(i) * time.Millisecond), Line: line}
-	}
+	rows := remoteArchiveJourneyRows(stamp)
 	for batch := range slices.Chunk(rows, 512) {
 		_, body := request(http.MethodPost, "/ingest", string(encodePackedJourneyBatch(batch)), http.StatusNoContent)
 		if len(body) != 0 {
@@ -560,6 +615,9 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	baseline := sampleArchiveAllocation(t, ctx, dir, "first covering checkpoint", 3*time.Second, nil)
 	logArchiveAllocationChanges(t, "first covering checkpoint", nil, baseline.files)
 	manifest := traceArchiveCheckpoint(t, dir, "first covering checkpoint", status)
+	if _, present := baseline.files["bog.wal"]; !status.OrdinaryWALRetired || present {
+		t.Errorf("covering checkpoint still includes the unpinned ordinary WAL: status %+v, present=%t", status, present)
+	}
 	covered := localArchiveFiles(baseline, manifest.Segments)
 	for _, run := range manifest.Segments {
 		if covered[run.Name].blocks == 0 {
@@ -620,6 +678,12 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 	hotACK := time.Now()
 	tail(hot)
 	t.Logf("held PUT: hot ACK after %s, SSE read after another %s", hotACK.Sub(hotIngest), time.Since(hotACK))
+	held := sampleArchiveAllocation(t, ctx, dir, "held PUT", 3*time.Second, nil)
+	logArchiveAllocationChanges(t, "before offload to held PUT", beforeOffload.files, held.files)
+	traceArchiveCheckpoint(t, dir, "held PUT", archiveCheckStatus(t, ctx, client))
+	if got := localArchiveFiles(held, manifest.Segments); !maps.Equal(covered, got) {
+		t.Errorf("held PUT changed covered files: checkpoint %+v, held PUT %+v", covered, got)
+	}
 	releasePut()
 	select {
 	case result := <-done:
@@ -651,7 +715,7 @@ func TestRemoteArchiveOffloadReclaimsAfterCursorDelete(t *testing.T) {
 		}
 	}
 	pinned := sampleArchiveAllocation(t, ctx, dir, "after terminal page", 3*time.Second, nil)
-	logArchiveAllocationChanges(t, "before offload to terminal page", beforeOffload.files, pinned.files)
+	logArchiveAllocationChanges(t, "held PUT to terminal page", held.files, pinned.files)
 	traceArchiveCheckpoint(t, dir, "after terminal page", archiveCheckStatus(t, ctx, client))
 	if got := localArchiveFiles(pinned, manifest.Segments); !maps.Equal(covered, got) {
 		t.Errorf("terminal page changed covered files: checkpoint %+v, terminal %+v", covered, got)

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bog/internal/checkpoint"
@@ -143,7 +144,12 @@ func TestLiveReplayResumesRefusedWireRecordAfterSelection(t *testing.T) {
 }
 
 func TestLiveReplayCaptureAdmissionCancellation(t *testing.T) {
-	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
+	owner, handler := eventServer(t, privateDataDir(t), 1<<30)
+	row := eventTestRow(0, "/replay")
+	if res := eventRequest(t, handler, http.MethodPost, "/ingest", row); res.Code != http.StatusNoContent {
+		t.Fatalf("ingest = %d %q", res.Code, res.Body)
+	}
+	requireCheckpointOK(t, owner.compact(t.Context(), compactionJob{cutoff: 1}))
 	resource := checkpoint.LiveCaptures
 	limit := owner.budget.Usage().Limit[resource]
 	held, err := owner.budget.Reserve(t.Context(), resource, limit)
@@ -171,7 +177,7 @@ func TestLiveReplayCaptureAdmissionCancellation(t *testing.T) {
 	}
 }
 
-func TestLiveReplayCheckpointLockCancellation(t *testing.T) {
+func TestLiveReplayCheckpointSelectionCancellation(t *testing.T) {
 	owner, _ := eventServer(t, privateDataDir(t), 1<<30)
 	owner.mu.Lock()
 	release := sync.OnceFunc(owner.mu.Unlock)
@@ -197,6 +203,37 @@ func TestLiveReplayCheckpointLockCancellation(t *testing.T) {
 		<-done
 		t.Fatal("pin acquisition waited for selection after cancellation")
 	}
+}
+
+func TestLiveReplayWaitsForCheckpointCoverage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner, handler := eventServer(t, privateDataDir(t), 1<<30)
+		row := eventTestRow(0, "/replay")
+		if res := eventRequest(t, handler, http.MethodPost, "/ingest", row); res.Code != http.StatusNoContent {
+			t.Fatalf("ingest = %d %q", res.Code, res.Body)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := retainedLive{owner: owner, through: 1}
+		done := make(chan error, 1)
+		go func() { done <- s.stageReplayCheckpoint(ctx) }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("replay completed before the checkpoint covered its ordinal: %v", err)
+		default:
+		}
+		if used := owner.budget.Usage().InUse[checkpoint.LiveCaptures]; used != 0 {
+			t.Fatalf("waiting replay retained %d history captures", used)
+		}
+
+		requireCheckpointOK(t, owner.compact(ctx, compactionJob{cutoff: 1}))
+		requireCheckpointOK(t, <-done)
+		if !slices.Equal(s.staged, []store.Row{row}) {
+			t.Fatalf("staged rows = %v, want %v", s.staged, row)
+		}
+	})
 }
 
 func TestLiveReplayCoveredPrefixDuringSelection(t *testing.T) {

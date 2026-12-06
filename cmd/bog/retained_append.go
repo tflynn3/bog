@@ -60,9 +60,7 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.progressMu.Lock()
-		progress := s.progress
-		s.progressMu.Unlock()
+		progress := s.checkpointProgress()
 		if capture != nil {
 			capture.RLock()
 		}
@@ -111,6 +109,14 @@ func (s *retained) appendWithCapacityRetry(ctx context.Context, capture *sync.RW
 			return err
 		}
 	}
+}
+
+// Snapshot before attempting work that can depend on checkpoint selection.
+// The snapshot closes when selection installs both the WAL and the catalog.
+func (s *retained) checkpointProgress() <-chan struct{} {
+	s.progressMu.Lock()
+	defer s.progressMu.Unlock()
+	return s.progress
 }
 
 func (s *retained) LastCommitOutcome() wal.CommitOutcome { return s.wal.LastCommitOutcome() }

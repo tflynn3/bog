@@ -182,6 +182,39 @@ func TestRetainedExactEventLookupAcrossCaptures(t *testing.T) {
 	reject(cases[2].query)
 }
 
+func TestTailExactEventSeekAtSharedAddress(t *testing.T) {
+	_, h := eventServer(t, t.TempDir(), 4096)
+	rows := exactEventRows(0, 512)
+	for i := range rows {
+		rows[i].Line = strings.Replace(rows[i].Line, fmt.Sprintf("2001:0DB8::%x", i+1), "2001:db8::1", 1)
+	}
+	witness := rows[42]
+	witness.Line = strings.Replace(witness.Line, "2001:db8::1", "2001:db8::2", 1)
+	cmd := rows[43]
+	cmd.Line = strings.Replace(cmd.Line, "2001:db8::1", "2001:db8::2", 1)
+	rows = append(rows, witness, cmd)
+	write := eventRequest(t, h, http.MethodPost, "/ingest", rows...)
+	if write.Code != http.StatusNoContent || write.Body.Len() != 0 {
+		t.Fatalf("ingest = %d %q", write.Code, write.Body)
+	}
+	for _, tc := range []struct {
+		filter string
+		want   []store.Row
+	}{
+		{"class_uid=3002&user.name=u42&status_id=1", []store.Row{rows[42]}},
+		{"class_uid=3002&user.name=u42&status_id=2", nil},
+		{"class_uid=1007&process.cmd_line=echo+job43&actor.user.uid=1001", []store.Row{rows[43]}},
+		{"class_uid=1007&process.cmd_line=echo+job43&actor.user.uid=1002", nil},
+		{"class_uid=1007&process.cmd_line=echo+job999", nil},
+	} {
+		t.Run(tc.filter, func(t *testing.T) {
+			path := "/events?limit=4&" + tc.filter + "&src_endpoint.ip=2001%3Adb8%3A%3A1&" +
+				o3Bounds(eventEpoch, eventEpoch.Add(time.Second)).Encode()
+			requireEvents(t, eventRequest(t, h, http.MethodGet, path), tc.want...)
+		})
+	}
+}
+
 func TestExactEventLoghubIntakeTrace(t *testing.T) {
 	if os.Getenv("BOG_O3_LOGHUB") == "" {
 		t.Skip("set BOG_O3_LOGHUB to the frozen Loghub fixture")
@@ -189,7 +222,8 @@ func TestExactEventLoghubIntakeTrace(t *testing.T) {
 	t.Setenv("BOG_CAPACITY_CONTROL", "")
 	rows := readO3Loghub(t)
 	_, objects := startLiveArchiveObjects(t)
-	base := startTraceBackfillListener(t, privateDataDir(t), "-archive-url", objects.URL+"/logs/test")
+	dir := privateDataDir(t)
+	base := startTraceBackfillListener(t, dir, "-archive-url", objects.URL+"/logs/test")
 	client := serviceClient{base: base, http: &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: &http.Transport{MaxIdleConnsPerHost: 8},
@@ -197,7 +231,7 @@ func TestExactEventLoghubIntakeTrace(t *testing.T) {
 	t.Cleanup(client.http.CloseIdleConnections)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
-	intake, maxPOST := o3Seed(t, ctx, client, rows, 1000)
+	intake, maxPOST := o3SeedProcess(t, ctx, nil, dir, client, rows, 1000)
 	checkpointStarted := time.Now()
 	o3Checkpoint(t, ctx, client, len(rows))
 	t.Logf("intake %s, slowest POST %s, checkpoint %s after intake, %d rows",

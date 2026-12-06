@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	remoteSearchMagic       = "BOGRSI03"
-	remoteSearchLegacyMagic = "BOGRSI02"
-	remoteSearchRangeBytes  = 4 << 10
-	remoteSearchGroupBytes  = 64 << 10
-	remoteSearchMaxGroups   = 1 + checkpoint.MaxBlockSize/remoteSearchGroupBytes
-	remoteSearchSuffix      = ".remote-search-"
+	remoteSearchMagic      = "BOGRSI04"
+	remoteSearchMagicV3    = "BOGRSI03"
+	remoteSearchMagicV2    = "BOGRSI02"
+	remoteSearchRangeBytes = 4 << 10
+	remoteSearchGroupBytes = 64 << 10
+	remoteSearchMaxGroups  = 1 + checkpoint.MaxBlockSize/remoteSearchGroupBytes
+	remoteSearchSuffix     = ".remote-search-"
 )
 
 // A sealed run can publish this index alongside its local placement. The
@@ -344,7 +345,7 @@ func (index *remoteSearchIndex) decode(data []byte, source [sha256.Size]byte, si
 		return segmentError(name, err)
 	}
 	magic := string(h.Magic[:])
-	if (magic != name && magic != remoteSearchLegacyMagic) || h.Source != source || int64(h.Size) != size ||
+	if (magic != name && magic != remoteSearchMagicV3 && magic != remoteSearchMagicV2) || h.Source != source || int64(h.Size) != size ||
 		h.Groups == 0 || h.Groups > remoteSearchMaxGroups ||
 		len(data) != headerBytes+int(nranges)*sha256.Size+int(h.Groups)*groupBytes {
 		return corrupt(name, "index differs from placement")
@@ -598,20 +599,19 @@ func (index *remoteSearchIndex) scanEvents(ctx context.Context, source *remoteSe
 	visit func(checkpoint.BlockRow, ingest.OCSFEvent) error,
 ) error {
 	matchesMapping := index.header.Mapping == projector.MappingIdentity()
-	legacy := string(index.header.Magic[:]) == remoteSearchLegacyMagic
 	var probes remoteEventProbes
 	if matchesMapping {
 		if err := work.Charge(uint64(len(filter.User)), uint64(len(filter.Path)), uint64(len(filter.SourceIP)),
 			uint64(len(filter.ActorUID)), uint64(len(filter.UserUID)), uint64(len(filter.CommandLine))); err != nil {
 			return err
 		}
-		probes = remoteEventKeys(filter)
+		probes = makeRemoteEventProbes(filter)
 	}
 	return index.scan(ctx, source, start, end, work, func(g *remoteSearchGroup) (bool, error) {
 		if !matchesMapping {
 			return true, nil
 		}
-		return probes.mayMatch(g, legacy, work)
+		return probes.mayMatch(g, string(index.header.Magic[:]), work)
 	}, nil, func(row checkpoint.BlockRow) error {
 		event, ok, err := projector.ProjectWithWork(row.Row.Line, work)
 		if err != nil {

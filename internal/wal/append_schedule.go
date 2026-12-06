@@ -472,7 +472,7 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 	var writingPrefix <-chan groupWrite
 	for l.shouldCoalesce(max(goal, l.appendPeak)) {
 		admitted := l.admittedAppends()
-		if refill && len(l.queue) >= dispatchReady && writingPrefix == nil {
+		if refill && len(l.queue) >= dispatchReady {
 			return digest
 		}
 		if refill && admitted == len(l.queue) {
@@ -517,14 +517,11 @@ func (l *Log) coalesce(timer **time.Timer, write *groupWrite) (digest groupDiges
 			case remaining <= 0:
 				l.observeMissedRefill(admitted)
 				return digest
-			case writingPrefix != nil && admitted > len(l.queue):
-				// The commit must join this write anyway. Admit ready peers
-				// until it finishes or the original refill deadline expires.
-				refill = true
-				(*timer).Reset(remaining)
 			case finalGrace:
 				return digest
 			case len(l.queue) >= dispatchReady:
+				// A pending prefix does not extend the fill window. The WAL
+				// worker joins it while the selector and indexes prepare.
 				if refill || len(l.queue) == initialReady || admitted == len(l.queue) {
 					return digest
 				}

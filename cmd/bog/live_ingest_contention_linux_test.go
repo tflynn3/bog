@@ -201,7 +201,6 @@ func exerciseLiveArchiveReads(t *testing.T, count, probes int, line func(int, st
 	response, ingest := make([]time.Duration, probes), make([]time.Duration, probes)
 	search, delivery := make([]time.Duration, probes), make([]time.Duration, probes)
 	var transferred int64
-	const hotRows = 4
 	for k := range probes {
 		i := (2*k + 1) * count / (2 * probes)
 		params := o3Bounds(rows[i].TS.Add(-2*time.Millisecond), rows[i].TS.Add(3*time.Millisecond))
@@ -321,10 +320,14 @@ type liveArchiveFrame struct {
 	err error
 }
 
+// Each held read overlaps one four-row hot commit. Buffer that commit so
+// concurrent search validation cannot delay the SSE reader's timestamps.
+const hotRows = 4
+
 func readLiveArchiveTail(t *testing.T, ctx context.Context, stop context.CancelFunc, transport http.RoundTripper, base string) <-chan liveArchiveFrame {
 	t.Helper()
 	tail, scan := openLiveArchiveTail(t, ctx, stop, transport, base)
-	frames, done := make(chan liveArchiveFrame, 1), make(chan struct{})
+	frames, done := make(chan liveArchiveFrame, hotRows), make(chan struct{})
 	t.Cleanup(func() {
 		stop()
 		<-done

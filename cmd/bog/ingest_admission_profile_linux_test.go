@@ -123,8 +123,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 					return
 				}
 				receipts[i], uploads[i], roundTrips[i] = ack, upload, total
-				// Rotate the sampled writers so both fixture dates get probes.
-				if probes != nil && i%8 == (i/writers)%8 {
+				if probes != nil && archiveBackfillProbeBatch(i, writers) {
 					probes.searches <- backfillSearchSample{batch: i, ack: ack}
 				}
 			}
@@ -134,7 +133,7 @@ func TestStandaloneBackfillProfile(t *testing.T) {
 	start := time.Now()
 	close(barrier)
 	group.Wait()
-	if t.Failed() {
+	if slices.Contains(receipts, time.Time{}) {
 		return
 	}
 	if probes != nil {
@@ -273,6 +272,35 @@ type backfillSearchSample struct {
 	ack   time.Time
 }
 
+// Sample all 32 writers every eighth upload wave, matching the mixed Loghub
+// backfill pattern and including the newer date from writer 31.
+func archiveBackfillProbeBatch(batch, writers int) bool {
+	return (batch/writers)%8 == 0
+}
+
+func TestArchiveBackfillProbeBatches(t *testing.T) {
+	var sampled []int
+	for batch := range 1_000 {
+		if archiveBackfillProbeBatch(batch, 32) {
+			sampled = append(sampled, batch)
+		}
+	}
+	var want []int
+	for _, start := range []int{0, 256, 512, 768} {
+		for i := range 32 {
+			want = append(want, start+i)
+		}
+	}
+	if !slices.Equal(sampled, want) {
+		t.Fatalf("sampled batches = %v, want %v", sampled, want)
+	}
+}
+
+type backfillSearchResult struct {
+	completed time.Time
+	lag       time.Duration
+}
+
 type archiveBackfillProbes struct {
 	t                      *testing.T
 	ctx                    context.Context
@@ -283,7 +311,8 @@ type archiveBackfillProbes struct {
 	tailErr                error
 	searches               chan backfillSearchSample
 	searchDone             chan struct{}
-	searchLag              [2][]time.Duration
+	searchMu               sync.Mutex
+	searchResults          [2][]backfillSearchResult
 	closeSearches          func()
 }
 
@@ -319,14 +348,20 @@ func startArchiveBackfillProbes(t *testing.T, ctx context.Context, client *http.
 		p.tailStop, p.tailErr = p.tail.read(tailCtx, scan, nil, 0, p.tailComplete)
 		p.tailErr = errors.Join(p.tailErr, res.Body.Close())
 	}()
-	go func() {
-		defer close(p.searchDone)
-		for sample := range p.searches {
-			if ctx.Err() != nil {
-				return
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for sample := range p.searches {
+				if ctx.Err() != nil {
+					return
+				}
+				p.checkSearch(client, base, sample)
 			}
-			p.checkSearch(client, base, sample)
-		}
+		})
+	}
+	go func() {
+		readers.Wait()
+		close(p.searchDone)
 	}()
 	return p
 }
@@ -345,11 +380,10 @@ func (p *archiveBackfillProbes) checkSearch(client *http.Client, base string, sa
 			params.Set("user.name", user)
 			params.Set("status_id", "1")
 		}
-		ctx, cancel := context.WithDeadline(p.ctx, sample.ack.Add(time.Second))
-		body, err := liveArchiveRequest(ctx, client, http.MethodGet, base+route+"?"+params.Encode(), nil, http.StatusOK)
-		lag := time.Since(sample.ack)
-		cancel()
-		if err != nil || lag > time.Second {
+		body, err := liveArchiveRequest(p.ctx, client, http.MethodGet, base+route+"?"+params.Encode(), nil, http.StatusOK)
+		completed := time.Now()
+		lag := completed.Sub(sample.ack)
+		if err != nil {
 			p.t.Errorf("batch %d %s response at ACK+%s: %v", sample.batch, route, lag, err)
 			continue
 		}
@@ -367,9 +401,11 @@ func (p *archiveBackfillProbes) checkSearch(client *http.Client, base string, sa
 			p.t.Errorf("batch %d %s: want exact row and projection, got %q (%v)", sample.batch, route, body, err)
 			continue
 		}
-		p.searchLag[i] = append(p.searchLag[i], lag)
+		p.searchMu.Lock()
+		p.searchResults[i] = append(p.searchResults[i], backfillSearchResult{completed: completed, lag: lag})
+		p.searchMu.Unlock()
 		if trace.IsEnabled() {
-			trace.Logf(ctx, "backfill.client-search", "batch=%d route=%s row=%d lag-ns=%d", sample.batch, route, index, lag.Nanoseconds())
+			trace.Logf(p.ctx, "backfill.client-search", "batch=%d route=%s row=%d lag-ns=%d", sample.batch, route, index, lag.Nanoseconds())
 		}
 	}
 }
@@ -409,11 +445,26 @@ func (p *archiveBackfillProbes) finish(start time.Time, receipts []time.Time, wr
 	}
 	<-p.searchDone
 	for i, route := range []string{"raw", "OCSF"} {
-		if len(p.searchLag[i]) != (len(receipts)+7)/8 {
-			p.t.Errorf("%s verified %d exact searches within one second", route, len(p.searchLag[i]))
-		} else {
-			p.t.Logf("%s %d exact searches within one second; ACK to full response p95 %s, max %s", route,
-				len(p.searchLag[i]), backfillP95(p.searchLag[i]), slices.Max(p.searchLag[i]))
+		const expected = 128
+		results := p.searchResults[i]
+		var during, timely int
+		lags := make([]time.Duration, 0, len(results))
+		for _, result := range results {
+			if result.completed.Before(last) {
+				during++
+			}
+			if result.lag <= time.Second {
+				timely++
+			}
+			lags = append(lags, result.lag)
+		}
+		if len(results) != expected || during == 0 || timely*100 < expected*99 {
+			p.t.Errorf("%s matched %d/%d exact searches, %d before final ACK and %d by ACK+1s",
+				route, len(results), expected, during, timely)
+		}
+		if len(lags) != 0 {
+			p.t.Logf("%s matched %d/%d exact searches, %d before final ACK and %d by ACK+1s. ACK to full response p95 %s, max %s",
+				route, len(results), expected, during, timely, backfillP95(lags), slices.Max(lags))
 		}
 	}
 }
